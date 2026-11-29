@@ -4634,6 +4634,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'translate("settings.pluginUninstall")',
             'onUseLocalApi={() => saveLocalApi(onUseLocalApi)}',
             'const useClaudeApiAndOfferPlugin = async',
+            # The switch answers for the save it asked for; the plugin handoff
+            # (status, install offer, takeover's sync) runs on its own so the
+            # pane's controls are not held while the plugin works.
+            'const offerClaudePluginOwnership = async',
+            'void offerClaudePluginOwnership();',
             'title: translate("settings.pluginInstallTitle")',
             'if (await stage() === false) return false;',
             'await onApplyClientSettings();',

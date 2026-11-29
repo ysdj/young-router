@@ -1526,6 +1526,11 @@ class CoreStore:
         # lane every window edits on.
         self._job_guard = threading.Lock()
         self._job_pool: ThreadPoolExecutor | None = None
+        # One plugin sync per host, coalesced: a save that lands while a pass is
+        # queued only keeps that pass pending (see ``_schedule_plugin_sync``).
+        self._plugin_sync_lock = threading.Condition()
+        self._plugin_sync_running: set[str] = set()
+        self._plugin_sync_queued: set[str] = set()
         self._service: dict[str, Any] = {"state": "unknown"}
         # Post-apply proxy restarts take several seconds; they run on their own
         # thread so the committed edit and every later IPC request stay fast.
@@ -3572,6 +3577,73 @@ class CoreStore:
                 # optional, exactly as it is on the watcher's own reload.
                 pass
             self._request_emit()
+
+    def _schedule_plugin_sync(self, host: str) -> None:
+        """Refresh the plugin's projection after a committed connection save.
+
+        ``sync_if_enabled`` shells out to the client's plugin manager and reads
+        the gateway's model catalog.  The connection is committed before it
+        runs, and nothing this app answers depends on its result, so it runs on
+        the job pool: the save that committed the connection answers now and
+        the projection follows when the pass lands.  One pass per host is
+        enough -- it reads the committed document when it starts -- so a save
+        that arrives while a pass is queued only keeps that pass pending.
+        """
+
+        with self._plugin_sync_lock:
+            if host in self._plugin_sync_running:
+                self._plugin_sync_queued.add(host)
+                return
+            self._plugin_sync_running.add(host)
+        try:
+            self._job_executor().submit(self._run_plugin_sync, host)
+        except RuntimeError:
+            # The pool is gone: this store is shutting down.  The connection is
+            # committed either way, and the plugin refreshes on its own
+            # schedule the next time the client runs.
+            with self._plugin_sync_lock:
+                self._plugin_sync_running.discard(host)
+                self._plugin_sync_queued.discard(host)
+                self._plugin_sync_lock.notify_all()
+
+    def _run_plugin_sync(self, host: str) -> None:
+        while True:
+            from .model_list_plugin import sync_if_enabled
+
+            try:
+                sync_if_enabled(host)
+            except Exception:
+                # A sync that cannot reach its provider records that error
+                # itself; the saved connection is not its to fail.
+                pass
+            # The sync rewrites the picker the plugin owns, so that write is
+            # this app's own gesture and its baseline moves with it.
+            self._adopt_plugin_document_write(host)
+            with self._plugin_sync_lock:
+                if host not in self._plugin_sync_queued:
+                    self._plugin_sync_running.discard(host)
+                    self._plugin_sync_lock.notify_all()
+                    return
+                self._plugin_sync_queued.discard(host)
+
+    def wait_for_plugin_sync(self, host: str | None = None, timeout: float = 10.0) -> bool:
+        """Wait for the background plugin passes; answer whether they landed.
+
+        The native hosts and focused tests use this to observe the projection
+        that follows a save, exactly as they use
+        ``wait_for_service_reload`` for the proxy restart an Apply schedules.
+        """
+
+        deadline = time.monotonic() + timeout
+        with self._plugin_sync_lock:
+            while True:
+                pending = {name for name in self._plugin_sync_running if host is None or name == host}
+                if not pending:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._plugin_sync_lock.wait(remaining)
 
     def _refresh_external_disk_state(self, domains: Iterable[str] | None = None) -> None:
         """Auto-reload clean drafts and expose only sanitized conflict state.
@@ -6744,21 +6816,19 @@ class CoreStore:
                 catalog_url = direct_api_url(payload.get("model_catalog_url"), optional=True)
             except ValueError as exc:
                 raise CoreError("invalid_model_catalog_url", str(exc)) from None
-            applied = self.apply(
+            self.apply(
                 client,
                 revision=expected_revision if expected_revision is not None else data.get("expected_revision"),
                 _direct_api={"base_url": base_url, "model_catalog_url": catalog_url,
                              "auth_mode": auth, "model": payload.get("model", "").strip(),
                              "key_token": payload.get("key_token", ""), "clear_key": clear_key},
             )
-            from .model_list_plugin import sync_if_enabled
-
-            try:
-                plugin_result = sync_if_enabled(client)
-            except Exception as exc:
-                # The client connection has already been committed.
-                plugin_result = {"last_error": safe_exception_message(exc)}
-            return {"revision": applied["revision"], "action_summary": plugin_result}
+            # The connection is committed; the plugin's write follows on its
+            # own.  Waiting for it here held the form's 保存并关闭 (and with it
+            # every field of 编辑 API) for the plugin manager's own boot and the
+            # gateway's catalog read -- seconds, with nothing left to decide.
+            self._schedule_plugin_sync(client)
+            return {"revision": self._current_revision(), "action_summary": {}}
         if domain_value is not None and normalized_action == "probe":
             # A probe is the one action whose answer is a job: it reads the
             # upstream, it can take minutes, and nothing else in the store has

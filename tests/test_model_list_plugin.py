@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import tomllib
 from unittest import mock
 
@@ -199,8 +200,12 @@ def test_direct_api_commits_the_client_then_syncs(tmp_path, monkeypatch, host):
         sync.side_effect = synced
         result = core.dispatch(action, expected_revision=core.snapshot()["revision"])
         assert set(result) == {"revision", "action_summary"}
-        assert result["action_summary"]["last_sync"] == "now"
+        # The save answers for the connection it committed; the plugin's sync
+        # follows on the job pool (see ``wait_for_plugin_sync``).
+        assert result["action_summary"] == {}
+        assert core.wait_for_plugin_sync(host)
         sync.assert_called_once_with(host)
+        assert core.wait_for_plugin_sync(host, timeout=0.1)
     assert key not in json.dumps(core.snapshot())
     assert not core.secret_descriptor(host, "direct_api_key", token)["present"]
     descriptor = core.trusted_secret_read_descriptor(host, "direct_api_key", token)
@@ -220,6 +225,7 @@ def test_direct_api_commits_the_client_then_syncs(tmp_path, monkeypatch, host):
 
     with mock.patch.object(model_list_plugin, "sync_if_enabled") as sync:
         core.dispatch({**action, "payload": {**payload, "key_token": "", "clear_key": True}})
+        assert core.wait_for_plugin_sync(host)
         sync.assert_called_once_with(host)
     assert key not in path.read_text()
     assert not core.trusted_secret_read_descriptor(host, "direct_api_key", token)["present"]
@@ -255,6 +261,7 @@ def test_saving_the_yrapi_triplet_from_the_form_is_the_on_direction(tmp_path, mo
     }
     with mock.patch.object(model_list_plugin, "sync_if_enabled", return_value={}) as sync:
         core.dispatch({"domain": "codex", "type": "use_direct_api", "payload": payload})
+        assert core.wait_for_plugin_sync("codex")
         sync.assert_called_once_with("codex")
     assert adapter.snapshot()["uses_yrapi_api"]
     document = tomllib.loads(path.read_text())
@@ -286,3 +293,117 @@ def test_takeover_is_a_plugin_operation_the_core_accepts():
         result = core.dispatch({"type": "model_list_plugin", "payload": {"host": "claude", "operation": "takeover"}})
     assert result["action_summary"]["enabled"] is True
     manage.assert_called_once_with("claude", "takeover")
+
+
+def test_a_connection_save_answers_before_the_plugin_sync_lands(tmp_path, monkeypatch):
+    """The save owns the connection; the plugin's projection follows it.
+
+    The sync shells out to the client's plugin manager and reads the gateway's
+    catalog.  A form's 保存并关闭 waited for all of it, with every field of the
+    window disabled for the round trip (measured 8 s against a slow sync).
+    """
+
+    monkeypatch.setenv("LITELLM_PORT", "4000")
+    home = tmp_path / "codex"
+    home.mkdir()
+    runtime = tmp_path / "config.yaml"
+    runtime.write_text('model_list: []\ngeneral_settings: {master_key: fixture-router-key}\n')
+    config = home / "config.toml"
+    config.write_text('model_provider = "custom"\n[model_providers.custom]\nbase_url = "http://127.0.0.1:4000/v1"\n')
+    core = CoreStore(domains=[CodexSettingsDomain(runtime, codex_home=home)])
+    token = "direct-api-form-token"
+    core.stage_secret("codex", "direct_api_key", token, "fixture-direct-api-key", revision=core.snapshot()["revision"])
+    action = {"domain": "codex", "type": "use_direct_api", "payload": {
+        "base_url": "https://gateway.example.test/v1",
+        "model": "example-model",
+        "model_catalog_url": "",
+        "key_token": token,
+    }}
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_sync(client: str) -> dict:
+        calls.append(client)
+        entered.set()
+        assert release.wait(5), "the test never released the sync"
+        return {}
+
+    with mock.patch.object(model_list_plugin, "sync_if_enabled", side_effect=slow_sync):
+        result = core.dispatch(action, expected_revision=core.snapshot()["revision"])
+        assert result["action_summary"] == {}
+        # The dispatch came back while the pass is still blocked in the sync:
+        # nothing in the save's answer waited for it.
+        assert entered.wait(2)
+        assert not release.is_set()
+        # A save that lands during the pass only keeps it pending; the pass
+        # reads the committed document when it starts, so one more is enough.
+        core.dispatch({**action, "payload": {
+            "base_url": "https://gateway.example.test/v1",
+            "model": "second-model",
+            "model_catalog_url": "",
+            "key_token": "",
+            "clear_key": True,
+        }}, expected_revision=core.snapshot()["revision"])
+        release.set()
+        assert core.wait_for_plugin_sync("codex")
+    assert calls == ["codex", "codex"]
+    assert core.wait_for_plugin_sync("codex", timeout=0.1)
+
+
+def test_the_installed_list_is_read_once_until_a_command_moves_it():
+    """``plugin list`` boots the client (~1 s), so a burst shares one read."""
+
+    lists: list[bool] = []
+    enabled = True
+
+    def read(executable: str, args: list[str]):
+        if args[:2] == ["plugin", "list"]:
+            lists.append(enabled)
+            return [{"pluginId": model_list_plugin.PLUGIN_ID, "scope": "user",
+                     "enabled": enabled, "installPath": "/fake/plugin", "version": "1.0"}]
+        return {"enabled": True, "targets": {"claude": True}}
+
+    model_list_plugin._forget_rows()
+    with mock.patch.object(model_list_plugin, "_executable", return_value="/fake/claude"), \
+            mock.patch.object(model_list_plugin, "_run", return_value=""), \
+            mock.patch.object(model_list_plugin, "_json", side_effect=read):
+        first = model_list_plugin.status("claude")
+        second = model_list_plugin.status("claude")
+        assert first["enabled"] and second["enabled"]
+        assert lists == [True]
+        # Disabling moves the row the cached read answered with; its own answer
+        # must be based on the list after the command, not the cached one.
+        enabled = False
+        assert model_list_plugin.manage("claude", "disable")["enabled"] is False
+        assert lists == [True, False]
+
+
+def test_an_install_reads_the_list_the_command_just_moved():
+    """The cached list predates the install, so the row must be read again."""
+
+    installed = False
+    lists: list[bool] = []
+
+    def read(executable: str, args: list[str]):
+        if args[:2] == ["plugin", "list"]:
+            lists.append(installed)
+            if not installed:
+                return []
+            return [{"pluginId": model_list_plugin.PLUGIN_ID, "scope": "user",
+                     "enabled": True, "installPath": "/fake/plugin", "version": "1.0"}]
+        return {"enabled": True, "targets": {"claude": True}}
+
+    def run(executable: str, args: list[str]) -> str:
+        nonlocal installed
+        if args[:2] == ["plugin", "install"]:
+            installed = True
+        return ""
+
+    model_list_plugin._forget_rows()
+    with mock.patch.object(model_list_plugin, "_executable", return_value="/fake/claude"), \
+            mock.patch.object(model_list_plugin, "_run", side_effect=run), \
+            mock.patch.object(model_list_plugin, "_json", side_effect=read):
+        assert model_list_plugin.manage("claude", "install")["installed"] is True
+    # One read before the command (nothing installed), then the list after it.
+    assert lists == [False, True]

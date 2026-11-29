@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 NAME = "model-list-plugin"
 PLUGIN_ID = f"{NAME}@{NAME}"
@@ -112,8 +113,34 @@ def _json(executable: str, args: list[str]):
     return json.loads(_run(executable, args))
 
 
+# ``claude plugin list --json`` boots the whole client to print one list:
+# 1.0 s per call (user 0.09 s, measured 2026-11-28), and every plugin operation
+# read it once or twice.  A pane opening its card, a saved connection's sync and
+# the OFF switch all queue on the plugin lock behind those reads, so the
+# installed list is cached for a few seconds.  Only this module's own mutating
+# commands change it, and each of them clears the cache before it answers.
+_ROW_TTL_SECONDS = 5.0
+_row_cache: dict[tuple[str, str], tuple[float, object]] = {}
+_row_cache_guard = threading.Lock()
+
+
+def _forget_rows() -> None:
+    """Drop the cached installed list after a command that could move it."""
+
+    with _row_cache_guard:
+        _row_cache.clear()
+
+
 def _row(host: str, executable: str) -> dict | None:
-    data = _json(executable, ["plugin", "list", "--json"])
+    key = (host, executable)
+    now = time.monotonic()
+    with _row_cache_guard:
+        cached = _row_cache.get(key)
+    data = cached[1] if cached is not None and now - cached[0] < _ROW_TTL_SECONDS else None
+    if data is None:
+        data = _json(executable, ["plugin", "list", "--json"])
+        with _row_cache_guard:
+            _row_cache[key] = (now, data)
     entries = data.get("installed", []) if host == "codex" else data
     for row in entries:
         if (row.get("pluginId") or row.get("id")) == PLUGIN_ID and (host != "claude" or row.get("scope") == "user"):
@@ -249,6 +276,9 @@ def manage(host: str, action: str) -> dict:
                     _run(executable, ["plugin", "add", PLUGIN_ID])
                 else:
                     _run(executable, ["plugin", "install", NAME, "--marketplace", source, "--scope", "user"])
+                # The install just moved the list; the row it must answer with
+                # is the one after the command, not the cached pre-install one.
+                _forget_rows()
                 row = _row(host, executable)
             if row is None:
                 raise RuntimeError("The agent did not report the installed plugin")
@@ -282,4 +312,11 @@ def manage(host: str, action: str) -> dict:
                 _run(binary, [action, "--host", host])
             else:
                 _run(binary, ["sync", "--host", host])
+        if action in {"uninstall", "enable", "disable"}:
+            # The list this answered with is stale the moment the command
+            # moved: a plugin that is now enabled, or a plugin that is gone.
+            # Install clears it inside its own branch, before the row it must
+            # answer with.  A failure above propagates before this point, so
+            # the cache still holds the last true list then.
+            _forget_rows()
         return status(host)

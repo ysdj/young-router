@@ -12127,6 +12127,9 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
     // it before the gateway connection is removed, so it restores its own
     // baseline rather than observing a half-left client.
     if (pluginInfo?.state?.installed === true && pluginInfo.state.enabled === true) {
+      // This gesture owns the plugin state from here; a handoff the switch's
+      // on position started must not answer after it and relabel the card.
+      pluginActionVersion.current += 1;
       try {
         const state = await requestClaudePlugin(ipc, "disable");
         setPluginInfo({ state });
@@ -12138,33 +12141,37 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
     for (const { app } of claudeApps) if (await onClaudeLeaveLocalApi(app) === false) return false;
     return true;
   };
-  const useClaudeApiAndOfferPlugin = async (): Promise<boolean> => {
-    // The plugin reads the saved client file and may write to it on install.
-    // Saving first is also what lets the plugin resolve the gateway it will
-    // project from; the takeover then makes it the only writer.
-    if (!await saveLocalApi(useClaudeLocalApi)) return false;
+  // Hand Claude Code's list to the plugin once the connection is saved.  The
+  // plugin reads the saved client file, so this runs after the save; it is
+  // deliberately not awaited by the switch (see ``useClaudeApiAndOfferPlugin``)
+  // because its status/enable/sync round trips refresh a remote catalog and
+  // take long enough to freeze the pane's own controls.
+  const offerClaudePluginOwnership = async (): Promise<void> => {
     const version = pluginActionVersion.current;
     try {
       let state = await requestClaudePlugin(ipc, "status");
-      if (version !== pluginActionVersion.current) return true;
+      if (version !== pluginActionVersion.current) return;
       setPluginInfo({ state });
       if (state.available === false) {
         onStatus(translate("settings.pluginUnavailable"));
-        return true;
+        return;
       }
       if (state.installed !== true) {
         if (!await native.showConfirmation({
           title: translate("settings.pluginInstallTitle"),
           message: translate("settings.pluginInstallPrompt"),
           confirmLabel: translate("settings.pluginInstall"),
-        })) return true;
-        if (!await managePlugin("install")) return true;
+        })) return;
+        if (!await managePlugin("install")) return;
       }
       // Install bumps the action version; the takeover still belongs to this
       // sequence.  It is idempotent, so a stale check here would only skip the
       // one step that makes the plugin the writer.
       state = await requestClaudePlugin(ipc, "takeover");
-      setPluginInfo({ state });
+      // A leave that started while this takeover was in flight owns the
+      // plugin state now: its own answer is the newer one, and this one must
+      // not relabel the card as enabled.
+      if (version === pluginActionVersion.current) setPluginInfo({ state });
     } catch (reason) {
       const state = await requestClaudePlugin(ipc, "status").catch(() => undefined);
       if (version === pluginActionVersion.current) {
@@ -12172,6 +12179,17 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
       }
       onStatus(errorMessage(reason, translate));
     }
+  };
+  const useClaudeApiAndOfferPlugin = async (): Promise<boolean> => {
+    // The save is the switch's own work: it settles the state the control
+    // draws.  The plugin handoff that follows is bookkeeping -- a status read,
+    // maybe an install prompt, then the takeover's own status/enable/sync
+    // round trips, one of which refreshes the remote catalog.  Waiting for
+    // those here held the switch and the 编辑 API button disabled for seconds
+    // after the switch had already moved, which read as a pane that would not
+    // let the person edit.  The plugin card states its own pending instead.
+    if (!await saveLocalApi(useClaudeLocalApi)) return false;
+    void offerClaudePluginOwnership();
     return true;
   };
   // Claude Code keeps its picker in its own settings document, and one of two
