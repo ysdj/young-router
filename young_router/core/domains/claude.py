@@ -3313,6 +3313,49 @@ class ClaudeSettingsDomain:
         self._baseline_bytes = text.encode("utf-8")
         return True
 
+    def adopt_plugin_document_write(self) -> bool:
+        """Take the document a plugin command just wrote as this domain's own.
+
+        Core runs the model-list plugin's own commands -- install, enable,
+        disable, uninstall -- and every one of them rewrites Claude Code's
+        document inside the gesture that asked for it: enabling installs the
+        picker, disabling restores the list the plugin replaced.  Read as an
+        external change, that write makes the very next Apply in the same
+        gesture ask whether to keep "the current changes" over "the newer file"
+        -- a second writer nobody can name, and accepting it writes the
+        window's stale list back over the plugin's restore.
+
+        The plugin owns only ``_PLUGIN_OWNED_FIELDS``.  A document that differs
+        anywhere else was not rewritten by this command alone, so it is left
+        untouched and ``False`` keeps the ordinary conflict path answering for
+        it.  ``False`` also says there was nothing new to adopt, so a command
+        that wrote nothing changes no revision.
+        """
+
+        current = _current_bytes(self.settings_path)
+        if current is None or current == self._baseline_bytes:
+            return False
+        try:
+            disk = json.loads(current.decode("utf-8")) if current.strip() else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if not isinstance(disk, dict) or validate_settings(disk):
+            return False
+        disk_rest = {key: value for key, value in disk.items() if key not in _PLUGIN_OWNED_FIELDS}
+        raw_rest = {key: value for key, value in self._raw.items() if key not in _PLUGIN_OWNED_FIELDS}
+        if disk_rest != raw_rest:
+            return False
+        for key in _PLUGIN_OWNED_FIELDS:
+            if key in disk:
+                self._raw[key] = copy.deepcopy(disk[key])
+                self._draft[key] = copy.deepcopy(disk[key])
+            else:
+                self._raw.pop(key, None)
+                self._draft.pop(key, None)
+        self._baseline_bytes = current
+        self._revision += 1
+        return True
+
     def apply(self, payload: object | None = None) -> dict[str, Any]:
         data = _mapping(payload or {}, "payload")
         if "raw_json" in data or "rawJson" in data:

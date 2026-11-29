@@ -3509,6 +3509,70 @@ class CoreStore:
                 raise CoreError("logs_unavailable", "Logs are unavailable")
             return dict(safe_result)
 
+    def _adopt_plugin_document_write(self, host: str) -> None:
+        """Make a plugin command's own rewrite this app's write, not an edit.
+
+        Core runs the model-list plugin's install/enable/disable/uninstall
+        itself, and each of those commands rewrites the client document in the
+        same gesture.  Left as an external change, that write turns the Apply
+        that follows into the ``overwrite_external_claude`` prompt -- the file
+        "changed after this window edited it" when no second writer exists --
+        and the answer replaces the plugin's restore with the window's stale
+        draft.  The domain adopts only the fields the plugin owns; a document
+        that differs anywhere else keeps the ordinary conflict path.
+        """
+
+        if host != "claude":
+            return
+        adapter = self._domains.get("claude")
+        adopter = getattr(adapter, "adopt_plugin_document_write", None)
+        if not callable(adopter):
+            return
+        with self._domain_scope("claude"):
+            was_dirty = bool(self._drafts.get("claude", {}).get("dirty"))
+            try:
+                adopted = adopter()
+            except Exception:
+                # A document this cannot read is the ordinary conflict's
+                # answer; the window still learns about it from the probe.
+                return
+            if not adopted:
+                return
+            if not was_dirty:
+                # Nothing was staged, so the plugin's document is the
+                # committed one: the pane must not read its own sync as an
+                # unsaved change.
+                self._baselines["claude"] = copy.deepcopy(self._adapter_draft_state("claude"))
+            record = self._disk.setdefault("claude", {"changed": False, "generation": 0, "keep_draft": False})
+            record["changed"] = False
+            record["keep_draft"] = False
+            self._disk_identities["claude"] = self._external_disk_identity(adapter)
+            # A projection advance, not a settings one.  The document moved
+            # because this app ran the writer it yields to, and no draft a
+            # window holds is based on the fields it changed.  Counting it as
+            # a settings change made the very next dispatch of the same
+            # gesture stale -- turning "使用漾路由 API" off reported nothing
+            # saved after the plugin's restore -- and a later edit of any
+            # window paid the same refusal.  The regenerated client list
+            # advances the same way for the same reason.
+            self._advance_projection_revision()
+            self._mark_domain(
+                "claude",
+                dirty=was_dirty,
+                base_revision=(
+                    self._drafts.get("claude", {}).get("base_revision", self._revision)
+                    if was_dirty
+                    else self._revision
+                ),
+            )
+            try:
+                self._persist_metadata()
+            except PersistenceError:
+                # The adoption itself succeeded; only the ordering record is
+                # optional, exactly as it is on the watcher's own reload.
+                pass
+            self._request_emit()
+
     def _refresh_external_disk_state(self, domains: Iterable[str] | None = None) -> None:
         """Auto-reload clean drafts and expose only sanitized conflict state.
 
@@ -6651,6 +6715,10 @@ class CoreStore:
                 result = model_list_plugin.manage(host, operation)
             except Exception as exc:
                 raise CoreError("domain_error", safe_exception_message(exc)) from None
+            # The command may have rewritten the client document in this same
+            # gesture; take that write as ours before anything reads the disk
+            # marker it would otherwise look like a third party's edit.
+            self._adopt_plugin_document_write(host)
             return {"revision": self._current_revision(), "action_summary": result}
         if normalized_action == "use_direct_api":
             client = _canonical_domain(domain_value)

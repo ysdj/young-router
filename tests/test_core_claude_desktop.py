@@ -1907,6 +1907,61 @@ general_settings:
                 settings_path.write_text(json.dumps(disk), encoding="utf-8")
                 self.assertTrue(domain.external_disk_state()["changed"])
 
+    def test_adopting_a_plugin_write_keeps_a_staged_field_edit(self) -> None:
+        # The plugin command Core runs (disable restores the picker it
+        # replaced) may land while a person has another field staged.  Adoption
+        # takes only the plugin's fields; the staged edit is still theirs and is
+        # what the next Apply writes.
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            settings_path = root / "settings.json"
+            settings_path.write_text(
+                json.dumps({
+                    "theme": "auto",
+                    "modelPicker": {"replaceBuiltInOptions": True, "options": [{"model": "served-route"}]},
+                }, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            domain = ClaudeSettingsDomain(settings_path)
+            domain.dispatch("patch", {"theme": "light"})
+
+            disk = json.loads(settings_path.read_text(encoding="utf-8"))
+            disk["modelPicker"] = {"replaceBuiltInOptions": True, "options": [{"model": "restored-route"}]}
+            disk["modelSettings"] = {"restored-route": {"autoCompactWindow": 500_000}}
+            settings_path.write_text(json.dumps(disk, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            self.assertTrue(domain.adopt_plugin_document_write())
+            self.assertEqual("light", domain._draft["theme"])
+            self.assertEqual("restored-route", domain._draft["modelPicker"]["options"][0]["model"])
+            self.assertEqual("restored-route", domain._raw["modelPicker"]["options"][0]["model"])
+            self.assertFalse(domain.external_disk_state()["changed"])
+
+            domain.apply()
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            self.assertEqual("light", saved["theme"])
+            self.assertEqual("restored-route", saved["modelPicker"]["options"][0]["model"])
+
+            # A second adoption of the same bytes is not a change.
+            self.assertFalse(domain.adopt_plugin_document_write())
+
+    def test_a_foreign_change_beside_a_plugin_write_is_not_adopted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            settings_path = root / "settings.json"
+            settings_path.write_text(json.dumps({"theme": "auto"}), encoding="utf-8")
+            domain = ClaudeSettingsDomain(settings_path)
+            domain.dispatch("patch", {"theme": "light"})
+
+            disk = json.loads(settings_path.read_text(encoding="utf-8"))
+            disk["modelPicker"] = {"replaceBuiltInOptions": True, "options": [{"model": "restored-route"}]}
+            disk["permissions"] = {"allow": ["Bash"]}
+            settings_path.write_text(json.dumps(disk), encoding="utf-8")
+
+            self.assertFalse(domain.adopt_plugin_document_write())
+            self.assertNotIn("modelPicker", domain._draft)
+            self.assertEqual("light", domain._draft["theme"])
+            self.assertTrue(domain.external_disk_state()["changed"])
+
     def test_leaving_the_proxy_keeps_a_picker_the_plugin_maintains(self) -> None:
         """The pop belongs to the switch that created the list, not to the plugin's.
 

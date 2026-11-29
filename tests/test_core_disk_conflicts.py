@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
 from young_router.core import ConfirmationNeeded, CoreStore
+from young_router.core import model_list_plugin
+from young_router.core.domains import claude as claude_domain
+from young_router.core.domains._shared_api import store_direct_connection, store_generated_models
 from young_router.core.domains.claude import ClaudeSettingsDomain
 from young_router.core.domains.codex import CodexSettingsDomain
 from young_router.core.domains.providers_models import ProvidersModelsDomain
@@ -244,6 +248,173 @@ class CoreDiskConflictTests(unittest.TestCase):
             )
             self.assertTrue(applied["applied"])
             self.assertIn("LITELLM_PORT=4300", runtime_path.read_text(encoding="utf-8"))
+
+    def test_a_model_list_plugin_write_belongs_to_the_gesture_that_asked_for_it(self) -> None:
+        """Turning the API off runs the plugin's own restore, not a second editor.
+
+        ``disable`` rewrites ~/.claude/settings.json with the picker the plugin
+        replaced.  Read as an external edit, the Leave Apply that follows in the
+        same gesture raised ``overwrite_external_claude`` (磁盘上的设置已变化) for
+        a write nobody else made, and accepting it wrote the window's stale
+        picker back over the restore.  The command and the Apply are one
+        gesture: the plugin's fields are adopted instead.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin_root = root / "plugin"
+            plugin_root.mkdir()
+            plugin_root.joinpath("config.json").write_text(
+                json.dumps({"enabled": True, "targets": {"claude": True}}), encoding="utf-8"
+            )
+            settings_path = root / "settings.json"
+            document = {
+                "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:4100", "ANTHROPIC_AUTH_TOKEN": "sk-local"},
+                "enabledPlugins": {"model-list-plugin@model-list-plugin": True},
+                "modelPicker": {"replaceBuiltInOptions": True, "options": [{"model": "claude-served[1m]"}]},
+                "modelSettings": {"claude-served[1m]": {"autoCompactWindow": 1000000}},
+            }
+            settings_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            runtime = root / "config.yaml"
+            runtime.write_text("model_list: []\n", encoding="utf-8")
+            store_direct_connection(root, "claudeCode", {"provider": "official", "base_url": ""})
+            store_generated_models(root, "claudeCode", ["claude-served"])
+            # The plugin's own configuration is a temp one for the whole test:
+            # whether it owns the picker decides what the Leave Apply stages.
+            with mock.patch.dict(os.environ, {"MODEL_LIST_PLUGIN_DATA": str(plugin_root)}):
+                with mock.patch.object(
+                    claude_domain._shared_api,
+                    "endpoint",
+                    return_value=("http://127.0.0.1:4100/v1", "sk-local"),
+                ):
+                    domain = ClaudeSettingsDomain(settings_path, runtime_config_path=runtime, runtime_root=root)
+                    self.assertTrue(domain.plugin_owns_model_list())
+                core = CoreStore(domains=[domain])
+
+                def plugin_restores(_host: str, _operation: str) -> dict[str, object]:
+                    # The plugin's own disable: its target goes off and the
+                    # picker it replaced returns.  Nobody else writes the file.
+                    plugin_root.joinpath("config.json").write_text(
+                        json.dumps({"enabled": True, "targets": {"claude": False}}), encoding="utf-8"
+                    )
+                    disk = json.loads(settings_path.read_text(encoding="utf-8"))
+                    disk["modelPicker"] = {"replaceBuiltInOptions": True, "options": [{"model": "claude-before[1m]"}]}
+                    disk["modelSettings"] = {"claude-before[1m]": {"autoCompactWindow": 500000}}
+                    settings_path.write_text(json.dumps(disk, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    return {"installed": True, "enabled": False}
+
+                with mock.patch.object(model_list_plugin, "manage", side_effect=plugin_restores):
+                    core.dispatch({"type": "model_list_plugin", "payload": {"host": "claude", "operation": "disable"}})
+                core.dispatch({"domain": "claude", "type": "leave_local_api", "payload": {"client": "claudeCode"}})
+
+                plan = core.commit_plan(["claude"])
+                self.assertFalse(plan["disk"]["claude"]["changed"])
+                applied = core.apply("claude", revision=plan["revision"])
+                self.assertTrue(applied["applied"])
+                saved = json.loads(settings_path.read_text(encoding="utf-8"))
+                self.assertNotIn("modelPicker", saved)
+                self.assertNotIn("ANTHROPIC_BASE_URL", saved["env"])
+
+    def test_a_plugin_command_keeps_the_window_revision_usable(self) -> None:
+        """The plugin's restore is this app's write, not an unseen settings edit.
+
+        The off gesture reads the revision, runs the plugin's ``disable``, then
+        dispatches the leave with the revision that gesture started from.  When
+        the adoption counted as a settings change, Core refused that dispatch
+        with ``revision_conflict`` and the pane reported 这次没保存上 while the
+        plugin had already restored its list.  Turn the control off ten times
+        and the same gesture has to commit every time.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin_root = root / "plugin"
+            plugin_root.mkdir()
+            plugin_root.joinpath("config.json").write_text(
+                json.dumps({"enabled": True, "targets": {"claude": True}}), encoding="utf-8"
+            )
+            settings_path = root / "settings.json"
+            settings_path.write_text(
+                json.dumps({
+                    "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:4100", "ANTHROPIC_AUTH_TOKEN": "sk-local"},
+                    "enabledPlugins": {"model-list-plugin@model-list-plugin": True},
+                    "modelPicker": {"replaceBuiltInOptions": True, "options": [{"model": "served-route"}]},
+                }, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            runtime = root / "config.yaml"
+            runtime.write_text("model_list: []\n", encoding="utf-8")
+            store_direct_connection(root, "claudeCode", {"provider": "official", "base_url": ""})
+            with mock.patch.dict(os.environ, {"MODEL_LIST_PLUGIN_DATA": str(plugin_root)}):
+                domain = ClaudeSettingsDomain(settings_path, runtime_config_path=runtime, runtime_root=root)
+                core = CoreStore(domains=[domain])
+                window_revision = core.revision
+
+                def plugin_restores(_host: str, _operation: str) -> dict[str, object]:
+                    disk = json.loads(settings_path.read_text(encoding="utf-8"))
+                    disk["modelPicker"] = {"replaceBuiltInOptions": True, "options": [{"model": "before-route"}]}
+                    settings_path.write_text(json.dumps(disk, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    return {"installed": True, "enabled": False}
+
+                with mock.patch.object(model_list_plugin, "manage", side_effect=plugin_restores):
+                    answer = core.dispatch(
+                        {"type": "model_list_plugin", "payload": {"host": "claude", "operation": "disable"}}
+                    )
+
+                # The adopted document still reaches windows as a newer answer…
+                self.assertGreater(answer["revision"], window_revision)
+                self.assertFalse(core.disk_state(["claude"])["disk"]["claude"]["changed"])
+                # …while a window at the revision the gesture started from is
+                # not told it missed a settings edit it never saw.
+                staged = core.dispatch(
+                    {"domain": "claude", "type": "leave_local_api", "payload": {"client": "claudeCode"}},
+                    expected_revision=window_revision,
+                )
+                self.assertGreaterEqual(staged["revision"], answer["revision"])
+
+    def test_a_plugin_command_does_not_adopt_an_edit_beside_its_own(self) -> None:
+        """Adoption stops at the fields the plugin owns.
+
+        The same command may run against a document somebody else just edited.
+        Taking the whole document would hide that edit behind the plugin's
+        write, so a change outside the plugin's fields still asks.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plugin_root = root / "plugin"
+            plugin_root.mkdir()
+            plugin_root.joinpath("config.json").write_text(
+                json.dumps({"enabled": True, "targets": {"claude": True}}), encoding="utf-8"
+            )
+            settings_path = root / "settings.json"
+            settings_path.write_text(
+                json.dumps({"model": "baseline", "theme": "auto"}, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"MODEL_LIST_PLUGIN_DATA": str(plugin_root)}):
+                domain = ClaudeSettingsDomain(settings_path)
+                core = CoreStore(domains=[domain])
+                core.dispatch({"domain": "claude", "type": "patch", "payload": {"theme": "light"}})
+
+                def plugin_restores_beside_an_edit(_host: str, _operation: str) -> dict[str, object]:
+                    disk = json.loads(settings_path.read_text(encoding="utf-8"))
+                    disk["modelPicker"] = {"replaceBuiltInOptions": True, "options": [{"model": "claude-before"}]}
+                    disk["permissions"] = {"allow": ["Bash"]}
+                    settings_path.write_text(json.dumps(disk, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    return {"installed": True}
+
+                with mock.patch.object(model_list_plugin, "manage", side_effect=plugin_restores_beside_an_edit):
+                    core.dispatch({"type": "model_list_plugin", "payload": {"host": "claude", "operation": "sync"}})
+
+                # Neither the plugin's picker nor the other edit was adopted:
+                # the draft is still the window's own, and the conflict stands.
+                self.assertNotIn("modelPicker", domain._draft)
+                self.assertEqual("light", domain._draft["theme"])
+                self.assertTrue(core.commit_plan(["claude"])["disk"]["claude"]["changed"])
+                with self.assertRaises(ConfirmationNeeded) as raised:
+                    core.apply("claude", revision=core.revision)
+                self.assertEqual(("overwrite_external_claude",), raised.exception.codes)
 
 
 if __name__ == "__main__":
