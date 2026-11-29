@@ -14,7 +14,7 @@ import yaml
 
 from young_router.core.domains.providers_models import ProvidersModelsDomain
 from young_router.core.domains.relay_accounts import RelayAccountsDomain, RelayAccountsError, RelaySessionRejectedError
-from young_router.core.service import CoreError, CoreStore, _relay_binding_projection
+from young_router.core.service import CoreError, CoreStore, _relay_binding_projection, _relay_dependency_sources
 
 
 class RelayCoordinatorHTTP:
@@ -368,6 +368,133 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             summary = fetched["revision"] and core.snapshot()["action_summaries"]["providers_models"]["operation_summary"]
             self.assertEqual("fetch_models", summary["operation"])
             self.assertEqual(["model-a"], summary["models"])
+
+    def test_one_press_is_one_listing_even_when_the_draft_moved_under_it(self) -> None:
+        """A roster read carries no revision, so no rebase can list twice.
+
+        The press names a credential -- a provider id and the station resource --
+        not draft content, and the slot it stages is merged into whatever draft
+        Core holds.  A revision the pane has not seen therefore cannot change the
+        question, yet it used to refuse the read: the pane's own quiet Apply, a
+        debounce, or another window moved that revision often enough that one
+        press became a conflict, and the UI's rebase then asked the station for
+        the same roster again.  Core no longer refuses these reads, so neither a
+        caller that still sends a revision nor one that omits it (the pane's own
+        envelope) can cost a second `/v1/models`.  A *write* at a stale revision
+        still conflicts: the guard itself is unchanged.
+        """
+
+        class ModelListResponse:
+            status = 200
+
+            def __enter__(self) -> "ModelListResponse":
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def read(self, _size: int = -1) -> bytes:
+                return json.dumps({"object": "list", "data": [{"id": "model-a"}]}).encode("utf-8")
+
+            def getcode(self) -> int:
+                return 200
+
+        class ModelListOpener:
+            def __init__(self) -> None:
+                self.requests: list[Any] = []
+
+            def open(self, request: Any, *, timeout: float) -> ModelListResponse:
+                self.requests.append(request)
+                return ModelListResponse()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, relay, providers, _http, account_id, resource_id = self._linked_core(root)
+            account = relay.snapshot()["accounts"][0]
+            core.dispatch(
+                {
+                    "domain": "providers_models",
+                    "type": "provider.add",
+                    "payload": {
+                        "provider": {
+                            "name": "provider-a",
+                            "enabled": True,
+                            "api_base": "https://relay.example.test/v1",
+                            "models": [],
+                        }
+                    },
+                },
+                expected_revision=core.revision,
+            )
+            core.dispatch(
+                {
+                    "domain": "providers_models",
+                    "type": "provider.import_relay_key",
+                    "payload": {
+                        "provider_id": "provider-a",
+                        "station_id": account["station_id"],
+                        "account_id": account_id,
+                        "resource_id": resource_id,
+                    },
+                },
+                expected_revision=core.revision,
+            )
+            self.assertTrue(core.apply(domain="providers_models", revision=core.revision)["applied"])
+            pane_revision = core.revision
+            # The write that moves the revision under the press: the pane is
+            # still holding the snapshot it read before it.
+            provider = providers.snapshot()["providers"][0]
+            core.dispatch(
+                {
+                    "domain": "providers_models",
+                    "type": "provider.patch",
+                    "payload": {"provider_id": provider["id"], "changes": {"enabled": False}},
+                },
+                expected_revision=core.revision,
+            )
+            self.assertGreater(core.revision, pane_revision)
+            listing = {
+                "domain": "providers_models",
+                "type": "provider.fetch_relay_resource_models",
+                "payload": {
+                    "provider_id": provider["id"],
+                    "station_id": account["station_id"],
+                    "account_id": account_id,
+                    "resource_id": resource_id,
+                },
+            }
+            opener = ModelListOpener()
+            with patch(
+                "young_router.core.domains.providers_models.isolated_http_opener",
+                return_value=opener,
+            ):
+                # The revision the pane held is stale.  Asking with it lists the
+                # roster once, exactly like asking without one: the read never
+                # becomes a second request because of a draft that moved.
+                stale = core.dispatch(listing, expected_revision=pane_revision)
+                self.assertEqual(1, len(opener.requests))
+                self.assertEqual("fetch_models", stale["action_summary"]["operation"])
+                self.assertEqual(1, stale["action_summary"]["attempts"])
+                fetched = core.dispatch(listing)
+                # A write at that same stale revision is still refused: what
+                # changed is where a read's revision stops mattering, not the
+                # guard on what a caller writes.
+                with self.assertRaises(CoreError) as refused:
+                    core.dispatch(
+                        {
+                            "domain": "providers_models",
+                            "type": "provider.patch",
+                            "payload": {"provider_id": provider["id"], "changes": {"enabled": True}},
+                        },
+                        expected_revision=pane_revision,
+                    )
+                self.assertEqual("revision_conflict", getattr(refused.exception, "code", ""))
+            # Two presses, two listings: the count is the press, not the draft.
+            self.assertEqual(2, len(opener.requests))
+            summary = fetched["action_summary"]
+            self.assertEqual("fetch_models", summary["operation"])
+            self.assertEqual(["model-a"], summary["models"])
+            self.assertEqual(1, summary["attempts"])
 
     def test_a_fetch_for_a_slot_with_no_value_reads_one_credential_and_the_listing(self) -> None:
         """A slot waiting for its first Apply costs the one key, not the account.
@@ -1476,6 +1603,69 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             self.assertEqual(0, result["pending_operations"])
             self.assertEqual(1, http.calls.count(("PUT", "/api/token/")))
 
+    def test_a_route_toggled_off_and_on_inside_one_batch_still_gets_its_number(self) -> None:
+        """The pane's own two clicks must not leave the row unwritable.
+
+        The reported failure: a linked route followed its group's multiplier
+        (the pane showed ×1.25 and the switch checked), the user turned the
+        switch off and on again inside one edit batch, and the Apply answered
+        校验未通过 with 该路由所选中转分组没有可用的倍率 — for a group whose number
+        the station states.
+
+        Two clicks end where they started, so the *binding* projection the
+        Apply diffs is unchanged while the row's order was cleared by the
+        off-on pair.  The Apply therefore read "nothing relay-bound changed",
+        took the local path, never resolved the key, and the strict validator
+        refused the document for the number it would have written.  The row's
+        own order is relay work too, and the Apply has to say so.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, _relay, providers, _http, _account_id, _resource_id = self._linked_core(root)
+            provider_state = providers.snapshot()["providers"][0]
+            model_state = provider_state["models"][0]
+            patch = {
+                "domain": "providers_models",
+                "type": "model.patch",
+                "payload": {
+                    "provider_id": provider_state["id"],
+                    "model_id": model_state["id"],
+                },
+            }
+            core.dispatch(
+                {**patch, "payload": {**patch["payload"], "changes": {"order_mode": "relay_multiplier", "manual_order": 0}}},
+                expected_revision=core.revision,
+            )
+            landed = core.apply(domains=["relay_accounts", "providers_models"], revision=core.revision)
+            self.assertEqual("applied", landed["status"])
+            self.assertEqual(1.25, providers.snapshot()["providers"][0]["models"][0]["effective_order"])
+
+            # Off, then on again — one edit batch, so the pane's debounced Apply
+            # sees a row whose binding equals the applied one.
+            core.dispatch(
+                {**patch, "payload": {**patch["payload"], "changes": {"order_mode": "manual", "manual_order": 0, "order": 0}}},
+                expected_revision=core.revision,
+            )
+            core.dispatch(
+                {**patch, "payload": {**patch["payload"], "changes": {"order_mode": "relay_multiplier", "manual_order": 0}}},
+                expected_revision=core.revision,
+            )
+            row = providers.snapshot()["providers"][0]["models"][0]
+            self.assertEqual("relay_multiplier", row["order_mode"])
+            self.assertIsNone(row["effective_order"])
+            # The domain names the row's key as waiting on the station's number;
+            # that answer is what keeps the Apply on the relay path.
+            self.assertEqual(
+                [row["provider_key_id"]],
+                [target["provider_key_id"] for target in providers.relay_resolution_targets()],
+            )
+
+            applied = core.apply(domain="providers_models", revision=core.revision)
+            self.assertEqual("applied", applied["status"])
+            written = (root / "config.yaml").read_text(encoding="utf-8")
+            self.assertIn("x-young-router-order-mode: relay_multiplier", written)
+            self.assertIn("order: 1.25", written)
 
     def test_a_linked_key_edit_is_not_gated_by_the_relays_own_backlog(self) -> None:
         """Using a linked key is not the same as doing the relay's work.
@@ -1594,6 +1784,92 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             # The fixture's own group reports a 1.25 ratio; that is the order
             # the route follows.
             self.assertIn("order: 1.25", written)
+
+    def test_a_route_waiting_on_its_number_joins_the_resolution_without_moving(self) -> None:
+        """The dependency list is not only what the edit changed.
+
+        ``_relay_dependency_sources`` used to answer from the binding projection
+        alone, so a route whose order was cleared while its key and mode stayed
+        put — two clicks of 跟随倍率 inside one batch — was not resolved by the
+        Apply that had to write it.  The domain names those keys separately, and
+        they have to join the list here, or the strict validator refuses the
+        document for a number the station states.
+        """
+
+        def source(resource_id: str) -> dict[str, str]:
+            return {
+                "station_id": "station-a",
+                "account_id": "account-a",
+                "resource_id": resource_id,
+            }
+
+        rows = [
+            {
+                "provider_id": "provider-a",
+                "provider_key_id": "slot-a",
+                "api_key_name": "key-a",
+                "source": source("resource-a"),
+            },
+            {
+                "provider_id": "provider-a",
+                "provider_key_id": "slot-b",
+                "api_key_name": "key-b",
+                "source": source("resource-b"),
+            },
+        ]
+        # Every slot already carries the credential this document persisted, so
+        # nothing has to ask the station on its own account.
+        held = {("account-a", "resource-a"): "sk-a", ("account-a", "resource-b"): "sk-b"}
+        unchanged = {
+            "providers": [
+                {
+                    "name": "provider-a",
+                    "api_keys": [
+                        {
+                            "id": "slot-b",
+                            "name": "key-b",
+                            "value": "sk-b",
+                            "source": {"kind": "relay", **source("resource-b")},
+                        }
+                    ],
+                    "models": [
+                        {
+                            "model_name": "route-b",
+                            "provider_key_id": "slot-b",
+                            "api_key_name": "key-b",
+                            "order_mode": "relay_multiplier",
+                        }
+                    ],
+                }
+            ]
+        }
+
+        # Unchanged binding: only the row's own missing number needs the relay.
+        self.assertEqual(
+            [],
+            _relay_dependency_sources(
+                rows,
+                held,
+                dependency_baseline=unchanged,
+                dependency_draft=unchanged,
+            ),
+        )
+        self.assertEqual(
+            [source("resource-b")],
+            _relay_dependency_sources(
+                rows,
+                held,
+                dependency_baseline=unchanged,
+                dependency_draft=unchanged,
+                awaiting_number=[
+                    {
+                        "provider": "provider-a",
+                        "provider_key_id": "slot-b",
+                        "api_key_name": "key-b",
+                    }
+                ],
+            ),
+        )
 
 
 class LocalEditBesideARelayBacklogTests(unittest.TestCase):

@@ -2227,6 +2227,40 @@ class SharedContextCacheTests(unittest.TestCase):
                 route_serves_only_generation("mixed-video-group", registry=registry)
             )
 
+    def test_a_relay_short_id_is_read_through_the_route_s_own_name(self) -> None:
+        """The cost map names the canonical id, not every relay's spelling.
+
+        A station serves the family's short id (``nano-banana-2.1``) while the
+        public route carries the id LiteLLM's table states
+        (``gemini-nano-banana-2.1``).  Without reading that name the pickers
+        kept a generator in the client lists while the pane and the listing
+        called the same route a chat model.
+        """
+
+        registry = mock.Mock()
+        registry.route_model_ids.return_value = ["openai/nano-banana-2.1"]
+        registry.states_image_generation.return_value = False
+        registry.reasoning_for_model_id.return_value = None
+
+        with mock.patch(
+            "young_router.core.model_catalog.litellm_mode",
+            side_effect=lambda model_ids: (
+                "image_generation"
+                if "gemini-nano-banana-2.1" in model_ids
+                else None
+            ),
+        ):
+            self.assertTrue(
+                route_serves_only_images("gemini-nano-banana-2.1", registry=registry)
+            )
+            # A name no table carries stays a route this filter cannot classify;
+            # an unknown name is not evidence of a generator.
+            self.assertFalse(
+                route_serves_only_images(
+                    "relay-chat-with-no-table-row", registry=registry
+                )
+            )
+
     def test_the_listing_mode_filter_names_both_media_modalities(self) -> None:
         for mode in (
             "image_generation",

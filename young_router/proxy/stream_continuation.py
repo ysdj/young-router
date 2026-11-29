@@ -27,11 +27,26 @@ bounded by :data:`_MAX_CONTINUATION_ROUNDS` plus the request's own
 ``stream_idle_timeout_seconds`` budget on every upstream read.  A continuation
 that fails, stalls, or repeats what was already delivered ends the turn with
 the text that exists rather than discarding it.
+
+A ceiling is not by itself proof that the *answer* was cut.  On a reasoning
+model the output budget is spent on thinking first, so the route can reach its
+ceiling right after an answer that had already closed its own structure -- and
+the resume that follows can only open a second one.  Measured 2026-11-29 on
+`gemini-3.8-flash` through Kelivo: a poster summary arrived as one closed
+12-item ``<ul>`` (1321 chars), the route ended on ``finish_reason: length``
+with the thinking having spent the budget, and the continuation round answered
+with a fresh ``<ul>`` of 18 more points.  The client showed one answer holding
+two buckets of summary.  The model's own reasoning named the fault: "the
+presence of closing tags suggests the response concluded" and "automated
+continuation triggers often fire erroneously when length limits are
+approached".  An answer that closed the block it opened is therefore not
+resumed; see :func:`_answer_concluded_its_structure`.
 """
 
 from __future__ import annotations
 
 
+import re
 from copy import deepcopy
 
 from . import responses_output as _responses_output_module
@@ -287,6 +302,43 @@ def _request_is_continuable_native_stream(request_data: Optional[dict]) -> bool:
     return user_message_count > 0 and messages[-1].get("role") == "user"
 
 
+# The block-level structures an answer can be *entirely* made of.  One of them
+# opening the answer and closing it again is the answer's own statement that it
+# is whole: a model that is cut mid-structure leaves the tag open.
+_ANSWER_STRUCTURE_TAGS = frozenset(
+    {"ul", "ol", "dl", "table", "pre", "blockquote", "details", "figure"}
+)
+_ANSWER_OPENER_RE = re.compile(r"<([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>")
+
+
+def _answer_concluded_its_structure(delivered_text: Optional[str]) -> bool:
+    """Whether the answer is one structured block that opened and closed itself.
+
+    A single ``<ul>...</ul>`` (or table, code block, quote, details) is an
+    answer that finished its own shape: nothing in the delivered text says it
+    stopped mid-sentence or mid-row.  A route ceiling can still land beside it
+    -- thinking spends the output budget on a reasoning model -- and asking for
+    "the rest" of such an answer cannot resume it: it can only start a second
+    block, which the client renders as the same answer summarized again.
+
+    An answer that stopped *inside* a block keeps the block open, which is the
+    case the continuation exists for: the next round continues that block, and
+    prose -- a translation cut mid-sentence -- is never this shape at all.
+    """
+
+    text = (delivered_text or "").strip()
+    if not text:
+        return False
+    opened = _ANSWER_OPENER_RE.match(text)
+    if opened is None:
+        return False
+    tag = opened.group(1).lower()
+    if tag not in _ANSWER_STRUCTURE_TAGS:
+        return False
+    closer = f"</{tag}>"
+    return text[-len(closer) :].lower() == closer
+
+
 def _stopped_at_the_routes_own_ceiling(
     request_data: Optional[dict],
     output_tokens: Optional[int],
@@ -338,6 +390,7 @@ def _continuation_is_decided_by_the_engine(
     ceiling_chunk: Any = None,
     *,
     answered_output_tokens: Optional[int] = None,
+    delivered_text: Optional[str] = None,
 ) -> bool:
     """Whether to continue, deciding a native stream the toggle leaves alone.
 
@@ -352,11 +405,17 @@ def _continuation_is_decided_by_the_engine(
     trailing chunk beside the ``finish_reason`` one when ``stream_options``
     asks for it -- so the ceiling frame alone often carries no number, and a
     decision that could only read that frame would refuse every such route.
+
+    ``delivered_text`` is the answer the client already read.  An answer that
+    closed the structure it opened is not resumed whatever the ceiling says,
+    because the rest of it can only be a second structure.
     """
 
     from . import streaming as _streaming_module
 
     if not _request_is_continuable_native_stream(request_data):
+        return False
+    if _answer_concluded_its_structure(delivered_text):
         return False
     if _routing_module._env_bool(_STREAM_CONTINUATION_ENV, False):
         return True
@@ -484,7 +543,17 @@ async def _stream_native_continuation_rounds(
         request_data,
         ceiling_chunk,
         answered_output_tokens=answered_output_tokens,
+        delivered_text=delivered_text,
     ):
+        if _answer_concluded_its_structure(delivered_text):
+            # The reason the turn is not extended, stated once: the route's
+            # ceiling ended its budget beside a whole answer, not this answer.
+            _trace_module._request_route_trace(
+                "native_stream_continuation_declined",
+                request_data,
+                reason="answer_concluded",
+                delivered_chars=len(delivered_text or ""),
+            )
         return
     from litellm.proxy.proxy_server import llm_router
 

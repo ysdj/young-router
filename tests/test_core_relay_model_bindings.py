@@ -1357,6 +1357,191 @@ model_list:
             # the whole window.
             self.assertTrue(all(item.get("path") for item in result["issues"]))
 
+    def test_a_row_left_following_a_rate_nobody_states_is_restated_as_its_manual_order(self) -> None:
+        """The row nobody edited is not the next edit's reason to fail.
+
+        A route saved in the multiplier mode whose group no longer states a
+        number has nothing to write.  A dependency-only Apply does not judge the
+        rows it did not change, so it left that row unfinished and the *whole
+        document* then failed validation for it: editing an unrelated route
+        answered 校验未通过 with 该路由所选中转分组没有可用的倍率 over a row the user
+        never touched.  The row carries a manual order of its own, so it is
+        restated as that order — the same answer a loaded document gets when the
+        rate authority is gone — and the pane offers 跟随倍率 again once the group
+        states a number.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain = ProvidersModelsDomain(Path(directory) / "config.yaml")
+            source = relay_source(models=["upstream-chat"])
+            domain.stage_relay_import([source])
+            provider = domain.snapshot()["providers"][0]
+            model_id = provider["models"][0]["id"]
+            domain.dispatch(
+                "model.patch",
+                {
+                    "provider_id": provider["id"],
+                    "model_id": model_id,
+                    "changes": {"order_mode": "relay_multiplier", "manual_order": 7},
+                },
+            )
+            self.assertTrue(domain.validate_relay_preflight()["valid"])
+
+            # The station answers about the key, and states no multiplier for
+            # the group.  This Apply did not change the route, so it is not
+            # this edit's to refuse.
+            result = domain.materialize_relay_bindings(
+                {
+                    "resources": [
+                        {
+                            **source,
+                            "api_key": "replace-materialized-credential",
+                            "multiplier": None,
+                        }
+                    ]
+                },
+                scope=[],
+            )
+
+            self.assertEqual([], result["issues"])
+            row = domain.snapshot()["providers"][0]["models"][0]
+            self.assertEqual("manual", row["order_mode"])
+            self.assertEqual(7, row["manual_order"])
+            self.assertEqual(7, row["effective_order"])
+            # And the document is writable again: the unrelated edit can land.
+            self.assertTrue(domain.validate()["valid"])
+
+            # A row that still carries the number it was following keeps that
+            # number as its own: repairing the mode must not move the route in
+            # the proxy's ladder without anyone editing it.
+            domain.dispatch(
+                "model.patch",
+                {
+                    "provider_id": provider["id"],
+                    "model_id": model_id,
+                    "changes": {
+                        "order_mode": "relay_multiplier",
+                        "manual_order": 3,
+                        "effective_order": 0.8,
+                    },
+                },
+            )
+            domain.materialize_relay_bindings(
+                {
+                    "resources": [
+                        {
+                            **source,
+                            "api_key": "replace-materialized-credential",
+                            "multiplier": None,
+                        }
+                    ]
+                },
+                scope=[],
+            )
+            row = domain.snapshot()["providers"][0]["models"][0]
+            self.assertEqual("manual", row["order_mode"])
+            self.assertEqual(0.8, row["manual_order"])
+            self.assertEqual(0.8, row["effective_order"])
+
+    def test_a_row_this_apply_edited_still_names_the_missing_rate(self) -> None:
+        """The repair above belongs to rows this Apply did not change.
+
+        The row the user just asked to follow a rate is exactly the row that has
+        to say the group states none.  Quietly restating it as manual would take
+        the user's edit and write something else — the request they made has no
+        answer, and they are the one who can pick another group or type an
+        order.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain = ProvidersModelsDomain(Path(directory) / "config.yaml")
+            source = relay_source(models=["upstream-chat"])
+            domain.stage_relay_import([source])
+            provider = domain.snapshot()["providers"][0]
+            model_id = provider["models"][0]["id"]
+            domain.dispatch(
+                "model.patch",
+                {
+                    "provider_id": provider["id"],
+                    "model_id": model_id,
+                    "changes": {"order_mode": "relay_multiplier", "manual_order": 7},
+                },
+            )
+
+            result = domain.materialize_relay_bindings(
+                {
+                    "resources": [
+                        {
+                            **source,
+                            "api_key": "replace-materialized-credential",
+                            "multiplier": None,
+                        }
+                    ]
+                }
+            )
+
+            self.assertEqual({"multiplier_missing"}, {item["code"] for item in result["issues"]})
+            row = domain.snapshot()["providers"][0]["models"][0]
+            self.assertEqual("relay_multiplier", row["order_mode"])
+            self.assertIsNone(row["effective_order"])
+            issues = domain.validate()["issues"]
+            self.assertEqual(
+                {"model_multiplier_missing"},
+                {item["code"] for item in issues},
+            )
+
+    def test_the_keys_of_unfinished_routes_are_named_for_the_coordinator(self) -> None:
+        """A following route without its number is relay work, whatever moved.
+
+        The Apply's binding projection names the key and the mode, so it cannot
+        see a row whose order was cleared while both stayed the same — toggling
+        the switch off and on inside one batch.  The domain answers that
+        question itself, so the coordinator resolves the key instead of sending
+        the row to the validator, which can only refuse it.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain = ProvidersModelsDomain(Path(directory) / "config.yaml")
+            source = relay_source(models=["upstream-chat"])
+            domain.stage_relay_import([source])
+            provider = domain.snapshot()["providers"][0]
+            relay_key = next(
+                key for key in provider["key_states"] if key["source"]["kind"] == "relay"
+            )
+            self.assertEqual([], domain.relay_resolution_targets())
+
+            model_id = provider["models"][0]["id"]
+            domain.dispatch(
+                "model.patch",
+                {
+                    "provider_id": provider["id"],
+                    "model_id": model_id,
+                    "changes": {"order_mode": "relay_multiplier", "manual_order": 0},
+                },
+            )
+
+            self.assertEqual(
+                [
+                    {
+                        "provider": provider["name"],
+                        "provider_key_id": relay_key["id"],
+                        "api_key_name": relay_key["name"],
+                    }
+                ],
+                domain.relay_resolution_targets(),
+            )
+            # A row that is not waiting on a number is not relay work, so a
+            # rename or a manual order never drags an Apply to the station.
+            domain.dispatch(
+                "model.patch",
+                {
+                    "provider_id": provider["id"],
+                    "model_id": model_id,
+                    "changes": {"order_mode": "manual", "manual_order": 0},
+                },
+            )
+            self.assertEqual([], domain.relay_resolution_targets())
+
     def test_a_provider_holds_one_base_url_and_its_routes_inherit_it(self) -> None:
         """A route never carries a second copy of its provider's address.
 

@@ -181,6 +181,67 @@ class ClaudeDesktopConfigTests(unittest.TestCase):
             self.assertEqual([], cleared["model_names"])
             self.assertNotIn("inferenceModels", desktop.draft_state()["config"])
 
+    def test_an_empty_model_list_is_written_as_no_key(self) -> None:
+        """``[]`` is the one spelling Claude Desktop refuses.
+
+        Its schema for the key is ``list().min(1).optional()``, so an empty
+        array reaches the app as ``Failed to parse managed config
+        "inferenceModels": .: too_small`` -- the warning the configuration
+        banner then shows.  The absent key is the document's own way of saying
+        "discover the gateway's models".
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory) / "configLibrary"
+            config_path = _write_desktop_config(
+                root, {"inferenceModels": [{"name": "model-primary"}]}
+            )
+            desktop = ClaudeDesktopConfig(root)
+
+            desktop.patch({"inferenceModels": []})
+
+            self.assertNotIn("inferenceModels", desktop.draft_state()["config"])
+            desktop.apply()
+            self.assertNotIn("inferenceModels", json.loads(config_path.read_text(encoding="utf-8")))
+            # The raw editor is the other writer, and it cannot reintroduce it.
+            desktop.set_raw_text(
+                json.dumps({"inferenceProvider": "gateway", "inferenceModels": []})
+            )
+            self.assertNotIn("inferenceModels", desktop.draft_state()["config"])
+
+    def test_a_legacy_empty_desktop_model_list_is_written_out_on_reload(self) -> None:
+        """A profile an earlier release wrote is repaired where it stands.
+
+        The warning lives in the app's own parse of the applied file, so only
+        rewriting that file clears it; the rest of the profile stays as it was.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            desktop_root = root / "configLibrary"
+            config_path = _write_desktop_config(
+                desktop_root,
+                {
+                    "inferenceProvider": "gateway",
+                    "inferenceGatewayBaseUrl": "http://127.0.0.1:4100",
+                    "inferenceModels": [],
+                    "modelPrefer1mContext": True,
+                },
+            )
+            domain = ClaudeSettingsDomain(
+                root / "settings.json",
+                desktop_config_library_path=desktop_root,
+                runtime_config_path=root / "config.yaml",
+                runtime_root=root,
+            )
+
+            stored = json.loads(config_path.read_text(encoding="utf-8"))
+            self.assertNotIn("inferenceModels", stored)
+            self.assertEqual("gateway", stored["inferenceProvider"])
+            self.assertTrue(stored["modelPrefer1mContext"])
+            self.assertFalse(domain.snapshot()["desktop"]["models_configured"])
+            self.assertFalse(domain._desktop.is_dirty())
+
     def test_domain_stages_the_structured_desktop_model_list(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -572,7 +633,10 @@ class ClaudeDesktopConfigTests(unittest.TestCase):
             self.assertEqual("http://127.0.0.1:4100", config["inferenceGatewayBaseUrl"])
             self.assertEqual("gateway", config["inferenceProvider"])
             self.assertEqual("bearer", config["inferenceGatewayAuthScheme"])
-            self.assertEqual([], config["inferenceModels"])
+            # Claude Desktop's schema is ``list().min(1).optional()``: an empty
+            # array is a parse failure it reports as a warning, so the key has
+            # to be absent for the picker to go back to discovery.
+            self.assertNotIn("inferenceModels", config)
             self.assertEqual("sk-local", config["inferenceGatewayApiKey"])
 
     def test_generated_model_lists_follow_the_public_list_and_its_own_switch(self) -> None:
@@ -1442,6 +1506,10 @@ general_settings:
             self.assertFalse(left["clients"]["claudeDesktop"]["model_list_enabled"])
             self.assertEqual([], left["desktop"]["model_names"])
             self.assertEqual("https://relay.example.test", left["desktop"]["gateway_url"])
+            self.assertNotIn(
+                "inferenceModels",
+                json.loads(domain.raw_text(document="desktop", include_sensitive=True)),
+            )
             domain.apply()
             with mock.patch.object(domain, "_public_models", return_value=["public-a", "public-b"]):
                 self.assertFalse(domain.refresh_model_lists())

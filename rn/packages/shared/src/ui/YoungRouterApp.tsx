@@ -1874,6 +1874,25 @@ const LOGS_VIEW_ACTIONS: ReadonlySet<string> = new Set([
   "logs_last_page",
 ]);
 
+/**
+ * Reads that name a credential instead of carrying draft content.
+ *
+ * 获取模型 asks one provider key -- or one station resource -- for its roster.
+ * The payload is that credential's identity, and a relay listing's staged slot
+ * is merged into whatever draft Core holds when the read lands, so a revision
+ * this window has not seen cannot make the press ask a different question.
+ * It used to refuse the action anyway, and the rebase in `enqueueDispatch` then
+ * asked the station the same question again: one press, two listings.  These
+ * therefore travel without a revision at all.
+ */
+function isCredentialReadAction(type: string): boolean {
+  const normalized = type.replace(/[.-]/g, "_").toLowerCase();
+  return normalized === "provider_fetch_models"
+    || normalized === "providers_fetch_models"
+    || normalized === "fetch_models"
+    || normalized === "provider_fetch_relay_resource_models";
+}
+
 function isRevisionRetryableAction(type: string): boolean {
   const normalized = type.replace(/[.-]/g, "_").toLowerCase();
   // A live projection is not a staged edit: it carries no absolute value a
@@ -3559,6 +3578,11 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     const issue = async (): Promise<IpcResults["dispatch"]> => {
       if (revision.current === undefined) await refresh();
       const action = actionDomain === undefined ? { type, payload } : { domain: actionDomain, type, payload };
+      // A credential read is not a draft edit (see `isCredentialReadAction`),
+      // so it goes without the revision a rebase would have had to reseat.  A
+      // listing that lost that race listed the same key twice at the station.
+      // Every other attempt keeps taking the revision it just read.
+      const readsCredential = isCredentialReadAction(type);
       // Every route window observes the same Core revision, and this app writes
       // settings from more than one place at a time — the pane's debounced
       // apply, a background relay alignment, the model list a proxy reload
@@ -3570,7 +3594,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       let staged: IpcResults["dispatch"] | undefined;
       for (let attempt = 0; staged === undefined; attempt += 1) {
         try {
-          staged = await ipc.dispatch(action, revision.current as number);
+          staged = await ipc.dispatch(action, readsCredential ? undefined : revision.current as number);
         } catch (reason: unknown) {
           if (!isRevisionConflict(reason) || !isRevisionRetryableAction(type)) throw reason;
           if (attempt + 1 >= DISPATCH_ATTEMPTS) throw reason;
@@ -7585,6 +7609,12 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   // between a click and the next render, and an answer read from render state
   // there is already the wrong one.
   const fetchModelsGeneration = useRef(0);
+  // Native command buttons stay pressable while they show progress, so the
+  // press needs a guard a render cannot lose: `fetchModelsBusy` is still false
+  // in the closure of the second delivery of one click, which is how one press
+  // could list the same key twice.  The wizard's own listing reads its guard
+  // from a ref for the same reason.
+  const fetchModelsInFlight = useRef(false);
   // Native command buttons stay pressable while they show progress. CRUD
   // mutations therefore need a semantic single-flight guard as well as the
   // pane's visual busy state, otherwise a fast double-click creates/deletes
@@ -7708,6 +7738,9 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
     if (identity === fetchIdentityRef.current) return;
     fetchIdentityRef.current = identity;
     fetchModelsGeneration.current += 1;
+    // The run that lost its credential hands the guard back with the button;
+    // the replacement press owns it from now on.
+    fetchModelsInFlight.current = false;
     setFetchModelsBusy(false);
   }, []);
   React.useLayoutEffect(() => {
@@ -8104,8 +8137,10 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   };
   const fetchModels = async (): Promise<void> => {
     // The fetch button reports its own progress instead of graying out, so a
-    // second press must not run a parallel fetch.
-    if (fetchModelsBusy) return;
+    // second press must not run a parallel fetch.  The guard is the ref, not
+    // the rendered `fetchModelsBusy`: a click delivered twice before the next
+    // render reads the same stale false from both.
+    if (fetchModelsInFlight.current) return;
     if (!provider) return;
     // A provider with no key of its own names no slot: 获取模型 asks the service
     // that owns the roster (the desktop app, or the lane's worker) through the
@@ -8151,6 +8186,7 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
     // selection bumps the generation and this run stops touching the pane (the
     // `finally` below only clears a busy state it still owns).
     const request = ++fetchModelsGeneration.current;
+    fetchModelsInFlight.current = true;
     setFetchModelsBusy(true);
     try {
       // The credential is Core's to resolve.  A slot the document already
@@ -8200,6 +8236,7 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
       }
       handleFetchedModels(summary, choice);
     } finally {
+      if (request === fetchModelsGeneration.current) fetchModelsInFlight.current = false;
       if (request === fetchModelsGeneration.current) setFetchModelsBusy(false);
     }
   };
@@ -9567,6 +9604,14 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   const canFollowMultiplier = followsServiceRate && followedRate !== undefined;
   const manualOrder = numberValue(model.manual_order, modelEffectiveOrder(model));
   const followsMultiplier = canFollowMultiplier && modelOrderMode(model) === "relay_multiplier";
+  // A route the document states as following a rate this pane cannot read.  The
+  // switch is not drawn -- there is no number to follow -- but the mode is still
+  // there, and a route in it has no order to write: the number the user types
+  // here is the one the row will use, so committing it also takes the route off
+  // the mode nothing here can finish.  Without that the row was a dead end: the
+  // field accepted a number, the mode stayed, and every later write was refused
+  // for the rate it could not find.
+  const followsUnreadRate = !canFollowMultiplier && modelOrderMode(model) === "relay_multiplier";
   const displayedOrder = followsMultiplier
     ? String(followedRate ?? modelEffectiveOrder(model))
     : drafts?.modelOrderText(providerId, model) ?? String(manualOrder);
@@ -9806,7 +9851,9 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
       }} onCommit={(nextOrder) => {
         const parsed = Number(nextOrder.trim());
         const order = Number.isFinite(parsed) ? parsed : 0;
-        return dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { manual_order: order, order } });
+        // A number typed beside a mode this pane cannot follow is a manual
+        // order, and saying so is what lets the row be written again.
+        return dispatch("model.patch", { provider_id: providerId, model_id: id, changes: followsUnreadRate ? { order_mode: "manual", manual_order: order, order } : { manual_order: order, order } });
       }} accessory={canFollowMultiplier ? <NativeCheckbox label={translate("providers.followMultiplier")} value={followsMultiplier} disabled={busy} onValueChange={(follow) => dispatch("model.patch", {
         provider_id: providerId,
         model_id: id,
@@ -11523,13 +11570,12 @@ async function requestClaudePlugin(ipc: IpcClient, operation: ModelListPluginOpe
   return asRecord(result.action_summary);
 }
 
-function ModelListPluginFields({ info, busy, pending, translate, onAction, locked }: {
+function ModelListPluginFields({ info, busy, pending, translate, onAction }: {
   info?: ModelListPluginInfo;
   busy: boolean;
   pending?: ModelListPluginOperation;
   translate: Translate;
   onAction: (operation: ModelListPluginOperation) => Promise<boolean>;
-  locked?: boolean;
 }): React.JSX.Element {
   const state = info?.state;
   const installed = state?.installed === true;
@@ -11552,12 +11598,8 @@ function ModelListPluginFields({ info, busy, pending, translate, onAction, locke
         onPress={() => { void onAction(installAction); }}
       />}
     />
-    {installed && <>
-      {locked
-        ? <Text style={[SETTINGS_FIELD_HELP_TEXT, styles.pluginNote]}>{translate("settings.pluginManagedByApi")}</Text>
-        : null}
-      <Text style={[SETTINGS_FIELD_HELP_TEXT, styles.pluginNote]}>{translate("settings.pluginSourceHint")}</Text>
-    </>}
+    {installed ? <Text style={[SETTINGS_FIELD_HELP_TEXT, styles.pluginNote]}>{translate("settings.pluginSourceHint")}</Text> : null}
+    {installed || state === undefined ? null : <Text style={[SETTINGS_FIELD_HELP_TEXT, styles.pluginNote]}>{translate("settings.pluginMissingHint")}</Text>}
     {error ? <Text style={[SETTINGS_FIELD_HELP_TEXT, styles.pluginNote, styles.pluginError]} accessibilityLiveRegion="polite">{error}</Text> : null}
   </View>;
 }
@@ -12309,7 +12351,6 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
           pending={pluginPending}
           translate={translate}
           onAction={managePlugin}
-          locked={claudeYrapiActive}
         /> : null}
         {selectedClient === "claude" && files !== undefined ? <>
           <ClientToggleField

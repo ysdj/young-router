@@ -561,11 +561,22 @@ def _trace_proxy_request_values(request_kwargs: Optional[dict]) -> list[str]:
     return values
 
 
+#: The Images API's three paths.  The standalone image wire is one surface;
+#: which of these a client called says nothing about how the answer travels,
+#: so they are named together, unlike the chat/Responses/Messages wires.
+_IMAGES_API_ENDPOINTS = (
+    "/v1/images/generations",
+    "/v1/images/edits",
+    "/v1/images/variations",
+)
+
+
 def _trace_requested_endpoint(request_kwargs: Optional[dict]) -> Optional[str]:
     for value in _trace_proxy_request_values(request_kwargs):
         lowered = value.lower()
-        if "/v1/images/generations" in lowered:
-            return "/v1/images/generations"
+        for images_endpoint in _IMAGES_API_ENDPOINTS:
+            if images_endpoint in lowered:
+                return images_endpoint
         if "/v1/messages" in lowered:
             return "/v1/messages"
         if "/v1/responses" in lowered:
@@ -592,9 +603,9 @@ def _trace_client_surface(request_kwargs: Optional[dict]) -> str:
       looked at for.
 
     So the wire is named only by evidence that identifies it: the URL the client
-    called, the call type LiteLLM is running, or an ``input`` body (which only
-    the Responses wire has).  A bare ``messages`` key is not evidence, and what
-    cannot be named is left empty rather than guessed.
+    called, the call type LiteLLM is running, a body carrying the Images wire's
+    own ``image``, or an ``input`` body.  A bare ``messages`` key is not
+    evidence, and what cannot be named is left empty rather than guessed.
     """
 
     request_kwargs = request_kwargs or {}
@@ -641,9 +652,10 @@ def _trace_client_surface_named_by_request(request_kwargs: Optional[dict]) -> st
     request_kwargs = request_kwargs or {}
     endpoint = _trace_requested_endpoint(request_kwargs)
     call_type = request_kwargs.get("call_type")
-    if endpoint == "/v1/images/generations" or (
+    if (endpoint is not None and endpoint in _IMAGES_API_ENDPOINTS) or (
         isinstance(call_type, str)
-        and call_type.lower() in {"image_generation", "aimage_generation"}
+        and call_type.strip().lower()
+        in _routing_module._IMAGE_GENERATION_CALL_TYPES
     ):
         return "image_generation"
     if endpoint == "/v1/responses" or _responses_request_module._request_is_responses_api(request_kwargs):
@@ -665,13 +677,21 @@ def _trace_client_surface_named_by_request(request_kwargs: Optional[dict]) -> st
 def _trace_client_surface_from_body_shape(body: Optional[dict]) -> str:
     """Name the wire only a body shape can name.
 
-    ``input`` belongs to the Responses wire alone.  ``messages`` is shared by
-    Chat and Anthropic Messages, so a body carrying it is not evidence of
-    either and is left unnamed.
+    ``image`` belongs to the Images wire alone.  It is asked first because
+    LiteLLM hands that wire's prompt over as ``input`` in the logging kwargs,
+    so the same body carries the one key that names Responses *and* the one
+    that names Images; read the other way, every Images turn was reported as a
+    Responses client bridged onto a chat route (``R→C``) while its own
+    pre-call row, which has no prompt yet, read ``C``.
+
+    ``messages`` is shared by Chat and Anthropic Messages, so a body carrying it
+    is not evidence of either and is left unnamed.
     """
 
     if not isinstance(body, dict):
         return ""
+    if body.get("image") is not None:
+        return "image_generation"
     if body.get("input") is not None:
         return "responses"
     return ""

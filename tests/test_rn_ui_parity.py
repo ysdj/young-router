@@ -2045,6 +2045,15 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertNotIn("await relay.refreshResources(relaySource.accountID)", self.ui)
         self.assertIn('const action = relaySource ? "provider.fetch_relay_resource_models" : "providers.fetch_models";', self.ui)
         self.assertIn('const next = await dispatchWithOutcome(action, payload, "providers_models", true);', self.ui)
+        # The press also names its credential rather than carrying draft content,
+        # so it travels without a revision: a listing the pane's own quiet Apply
+        # had moved past used to be refused as a conflict, and the rebase then
+        # asked the station the same roster a second time.
+        self.assertIn("function isCredentialReadAction(type: string): boolean", self.ui)
+        self.assertIn('|| normalized === "provider_fetch_relay_resource_models";', self.ui)
+        dispatch = self.ui.split("const enqueueDispatch =", 1)[1].split("const dispatch: Dispatch", 1)[0]
+        self.assertIn("const readsCredential = isCredentialReadAction(type);", dispatch)
+        self.assertIn("await ipc.dispatch(action, readsCredential ? undefined : revision.current as number);", dispatch)
 
     def test_loading_buttons_keep_their_title_width_and_color_with_a_spinner(self) -> None:
         """A working button reports progress; it never disables, renames, or resizes itself."""
@@ -2113,7 +2122,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
             # `modelFetchState`, because a caller that just set that state
             # would read a stale closure and re-enter.
             "if (modelFetchInFlight.current) return;",
-            "if (fetchModelsBusy) return;",
+            # The pane's listing is the same press on the same kind of native
+            # button: its guard is a ref too, so the second delivery of one
+            # click cannot list the key twice.
+            "if (fetchModelsInFlight.current) return;",
             "if (cooldownClearPending) return;",
             "if (relayAddBusy) return;",
             "if (authPending !== undefined) return;",
@@ -2206,7 +2218,12 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('const canFollowMultiplier = followsServiceRate && followedRate !== undefined;')
         self.assert_ui_has('{canFollowMultiplier ? <NativeCheckbox')
         self.assert_ui_has('const order = Number.isFinite(parsed) ? parsed : 0;')
-        self.assert_ui_has('changes: { manual_order: order, order }')
+        # A number typed beside a mode this pane cannot follow is the row's own
+        # order: committing it says so, so the mode is not left behind with no
+        # rate and no number (the row could never be written again).
+        self.assert_ui_has('const followsUnreadRate = !canFollowMultiplier && modelOrderMode(model) === "relay_multiplier";')
+        self.assert_ui_has('changes: followsUnreadRate ? { order_mode: "manual", manual_order: order, order } : { manual_order: order, order }')
+        self.assert_ui_has('disabled={busy || followsMultiplier}')
         self.assertNotIn('models.length + index + 1', self.ui)
         self.assertNotIn('Number(order) || 1', self.ui)
 

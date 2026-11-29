@@ -717,6 +717,7 @@ def _relay_dependency_sources(
     *,
     dependency_baseline: object,
     dependency_draft: object,
+    awaiting_number: object = (),
 ) -> list[dict[str, Any]]:
     """The relay sources one dependency-only Apply actually has to resolve.
 
@@ -725,6 +726,13 @@ def _relay_dependency_sources(
     edit's own rows come from the binding projection, so an edited route is
     always resolved, and a slot whose own binding changed (a newly imported key,
     a key that moved to another resource) is resolved with it.
+
+    ``awaiting_number`` is ``relay_resolution_targets()``'s answer: the keys of
+    the routes that follow a multiplier and hold no order yet.  Their binding is
+    unchanged — only the number the resolution has to write is missing — so the
+    projection cannot name them, and without them this Apply resolved the rows
+    it could see while the validator refused the document for a row it could
+    not.
 
     A slot that carries no persisted credential joins regardless of the edit:
     the document is then not a substitute for a station read — there is no value
@@ -758,6 +766,22 @@ def _relay_dependency_sources(
                 key_names.add((row[1], row[4]))
         else:
             key_names.add((row[1], row[2]))
+    if isinstance(awaiting_number, Sequence) and not isinstance(
+        awaiting_number, (str, bytes, bytearray)
+    ):
+        for target in awaiting_number:
+            if not isinstance(target, Mapping):
+                continue
+            target_id = str(target.get("provider_key_id", "")).strip()
+            if target_id:
+                key_ids.add(target_id)
+            else:
+                key_names.add(
+                    (
+                        str(target.get("provider", "")).strip(),
+                        str(target.get("api_key_name", "")).strip(),
+                    )
+                )
     held: set[tuple[str, str]] = set()
     if isinstance(slot_credentials, Mapping):
         for raw_key, value in slot_credentials.items():
@@ -5647,12 +5671,19 @@ class CoreStore:
         action_type: str,
         operation: str,
         payload: object,
-        expected_revision: object | None,
     ) -> dict[str, Any]:
-        """Only the external read lends its lane; its observation and reply stay together."""
+        """Only the external read lends its lane; its observation and reply stay together.
+
+        These actions name a credential or a service the document already holds
+        and read the roster or state behind it; none of them carries draft
+        content a caller could have taken a revision for.  A revision is
+        therefore not a precondition here.  It used to be, and a pane's own
+        quiet Apply moving the revision under a press turned one listing into a
+        refused read and then, through the UI's rebase, into a second listing of
+        the same key -- one press, two requests at the station.
+        """
         name = "providers_models"
         with self._domain_scope(name):
-            self._check_revision(expected_revision)
             adapter = self._domains.get(name)
             if adapter is None:
                 raise DomainNotFound(name)
@@ -5702,13 +5733,18 @@ class CoreStore:
                 }
         return response
 
-    def _dispatch_relay_model_list(self, payload: object, expected_revision: object) -> dict[str, Any]:
-        """Resolve the key, stage its slot, then list models without holding either writer."""
+    def _dispatch_relay_model_list(self, payload: object) -> dict[str, Any]:
+        """Resolve the key, stage its slot, then list models without holding either writer.
+
+        Like the provider reads above, this names a station resource rather than
+        draft content, so a caller revision cannot change its answer: the slot
+        it stages is merged into whatever draft Core holds.  Refusing it on a
+        moved revision only replayed the listing at the station.
+        """
         name = "providers_models"
         data = _as_mapping(payload)
         try:
             with self._domain_scope(name):
-                self._check_revision(expected_revision)
                 providers = self._domains[name]
                 slots = providers.relay_slot_credentials()
             with self._domain_scope("relay_accounts"):
@@ -6891,7 +6927,6 @@ class CoreStore:
                 action_type,
                 "fetch_models",
                 data.get("payload"),
-                expected_revision if expected_revision is not None else data.get("expected_revision"),
             )
         if (
             domain_value is not None
@@ -6904,7 +6939,7 @@ class CoreStore:
                 expected_revision if expected_revision is not None else data.get("expected_revision"),
             )
         if domain_value is not None and _canonical_domain(domain_value) == "providers_models" and normalized_action == "provider_fetch_relay_resource_models":
-            return self._dispatch_relay_model_list(data.get("payload"), expected_revision if expected_revision is not None else data.get("expected_revision"))
+            return self._dispatch_relay_model_list(data.get("payload"))
         if domain_value == "relay_accounts" and normalized_action == "session_retry":
             retry = _as_mapping(data.get("payload"))
             if set(retry) != {"id", "type", "label", "origin", "refused_at"} or not isinstance(retry["refused_at"], str) or not retry["refused_at"]:
@@ -6956,7 +6991,6 @@ class CoreStore:
                 action_type,
                 normalized_action,
                 data.get("payload"),
-                expected_revision if expected_revision is not None else data.get("expected_revision"),
             )
         if domain_value is None and action_type.startswith("service."):
             self._check_revision(expected_revision if expected_revision is not None else data.get("expected_revision"))
@@ -8630,11 +8664,16 @@ class CoreStore:
                     # Every other linked route keeps its stored credential and
                     # its applied row exactly as they are.
                     if relay_dependency_only:
+                        # The keys of the routes whose order is still the
+                        # resolution's to write.  They are part of this Apply
+                        # even when the edit did not move their binding.
+                        targets = getattr(providers, "relay_resolution_targets", None)
                         sources = _relay_dependency_sources(
                             provider_keys,
                             slot_credentials,
                             dependency_baseline=self._baselines.get("providers_models"),
                             dependency_draft=self._adapter_draft_state("providers_models"),
+                            awaiting_number=targets() if callable(targets) else (),
                         )
                         # The rows this Apply may refuse: a dependency-only edit
                         # judges the routes it changed, never a stale row the
@@ -8948,13 +8987,21 @@ class CoreStore:
 
     def _provider_apply_needs_relay(self) -> bool:
         adapter = self._domains.get("relay_accounts")
-        if "providers_models" not in self._domains or not callable(getattr(adapter, "prepare_apply", None)):
+        provider = self._domains.get("providers_models")
+        if provider is None or not callable(getattr(adapter, "prepare_apply", None)):
             return False
-        return bool(
-            set(_relay_binding_projection(self._adapter_draft_state("providers_models"))).difference(
-                _relay_binding_projection(self._baselines.get("providers_models"))
-            )
-        )
+        if set(_relay_binding_projection(self._adapter_draft_state("providers_models"))).difference(
+            _relay_binding_projection(self._baselines.get("providers_models"))
+        ):
+            return True
+        # A route following a multiplier carries no order until the resolution
+        # writes the station's number, and that number is not part of the
+        # binding projection: a row toggled off and on again inside one edit
+        # batch is unchanged as a binding while its order is missing.  Asking
+        # the domain (one rule, its own) keeps such a row on the relay path
+        # instead of sending it to the local validator, which can only refuse it.
+        targets = getattr(provider, "relay_resolution_targets", None)
+        return bool(targets()) if callable(targets) else False
 
     @contextlib.contextmanager
     def _apply_write_scope(self, hints: tuple[str, ...]):

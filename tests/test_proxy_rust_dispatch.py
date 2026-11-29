@@ -514,6 +514,344 @@ class RustDispatchTests(unittest.TestCase):
             asyncio.run(main())
             ''')
 
+    def test_an_image_edit_sibling_attempt_closes_its_request_row(self) -> None:
+        """Every refused Images attempt states its own failure in the log.
+
+        An Images turn whose group has a sibling is walked again after the first
+        route refuses, and LiteLLM's logging object writes only the *first*
+        failure of a request.  The second attempt therefore kept the progress
+        row its pre-call hook published: the request log read 发送中 for the
+        whole stale window while the client had already been answered with the
+        404, which reads as a fallback still running after the error was thrown.
+        Live 2026-11-29 15:49:48: /v1/images/edits on gemini-nano-banana-2.1,
+        both relays answering "Images API is not supported for this platform".
+
+        The same rows name the wire: the pre-call evidence is the client's URL
+        and the terminal evidence is LiteLLM's call type, while the Images
+        wire's prompt reaches the logging kwargs as ``input`` -- so the two
+        rows of one attempt used to read ``C`` and ``R→C``.
+
+        The provider is reached through the real ``aimage_edit`` so the
+        deployment hook runs; a patched ``litellm.aimage_edit`` would bypass
+        the wrapper that publishes the progress row.  The request carries the
+        one logging object the proxy hands its router, which is what makes
+        LiteLLM report a single failure for the whole turn.
+        """
+
+        self.run_router_probe('''
+            import asyncio
+            import base64
+            import json
+            import os
+            import threading
+            from datetime import datetime
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            from unittest.mock import patch
+            from uuid import uuid4
+
+            os.environ["LITELLM_RECENT_REQUESTS_LOG"] = os.path.join(
+                os.environ["LITELLM_RUNTIME_ROOT"], "recent-requests.jsonl"
+            )
+
+            import litellm
+            import litellm.utils as litellm_utils
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router import runtime_store
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import patches, state as proxy_state, trace
+
+            litellm.callbacks = [image_generation_routing_hook]
+            patches.install_all()
+
+            refused = []
+
+            class RefusingRelay(BaseHTTPRequestHandler):
+                """What a platform without the Images API answers."""
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers.get("content-length") or 0))
+                    refused.append(self.path)
+                    body = json.dumps({
+                        "error": {
+                            "message": "Images API is not supported for this platform",
+                            "type": "not_found_error",
+                        }
+                    }).encode()
+                    self.send_response(404)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            relay = ThreadingHTTPServer(("127.0.0.1", 0), RefusingRelay)
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            api_base = f"http://127.0.0.1:{relay.server_address[1]}/v1"
+
+            router = Router(model_list=[
+                {
+                    "model_name": "probe-image",
+                    "litellm_params": {
+                        "model": f"openai/{route}-image",
+                        "api_base": api_base,
+                        "api_key": f"sk-fake-{route}",
+                        "order": 0,
+                    },
+                    "model_info": {"id": route, "order": 0},
+                }
+                for route in ("first", "second")
+            ], num_retries=2, retry_after=0, enable_weighted_failover=True, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+
+            async def main():
+                # What the proxy hands its router: one logging object and one
+                # call id for the whole turn, so later hops log no failure.
+                call_id = str(uuid4())
+                logging_obj, _ = litellm_utils.function_setup(
+                    original_function="aimage_edit",
+                    rules_obj=litellm_utils.Rules(),
+                    start_time=datetime.now(),
+                    is_async_call=True,
+                    **{
+                        "litellm_call_id": call_id,
+                        "model": "probe-image",
+                        "prompt": "hi",
+                        "image": png,
+                    },
+                )
+                router.observe(logging_obj)
+                try:
+                    with patch.object(trace, "_route_trace"):
+                        try:
+                            await router.aimage_edit(
+                                model="probe-image",
+                                image=png,
+                                prompt="hi",
+                                litellm_call_id=call_id,
+                                litellm_logging_obj=logging_obj,
+                            )
+                        except litellm.NotFoundError:
+                            pass
+                finally:
+                    relay.shutdown()
+
+                # The route refuses the Images API itself, so the attempt is
+                # repeated on its conversation wire (the bridge) before the
+                # walk moves on: two requests per attempt.
+                assert len(refused) == 4, refused
+
+                path = proxy_state._recent_requests_log_path()
+                rows = [
+                    json.loads(line)
+                    for line in runtime_store.read_records(path, limit=1_000)
+                    if line.strip()
+                ]
+                # One progress row and one terminal row per attempt: the
+                # driver closes the hop LiteLLM's callback did not.
+                assert [row["status"] for row in rows] == [
+                    "pending",
+                    "failure",
+                    "pending",
+                    "failure",
+                ], rows
+                assert all(
+                    row["error"]["status_code"] == 404
+                    for row in rows
+                    if row["status"] == "failure"
+                ), rows
+                assert all(
+                    row["client_surface"] == "image_generation"
+                    and row["upstream_surface"] == "image_generation"
+                    for row in rows
+                ), rows
+
+            asyncio.run(main())
+            ''')
+
+    def test_an_images_edit_is_served_over_the_routes_conversation_wire(self) -> None:
+        """A route without the Images API answers the drawing on its own wire.
+
+        Both relays this model is sold on refuse ``/v1/images/edits`` --
+        ``Images API is not supported for this platform`` (wawapii) and
+        ``images endpoint requires an image model`` (sisct2) -- while answering
+        the same model over chat.  The client asked for a picture, so the route's
+        own wire carries it and the picture comes back in the Images envelope.
+        The wire is the route's declaration: chat here, Responses when the
+        deployment says ``openai/responses`` (the image_generation tool).
+        """
+
+        self.run_router_probe('''
+            import asyncio
+            import base64
+            import json
+            import os
+            import threading
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            import contextlib
+
+            os.environ["LITELLM_RECENT_REQUESTS_LOG"] = os.path.join(
+                os.environ["LITELLM_RUNTIME_ROOT"], "recent-requests.jsonl"
+            )
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router import runtime_store
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import patches, state as proxy_state, trace
+
+            litellm.callbacks = [image_generation_routing_hook]
+            patches.install_all()
+
+            @contextlib.contextmanager
+            def trace_quiet():
+                from unittest.mock import patch
+
+                with patch.object(trace, "_route_trace"):
+                    yield
+
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            b64 = base64.b64encode(png).decode()
+            calls = []
+
+            class Relay(BaseHTTPRequestHandler):
+                """An Images API that names the model rather than drawing with it."""
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers.get("content-length") or 0))
+                    calls.append(self.path)
+                    if self.path.endswith("/images/edits"):
+                        self._answer(404, {
+                            "error": {
+                                "message": "Images API is not supported for this platform",
+                                "type": "not_found_error",
+                            }
+                        })
+                    elif self.path.endswith("/chat/completions"):
+                        self._answer(200, {
+                            "id": "chat-answer",
+                            "object": "chat.completion",
+                            "created": 1,
+                            "model": "banana",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": f"这是转换后的图片：![image](data:image/png;base64,{b64})",
+                                },
+                            }],
+                        })
+                    else:
+                        self._answer(200, {
+                            "id": "resp-answer",
+                            "object": "response",
+                            "created_at": 1,
+                            "model": "banana",
+                            "status": "completed",
+                            "output": [{
+                                "type": "image_generation_call",
+                                "id": "ig-1",
+                                "status": "completed",
+                                "result": b64,
+                            }],
+                        })
+
+                def _answer(self, status, payload):
+                    body = json.dumps(payload).encode()
+                    self.send_response(status)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            api_base = f"http://127.0.0.1:{relay.server_address[1]}/v1"
+
+            async def served_over(surface):
+                router = Router(model_list=[{
+                    "model_name": "probe-image",
+                    "litellm_params": {
+                        "model": "openai/banana",
+                        "api_base": api_base,
+                        "api_key": "sk-fake",
+                        "order": 0,
+                    },
+                    "model_info": {
+                        "id": "relay",
+                        "order": 0,
+                        "upstream_url_surface": surface,
+                    },
+                }], num_retries=0, disable_cooldowns=True)
+                proxy_server.llm_router = router
+                calls.clear()
+                with trace_quiet():
+                    answer = await router.aimage_edit(
+                        model="probe-image", image=png, prompt="把这张图转成中文"
+                    )
+                return answer
+
+            async def main():
+                try:
+                    chat_answer = await served_over("openai/chat")
+                    assert calls == ["/v1/images/edits", "/v1/chat/completions"], calls
+                    assert chat_answer.data[0].b64_json.strip() == b64, chat_answer
+
+                    # Every turn probes the Images API first: what a relay
+                    # answers there is this deployment's fact, and the refused
+                    # call is also what the record states before the answer.
+                    responses_answer = await served_over("openai/responses")
+                    assert calls == ["/v1/images/edits", "/v1/responses"], calls
+                    assert responses_answer.data[0].b64_json.strip() == b64, responses_answer
+
+                    rows = [
+                        json.loads(line)
+                        for line in runtime_store.read_records(
+                            proxy_state._recent_requests_log_path(), limit=1_000
+                        )
+                        if line.strip()
+                    ]
+                    # The two images turns only: the bridge's own conversation
+                    # call is a transport, not a second request row.
+                    settled = [row for row in rows if row["status"] == "success"]
+                    assert [row["call_type"] for row in settled] == [
+                        "aimage_edit",
+                        "aimage_edit",
+                    ], rows
+                    # The refused probe leaves its own refusal in the record --
+                    # the answer that ended the turn is the success after it.
+                    assert [row["status"] for row in rows] == [
+                        "pending",
+                        "failure",
+                        "success",
+                        "pending",
+                        "failure",
+                        "success",
+                    ], rows
+                    assert all(
+                        row.get("call_type") in (None, "aimage_edit") for row in rows
+                    ), rows
+                finally:
+                    relay.shutdown()
+
+            asyncio.run(main())
+            ''')
+
     def test_native_responses_retry_retains_usage_and_closes_unread_stream(self) -> None:
         self.run_router_probe('''
             import asyncio

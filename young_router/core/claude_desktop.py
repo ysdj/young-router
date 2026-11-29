@@ -200,6 +200,23 @@ def validate_config(config: Mapping[str, Any]) -> list[str]:
     return errors
 
 
+def _without_empty_model_list(config: Mapping[str, Any]) -> dict[str, Any]:
+    """The same document with an empty ``inferenceModels`` dropped.
+
+    Claude Desktop's schema for that key is ``list().min(1).optional()``: an
+    empty array is a parse failure (``Failed to parse managed config
+    "inferenceModels": .: too_small``) that the app reports as "all or part of
+    the value was not applied", while the absent key is the document's own way
+    of saying "no list, discover the gateway's models".  A profile this app
+    wrote before the rule is the reason this runs on read as well as on write.
+    """
+
+    models = config.get("inferenceModels")
+    if not isinstance(models, list) or models:
+        return dict(config)
+    return {key: value for key, value in config.items() if key != "inferenceModels"}
+
+
 def _model_names(value: object) -> list[str]:
     if not isinstance(value, list):
         return []
@@ -319,7 +336,7 @@ class ClaudeDesktopConfig:
         return json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
     def set_raw_text(self, text: str) -> dict[str, Any]:
-        candidate = _json_object(text, "configuration")
+        candidate = _without_empty_model_list(_json_object(text, "configuration"))
         errors = validate_config(candidate)
         if errors:
             raise ClaudeDesktopConfigError(errors[0])
@@ -350,7 +367,10 @@ class ClaudeDesktopConfig:
             raise ClaudeDesktopConfigError("Unknown Claude Desktop configuration field")
         candidate = copy.deepcopy(self._draft)
         for key, value in payload.items():
-            if value is None or value == "":
+            # An empty model list is the removal, not a value: Claude Desktop
+            # refuses ``inferenceModels: []`` and falls back to discovery only
+            # while the key is absent.
+            if value is None or value == "" or (key == "inferenceModels" and value == []):
                 candidate.pop(key, None)
             else:
                 candidate[key] = copy.deepcopy(value)
@@ -417,6 +437,8 @@ class ClaudeDesktopConfig:
         if next_entries:
             candidate["inferenceModels"] = next_entries
         else:
+            # No rows means no key.  ``[]`` is the one spelling Claude Desktop
+            # rejects, and its listing then comes from model discovery.
             candidate.pop("inferenceModels", None)
         errors = validate_config(candidate)
         if errors:

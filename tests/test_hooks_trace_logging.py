@@ -257,6 +257,54 @@ class HookTraceLoggingTests(HookTestCase):
             "/v1/images/generations",
         )
 
+    def test_trace_request_summary_identifies_standalone_image_edits(self) -> None:
+        """Every Images path is the image wire, on both ends, on both rows.
+
+        The pre-call row of an Images attempt has only the client's URL, and
+        its prompt reaches the terminal callback's kwargs as ``input`` -- the
+        one key the trace read as the Responses wire's own.  One attempt's two
+        rows therefore read ``C`` and ``R→C`` for a single /v1/images/edits
+        turn, and neither named the wire it travelled (live 2026-11-29
+        15:49:48, gemini-nano-banana-2.1).
+        """
+
+        hooks, _ = load_hook_module()
+        for path in ("/v1/images/generations", "/v1/images/edits", "/v1/images/variations"):
+            with self.subTest(path=path):
+                pending = hooks._request_log_record(
+                    "pending",
+                    {
+                        "model": "gemini-nano-banana-2.1",
+                        "litellm_call_id": "image-call",
+                        "proxy_server_request": {
+                            "url": f"http://127.0.0.1:4000{path}",
+                            "method": "POST",
+                        },
+                    },
+                )
+                self.assertEqual("image_generation", pending["client_surface"])
+                self.assertEqual("image_generation", pending["upstream_surface"])
+
+                terminal = hooks._request_log_record(
+                    "failure",
+                    {
+                        "model": "openai/nano-banana-2.1",
+                        "call_type": "aimage_edit",
+                        # LiteLLM hands an Images prompt over in the logging
+                        # kwargs' ``input``.
+                        "input": "把这张海报转为中文",
+                        "image": b"SECRET_IMAGE_BYTES",
+                        "exception": RuntimeError("Images API is not supported for this platform"),
+                    },
+                )
+                self.assertEqual("image_generation", terminal["client_surface"])
+                self.assertEqual("image_generation", terminal["upstream_surface"])
+                self.assertEqual(
+                    path, hooks._trace_requested_endpoint(
+                        {"proxy_server_request": {"url": f"http://127.0.0.1:4000{path}"}}
+                    )
+                )
+
     def test_trace_request_summary_does_not_fabricate_unknown_provider_route(self) -> None:
         hooks, _ = load_hook_module()
 
@@ -590,6 +638,79 @@ class HookTraceLoggingTests(HookTestCase):
             )
             with hooks._PENDING_RECENT_REQUESTS_LOCK:
                 self.assertIn("retry-call", hooks._PENDING_RECENT_REQUESTS)
+
+    async def test_a_refused_image_attempt_closes_its_own_row(self) -> None:
+        """The hop after the first logs no failure, so the driver closes its row.
+
+        LiteLLM's logging object reports one failure per request.  An Images
+        turn is walked again on the group's sibling, and that second attempt's
+        progress row was left saying 发送中 for the whole stale window -- the
+        log read as a fallback still running after the client had been
+        answered.  The Images wire runs through the driver without the
+        per-wire dispatch wrapper here, so nothing else would close it.
+        """
+
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        routing = sys.modules["young_router.proxy.routing"]
+        self.addCleanup(hooks._PENDING_RECENT_REQUESTS.clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "recent-requests.jsonl"
+            self.set_log_env(log_path)
+            kwargs = {
+                "call_type": "aimage_edit",
+                "model": "public-image",
+                "litellm_call_id": "image-edit-call",
+                "litellm_params": {
+                    "model": "openai/nano-banana",
+                    "api_base": "https://relay.example/v1",
+                },
+                "model_info": {"id": "relay-b"},
+            }
+
+            box = {"marker": {"model_info": {"id": "relay-b"}}}
+            token = hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set(box)
+            try:
+                await hook.async_pre_call_deployment_hook(
+                    kwargs, call_type="aimage_edit"
+                )
+                marker = box["marker"]
+                self.assertEqual(
+                    "image-edit-call",
+                    routing._pending_request_log_id_from_marker(marker),
+                )
+                refusal = RuntimeError("Images API is not supported for this platform")
+                refusal.status_code = 404
+
+                # A hop that published no row of its own is not this one's to close.
+                self.assertFalse(
+                    hooks._close_failed_dispatch_attempt(
+                        "aimage_edit", kwargs, marker, marker, refusal
+                    )
+                )
+                self.assertTrue(
+                    hooks._close_failed_dispatch_attempt(
+                        "aimage_edit", kwargs, marker, None, refusal
+                    )
+                )
+            finally:
+                hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.reset(token)
+
+            records = [
+                json.loads(line)
+                for line in runtime_store.read_records(log_path, limit=10_000)
+                if line.strip()
+            ]
+            self.assertEqual(
+                ["pending", "failure"], [record["status"] for record in records]
+            )
+            failure = records[-1]
+            self.assertEqual("image-edit-call", failure["request_id"])
+            self.assertEqual("relay-b", failure["deployment_id"])
+            self.assertEqual(404, failure["error"]["status_code"])
+            self.assertEqual("image_generation", failure["client_surface"])
+            with hooks._PENDING_RECENT_REQUESTS_LOCK:
+                self.assertNotIn("image-edit-call", hooks._PENDING_RECENT_REQUESTS)
 
     async def test_the_settlement_watch_does_not_pin_the_request_body(self) -> None:
         """One watch per attempt may not keep that attempt's replay alive.

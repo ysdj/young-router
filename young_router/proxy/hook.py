@@ -5,6 +5,7 @@ from . import anthropic_non_stream as _anthropic_non_stream_module
 from . import image_generation as _image_generation_module
 from . import image_context as _image_context_module
 from . import image_inputs as _image_inputs_module
+from . import images_wire_bridge as _images_wire_bridge_module
 from . import messages_web_search as _messages_web_search_module
 from . import codex_contract as _codex_contract_module
 from . import context_window as _context_window_module
@@ -154,6 +155,12 @@ class YoungRouterHook(CustomLogger):
 
     def _record_recent_request_started(self, kwargs: Dict[str, Any]) -> None:
         """Publish a bounded progress row before the upstream call begins."""
+        if _images_wire_bridge_module._is_inner_bridge_call(kwargs):
+            # The Images bridge's own conversation call is the transport of an
+            # attempt this row already belongs to: it is not a second turn, and
+            # its terminal callbacks are suppressed below, so a row for it
+            # would never be closed.
+            return
         record = _routing_module._request_log_record("pending", kwargs)
         # The row states when *this attempt* started, not when the turn did.
         # Hops of one turn share a request id, and a retry that copied the
@@ -193,6 +200,11 @@ class YoungRouterHook(CustomLogger):
         # assembled answer's own row; the inner deployment call is a transport
         # detail, not a second turn.
         if _anthropic_non_stream_module._is_inner_bridge_call(kwargs):
+            return
+        if _images_wire_bridge_module._is_inner_bridge_call(kwargs):
+            # The Images bridge's own conversation call: the attempt that owns
+            # it writes the one row, and the picture it returns is that row's
+            # answer.
             return
         # Every turn ends here, whichever shape carried it -- a streaming body
         # that finished, a non-streaming answer, a Responses call LiteLLM serves
@@ -281,6 +293,10 @@ class YoungRouterHook(CustomLogger):
     ) -> None:
         if _routing_module._is_codex_compaction_capability_probe(kwargs):
             return
+        if _images_wire_bridge_module._is_inner_bridge_call(kwargs):
+            # The bridge's own conversation call failed, which is the attempt's
+            # failure too -- but the attempt reports it once, in its own words.
+            return
         # A bridged deployment call that failed is the client's failure too:
         # its success is suppressed (the assembled answer logs once), but its
         # failure is the only evidence of why the whole-body turn ended.  When
@@ -320,6 +336,8 @@ class YoungRouterHook(CustomLogger):
         if _routing_module._is_codex_compaction_capability_probe(kwargs):
             return
         if _anthropic_non_stream_module._is_inner_bridge_call(kwargs):
+            return
+        if _images_wire_bridge_module._is_inner_bridge_call(kwargs):
             return
         if _routing_module._is_local_control_plane_read(kwargs):
             return

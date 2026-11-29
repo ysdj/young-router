@@ -16,6 +16,7 @@ from . import anthropic_sse as _anthropic_sse_module
 from . import codex_fast_tier as _codex_fast_tier_module
 from . import codex_contract as _codex_contract_module
 from . import context_window as _context_window_module
+from . import images_wire_bridge as _images_wire_bridge_module
 from . import messages_web_search as _messages_web_search_module
 from . import responses_request as _responses_request_module
 from . import request_context as _request_context_module
@@ -2507,6 +2508,61 @@ def _install_chat_dispatch_budget_patch() -> None:
     Router.make_call = patched_make_call
 
 
+#: The host ops whose failed attempt settles its own request row.  The routed
+#: wires get their dispatch wrapped below; the Images wires do not (their
+#: provider call must keep the body the client sent), but they share the walk's
+#: rule that one request's logging object reports one failure, so every hop
+#: after the first ends with nobody else writing its terminal row.
+_SETTLE_ONLY_DISPATCH_OPS = frozenset(_routing_module._IMAGE_GENERATION_CALL_TYPES)
+
+
+def _close_failed_dispatch_attempt(
+    op: str,
+    request: Any,
+    marker: Any,
+    previous_marker: Any,
+    exception: Any,
+) -> bool:
+    """Write the terminal row of a hop LiteLLM's failure callbacks will not.
+
+    A failure raises to the walk, which decides the retry or the fallback; the
+    attempt is over either way, and its progress row must say how it ended.
+    LiteLLM's logging object writes only the first failure of a request, so
+    every hop after that one closes here -- the chat wire's 429 and the Images
+    wire's 404 alike.  ``marker`` is the selected-deployment marker the hop's
+    pre-call hook pinned its row on, which is what joins the row even though
+    the next hop's kwargs carry a different call id.
+
+    A hop that published no row (the marker is the one this attempt inherited)
+    has nothing to close.  Only the chat wire's refusal is charged to its route
+    here; an Images refusal is classified by the handlers that see it, and a
+    deterministic "Images API is not supported" is not the route's health.
+    """
+
+    if marker is previous_marker or not isinstance(exception, Exception):
+        return False
+    failed_request = dict(request) if isinstance(request, dict) else {}
+    if op == "acompletion":
+        # A chat refusal that reached the driver directly was charged to no
+        # route: a relay answering 429/403 for its exhausted accounts was then
+        # re-selected for the whole recovery window (live 2026-11-28
+        # 02:54-03:01: nine 429s, 6.5 min to the first frame).  The marker is
+        # this attempt's own row, so the charge names the route that refused.
+        # It stands even when the attempt published no row to close.
+        _routing_module._mark_exception_for_deployment_failover(
+            exception, failed_request
+        )
+    request_id = _routing_module._pending_request_log_id_from_marker(marker)
+    if not request_id:
+        return False
+    return _routing_module._settle_failed_attempt(
+        failed_request,
+        exception,
+        event="request_log_closed_for_dispatch_failure",
+        request_id=request_id,
+    )
+
+
 def _install_rust_dispatch_patch() -> None:
     """Bound the provider await and race full routed Responses attempts.
 
@@ -2533,6 +2589,7 @@ def _install_rust_dispatch_patch() -> None:
     original_open_stream = rust_router.open_attempt_stream
     attempt_scope = ContextVar("young_router_rust_dispatch_scope", default=None)
     routed_ops = {"acompletion", "aresponses", "anthropic_messages"}
+    images_ops = _SETTLE_ONLY_DISPATCH_OPS - routed_ops
 
     @wraps(original_open_stream)
     async def open_attempt_stream(attempt: Any, response: Any) -> Any:
@@ -2572,7 +2629,7 @@ def _install_rust_dispatch_patch() -> None:
     @wraps(original_attempt)
     async def routed_attempt(self: Any, step: dict, attempt: Any) -> Any:
         op = self._plan.host_op
-        if op not in routed_ops:
+        if op not in routed_ops and op not in images_ops:
             return await original_attempt(self, step, attempt)
         selected_box = _CURRENT_SELECTED_DEPLOYMENT_BOX.get()
         if not isinstance(selected_box, dict):
@@ -2584,35 +2641,16 @@ def _install_rust_dispatch_patch() -> None:
         try:
             outcome = await original_attempt(self, step, attempt)
             if outcome.get("ok") is False:
-                marker = selected_box.get("marker")
-                request_id = _routing_module._pending_request_log_id_from_marker(marker)
-                if marker is not previous_marker:
-                    failed_request = dict(self._request)
-                    if op == "acompletion" and isinstance(self.last_error, Exception):
-                        # The chat wire reaches this driver without the
-                        # per-deployment failover wrapper the generic helpers
-                        # install, so nothing below the driver charged a
-                        # refusal to its route.  A relay answering 429/403
-                        # for its exhausted accounts was therefore retried on
-                        # the same route for the whole recovery window (live
-                        # 2026-11-28 02:54-03:01: nine 429s, 6.5 min to the
-                        # first frame).  The marker is this attempt's own
-                        # row, so the charge names the route that refused and
-                        # no other.
-                        _routing_module._mark_exception_for_deployment_failover(
-                            self.last_error, failed_request,
-                        )
-                    # The driver's next attempt can overwrite this progress
-                    # entry. LiteLLM only logs the first failure on a shared
-                    # logging object, so settle later refused attempts here.
-                    # Without a published row there is nothing to settle, and
-                    # the route charge above still stands.
-                    if request_id:
-                        _routing_module._settle_failed_attempt(
-                            failed_request, self.last_error,
-                            event="request_log_closed_for_dispatch_failure",
-                            request_id=request_id,
-                        )
+                # The driver's next attempt can overwrite this progress entry,
+                # and LiteLLM's shared logging object reports only the first
+                # failure, so every later refused hop is closed here.
+                _close_failed_dispatch_attempt(
+                    op,
+                    self._request,
+                    selected_box.get("marker"),
+                    previous_marker,
+                    self.last_error,
+                )
             return outcome
         except asyncio.CancelledError:
             # LiteLLM releases its own reservation in `_routed_attempt`.
@@ -2638,6 +2676,16 @@ def _install_rust_dispatch_patch() -> None:
         @wraps(endpoint)
         async def bounded_endpoint(**kwargs: Any) -> Any:
             request = {**scope[1], **kwargs, "call_type": op}
+            if op in images_ops:
+                # An Images request keeps exactly the body its handler built:
+                # that handler serialises every field it is given.  The route
+                # may answer it over its own conversation wire instead, which
+                # the bridge decides from the refusal it gets.
+                return await _images_wire_bridge_module.wrap_deployment_function(
+                    endpoint,
+                    request_kwargs=request,
+                    function_name=op,
+                )(**kwargs)
             _routing_module._apply_current_selected_deployment_to_request(request)
 
             async def dispatch(**payload: Any) -> Any:

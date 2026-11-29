@@ -2125,7 +2125,14 @@ class ProvidersModelsDomain:
         # retry policy the probe uses, with the listing's own budget.
         status: int | None = None
         body = b""
+        # Every request this one listing made.  A press is one listing, so a
+        # number above one is a transport retry the person never asked for:
+        # stating it in the answer is what makes a flaky edge visible instead of
+        # silent, and it is the count a test reads to hold "one press, one
+        # request" to the station.
+        attempts = 0
         for attempt in range(self._MODEL_LIST_ATTEMPTS):
+            attempts = attempt + 1
             try:
                 # Keep credential-bearing requests isolated from ambient proxies
                 # and reject redirects before an Authorization header can travel.
@@ -2139,6 +2146,7 @@ class ProvidersModelsDomain:
                 return {
                     **summary,
                     "available": False,
+                    "attempts": attempts,
                     "detail": "The provider model endpoint rejected the request",
                     "models": [],
                     "model_count": 0,
@@ -2151,6 +2159,7 @@ class ProvidersModelsDomain:
                     return {
                         **summary,
                         "available": False,
+                        "attempts": attempts,
                         "detail": "The provider model endpoint is unavailable",
                         "models": [],
                         "model_count": 0,
@@ -2161,6 +2170,7 @@ class ProvidersModelsDomain:
             return {
                 **summary,
                 "available": False,
+                "attempts": attempts,
                 "detail": "The provider model endpoint returned an invalid response",
                 "models": [],
                 "model_count": 0,
@@ -2173,6 +2183,7 @@ class ProvidersModelsDomain:
             return {
                 **summary,
                 "available": False,
+                "attempts": attempts,
                 "detail": "The provider model endpoint returned an invalid model list",
                 "models": [],
                 "model_count": 0,
@@ -2188,6 +2199,7 @@ class ProvidersModelsDomain:
         result = {
             **summary,
             "available": True,
+            "attempts": attempts,
             "detail": "Provider model list fetched",
             "models": candidates,
             "model_count": len(candidates),
@@ -4062,20 +4074,28 @@ class ProvidersModelsDomain:
         """Whether this route generates images and answers no text turn.
 
         The classmethod's cost-map answer first, then the registry's -- which
-        also carries a past probe result, the only reading available for a name
-        newer than the bundled cost map.  Every surface that has to know the
-        route is a generator reads this one answer: the probe's surface matrix
-        and the pane's projection, so the two can never disagree about whether
-        a 公开上下文 row means anything.
+        also carries a past probe result and a catalog's image contract, the
+        readings available for a deployment id.  A relay may spell that id as
+        the family's short name (``nano-banana-2.1``) while the public route
+        carries the canonical one, and the deployment id then states nothing at
+        all; the route's own answer from ``model_catalog`` is the last reading,
+        so the pane and the probe ask the question every client-facing list
+        already asks instead of a second, narrower one.
         """
 
         if self._route_generates_images(model):
             return True
         wire_name = self._wire_model_name(model)
-        if not wire_name:
-            return False
+        public_name = str(model.get("model_name", "")).strip()
         try:
-            return self._context_registry().states_image_generation([wire_name])
+            registry = self._context_registry()
+            if wire_name and registry.states_image_generation([wire_name]):
+                return True
+            if not public_name:
+                return False
+            from ..model_catalog import route_serves_only_generation
+
+            return route_serves_only_generation(public_name, registry=registry)
         except Exception:
             return False
 
@@ -6329,6 +6349,111 @@ class ProvidersModelsDomain:
             # next save).  It stays unresolved, and the pane marks the row.
             return None
         return keys[0] if keys else None
+
+    def _restate_route_as_manual(self, model: dict[str, Any]) -> None:
+        """Keep a route the material in hand cannot finish as a writable row.
+
+        The document states such a route as following its group's multiplier,
+        but that resolution carries no number — the station states none, or the
+        group is not the catalogue that serves this upstream.  The dumper needs
+        one order on every enabled route, so the row keeps the number it was
+        following as its own manual order — the proxy's sort order is what the
+        reader already sees, and taking the older number instead would move the
+        row without anyone editing it.  A row that never got a number falls back
+        to the manual order it carries.
+
+        Only a row this Apply did not change reaches here; the edit that asked
+        for the rate is refused where it is asked.
+        """
+
+        stated = model.get("effective_order")
+        manual_order = self._order_value(
+            stated
+            if stated is not None and str(stated).strip()
+            else model.get("manual_order", model.get("order", 0)),
+            label="Manual route order",
+        )
+        model["order_mode"] = "manual"
+        model["manual_order"] = manual_order
+        model["effective_order"] = manual_order
+        model["order"] = manual_order
+        model["binding_health"] = {"status": "linked"}
+
+    @staticmethod
+    def _route_awaits_multiplier(model: Mapping[str, Any]) -> bool:
+        """Whether this route's order is a number only the relay can state.
+
+        One predicate, two readers: the validator names such a row as
+        unfinished, and the coordinator asks which keys have to be resolved
+        before the document can be written.  A row in this state carries no
+        order of its own -- the station's group is the number -- so it cannot
+        reach the dumper until the resolution that owns the key answers.
+        """
+
+        return (
+            str(model.get("order_mode", "manual")).strip() == "relay_multiplier"
+            and model.get("effective_order") in (None, "")
+        )
+
+    def relay_resolution_targets(self) -> list[dict[str, str]]:
+        """The keys of the routes whose order waits on the station's number.
+
+        A route following its group's multiplier states no order until the
+        coordinator resolves the key it is bound to.  The binding projection the
+        Apply compares cannot see that missing number -- it names the binding,
+        not the derived value -- so a row whose number was cleared while its
+        binding stayed put (a switch toggled off and on again inside one edit
+        batch) read as "nothing relay-bound changed": the Apply took the local
+        path, skipped the resolution, and the strict validator then refused the
+        write for a group that states the number.  Naming those keys here is
+        what makes every Apply resolve them, whether or not the edit moved the
+        row it is about.
+
+        A route whose key is not linked to a station is not this list's: no
+        resolution can supply a number for it, and its own edit is refused where
+        it is asked for (see ``_normalize_model_binding``).  A disabled route is
+        still dumped into the companion file, so it is still asked for here.
+        """
+
+        targets: list[dict[str, str]] = []
+        providers = self._draft.get("providers", [])
+        if not isinstance(providers, list):
+            return targets
+        for provider in providers:
+            if not isinstance(provider, Mapping):
+                continue
+            models = provider.get("models", [])
+            if not isinstance(models, list) or not any(
+                isinstance(model, Mapping) and self._route_awaits_multiplier(model)
+                for model in models
+            ):
+                continue
+            provider_name = str(provider.get("name", "")).strip() or self._editor_id(provider)
+            try:
+                keys = self._provider_api_keys(provider)
+            except DomainError:
+                # An unreadable key list is the validator's to name, not this
+                # question's: no route on this row can be resolved until it is
+                # fixed, and raising here would replace that sentence with an
+                # outcome of the Apply nobody asked about.
+                continue
+            for model in models:
+                if not isinstance(model, Mapping) or not self._route_awaits_multiplier(model):
+                    continue
+                key = _key_for_model(keys, model)
+                if key is None:
+                    continue
+                source = key.get("source")
+                if not isinstance(source, Mapping) or source.get("kind") != "relay":
+                    continue
+                targets.append(
+                    {
+                        "provider": provider_name,
+                        "provider_key_id": str(key.get("id", "")).strip(),
+                        "api_key_name": str(key.get("name", "")).strip(),
+                    }
+                )
+        return targets
 
     @staticmethod
     def _route_has_rate_authority(
@@ -8806,13 +8931,25 @@ class ProvidersModelsDomain:
                     # judge: the station answers about the whole key, and one
                     # row the group no longer serves used to refuse the row the
                     # user was actually adding.  Its state stays exactly as the
-                    # read that last resolved it left it.
+                    # read that last resolved it left it — except for the order,
+                    # which the dumper needs on every enabled route: a row left
+                    # following a rate a resolution cannot supply is a document
+                    # nothing can write, so no edit of any other row would land.
+                    # Its own number is filled here when the group states one,
+                    # and the row is otherwise restated off the mode it cannot
+                    # finish (the row's own edit is still the one that refuses).
                     model_in_scope = self._relay_binding_in_scope(
                         scope_rows, provider_name, key["name"], model
                     )
                     source_model_id = self._wire_model_name(model)
                     model["source_model_id"] = source_model_id
                     if source_model_id not in catalog and not model_in_scope:
+                        if self._route_awaits_multiplier(model):
+                            if multiplier is None:
+                                self._restate_route_as_manual(model)
+                            else:
+                                model["effective_order"] = multiplier
+                                model["order"] = multiplier
                         continue
                     if source_model_id not in catalog:
                         # An absent model is evidence only where the station was
@@ -8872,6 +9009,18 @@ class ProvidersModelsDomain:
                                     "status": "multiplier_missing",
                                     "detail": "The linked relay group has no usable multiplier",
                                 }
+                                continue
+                            # A row this Apply did not change is not this edit's
+                            # to refuse, and the group states no number to follow.
+                            # Leaving it in the mode it cannot finish made the
+                            # *next* edit of any row fail document-wide with
+                            # "the selected relay group has no usable
+                            # multiplier" — a sentence about a row nobody
+                            # touched.  The row is restated as a manual order, so
+                            # the document is writable; the pane offers 跟随倍率
+                            # again as soon as the group states one.
+                            self._restate_route_as_manual(model)
+                            materialized_models += 1
                             continue
                         model["effective_order"] = multiplier
                         model["order"] = multiplier
@@ -11025,10 +11174,7 @@ class ProvidersModelsDomain:
                             "severity": "error",
                         }
                     )
-                elif (
-                    str(model.get("order_mode", "manual")).strip() == "relay_multiplier"
-                    and model.get("effective_order") in (None, "")
-                ):
+                elif self._route_awaits_multiplier(model):
                     # A route following the multiplier is written with the
                     # group's own number, so one that has not been materialized
                     # cannot be dumped at all.  The dumper reports that by

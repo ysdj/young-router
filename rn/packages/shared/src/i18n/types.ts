@@ -953,7 +953,7 @@ export type TranslationKey =
   | "settings.pluginInstallTitle"
   | "settings.pluginInstallPrompt"
   | "settings.pluginSourceHint"
-  | "settings.pluginManagedByApi"
+  | "settings.pluginMissingHint"
   | "settings.pluginLastSync"
   | "settings.useLocalApiRequired"
   | "settings.directApiTitle"

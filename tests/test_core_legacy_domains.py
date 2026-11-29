@@ -2450,6 +2450,55 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                     model["probe_surfaces"],
                 )
 
+    def test_a_relay_short_name_is_recognised_through_the_public_name(self) -> None:
+        """A station's upstream id is not always the name a table states.
+
+        sisct2 lists ``nano-banana-2.1`` while the public route -- and every
+        client-facing list -- calls the same model ``gemini-nano-banana-2.1``,
+        the spelling LiteLLM's cost map carries.  The deployment id alone
+        states nothing, so the pane used to draw a 公开上下文 row and send the
+        probe to the three chat wires for a model the listing already reported
+        as ``conversation: false``.  The route's own answer is the fallback.
+        """
+
+        config = textwrap.dedent(
+            """
+            providers:
+              relay:
+                api_base: "https://relay.test/v1"
+                api_keys:
+                  - name: images
+                    value: "replace-me-secret"
+            model_list:
+              - model_name: gemini-nano-banana-2.1
+                litellm_params:
+                  model: openai/nano-banana-2.1
+                  api_base: "https://relay.test/v1"
+                  api_key: "replace-me-secret"
+                model_info:
+                  id: "00000091"
+                  provider: relay
+                  upstream_url_surface: openai/chat
+            general_settings:
+              master_key: sk-synthetic-master
+            """
+        ).lstrip()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".litellm-runtime" / "config.yaml"
+            path.parent.mkdir(parents=True)
+            path.write_text(config, encoding="utf-8")
+            domain = ProvidersModelsDomain(path)
+            with mock.patch(
+                "litellm.model_cost",
+                {"gemini-nano-banana-2.1": {"mode": "image_generation"}},
+            ):
+                model = domain.snapshot()["providers"][0]["models"][0]
+
+        self.assertTrue(model["serves_images"])
+        self.assertEqual(["openai/images"], model["probe_surfaces"])
+        self.assertEqual("images", model["deep_probe"].get("reason"))
+
     def test_a_text_route_is_still_measured_on_the_three_chat_wires(self) -> None:
         """The Images question is asked only where the modality says so."""
 

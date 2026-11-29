@@ -3627,6 +3627,108 @@ class HookOutputStreamContinuationTests(HookTestCase):
             )
         )
 
+    async def test_a_concluded_list_answer_is_not_continued(self) -> None:
+        """Measured on Kelivo 2026-11-29: a closed list, then a second bucket.
+
+        The route ended on ``length`` after the thinking had spent the output
+        budget, so the ceiling was real -- but the answer was one closed
+        ``<ul>`` of 12 points and the continuation round answered with a fresh
+        ``<ul>`` of 18 more.  The answer says it is whole; nothing is resumed.
+        """
+        _, _proxy_server = load_hook_module()
+        continuation_module = sys.modules["young_router.proxy.stream_continuation"]
+        ceiling = {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 8188},
+        }
+        concluded = "<ul>\n  <li>第一条要点。</li>\n  <li>第二条要点。</li>\n</ul>"
+
+        self.assertTrue(
+            continuation_module._answer_concluded_its_structure(concluded)
+        )
+        self.assertFalse(
+            continuation_module._continuation_is_decided_by_the_engine(
+                self._chat_request(),
+                ceiling,
+                delivered_text=concluded,
+            )
+        )
+        # The switch overruns a client's own budget; it does not ask for a
+        # second structure beside an answer that already closed one.
+        self.set_env(continuation_module._STREAM_CONTINUATION_ENV, "1")
+        self.assertFalse(
+            continuation_module._continuation_is_decided_by_the_engine(
+                self._chat_request(),
+                ceiling,
+                delivered_text=concluded,
+            )
+        )
+
+    async def test_a_list_cut_inside_an_item_is_still_continued(self) -> None:
+        """The case the repair exists for: the block never closed."""
+        _, _proxy_server = load_hook_module()
+        continuation_module = sys.modules["young_router.proxy.stream_continuation"]
+        ceiling = {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 8188},
+        }
+        cut_open = (
+            "<table>\n  <tr><td>第 24 行</td></tr>\n  <tr><td>第 25"
+        )
+
+        self.assertFalse(
+            continuation_module._answer_concluded_its_structure(cut_open)
+        )
+        self.assertTrue(
+            continuation_module._continuation_is_decided_by_the_engine(
+                self._chat_request(),
+                ceiling,
+                delivered_text=cut_open,
+            )
+        )
+
+    async def test_a_translation_cut_mid_sentence_is_still_continued(self) -> None:
+        # Prose written so far ends a sentence; that is not a closed structure
+        # and it is not this answer's shape, so the resume still runs.
+        _, _proxy_server = load_hook_module()
+        continuation_module = sys.modules["young_router.proxy.stream_continuation"]
+        ceiling = {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 8188},
+        }
+        prose = "第一段已经译好的内容。\n\n第二段译到一半"
+
+        self.assertFalse(continuation_module._answer_concluded_its_structure(prose))
+        self.assertTrue(
+            continuation_module._continuation_is_decided_by_the_engine(
+                self._chat_request(),
+                ceiling,
+                delivered_text=prose,
+            )
+        )
+
+    async def test_a_document_with_a_closed_section_is_still_continued(self) -> None:
+        # A list that closed in the middle of an answer is one section of it,
+        # not the whole answer: the rest of the document is still unwritten.
+        _, _proxy_server = load_hook_module()
+        continuation_module = sys.modules["young_router.proxy.stream_continuation"]
+        ceiling = {
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"completion_tokens": 8188},
+        }
+        sectioned = "## 研究背景\n\n前文译好的段落。\n\n<ul>\n  <li>一条要点。</li>\n</ul>"
+
+        self.assertFalse(
+            continuation_module._answer_concluded_its_structure(sectioned)
+        )
+        self.assertTrue(
+            continuation_module._continuation_is_decided_by_the_engine(
+                self._chat_request(),
+                ceiling,
+                delivered_text=sectioned,
+            )
+        )
+
     async def test_an_unknown_output_count_leaves_the_answer_alone(self) -> None:
         # No number is proof either way, so the client's own budget wins: the
         # answer already ends where somebody asked it to.

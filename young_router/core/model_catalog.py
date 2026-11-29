@@ -406,10 +406,23 @@ def _route_serves_only_generation_model(
     also serves a reasoning text model keeps its ladder, and a deployment the
     registry cannot resolve (a retired alias beside two live ones) does not veto
     the two that agree.
+
+    The route's own name is a third statement, and only through LiteLLM's
+    cost map.  A relay may serve a family's short id as its upstream
+    (``nano-banana-2.1``) while the public route carries the canonical one
+    (``gemini-nano-banana-2.1``), and the cost map is the one table that names
+    the latter as ``image_generation``; without this the pane, the pickers and
+    the listing answered one route three ways.  The public name's catalog
+    record is deliberately *not* part of the ladder: it describes models such
+    as ``gemini-3.1-flash-image`` that generate and converse, and its thinking
+    ladder would then veto a route whose deployment ids are the relay's
+    spellings.
     """
 
     model_ids = registry.route_model_ids(name) or [name]
-    if not states_generation(model_ids):
+    if not states_generation(model_ids) and not listing_mode_serves_generation(
+        litellm_mode([name])
+    ):
         return False
     # A public route may group several deployments under one name. A video
     # backend beside an ordinary chat backend is still a conversation the

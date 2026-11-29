@@ -1287,6 +1287,7 @@ class ClaudeSettingsDomain:
             self._desktop.reload()
         if self._developer is not None:
             self._developer.reload()
+        self._drop_empty_desktop_model_list()
         self._retire_generated_desktop_list()
         self._prefer_one_million_context()
         self._revision += 1
@@ -2460,7 +2461,10 @@ class ClaudeSettingsDomain:
                 "inferenceProvider": "gateway",
                 "inferenceGatewayBaseUrl": base_url,
                 "inferenceGatewayAuthScheme": auth,
-                "inferenceModels": [],
+                # ``None`` removes the key: Claude Desktop's schema refuses an
+                # empty ``inferenceModels`` array, and the absent key is what
+                # puts its picker back on discovery.
+                "inferenceModels": None,
             })
             self._desktop.stage_secret("desktop_gateway_api_key", key)
         self._draft = candidate
@@ -2568,7 +2572,9 @@ class ClaudeSettingsDomain:
                         "inferenceProvider": "gateway",
                         "inferenceGatewayBaseUrl": base_url,
                         "inferenceGatewayAuthScheme": "bearer",
-                        "inferenceModels": [],
+                        # Removal, not an empty array (see
+                        # ``_apply_direct_connection``).
+                        "inferenceModels": None,
                     }
                 )
                 self._desktop.stage_secret("desktop_gateway_api_key", key)
@@ -2857,6 +2863,31 @@ class ClaudeSettingsDomain:
             if isinstance(window, int) and not isinstance(window, bool) and window >= 1_000_000:
                 return True
         return False
+
+    def _drop_empty_desktop_model_list(self) -> None:
+        """Write an empty ``inferenceModels`` list out of the profile.
+
+        Claude Desktop parses that key with ``min(1)``, so the empty array an
+        earlier release wrote reads as "all or part of the value was not
+        applied" and keeps the configuration banner up even though the gateway
+        works.  Removal is the document's own spelling of "discover the
+        gateway's models", and this is the one pass that has to rewrite a file
+        it did not otherwise change this launch.
+        """
+
+        if self._desktop is None or self._desktop.is_dirty():
+            return
+        config = self._desktop.draft_state().get("config")
+        if not isinstance(config, Mapping) or config.get("inferenceModels") != []:
+            return
+        try:
+            self._desktop.patch({"inferenceModels": None})
+            self._desktop.apply()
+        except Exception:
+            # The key is already staged for removal; leaving it there would
+            # make the pane report a pending edit and the next Apply write a
+            # profile this pass never managed.
+            self._desktop.reset_draft()
 
     def _retire_generated_desktop_list(self) -> None:
         """Drop the list this app used to write into Claude Desktop's profile.
