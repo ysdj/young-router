@@ -228,6 +228,18 @@ private enum NativeRelayOriginPolicy {
     /// ending one ends the children opened from it, and the lock over a parent
     /// is only released with its last child. See ``presentChildPanel(_:in:prepare:)``.
     private var childPanels: [ChildPanel] = []
+    /// The parent a child surface left behind for the length of its own drag.
+    ///
+    /// macOS 26 and later move a window attached with `addChildWindow` through
+    /// its parent's window group on every dragged event, and that bookkeeping
+    /// is what makes dragging the child stutter.  A child is detached when the
+    /// move starts and reattached above the parent when the mouse comes up;
+    /// the parent is locked by its shield, so nothing can take the child's
+    /// place while the drag is in flight.  This covers every child surface,
+    /// native panels included: their dialogs are the same attached windows.
+    private var nativeMoveParents: [(window: NSWindow, parent: NSWindow)] = []
+    private var childMoveObserver: NSObjectProtocol?
+    private var childMoveMonitor: Any?
     /// The model chooser on screen: its window, the controller that answers its
     /// controls, and the completion the pending JS promise waits on. AppKit
     /// keeps a window's delegate and a control's target weak, so the host is
@@ -309,6 +321,23 @@ private enum NativeRelayOriginPolicy {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusItemPressed(_:))
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // The observer reaches every child surface, including the native panels
+        // whose delegate is their own controller; the mouse-up monitor puts
+        // each one back above its parent, whichever window class owns it.
+        childMoveObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willMoveNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            self?.detachChildForMove(notification.object as? NSWindow)
+        }
+        childMoveMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] event in
+            self?.finishNativeMoves()
+            return event
+        }
+    }
+
+    deinit {
+        if let childMoveObserver { NotificationCenter.default.removeObserver(childMoveObserver) }
+        if let childMoveMonitor { NSEvent.removeMonitor(childMoveMonitor) }
     }
 
     public func setRouteWindowFactory(_ factory: @escaping (String, String?, String?, NSWindow?) -> NSWindow?) {
@@ -756,7 +785,7 @@ private enum NativeRelayOriginPolicy {
             // A child window follows the window it was opened from and always
             // stays above it, which is the part of AppKit's own sheet behavior
             // worth keeping here.
-            parent.addChildWindow(panel, ordered: .above)
+            attachChildWindow(panel, to: parent)
         }
         NSApp.activate(ignoringOtherApps: true)
         // A sign-in window the user was just told to use has to be the key
@@ -790,8 +819,9 @@ private enum NativeRelayOriginPolicy {
             return
         }
         childPanels.removeAll { $0.window === panel }
+        nativeMoveParents.removeAll { $0.window === panel }
+        detachChildWindow(panel)
         if let parent = entry.parent {
-            parent.removeChildWindow(panel)
             unlockParentWindow(parent)
         }
         withoutAnimations { panel.orderOut(nil) }
@@ -840,6 +870,45 @@ private enum NativeRelayOriginPolicy {
     /// True while ``window`` is one of the child panels on screen.
     private func isChildPanel(_ window: NSWindow) -> Bool {
         childPanels.contains { $0.window === window }
+    }
+
+    /// The one place a child window joins and leaves its parent.
+    ///
+    /// Every child surface -- the app-painted route windows, the native panels,
+    /// and the explainer popup -- attaches through here.  A presentation cannot
+    /// pick its own ordering or skip the drag workaround, and the drag and
+    /// close paths share the same detach instead of repeating the pair.
+    private func attachChildWindow(_ window: NSWindow, to parent: NSWindow) {
+        parent.addChildWindow(window, ordered: .above)
+    }
+
+    @discardableResult
+    private func detachChildWindow(_ window: NSWindow) -> NSWindow? {
+        guard let parent = window.parent else { return nil }
+        parent.removeChildWindow(window)
+        return parent
+    }
+
+    /// Detach a child surface for its own drag; the mouse-up puts it back.
+    /// The move notification is the one signal every child window posts,
+    /// including the native panels whose delegate is their own controller.
+    private func detachChildForMove(_ window: NSWindow?) {
+        guard let window,
+              childPanels.contains(where: { $0.window === window }),
+              !nativeMoveParents.contains(where: { $0.window === window }),
+              let parent = detachChildWindow(window) else { return }
+        nativeMoveParents.append((window: window, parent: parent))
+    }
+
+    /// End every child drag the pending table still holds: the mouse-up monitor
+    /// cannot know which panel AppKit moved, so it settles all of them.
+    private func finishNativeMoves() {
+        guard !nativeMoveParents.isEmpty else { return }
+        let pending = nativeMoveParents
+        nativeMoveParents.removeAll()
+        for entry in pending {
+            attachChildWindow(entry.window, to: entry.parent)
+        }
     }
 
     /// A locked window's content keeps its own first responder: a key press
@@ -1009,7 +1078,9 @@ private enum NativeRelayOriginPolicy {
             windowFrame.maxX - nativeTipWidth - nativeTipInsetX
         )
         panel.setFrameOrigin(NSPoint(x: clampedX, y: screenFrame.minY + nativeTipAnchorGap))
-        anchorWindow.addChildWindow(panel, ordered: .above)
+        // The tip follows its anchor and is never in childPanels: it takes the
+        // shared attachment, not the drag detach.
+        attachChildWindow(panel, to: anchorWindow)
         panel.orderFront(nil)
         tipPanel = panel
         // Any click that is not inside the popup dismisses it, and Escape does
@@ -1046,7 +1117,7 @@ private enum NativeRelayOriginPolicy {
             tipPanel = nil
             // orderOut sends no windowWillClose, so the popup is settled here
             // rather than by a delegate callback that never arrives.
-            panel.parent?.removeChildWindow(panel)
+            detachChildWindow(panel)
             panel.orderOut(nil)
         }
     }

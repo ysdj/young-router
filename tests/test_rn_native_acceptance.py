@@ -211,7 +211,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # (immovable, no title bar) and a plain floating window (parent stays
         # clickable) are both refused.
         self.assertIn("withoutAnimations { panel.makeKeyAndOrderFront(nil) }", presentation)
-        self.assertIn("parent.addChildWindow(panel, ordered: .above)", presentation)
+        self.assertIn("attachChildWindow(panel, to: parent)", presentation)
         self.assertIn("lockParentWindow(parent, for: panel)", presentation)
         self.assertNotIn("beginSheet(", leaf)
         # The lock is a shield over the parent's content, never an app-modal
@@ -236,7 +236,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # Ending a child releases the lock, takes the window off screen, and
         # takes the children it opened with it.
         self.assertIn("for descendant in childPanels.filter({ $0.parent === panel }).map({ $0.window }) {", presentation)
-        self.assertIn("parent.removeChildWindow(panel)", presentation)
+        self.assertIn("detachChildWindow(panel)", presentation)
         self.assertIn("unlockParentWindow(parent)", presentation)
         # A window that goes away ends the children it opened. Without that the
         # sign-in browser outlived its window, stayed in front, and its shield
@@ -247,7 +247,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         )[0]
         self.assertIn("for child in childPanels.filter({ $0.parent === window }).map({ $0.window }) {", close_path)
         self.assertIn("endChildPanel(child)", close_path)
-        self.assertIn('if windowRoute == "provider-wizard" || windowRoute == "file-editor" || windowRoute == "webdav-settings" {', open_route)
+        self.assertIn('} else if ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings"].contains(windowRoute) {', open_route)
         self.assertIn("presentChildPanel(window, in: settingsWindow())", open_route)
         self.assertIn("endChildPanel(window)", close_route)
         self.assertIn('let restoreProviderModels = selectedRoute == "provider-wizard"', close_route)
@@ -1416,12 +1416,78 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # an explicit route whitelist; a whitelist silently dropped General
         # onto a plain titled window while the shared shell still reserved its
         # title-bar inset.
-        self.assertIn('NSSet<NSString *> *standaloneRoutes = [NSSet setWithArray:@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings"]];', app_delegate)
+        self.assertIn('NSSet<NSString *> *standaloneRoutes = [NSSet setWithArray:@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings", @"codex-api-settings", @"claude-api-settings"]];', app_delegate)
         self.assertIn("const BOOL settingsShell = ![standaloneRoutes containsObject:route];", app_delegate)
         # The material belongs to the window; a per-table backdrop would stack
         # a second vibrancy layer over only the table's own rows.
         self.assertNotIn("NSVisualEffectMaterialSidebar", controls)
         self.assertIn("contentSize: NSSize(width: 990, height: 660)", leaf)
+
+    def test_macos_child_windows_share_one_attachment_path(self) -> None:
+        """Every child window joins and leaves its parent through the leaf's two
+        helpers.  A presentation that attaches itself bypasses the drag detach,
+        and the first version of this workaround filtered the detach by window
+        class, which silently skipped the group manager's native NSPanel.  One
+        call site makes a new child surface impossible to miss."""
+        sources = [
+            path.read_text(encoding="utf-8")
+            for path in sorted(MAC_NATIVE.glob("*.swift"))
+            + sorted(MAC_NATIVE.glob("*.mm"))
+            + sorted(MAC_NATIVE.glob("*.h"))
+            + sorted((MAC_PROJECT / "YoungRouter-macOS").glob("*.mm"))
+        ]
+        # Swift and Objective-C spellings of the two AppKit calls.  Comments
+        # name `addChildWindow` without a receiver, so they are not counted.
+        self.assertEqual(sum(source.count(".addChildWindow(") + source.count(" addChildWindow:") for source in sources), 1)
+        self.assertEqual(sum(source.count(".removeChildWindow(") + source.count(" removeChildWindow:") for source in sources), 1)
+
+        leaf = (MAC_NATIVE / "AppKitNativeLeaf.swift").read_text(encoding="utf-8")
+        self.assertIn("private func attachChildWindow(_ window: NSWindow, to parent: NSWindow)", leaf)
+        self.assertIn("private func detachChildWindow(_ window: NSWindow) -> NSWindow?", leaf)
+        # The route surfaces, the native panels, and the explainer popup all
+        # take the same two calls.
+        self.assertIn("attachChildWindow(panel, to: parent)", leaf)
+        self.assertIn("attachChildWindow(panel, to: anchorWindow)", leaf)
+        self.assertIn("attachChildWindow(entry.window, to: entry.parent)", leaf)
+        self.assertIn("detachChildWindow(panel)", leaf)
+        self.assertIn("detachChildWindow(window)", leaf)
+        # Registered call sites: the helper, the shared presentation, the
+        # reattach, and the explainer popup.  The popup follows its anchor and
+        # is not in childPanels, so it takes the attachment but not the drag
+        # detach; a fifth call site is a decision this test must record.
+        self.assertEqual(leaf.count("attachChildWindow("), 4)
+        self.assertEqual(leaf.count("detachChildWindow("), 4)
+
+    def test_macos_every_presented_child_takes_the_move_detach(self) -> None:
+        """The drag workaround is keyed on childPanels, not on a window class or
+        a delegate.  The group manager is a native NSPanel whose delegate is the
+        leaf; the model chooser hands its delegate to its controller, so a
+        per-class or per-delegate hook skipped one of them."""
+        leaf = (MAC_NATIVE / "AppKitNativeLeaf.swift").read_text(encoding="utf-8")
+        app_delegate = (MAC_PROJECT / "YoungRouter-macOS/AppDelegate.mm").read_text(encoding="utf-8")
+        detach = leaf.split("private func detachChildForMove", 1)[1].split("private func finishNativeMoves", 1)[0]
+
+        self.assertIn("childPanels.contains(where: { $0.window === window })", detach)
+        self.assertNotIn("YoungRouterRouteWindow", detach)
+        self.assertNotIn("isKind(of:", detach)
+        self.assertIn("let parent = detachChildWindow(window)", detach)
+        # One move notification and one mouse-up monitor for every child; the
+        # native panels do not route sendEvent: through the route window class.
+        self.assertEqual(leaf.count("willMoveNotification"), 1)
+        self.assertEqual(leaf.count("addLocalMonitorForEvents(matching: [.leftMouseUp])"), 1)
+        self.assertIn("self?.detachChildForMove(notification.object as? NSWindow)", leaf)
+        self.assertIn("self?.finishNativeMoves()", leaf)
+        self.assertEqual(leaf.count("detachChildForMove"), 2)  # definition + observer
+        self.assertNotIn("windowWillMove", leaf)
+        # No second, per-window mouse-up hook in the window subclass.
+        self.assertNotIn("finishNativeMove", app_delegate)
+        # The presentation registers the panel before it attaches it, so the
+        # detach table already holds it when the move starts.
+        presentation = leaf.split("func presentChildPanel(", 1)[1].split("func endChildPanel(", 1)[0]
+        self.assertLess(
+            presentation.index("childPanels.append("),
+            presentation.index("attachChildWindow(panel, to: parent)"),
+        )
 
     def test_macos_reopen_shows_the_primary_configuration_window(self) -> None:
         app_delegate = (MAC_PROJECT / "YoungRouter-macOS/AppDelegate.mm").read_text(encoding="utf-8")
