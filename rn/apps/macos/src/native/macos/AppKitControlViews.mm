@@ -6003,3 +6003,55 @@ Class<RCTComponentViewProtocol> LiteLLMAppKitSplitViewCls(void)
 {
   return LiteLLMAppKitSplitViewComponentView.class;
 }
+
+/**
+ * The settings window is a full-height content window: the surface paints the
+ * title band -- the sidebar's name and the pane's title on the window's
+ * material -- and the transparent title bar above it is only the traffic
+ * lights' row.  A press on the painted band landed on a leaf with no mouse
+ * handling, so the window moved only from the AppKit title bar above it.
+ *
+ * The band is the window's chrome, so its press must not reach the surface's
+ * gesture recognizer at all: a drag session started from `mouseDown:` swallows
+ * the mouse-up the recognizer needs to finish the touch it started.  The window
+ * therefore starts the drag (`YoungRouterRouteWindow` in AppDelegate.mm) after
+ * finding this leaf under the press; the leaf itself only marks the band.
+ */
+@implementation LiteLLMWindowDragBandView
+@end
+
+BOOL LiteLLMViewIsWindowDragBand(NSView *view)
+{
+  return [view isKindOfClass:LiteLLMWindowDragBandView.class];
+}
+
+@implementation LiteLLMAppKitWindowDragComponentView {
+  LiteLLMWindowDragBandView *_band;
+}
+
++ (ComponentDescriptorProvider)componentDescriptorProvider
+{
+  return concreteComponentDescriptorProvider<LiteLLMAppKitWindowDragComponentDescriptor>();
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+  if (self = [super initWithFrame:frame]) {
+    static const auto defaultProps = std::make_shared<const LiteLLMAppKitWindowDragProps>();
+    _props = defaultProps;
+    _band = [[LiteLLMWindowDragBandView alloc] initWithFrame:self.bounds];
+    _band.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [self addSubview:_band];
+  }
+  return self;
+}
+
+// The leaf is the band's surface, not a sized child: every layout pass makes it
+// the component's whole box, so the press finds it at any header height.
+- (void)layout
+{
+  [super layout];
+  _band.frame = self.bounds;
+}
+
+@end

@@ -30,6 +30,7 @@ import {
   AppKitTextEditor,
   AppKitTextField,
   AppKitToggle,
+  AppKitWindowDragBand,
 } from "./AppKitControls";
 import WinUISecureTextInput from "./windows/NativeSecureTextInputNativeComponent";
 import { UI_FONT_SIZE, UI_TIP_FONT_SIZE } from "./typography";
@@ -2346,6 +2347,23 @@ export function NativeSplitView({ paneWidth, minPaneWidth, maxPaneWidth, paneOpe
     return <AppKitSplitView paneWidth={paneWidth} minPaneWidth={minPaneWidth} maxPaneWidth={maxPaneWidth} paneOpen={paneOpen} disabled={disabled} onPaneWidthChange={onPaneWidthChange} style={[styles.splitView, style]}><View style={[styles.splitLeading, { width: paneWidth }]}>{leading}</View><View style={styles.splitTrailing}>{trailing}</View></AppKitSplitView>;
   }
   return <View style={[styles.splitFallback, style]}><View style={[styles.splitLeading, { width: paneWidth }]}>{leading}</View><View style={styles.splitTrailing}>{trailing}</View></View>;
+}
+
+/**
+ * A title band the surface paints as its own chrome, and its drag handle.
+ *
+ * The macOS settings window is a full-height content window: the band under
+ * the transparent title bar is React's own layout, so AppKit's title bar never
+ * covered it and a press there moved nothing.  The band is the window's chrome
+ * in every other respect too, so it gets the title bar's one other job --
+ * dragging the window -- from a transparent leaf the platform draws over it.
+ *
+ * The other hosts need nothing here: Windows draws a real title bar, and the
+ * page has no window to move, so the region renders nothing there rather than
+ * an inert view over their chrome.
+ */
+export function NativeWindowDragBand({ style }: { style?: StyleProp<ViewStyle> }): React.JSX.Element | null {
+  return Platform.OS === "macos" ? <AppKitWindowDragBand style={style} /> : null;
 }
 
 const styles = StyleSheet.create({

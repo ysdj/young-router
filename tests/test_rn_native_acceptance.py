@@ -1423,6 +1423,42 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertNotIn("NSVisualEffectMaterialSidebar", controls)
         self.assertIn("contentSize: NSSize(width: 990, height: 660)", leaf)
 
+    def test_macos_painted_title_band_moves_the_window(self) -> None:
+        """The settings window's title band is painted by the surface instead of
+        AppKit, so a press on it has to start the window drag itself -- and in
+        the window, before the surface's gesture recognizer sees it: a drag
+        session started from a leaf's mouseDown: swallows the mouse-up the
+        recognizer needs to finish its touch."""
+        ui = (SHARED / "ui/YoungRouterApp.tsx").read_text(encoding="utf-8")
+        appkit = (SHARED / "ui/AppKitControls.tsx").read_text(encoding="utf-8")
+        native_controls = (SHARED / "ui/NativeControls.tsx").read_text(encoding="utf-8")
+        spec = (SHARED / "ui/nativeSpecs/NativeWindowDrag.spec.ts").read_text(encoding="utf-8")
+        mac_package = (ROOT / "rn/apps/macos/package.json").read_text(encoding="utf-8")
+        mac = (MAC_NATIVE / "AppKitControlViews.mm").read_text(encoding="utf-8")
+        mac_header = (MAC_NATIVE / "AppKitControlViews.h").read_text(encoding="utf-8")
+        app_delegate = (MAC_PROJECT / "YoungRouter-macOS/AppDelegate.mm").read_text(encoding="utf-8")
+        shell = ui.split("function SettingsShell(", 1)[1].split("function RouteSurface(", 1)[0]
+
+        # The band covers the shell header's own titles, so the press lands on
+        # it rather than on the plain label views underneath.
+        self.assertIn("<NativeWindowDragBand style={styles.settingsShellHeaderDrag} />", shell)
+        self.assertIn('settingsShellHeaderDrag: { position: "absolute", left: 0, right: 0, top: 0, bottom: 0 }', ui)
+        self.assertIn('APPKIT_COMPONENT_NAME = "LiteLLMAppKitWindowDrag"', spec)
+        self.assertIn('"LiteLLMAppKitWindowDrag": "LiteLLMAppKitWindowDragComponentView"', mac_package)
+        self.assertIn('Platform.OS === "macos" ? <AppKitWindowDragBand style={style} /> : null', native_controls)
+        self.assertIn("return <NativeAppKitWindowDrag style={style} />;", appkit)
+        self.assertIn("concreteComponentDescriptorProvider<LiteLLMAppKitWindowDragComponentDescriptor>()", mac)
+        self.assertIn("@interface LiteLLMWindowDragBandView : NSView", mac_header)
+        # The window starts the drag before dispatching the press.
+        self.assertIn("@interface YoungRouterRouteWindow : NSWindow", app_delegate)
+        self.assertIn("[[YoungRouterRouteWindow alloc] initWithContentRect:", app_delegate)
+        self.assertIn("[self performWindowDragWithEvent:event];", app_delegate)
+        self.assertIn("return LiteLLMViewIsWindowDragBand(hitView);", app_delegate)
+        # A double-click on the band keeps the title bar's system action, and
+        # AppKit's own strip stays AppKit's.
+        self.assertIn('stringForKey:@"AppleActionOnDoubleClick"', app_delegate)
+        self.assertIn("NSHeight(self.frame) - NSHeight(self.contentLayoutRect)", app_delegate)
+
     def test_macos_child_windows_share_one_attachment_path(self) -> None:
         """Every child window joins and leaves its parent through the leaf's two
         helpers.  A presentation that attaches itself bypasses the drag detach,

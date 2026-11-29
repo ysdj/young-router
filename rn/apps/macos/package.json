@@ -27,7 +27,8 @@
         "LiteLLMAppKitPersistentScrollIndicator": "LiteLLMAppKitPersistentScrollIndicatorComponentView",
         "LiteLLMAppKitBusySpinner": "LiteLLMAppKitBusySpinnerComponentView",
         "LiteLLMAppKitSecureTextInput": "LiteLLMAppKitSecureTextInputComponentView",
-        "LiteLLMAppKitSplitView": "LiteLLMAppKitSplitViewComponentView"
+        "LiteLLMAppKitSplitView": "LiteLLMAppKitSplitViewComponentView",
+        "LiteLLMAppKitWindowDrag": "LiteLLMAppKitWindowDragComponentView"
       }
     }
   }

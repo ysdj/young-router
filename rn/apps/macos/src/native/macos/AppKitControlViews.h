@@ -2,6 +2,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// The leaf a full-height content window paints its title band with, and the
+/// marker its window looks for under a press before the React surface sees the
+/// event.  It draws nothing; the band it covers is already the surface's.
+@interface LiteLLMWindowDragBandView : NSView
+@end
+
+/// Whether `view` is a painted title band's drag leaf.
+BOOL LiteLLMViewIsWindowDragBand(NSView *_Nullable view);
+
 @interface LiteLLMAppKitButtonComponentView : RCTViewComponentView
 @end
 
@@ -44,6 +53,12 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface LiteLLMAppKitSplitViewComponentView : RCTViewComponentView
+@end
+
+/// The painted title band's drag handle.  The settings window's content starts
+/// at the window's top edge, so the band under the transparent title bar is the
+/// surface's own chrome and has no AppKit title bar to move the window.
+@interface LiteLLMAppKitWindowDragComponentView : RCTViewComponentView
 @end
 
 NS_ASSUME_NONNULL_END

@@ -19,6 +19,7 @@ import NativeAppKitPersistentScrollIndicator from "./macos/NativePersistentScrol
 import NativeAppKitBusySpinner from "./macos/NativeBusySpinnerNativeComponent";
 import NativeAppKitSecureTextInput from "./macos/NativeSecureTextInputNativeComponent";
 import NativeAppKitSplitView from "./macos/NativeSplitViewNativeComponent";
+import NativeAppKitWindowDrag from "./macos/NativeWindowDragNativeComponent";
 
 export type NativeButtonProps = {
   title: string;
@@ -141,6 +142,18 @@ export function AppKitSecureTextInput({ domain, field, target = "", label, place
 
 export function AppKitSplitView({ paneWidth, minPaneWidth, maxPaneWidth, paneOpen, disabled, onPaneWidthChange, children, style }: { paneWidth: number; minPaneWidth: number; maxPaneWidth: number; paneOpen?: boolean; disabled?: boolean; onPaneWidthChange?: (width: number) => void; children?: React.ReactNode; style?: StyleProp<ViewStyle> }): React.JSX.Element {
   return <NativeAppKitSplitView paneWidth={paneWidth} minPaneWidth={minPaneWidth} maxPaneWidth={maxPaneWidth} paneOpen={paneOpen} disabled={disabled} onPaneWidthChange={(event) => onPaneWidthChange?.(event.nativeEvent.width)} style={[styles.splitView, style]}>{children}</NativeAppKitSplitView>;
+}
+
+/**
+ * The drag handle for a title band the surface paints itself.
+ *
+ * A full-height content window has no AppKit title bar over that band, so the
+ * band's own press has to start the window's drag session; the leaf does that
+ * and draws nothing.  It is the macOS leaf only: whether a host needs it is the
+ * platform layer's call (`NativeWindowDragBand`).
+ */
+export function AppKitWindowDragBand({ style }: { style?: StyleProp<ViewStyle> }): React.JSX.Element {
+  return <NativeAppKitWindowDrag style={style} />;
 }
 
 const styles = StyleSheet.create({

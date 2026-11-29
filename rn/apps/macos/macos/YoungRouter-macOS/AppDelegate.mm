@@ -6,9 +6,77 @@
 #import <ReactAppDependencyProvider/RCTAppDependencyProvider.h>
 #endif
 #import "YoungRouter-Swift.h"
+#import "../../src/native/macos/AppKitControlViews.h"
 
 @interface RCTAppDelegate (YoungRouterReactHostLoading)
 - (void)loadReactNativeWindow:(NSDictionary *)launchOptions;
+@end
+
+/// A route window the app paints itself.
+///
+/// A settings route is a full-height content window: the React surface draws
+/// the title band (the app's name and the pane's title on the window material)
+/// in the space AppKit's title bar would occupy, and the transparent title bar
+/// above it is only the traffic lights' row.  A press on the painted band must
+/// move the window, and it has to start in the window rather than in a leaf's
+/// `mouseDown:`: a drag session begun there swallows the mouse-up React Native's
+/// surface gesture recognizer needs, leaving it holding a touch that never
+/// ended (and, after seventeen of those, exhausting its identifier pool).
+@interface YoungRouterRouteWindow : NSWindow
+@end
+
+@implementation YoungRouterRouteWindow
+
+- (void)sendEvent:(NSEvent *)event
+{
+  if (event.type == NSEventTypeLeftMouseDown && [self pressIsOnPaintedTitleBand:event]) {
+    if (!self.isKeyWindow) {
+      // The band is the title bar: its first press brings the window forward
+      // and starts the drag in the same gesture, the way a title bar does.
+      [self makeKeyAndOrderFront:nil];
+    }
+    if (event.clickCount == 2) {
+      [self performPaintedTitleBandDoubleClick];
+    } else {
+      [self performWindowDragWithEvent:event];
+    }
+    return;
+  }
+  [super sendEvent:event];
+}
+
+/// The band under AppKit's title bar, not the title bar: the traffic lights and
+/// a press on AppKit's own strip stay AppKit's.
+- (BOOL)pressIsOnPaintedTitleBand:(NSEvent *)event
+{
+  const CGFloat titlebarHeight = NSHeight(self.frame) - NSHeight(self.contentLayoutRect);
+  if (titlebarHeight <= 0 || event.locationInWindow.y >= NSHeight(self.frame) - titlebarHeight) {
+    return NO;
+  }
+  NSView *contentView = self.contentView;
+  if (contentView == nil) {
+    return NO;
+  }
+  NSView *hitView = [contentView hitTest:[contentView convertPoint:event.locationInWindow fromView:nil]];
+  return LiteLLMViewIsWindowDragBand(hitView);
+}
+
+/// The double-click action a title bar has and the painted band replaces, read
+/// from the same system setting the title bar reads.  Sequoia's "Fill" has no
+/// public window action, so it zooms, the action it is closest to.
+- (void)performPaintedTitleBandDoubleClick
+{
+  NSString *action = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
+  if ([action isEqualToString:@"None"]) {
+    return;
+  }
+  if ([action isEqualToString:@"Minimize"]) {
+    [self performMiniaturize:nil];
+    return;
+  }
+  [self zoom:nil];
+}
+
 @end
 
 @interface AppDelegate ()
@@ -131,10 +199,10 @@
     if (settingsShell) {
       styleMask |= NSWindowStyleMaskFullSizeContentView;
     }
-    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1052, 600)
-                                                   styleMask:styleMask
-                                                     backing:NSBackingStoreBuffered
-                                                       defer:NO];
+    NSWindow *window = [[YoungRouterRouteWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1052, 600)
+                                                                 styleMask:styleMask
+                                                                   backing:NSBackingStoreBuffered
+                                                                     defer:NO];
     if (settingsShell) {
       window.titlebarAppearsTransparent = YES;
       window.titleVisibility = NSWindowTitleHidden;
@@ -142,7 +210,14 @@
         window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
       }
       window.opaque = NO;
-      window.backgroundColor = NSColor.clearColor;
+      // A fully clear background makes the WindowServer derive this window's
+      // shadow from its content alpha and recompute it every frame -- with a
+      // vibrant sidebar behind the surface, that shadow work keeps the
+      // WindowServer busy and every drag over the window (a child dialog's own
+      // title bar included) stutters.  Any non-zero background alpha keeps the
+      // cheap frame-shaped shadow; the material covers the whole content, so
+      // the colour itself is never visible.
+      window.backgroundColor = NSColor.windowBackgroundColor;
     }
     window.contentViewController = controller;
     window.animationBehavior = NSWindowAnimationBehaviorNone;
