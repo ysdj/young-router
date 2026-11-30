@@ -1099,6 +1099,86 @@ class HookPatchTests(HookTestCase):
         # name because the hook test harness may hold a reloaded copy.
         self.assertEqual(type(context.exception).__name__, "ClientDisconnect")
 
+    async def test_a_restart_cut_turn_answers_a_retryable_stop(self) -> None:
+        """A retirement must not reach the client as a bare 500.
+
+        A rolling restart cancels every turn still waiting for its first byte,
+        and that cancellation is a ``BaseException``: Starlette's middleware
+        answered with a body-less ``500 Internal Server Error``, which reads as
+        a router defect and gives the client nothing to act on (live
+        2026-11-30 03:38:15).  The replacement worker is already listening, so
+        the turn is answered with the sanitized route failure -- 503, the
+        restarting sentence, and the resend instruction the streaming path
+        already uses for the same cause.
+        """
+
+        hooks, _ = load_hook_module()
+        module = types.ModuleType("litellm.proxy.common_request_processing")
+
+        class ProxyBaseLLMRequestProcessing:
+            def __init__(self):
+                self.data = {"model": "gemini-4-neon", "stream": True}
+
+            async def base_process_llm_request(
+                self, request, fastapi_response, *args, **kwargs
+            ):
+                raise asyncio.CancelledError()
+
+        module.ProxyBaseLLMRequestProcessing = ProxyBaseLLMRequestProcessing
+
+        with mock.patch.dict(
+            sys.modules,
+            {"litellm.proxy.common_request_processing": module},
+        ):
+            hooks._install_local_restart_answer_patch()
+            routing = sys.modules["young_router.proxy.routing"]
+            with mock.patch.object(
+                routing, "_is_local_shutdown_exception", return_value=True
+            ):
+                with self.assertRaises(Exception) as context:
+                    await ProxyBaseLLMRequestProcessing().base_process_llm_request(
+                        None,
+                        None,
+                        route_type="acompletion",
+                    )
+
+        self.assertEqual(503, getattr(context.exception, "status_code", None))
+        self.assertIn("router was restarting", str(context.exception))
+        self.assertIn("Send the message again", str(context.exception))
+
+    async def test_a_client_cancellation_is_not_turned_into_a_restart_stop(self) -> None:
+        """The reader leaving is cooperative, and stays a ``CancelledError``."""
+
+        hooks, _ = load_hook_module()
+        module = types.ModuleType("litellm.proxy.common_request_processing")
+
+        class ProxyBaseLLMRequestProcessing:
+            def __init__(self):
+                self.data = {"model": "gemini-4-neon", "stream": True}
+
+            async def base_process_llm_request(
+                self, request, fastapi_response, *args, **kwargs
+            ):
+                raise asyncio.CancelledError()
+
+        module.ProxyBaseLLMRequestProcessing = ProxyBaseLLMRequestProcessing
+
+        with mock.patch.dict(
+            sys.modules,
+            {"litellm.proxy.common_request_processing": module},
+        ):
+            hooks._install_local_restart_answer_patch()
+            routing = sys.modules["young_router.proxy.routing"]
+            with mock.patch.object(
+                routing, "_is_local_shutdown_exception", return_value=False
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await ProxyBaseLLMRequestProcessing().base_process_llm_request(
+                        None,
+                        None,
+                        route_type="acompletion",
+                    )
+
     async def test_a_buffered_responses_answer_leaves_as_a_stream(self) -> None:
         """A streaming client may never receive a buffered Responses object.
 

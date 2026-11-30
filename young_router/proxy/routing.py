@@ -10507,20 +10507,33 @@ def _request_group_deployment_count(
     return len(deployment_ids) or None
 
 
+_LITELLM_EXCEPTION_PREFIX = re.compile(r"^litellm\.[A-Za-z0-9_.]+:\s*")
+
+
 def _sanitized_failure_sentence(exception: Exception) -> str:
     """The sentence a sanitized route failure already carries.
 
-    ``str()`` on the installed LiteLLM prefixes the class name
-    (``litellm.ServiceUnavailableError: ...``), and that prefix is not part of
-    what the reader needs; ``message`` is the sentence itself.
+    The installed LiteLLM bakes its own class name into both ``str()`` and
+    ``message`` (``litellm.ServiceUnavailableError: ...``), and that prefix is
+    not part of what the reader needs.  ``message`` is where the sentence is,
+    but it wears the prefix too -- re-deriving a sentence from an exception that
+    already carried one put it in the middle of the client's text:
+    ``litellm.ServiceUnavailableError: litellm.ServiceUnavailableError: The
+    router was restarting...`` (live 2026-11-30 03:52).  Every layer that
+    re-derives a sentence strips it here, once per wrap.
     """
 
     message = getattr(exception, "message", None)
-    if isinstance(message, str) and message.strip():
-        return message.strip()
-    text = str(exception).strip()
-    prefix = re.match(r"^litellm\.[A-Za-z0-9_.]+:\s*", text)
-    return text[prefix.end() :].strip() if prefix else text
+    text = (
+        message.strip()
+        if isinstance(message, str) and message.strip()
+        else str(exception).strip()
+    )
+    while True:
+        match = _LITELLM_EXCEPTION_PREFIX.match(text)
+        if match is None:
+            return text
+        text = text[match.end() :].strip()
 
 
 def _sanitized_upstream_route_failure_message(
@@ -10814,6 +10827,16 @@ def _sanitized_upstream_route_exception(
             sanitized = RuntimeError(message)
     try:
         setattr(sanitized, _SANITIZED_UPSTREAM_ROUTE_FAILURE_ATTR, True)
+    except Exception:
+        pass
+    # The installed LiteLLM bakes its class name into ``message``, and the proxy
+    # answers with exactly that string -- so ``litellm.ServiceUnavailableError:``
+    # sat in front of a sentence the reader was meant to act on.  The sentence
+    # is the message here; the class is still in the trace.
+    try:
+        if isinstance(getattr(sanitized, "message", None), str):
+            sanitized.message = message  # type: ignore[attr-defined]
+        sanitized.args = (message,)
     except Exception:
         pass
     if _is_network_recovery_exception(exception):

@@ -675,6 +675,101 @@ class RustDispatchTests(unittest.TestCase):
             asyncio.run(main())
             ''')
 
+    def test_a_cancelled_dispatch_closes_its_request_row(self) -> None:
+        """A retired attempt must not leave its row saying 发送中.
+
+        A cancellation is not an ``Exception``, so no failure callback claims
+        it: the attempt's progress row stayed in flight while the client was
+        shown a bare 500 (live 2026-11-30 03:38:15, a turn cut by a rolling
+        restart).  The dispatch knows which attempt it was holding, so it closes
+        that row -- as this worker's restart when the teardown is its own, and
+        as the reader leaving when it is not.
+        """
+
+        self.run_router_probe('''
+            import asyncio, json, os, tempfile, threading, time
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            from unittest.mock import patch
+
+            os.environ["LITELLM_RECENT_REQUESTS_LOG"] = os.path.join(
+                os.environ["LITELLM_RUNTIME_ROOT"], "recent-requests.jsonl"
+            )
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router import runtime_store
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import base, state as proxy_state, trace
+
+            litellm.callbacks = [image_generation_routing_hook]
+
+            class Silent(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    # A route that is still pre-filling when the worker retires.
+                    self.rfile.read(int(self.headers.get("content-length") or 0))
+                    time.sleep(20)
+
+                def log_message(self, *args):
+                    pass
+
+            relay = ThreadingHTTPServer(("127.0.0.1", 0), Silent)
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            api_base = f"http://127.0.0.1:{relay.server_address[1]}/v1"
+
+            async def cancel_while_dispatching(restart):
+                router = Router(model_list=[{
+                    "model_name": "probe",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o",
+                        "api_base": api_base,
+                        "api_key": "sk-fake",
+                        "order": 0,
+                    },
+                    "model_info": {"id": "slow", "order": 0},
+                }], num_retries=0, disable_cooldowns=True)
+                proxy_server.llm_router = router
+                task = asyncio.ensure_future(router.acompletion(
+                    model="probe",
+                    messages=[{"role": "user", "content": "hi"}],
+                    stream=True,
+                    disable_fallbacks=True,
+                ))
+                for _ in range(200):
+                    await asyncio.sleep(0.05)
+                    if runtime_store.read_records(
+                        proxy_state._recent_requests_log_path(), limit=50
+                    ):
+                        break
+                if restart:
+                    base._begin_proxy_shutdown()
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+                if restart:
+                    base._end_proxy_shutdown()
+
+            async def main():
+                for restart in (False, True):
+                    await cancel_while_dispatching(restart)
+                    rows = [
+                        json.loads(line)
+                        for line in runtime_store.read_records(
+                            proxy_state._recent_requests_log_path(), limit=50
+                        )
+                    ]
+                    last = rows[-1]
+                    assert last["status"] == "aborted", rows
+                    expected = "service_restart" if restart else "client_disconnect"
+                    assert last["aborted"]["reason"] == expected, rows
+
+            with patch.object(trace, "_route_trace"):
+                asyncio.run(main())
+            relay.shutdown()
+        ''')
+
     def test_an_images_edit_is_served_over_the_routes_conversation_wire(self) -> None:
         """A route without the Images API answers the drawing on its own wire.
 

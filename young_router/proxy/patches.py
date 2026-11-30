@@ -459,6 +459,86 @@ def _install_non_stream_client_disconnect_patch() -> None:
     )
 
 
+_LOCAL_RESTART_ANSWER_PATCH_ATTR = "_young_router_local_restart_answer_patch"
+
+
+def _install_local_restart_answer_patch() -> None:
+    """Answer a turn this worker's retirement cut with a retryable stop.
+
+    A rolling restart retires every worker it replaces, and a turn still
+    waiting for its first byte is cancelled with the rest.  That cancellation
+    is a ``BaseException``, so no error handler below it claims it: Starlette's
+    own middleware answered with a bare body-less ``500 Internal Server
+    Error`` (live 2026-11-30 03:38:15, on the third attempt of a turn cut by six
+    rolling restarts in ninety seconds).  The replacement worker is already
+    listening by then, so a resend lands somewhere that can answer it -- which
+    is exactly what the sanitized route failure tells the client to do, in the
+    wording the streaming path already uses for the same cause.
+
+    Only a cancellation that belongs to this worker's own teardown is turned
+    into that stop: a cancellation the client caused by leaving is not a
+    failure of the turn and stays a cooperative ``CancelledError``.
+    """
+
+    try:
+        from litellm.proxy.common_request_processing import (
+            ProxyBaseLLMRequestProcessing,
+        )
+    except Exception:
+        return
+    original = getattr(
+        ProxyBaseLLMRequestProcessing,
+        "base_process_llm_request",
+        None,
+    )
+    if not callable(original) or getattr(
+        original, _LOCAL_RESTART_ANSWER_PATCH_ATTR, False
+    ):
+        return
+
+    async def patched_base_process_llm_request(
+        self: Any,
+        request: Any,
+        fastapi_response: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        try:
+            return await original(
+                self,
+                request,
+                fastapi_response,
+                *args,
+                **kwargs,
+            )
+        except (Exception, asyncio.CancelledError) as exception:
+            if _routing_module._is_sanitized_upstream_route_failure_error(exception):
+                # An inner layer already answered this turn with its retryable
+                # stop; wrapping it again would only stack a second class prefix
+                # on the sentence the client reads.
+                raise
+            if not _routing_module._is_local_shutdown_exception(exception):
+                raise
+            data = getattr(self, "data", None)
+            request_data = data if isinstance(data, dict) else {}
+            model = request_data.get("model")
+            raise _routing_module._sanitized_upstream_route_exception(
+                model if isinstance(model, str) else None,
+                exception,
+                request_data,
+            ) from exception
+
+    setattr(patched_base_process_llm_request, _LOCAL_RESTART_ANSWER_PATCH_ATTR, True)
+    setattr(
+        patched_base_process_llm_request,
+        "_young_router_original_base_process_llm_request",
+        original,
+    )
+    ProxyBaseLLMRequestProcessing.base_process_llm_request = (
+        patched_base_process_llm_request
+    )
+
+
 def _install_messages_sse_markup_patch() -> None:
     """Rewrite a Messages body where it is actually sent.
 
@@ -2563,6 +2643,49 @@ def _close_failed_dispatch_attempt(
     )
 
 
+def _close_cancelled_dispatch_attempt(
+    op: str,
+    request: Any,
+    marker: Any,
+    previous_marker: Any,
+    cancellation: Any,
+) -> bool:
+    """Close the attempt row a cancelled dispatch left in flight.
+
+    A cancelled hop writes no terminal row: the provider call never returns,
+    LiteLLM's failure callback is not run for it, and the retry that follows
+    publishes a row of its own -- so the row that was open when the worker
+    retired said 发送中 until the viewer's stale window expired (live 2026-11-30
+    03:38:15: a turn cut by a rolling restart kept 发送中 while the client was
+    shown HTTP 500).  The cancellation is what ended the attempt, and the
+    reason names which side ended it: this worker's own teardown, or the
+    reader closing the turn.
+
+    Only an attempt that published a row (its marker is not the one this hop
+    inherited) has one to close.
+    """
+
+    if marker is previous_marker:
+        return False
+    request_id = _routing_module._pending_request_log_id_from_marker(marker)
+    if not request_id:
+        return False
+    local_restart = _routing_module._is_local_shutdown_exception(cancellation)
+    cancelled_request = dict(request) if isinstance(request, dict) else {}
+    reason = "service_restart" if local_restart else "client_disconnect"
+    from . import state as _state_module
+
+    if not _state_module._settle_recent_request(request_id, reason):
+        return False
+    _trace_module._request_route_trace(
+        "request_log_closed_for_cancelled_dispatch",
+        cancelled_request,
+        reason=reason,
+        call_type=op,
+    )
+    return True
+
+
 def _install_rust_dispatch_patch() -> None:
     """Bound the provider await and race full routed Responses attempts.
 
@@ -2652,7 +2775,7 @@ def _install_rust_dispatch_patch() -> None:
                     self.last_error,
                 )
             return outcome
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancellation:
             # LiteLLM releases its own reservation in `_routed_attempt`.
             # Young Router's lease belongs to this deployment and turn.
             cancelled_request = dict(self._request)
@@ -2660,6 +2783,13 @@ def _install_rust_dispatch_patch() -> None:
                 _routing_module._release_request_concurrency_slots(
                     cancelled_request, deployment_only=True
                 )
+            _close_cancelled_dispatch_attempt(
+                op,
+                cancelled_request,
+                selected_box.get("marker"),
+                previous_marker,
+                cancellation,
+            )
             raise
         finally:
             attempt_scope.reset(scope_token)
@@ -4494,3 +4624,7 @@ def install_all() -> None:
     # The managed proxy's idle loops are not part of request handling, but every
     # worker and the supervisor run them, so they are installed with the rest.
     _install_one('install_proxy_idle_patches', lambda: _proxy_idle_module.install_proxy_idle_patches())
+    # Installed last: it must wrap the other wrappers of the same entry point so
+    # a retirement cancels into this answer instead of the bare 500 Starlette
+    # builds for a ``BaseException``.
+    _install_one('_install_local_restart_answer_patch', lambda: _install_local_restart_answer_patch())

@@ -7,6 +7,33 @@ from hook_test_utils import *
 
 
 class ProxyRoutingEdgesTests(HookTestCase):
+    def test_a_re_derived_sentence_drops_the_prefix_litellm_bakes_in(self) -> None:
+        """One cause, one sentence: a re-wrap must not stack class prefixes.
+
+        The installed LiteLLM writes its own class name into ``message``
+        (``litellm.ServiceUnavailableError: ...``).  A layer that re-derives the
+        sentence from an already sanitized stop therefore has to strip it, or
+        the client reads the prefix twice -- which is exactly what a restart
+        stop showed live on 2026-11-30 03:52.
+        """
+
+        hooks, _ = load_hook_module()
+
+        class Prefixed(Exception):
+            def __init__(self, sentence: str) -> None:
+                super().__init__(sentence)
+                self.message = f"litellm.ServiceUnavailableError: {sentence}"
+
+        sentence = (
+            "The router was restarting while this turn was streaming, so the "
+            "turn was terminated. Send the message again."
+        )
+        self.assertEqual(sentence, hooks._sanitized_failure_sentence(Prefixed(sentence)))
+        # A stop that was already wrapped once: the sentence is still the
+        # sentence, not the prefix in front of it.
+        twice = Prefixed(Prefixed(sentence).message)
+        self.assertEqual(sentence, hooks._sanitized_failure_sentence(twice))
+
     def test_sanitized_failure_message_is_built_once(self) -> None:
         hooks, _ = load_hook_module()
         calls = []
