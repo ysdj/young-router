@@ -153,3 +153,31 @@ class LoginLeaseTests(unittest.TestCase):
 
         self.assertEqual(lease_parts.path.removesuffix(".json") + ".claim.json", claim_parts.path)
         self.assertEqual(lease_parts.query, claim_parts.query)
+
+    def test_a_blocked_server_silences_the_account_for_its_window(self) -> None:
+        import io
+        import urllib.error
+
+        settings = webdav_core.Settings(url="https://dav.example/dav")
+        client = webdav_core.WebDAVClient(settings)
+        body = (
+            b'<?xml version="1.0"?><d:error xmlns:d="DAV:" '
+            b'xmlns:s="http://ns.jianguoyun.com"><s:exception>BlockedTemporarily</s:exception>'
+            b"<s:message>Too many requests are received recently</s:message></d:error>"
+        )
+        blocked = urllib.error.HTTPError(
+            "https://dav.example/dav/fixture.json", 503, "Service Unavailable", {}, io.BytesIO(body),
+        )
+        webdav_core._WEBDAV_BLOCKED_UNTIL.clear()
+        try:
+            with patch.object(webdav_core.urllib.request, "urlopen", side_effect=blocked) as open_url:
+                with self.assertRaises(webdav_core.WebDAVBlockedError) as first:
+                    client.request("GET", "https://dav.example/dav/fixture.json")
+                self.assertGreaterEqual(first.exception.retry_after, webdav_core.WEBDAV_BLOCK_RETRY_SECONDS)
+
+                with self.assertRaises(webdav_core.WebDAVBlockedError) as again:
+                    client.request("GET", "https://dav.example/dav/fixture.json")
+                self.assertEqual(1, open_url.call_count)
+                self.assertLessEqual(again.exception.retry_after, first.exception.retry_after)
+        finally:
+            webdav_core._WEBDAV_BLOCKED_UNTIL.clear()

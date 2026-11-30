@@ -975,30 +975,21 @@ export function StationAccountsPanel({
   };
   // Check on entry, and again if the observed state becomes recoverable while
   // the panel is open. Resource snapshots and the clock do not start new work.
+  // A lease another device holds is re-checked by Core's relay maintenance on
+  // its own short window and published, so a pane timer that re-asked on its
+  // own only multiplied shared-lock round trips into a request storm against
+  // the sync server.
   const checkedAccounts = useRef(new Map<string, boolean>());
-  const automaticLoginRetryTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const [automaticLoginRetryTick, setAutomaticLoginRetryTick] = useState(0);
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
-  }, []);
-  useEffect(() => () => {
-    for (const timer of automaticLoginRetryTimers.current.values()) clearTimeout(timer);
-    automaticLoginRetryTimers.current.clear();
   }, []);
   const mountProbeKey = stationAccounts
     .map((account) => `${account.id}:${account.loginStatus}:${account.loginObservedSecondsAgo !== null}:${account.passwordSaved}:${account.loginFailure ?? ""}:${account.loginFailureAt ?? ""}`)
     .join("\u001f");
   useEffect(() => {
     if (busy) return;
-    const present = new Set(accountsRef.current.map((account) => account.id));
-    for (const [accountID, timer] of automaticLoginRetryTimers.current) {
-      if (!present.has(accountID)) {
-        clearTimeout(timer);
-        automaticLoginRetryTimers.current.delete(accountID);
-      }
-    }
     for (const account of accountsRef.current) {
       const observed = account.loginObservedSecondsAgo;
       const recoveryNeeded = account.passwordSaved && observed !== null
@@ -1008,33 +999,9 @@ export function StationAccountsPanel({
         if (!recoveryNeeded) {
           // A check on entry or a later sign-in doesn't spend the next logout's check.
           checkedAccounts.current.set(account.id, false);
-          const timer = automaticLoginRetryTimers.current.get(account.id);
-          if (timer) clearTimeout(timer);
-          automaticLoginRetryTimers.current.delete(account.id);
           continue;
         }
-        if (checked) {
-          const retryable = account.loginFailure
-            && RETRYABLE_AUTOMATIC_LOGIN_FAILURES.has(account.loginFailure);
-          if (!retryable) {
-            const timer = automaticLoginRetryTimers.current.get(account.id);
-            if (timer) clearTimeout(timer);
-            automaticLoginRetryTimers.current.delete(account.id);
-            continue;
-          }
-          // Temporary coordination/network failures get another Core check,
-          // but snapshots and loading-state renders must not create a tight
-          // retry loop. Core still owns the login lease and refusal backoff.
-          if (!automaticLoginRetryTimers.current.has(account.id)) {
-            const timer = setTimeout(() => {
-              automaticLoginRetryTimers.current.delete(account.id);
-              checkedAccounts.current.set(account.id, false);
-              setAutomaticLoginRetryTick((current) => current + 1);
-            }, 10_000);
-            automaticLoginRetryTimers.current.set(account.id, timer);
-          }
-          continue;
-        }
+        if (checked) continue;
       }
       const accountLoading = loadingRef.current[account.id];
       if (accountLoading?.session || accountLoading?.resources || (accountLoading?.checking && checked !== undefined)) continue;
@@ -1052,7 +1019,7 @@ export function StationAccountsPanel({
         if (signedIn && mounted.current) await refreshAccountResources(account, { silent: true });
       })();
     }
-  }, [automaticLoginRetryTick, busy, loading, sessionRecheckSeconds, mountProbeKey]);
+  }, [busy, loading, sessionRecheckSeconds, mountProbeKey]);
   // The add flow never reserves an account slot. The webview login runs
   // first (its own modal window over the workspace); Core creates the account
   // shell only when sign-in actually succeeds (pending_account), so a

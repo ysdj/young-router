@@ -283,3 +283,30 @@ class WebDAVSyncSchedulerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WebDAVBlockedCooldownTests(unittest.TestCase):
+    def test_a_blocked_server_parks_the_loop_for_the_server_window(self) -> None:
+        from young_router.webdav import core as webdav_core
+
+        clock = FakeClock()
+        state = {
+            "enabled": True,
+            "configured": True,
+            "sync_interval_minutes": 30,
+            "last_sync_at": stamp(clock.now - 30 * 60),
+        }
+
+        def blocked():
+            raise webdav_core.WebDAVBlockedError(
+                "GET", "https://dav.example/dav/fixture.json", 503, "Service Unavailable", b"",
+                retry_after=webdav_core.WEBDAV_BLOCK_RETRY_SECONDS,
+            )
+
+        scheduler = WebDAVSyncScheduler(snapshot=lambda: state, sync=blocked, clock=clock)
+        scheduler._run()
+
+        self.assertGreaterEqual(scheduler._blocked_until, clock.now + 6 * 60 * 60 - 1)
+        delay, fire = scheduler.next_run()
+        self.assertFalse(fire)
+        self.assertEqual(300.0, delay)

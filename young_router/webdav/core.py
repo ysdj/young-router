@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import email.utils
 import hashlib
 import http.client
 import json
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -134,6 +136,46 @@ class WebDAVHTTPError(SyncError):
         super().__init__(message)
 
 
+class WebDAVBlockedError(WebDAVHTTPError):
+    """The server asked this client to stop for a while.
+
+    The sync host answers a burst with a 503 and its own ``BlockedTemporarily``
+    body, and its documented remedy is to stop syncing for hours rather than
+    keep asking.  Asking again inside that window is what turns a short burst
+    into a block that never ends, so the client refuses to send another request
+    to the same account until ``retry_after`` has passed.
+    """
+
+    def __init__(
+        self, method: str, url: str, code: int, reason: str, body: bytes = b"",
+        *, retry_after: float,
+    ) -> None:
+        self.retry_after = max(0.0, float(retry_after))
+        super().__init__(method, url, code, reason, body)
+
+
+#: How long a ``BlockedTemporarily`` answer silences this account.  The host's
+#: own help page says to switch syncing off for six hours; a shorter pause is
+#: what kept a throttled collection from ever recovering.
+WEBDAV_BLOCK_RETRY_SECONDS = 6 * 60 * 60.0
+_WEBDAV_BLOCKED_UNTIL: dict[tuple[str, str, str], float] = {}
+_WEBDAV_BLOCK_LOCK = threading.Lock()
+
+
+def _webdav_block_key(url: str, settings: Settings) -> tuple[str, str, str]:
+    parsed = urllib.parse.urlsplit(url)
+    return (parsed.scheme.lower(), parsed.netloc.lower(), settings.username)
+
+
+def _looks_like_webdav_block(body: bytes) -> bool:
+    text = body.decode("utf-8", "replace")
+    return (
+        "BlockedTemporarily" in text
+        or "Too many requests are received recently" in text
+        or "\u8bbf\u95ee\u592a\u9891\u7e41" in text
+    )
+
+
 def _webdav_request_retry_attempts() -> int:
     return WEBDAV_REQUEST_RETRY_ATTEMPTS
 
@@ -144,6 +186,29 @@ def _webdav_request_retry_delay(attempt: int) -> float:
 
 def _is_retryable_webdav_http_error(error: WebDAVHTTPError) -> bool:
     return error.code == 403 and _looks_like_vercel_security_checkpoint(error.body)
+
+
+def _is_blocked_webdav_answer(error: WebDAVHTTPError) -> bool:
+    """One server asking this client to stop, not a generic 503."""
+
+    return error.code == 503 and _looks_like_webdav_block(error.body)
+
+
+def _blocked_retry_after(error: urllib.error.HTTPError) -> float:
+    """The server's own wait, bounded to the documented block window."""
+
+    raw = ""
+    try:
+        raw = (error.headers.get("Retry-After", "") or "").strip()
+    except Exception:
+        raw = ""
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if seconds > 0:
+        return max(60.0, min(seconds, WEBDAV_BLOCK_RETRY_SECONDS))
+    return WEBDAV_BLOCK_RETRY_SECONDS
 
 
 def _is_retryable_url_error(error: urllib.error.URLError) -> bool:
@@ -2338,6 +2403,30 @@ def login_lease_claim_url(settings: Settings, account_id: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
 
+#: The only files a capability probe or an atomic claim may leave behind.
+_LOGIN_ARTIFACT_PREFIXES = (".young-router-login-probe-", ".young-router-login-owner-")
+#: A probe finishes in seconds and a claim is moved immediately; anything this
+#: old has no live writer and is a failed cleanup.  The age also keeps a sweep
+#: on one machine from deleting the probe another machine is running now.
+_LOGIN_ARTIFACT_STALE_SECONDS = 10 * 60.0
+#: One collection listing per hour per process.  The artifacts are rare and
+#: tiny; a sweep on every login attempt would spend the server's request budget
+#: on cleanup instead of on the login.
+_LOGIN_ARTIFACT_SWEEP_SECONDS = 60 * 60.0
+#: A sweep that could not list gets another look soon: the server may have been
+#: throttled for the minute, and the stale files are what the login path was
+#: asked to stop leaving behind.
+_LOGIN_ARTIFACT_SWEEP_RETRY_SECONDS = 5 * 60.0
+_LOGIN_ARTIFACT_SWEEPS: dict[tuple[str, str], float] = {}
+_LOGIN_ARTIFACT_SWEEP_LOCK = threading.Lock()
+
+
+def _is_login_artifact(name: str) -> bool:
+    """Whether a remote name is a transient probe, not the bundle or a lease."""
+
+    return name.endswith(".json") and name.startswith(_LOGIN_ARTIFACT_PREFIXES)
+
+
 def _strong_etag(value: str) -> bool:
     return bool(value and not value.startswith("W/") and re.fullmatch(r'"[^"\r\n]*"', value))
 
@@ -2511,6 +2600,14 @@ class WebDAVClient:
             or response_max_bytes < 0
         ):
             raise ValueError("response_max_bytes must be a non-negative integer")
+        block_key = _webdav_block_key(url, self.settings)
+        with _WEBDAV_BLOCK_LOCK:
+            blocked_until = _WEBDAV_BLOCKED_UNTIL.get(block_key, 0.0)
+        if blocked_until > time.time():
+            raise WebDAVBlockedError(
+                method, url, 503, "BlockedTemporarily", b"",
+                retry_after=blocked_until - time.time(),
+            )
         attempts = _webdav_request_retry_attempts()
         retryable_error: SyncError | None = None
         for attempt in range(1, attempts + 1):
@@ -2535,6 +2632,13 @@ class WebDAVClient:
             except urllib.error.HTTPError as exc:
                 body = _read_stream_prefix(exc, HTTP_ERROR_BODY_MAX_BYTES)
                 error = WebDAVHTTPError(method, url, exc.code, exc.reason, body)
+                if _is_blocked_webdav_answer(error):
+                    retry_after = _blocked_retry_after(exc)
+                    with _WEBDAV_BLOCK_LOCK:
+                        _WEBDAV_BLOCKED_UNTIL[block_key] = time.time() + retry_after
+                    raise WebDAVBlockedError(
+                        method, url, exc.code, exc.reason, body, retry_after=retry_after,
+                    ) from exc
                 if _is_retryable_webdav_http_error(error):
                     retryable_error = error
                     if attempt < attempts:
@@ -2551,7 +2655,7 @@ class WebDAVClient:
                     break
                 raise SyncError(f"{method} {_redact_url(url)} failed: {exc.reason}") from exc
         if retryable_error is not None:
-            return self._curl_request(
+            status, response_headers, body = self._curl_request(
                 method,
                 url,
                 data,
@@ -2559,6 +2663,14 @@ class WebDAVClient:
                 retryable_error,
                 response_max_bytes,
             )
+            if status == 503 and _looks_like_webdav_block(body):
+                retry_after = WEBDAV_BLOCK_RETRY_SECONDS
+                with _WEBDAV_BLOCK_LOCK:
+                    _WEBDAV_BLOCKED_UNTIL[block_key] = time.time() + retry_after
+                raise WebDAVBlockedError(
+                    method, url, status, _status_reason(status, ""), body, retry_after=retry_after,
+                )
+            return status, response_headers, body
         raise SyncError(f"{method} {_redact_url(url)} failed")
 
     def _curl_request(
@@ -2972,6 +3084,7 @@ class WebDAVClient:
         if attempt_source:
             payload.update({key: attempt_source[key] for key in ("at", "state", "retry_at") if key in attempt_source})
         source = remote_sibling_url(self.settings, f".young-router-login-owner-{owner}.json")
+        moved = False
         try:
             status, _, _ = self.request(
                 "PUT", source, data=json.dumps(payload).encode(),
@@ -2990,6 +3103,7 @@ class WebDAVClient:
                 raise WebDAVLoginLeaseError("WebDAV could not acquire a login claim") from None
             if status not in {201, 204}:
                 raise WebDAVLoginLeaseError("WebDAV did not confirm an atomic login claim")
+            moved = True
             current, _etag = self._read_login_claim(claim_url)
             if not current or current["owner"] != owner:
                 raise WebDAVLoginLeaseBusy("Another machine is signing in to this relay account")
@@ -2999,13 +3113,91 @@ class WebDAVClient:
                 pass
             return WebDAVLoginLease(self, url, claim_url=claim_url, claim_owner=owner, move_claim=True)
         finally:
+            # A failed claim must not leave its source behind: the next attempt
+            # uses a fresh owner, so nothing would ever name this file again.  A
+            # successful MOVE consumed it, and its DELETE would only be a 404.
+            if not moved:
+                try:
+                    self.request("DELETE", source)
+                except (WebDAVHTTPError, SyncError, OSError):
+                    pass
+
+    def _sweep_login_artifacts(self) -> None:
+        """Delete probe/owner files a failed cleanup or a crash left behind.
+
+        A probe is created under a random name so two devices checking the same
+        collection cannot collide.  That also means a DELETE that lost its
+        server or its process leaves a file nothing will ever name again; the
+        only way to find it is to list the collection.  The sweep is bounded to
+        names this app created and to files old enough to have no live writer,
+        and it never fails a login: a server that cannot list, or throttles the
+        listing, simply keeps its stale files for the next process.
+        """
+
+        collection = collection_url(self.settings)
+        key = (collection, self.settings.username)
+        now = time.monotonic()
+        with _LOGIN_ARTIFACT_SWEEP_LOCK:
+            if now - _LOGIN_ARTIFACT_SWEEPS.get(key, 0.0) < _LOGIN_ARTIFACT_SWEEP_SECONDS:
+                return
+            # Recorded before the request so two threads cannot list the
+            # collection at once; a failed listing moves it to the retry window.
+            _LOGIN_ARTIFACT_SWEEPS[key] = now
+
+        def retry_soon() -> None:
+            with _LOGIN_ARTIFACT_SWEEP_LOCK:
+                _LOGIN_ARTIFACT_SWEEPS[key] = (
+                    time.monotonic() - _LOGIN_ARTIFACT_SWEEP_SECONDS + _LOGIN_ARTIFACT_SWEEP_RETRY_SECONDS
+                )
+
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<D:propfind xmlns:D="DAV:"><D:prop>'
+            "<D:getlastmodified/><D:resourcetype/>"
+            "</D:prop></D:propfind>"
+        ).encode("utf-8")
+        try:
+            status, _, data = self.request(
+                "PROPFIND", collection,
+                data=body,
+                headers={"Content-Type": "application/xml; charset=utf-8", "Depth": "1"},
+                response_max_bytes=512 * 1024,
+            )
+        except (WebDAVHTTPError, SyncError, OSError):
+            retry_soon()
+            return
+        if status not in {200, 207}:
+            retry_soon()
+            return
+        try:
+            root = xml.etree.ElementTree.fromstring(data)
+        except xml.etree.ElementTree.ParseError:
+            retry_soon()
+            return
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=_LOGIN_ARTIFACT_STALE_SECONDS)
+        for response in root.iter(f"{_DAV_NAMESPACE}response"):
+            href = response.findtext(f"{_DAV_NAMESPACE}href") or ""
+            name = urllib.parse.unquote(urllib.parse.urlsplit(href).path).rsplit("/", 1)[-1]
+            if not _is_login_artifact(name):
+                continue
+            modified = response.findtext(f".//{_DAV_NAMESPACE}getlastmodified") or ""
             try:
-                self.request("DELETE", source)
-            except (WebDAVHTTPError, SyncError):
-                pass
+                stamp = email.utils.parsedate_to_datetime(modified.strip())
+            except (TypeError, ValueError):
+                # Without a date this could be another machine's live probe.
+                continue
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=dt.timezone.utc)
+            if stamp > cutoff:
+                continue
+            try:
+                self.request("DELETE", remote_sibling_url(self.settings, name))
+            except (WebDAVHTTPError, SyncError, OSError):
+                continue
 
     def _verify_conditional_write_support(self, claim_url: str) -> None:
         """Prove the server enforces both HTTP preconditions before using them as a lock."""
+        self._sweep_login_artifacts()
         probe_url = remote_sibling_url(self.settings, f".young-router-login-probe-{uuid.uuid4().hex}.json")
         first = json.dumps({"probe": "first"}).encode()
         second = json.dumps({"probe": "second"}).encode()

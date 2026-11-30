@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
@@ -108,13 +109,17 @@ def saved_account(root, origin, *, account_type="newapi", cookie="session=fixtur
 
 
 @contextmanager
-def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, before_lock=None, reject_claim=None, claim_write_pending=False, bundle_readable=None, conditional_writes=True, move_writes=True):
+def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, before_lock=None, reject_claim=None, claim_write_pending=False, bundle_readable=None, conditional_writes=True, move_writes=True, old_artifacts=None):
     files = {}
     tokens = {}
     etags = {}
+    modified = {}
     etag_counter = [0]
     guard = threading.Lock()
     calls = []
+    for name, data in (old_artifacts or {}).items():
+        files[f"/dav/{name}"] = data
+        modified[f"/dav/{name}"] = time.time() - 3 * 60 * 60
 
     def next_etag():
         etag_counter[0] += 1
@@ -167,6 +172,7 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
                         self.answer(412)
                     else:
                         files[self.path] = data
+                        modified[self.path] = time.time()
                         etags[self.path] = next_etag()
                         self.answer(201, **{"ETag": etags[self.path]})
                 elif "If-Match" in self.headers:
@@ -176,6 +182,7 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
                         self.answer(202)
                     else:
                         files[self.path] = data
+                        modified[self.path] = time.time()
                         etags[self.path] = next_etag()
                         self.answer(204, **{"ETag": etags[self.path]})
                 elif token and claim_write_pending:
@@ -186,6 +193,7 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
                     self.answer(412)
                 else:
                     files[self.path] = data
+                    modified[self.path] = time.time()
                     self.answer(201)
 
         def do_MOVE(self):
@@ -202,6 +210,7 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
                 else:
                     existed = destination in files
                     files[destination] = files.pop(self.path)
+                    modified[destination] = modified.pop(self.path, time.time())
                     etags.pop(self.path, None)
                     etags[destination] = next_etag()
                     self.answer(204 if existed else 201)
@@ -217,6 +226,26 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
                     self.answer(404)
 
         do_HEAD = do_GET
+
+        def do_PROPFIND(self):
+            with guard:
+                prefix = urlsplit(self.path).path.rstrip("/") + "/"
+                rows = []
+                for path in files:
+                    if not path.startswith(prefix):
+                        continue
+                    stamp = modified.get(path, time.time())
+                    rows.append(
+                        "<d:response><d:href>" + path + "</d:href><d:propstat><d:prop>"
+                        "<d:getlastmodified>" + formatdate(stamp, usegmt=True) + "</d:getlastmodified>"
+                        "<d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status>"
+                        "</d:propstat></d:response>"
+                    )
+                body = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<d:multistatus xmlns:d="DAV:">' + "".join(rows) + "</d:multistatus>"
+                ).encode()
+                self.answer(207, body, **{"Content-Type": "application/xml; charset=utf-8"})
 
         def do_DELETE(self):
             with guard:
@@ -862,3 +891,169 @@ def test_settings_rollback_keeps_a_session_issued_during_apply(tmp_path):
         relay.restore_apply_transaction(checkpoint)
         assert RelayAccountsDomain(tmp_path).restore_saved_session(account["account_id"])["login_status"] == "signed_in"
         assert calls.count(("POST", "/api/user/login")) == 1
+
+
+def _shared_login_identity(origin):
+    from young_router.core.domains.relay_accounts import _station_origin_key, _username_key
+
+    return "\0".join((_station_origin_key(origin), "newapi", _username_key("fixture")))
+
+
+def _write_shared_attempt(dav, origin, at, *, retry_at=0):
+    """Write a peer's recovery declaration without a live station call."""
+
+    client = webdav_core.WebDAVClient(webdav_core.Settings(url=dav, remote_name="fixture.json"))
+    lease = client.acquire_login_lease(_shared_login_identity(origin))
+    try:
+        lease.write_attempt(at, "pending", retry_at=retry_at)
+    finally:
+        lease.release()
+
+
+def _age_the_saved_session(relay, root, dav, *, hours=1):
+    """Make the saved session older than an attempt that is about to expire."""
+
+    document = json.loads(relay.storage_path.read_bytes())
+    issued = time.time() - hours * 60 * 60
+    document["accounts"][0]["session_issued_at"] = (
+        time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(issued)) + ".000000Z"
+    )
+    relay.storage_path.write_text(json.dumps(document), encoding="utf-8")
+    return dav_core(root, dav)
+
+
+def test_a_pending_declaration_expires_and_an_abandoned_login_recovers(tmp_path):
+    with station() as (origin, calls), dav_server() as (dav, files, dav_calls):
+        core, relay = dav_core(tmp_path, dav)
+        account = dict(account_id="shared-account", account_type="newapi", label="Relay", origin=origin)
+        core.accept_relay_login(
+            **account, pending_account=True, username="fixture", access_token="fixture-old",
+            password="fixture-password", remember_password=True, user_id="7",
+        )
+        # The previous attempt minted nothing: its Core is gone and no session
+        # ever arrived.  Its declaration carries the attempt window, not a live
+        # holder (the lease is released), so waiting on it forever was the loop.
+        core, relay = _age_the_saved_session(relay, tmp_path, dav)
+        stale_at = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 10 * 60)) + ".000000Z"
+        _write_shared_attempt(dav, origin, stale_at, retry_at=0)
+
+        assert core.restore_relay_session(**account, login_status="unknown")["login_status"] == "signed_in"
+        assert [call for call in calls if call[0] == "POST"] == [("POST", "/api/user/login")]
+        record_path = next(path for path in files if ".young-router-login-" in path and "probe" not in path)
+        record = json.loads(files[record_path])
+        assert record["state"] == "pending"
+        assert record["retry_at"] > time.time()
+
+
+def test_a_fresh_pending_declaration_still_withholds_the_password_post(tmp_path):
+    with station() as (origin, calls), dav_server() as (dav, files, dav_calls):
+        core, relay = dav_core(tmp_path, dav)
+        account = dict(account_id="shared-account", account_type="newapi", label="Relay", origin=origin)
+        core.accept_relay_login(
+            **account, pending_account=True, username="fixture", access_token="fixture-old",
+            password="fixture-password", remember_password=True, user_id="7",
+        )
+        core, relay = _age_the_saved_session(relay, tmp_path, dav)
+        stale_at = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 10 * 60)) + ".000000Z"
+        _write_shared_attempt(dav, origin, stale_at, retry_at=int(time.time()) + 300)
+
+        assert core.restore_relay_session(**account, login_status="unknown")["login_status"] == "expired"
+        assert not any(call[0] == "POST" for call in calls)
+        assert relay.snapshot()["accounts"][0]["login_failure"] == "sync_waiting"
+
+        # The same declaration becomes retryable once its window is over; the
+        # next check may ask the station again.
+        core, relay = _age_the_saved_session(relay, tmp_path, dav)
+        _write_shared_attempt(dav, origin, stale_at, retry_at=0)
+        assert core.restore_relay_session(**account, login_status="unknown")["login_status"] == "signed_in"
+        assert [call for call in calls if call[0] == "POST"] == [("POST", "/api/user/login")]
+
+
+def test_an_unavailable_sync_server_gets_a_bounded_fast_recheck(tmp_path):
+    with station() as (origin, calls), dav_server(
+        lock_status=405, conditional_writes=False, move_writes=False,
+    ) as (dav, _, _):
+        core, relay = dav_core(tmp_path, dav)
+        account = dict(account_id="shared-account", account_type="newapi", label="Relay", origin=origin)
+        core.accept_relay_login(
+            **account, pending_account=True, username="fixture", cookie="session=fixture-old",
+            password="fixture-password", remember_password=True, user_id="7",
+        )
+
+        core.restore_relay_session(**account, login_status="unknown")
+        assert relay.snapshot()["accounts"][0]["login_failure"] == "sync_unavailable"
+        assert relay.waiting_for_shared_login_ids() == [account["account_id"]]
+        first_seen = relay._login_failure_at[account["account_id"]]
+
+        # A repeated failure is the same server fact, so it does not restart the
+        # fast window; after that window the ordinary sweep owns the retry.
+        core.restore_relay_session(**account, login_status="unknown")
+        assert relay._login_failure_at[account["account_id"]] == first_seen
+        relay._login_failure_at[account["account_id"]] = first_seen - relay.SHARED_LOGIN_RETRY_SECONDS - 1
+        assert relay.waiting_for_shared_login_ids() == []
+
+
+def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files():
+    stale = {
+        ".young-router-login-probe-old.json": b'{"probe": "first"}',
+        ".young-router-login-probe-old-a.json": b"{}",
+        ".young-router-login-probe-old-target.json": b"{}",
+        ".young-router-login-owner-old.json": b"{}",
+    }
+    with dav_server(lock_status=405, old_artifacts=stale) as (dav, files, calls):
+        # A file another machine's probe just created has no stale stamp and
+        # must survive the sweep.
+        files["/dav/.young-router-login-probe-fresh.json"] = b"{}"
+        files["/dav/fixture.json"] = b'{"accounts": []}'
+        # The sweep is throttled per process and collection; a port this test
+        # reused from another one must not carry its timestamp here.
+        webdav_core._LOGIN_ARTIFACT_SWEEPS.clear()
+        client = webdav_core.WebDAVClient(webdav_core.Settings(url=dav, remote_name="fixture.json"))
+
+        lease = client.acquire_login_lease("sweep-account")
+        lease.release()
+
+        names = {path.rsplit("/", 1)[-1] for path in files}
+        assert not names.intersection(stale)
+        assert ".young-router-login-probe-fresh.json" in names
+        assert "fixture.json" in names
+        assert any(method == "PROPFIND" for method, _, _ in calls)
+
+
+def test_a_blocked_sync_server_carries_its_wait_through_the_sync_failure(tmp_path, monkeypatch):
+    from young_router.webdav import operations as webdav_operations
+
+    with station() as (origin, calls), dav_server() as (dav, _, _):
+        core, relay = dav_core(tmp_path, dav)
+        blocked = webdav_core.WebDAVBlockedError(
+            "GET", dav + "fixture.json", 503, "Service Unavailable", b"",
+            retry_after=webdav_core.WEBDAV_BLOCK_RETRY_SECONDS,
+        )
+        monkeypatch.setattr(
+            webdav_operations, "read_remote_snapshot",
+            lambda *args, **kwargs: (_ for _ in ()).throw(blocked),
+        )
+
+        with pytest.raises(CoreError) as raised:
+            core.run_automatic_webdav_sync()
+        assert raised.value.retry_after >= webdav_core.WEBDAV_BLOCK_RETRY_SECONDS - 1
+
+
+def test_a_blocked_sync_host_is_not_rechecked_every_minute(tmp_path, monkeypatch):
+    with station() as (origin, calls), dav_server() as (dav, _, _):
+        core, relay = dav_core(tmp_path, dav)
+        account = dict(account_id="shared-account", account_type="newapi", label="Relay", origin=origin)
+        core.accept_relay_login(
+            **account, pending_account=True, username="fixture", cookie="session=fixture-old",
+            password="fixture-password", remember_password=True, user_id="7",
+        )
+        blocked = webdav_core.WebDAVBlockedError(
+            "GET", dav + "fixture.json", 503, "Service Unavailable", b"",
+            retry_after=webdav_core.WEBDAV_BLOCK_RETRY_SECONDS,
+        )
+        monkeypatch.setattr(webdav_core.WebDAVClient, "read_relay_document", lambda self: (_ for _ in ()).throw(blocked))
+
+        core.restore_relay_session(**account, login_status="unknown")
+
+        assert relay.snapshot()["accounts"][0]["login_failure"] == "sync_unavailable"
+        assert relay.waiting_for_shared_login_ids() == []

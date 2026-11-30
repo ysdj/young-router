@@ -1772,6 +1772,11 @@ class RelayAccountsDomain:
         self._login_refusals: dict[str, float] = {}
         # Safe outcomes of actual POSTs, also used to select the retry window.
         self._login_failures: dict[str, str] = {}
+        # When the current failure was first seen.  A coordination failure that
+        # repeats does not restart this clock: a sync server that stays
+        # unreachable earns a few fast checks, then the ordinary sweep, instead
+        # of a request every minute for as long as the process lives.
+        self._login_failure_at: dict[str, float] = {}
         # A native browser-session erase can fail after account deletion. Keep
         # only an opaque tombstone so the UI can retry after a restart.
         self._pending_credential_cleanups: list[dict[str, str]] = []
@@ -4799,19 +4804,32 @@ class RelayAccountsDomain:
                 attempt = lease.read_attempt() if lease else None
                 if attempt and issued <= _updated_at(attempt["at"], timespec="microseconds"):
                     is_cap = attempt["state"] == "session_limit"
+                    attempt_deadline = self._login_attempt_deadline(attempt)
+                    # A pending marker is read under a lease this Core just
+                    # acquired, so the attempt that wrote it no longer holds the
+                    # lease: either it published its session, or its Core died
+                    # before it could.  The marker's own deadline is the window in
+                    # which that session can still arrive through the shared
+                    # bundle.  Past it the attempt is an answer that never came,
+                    # and keeping the account waiting on it forever is what made
+                    # one crashed sign-in block every later automatic recovery.
                     if attempt["state"] == "pending":
-                        raise RelayLoginCoordinationError(waiting=True)
-                    if not (is_cap and retry_limit_at == attempt["at"]) and attempt["retry_at"] > time.time():
+                        if attempt_deadline > time.time():
+                            raise RelayLoginCoordinationError(waiting=True)
+                    elif not (is_cap and retry_limit_at == attempt["at"]) and attempt_deadline > time.time():
                         if is_cap and account["session_limit_at"] < attempt["at"]:
                             account["session_limit_at"] = attempt["at"]
                             self._persist_login_fields(account, ("session_limit_at",))
-                        raise RelayLoginBackoffError(attempt["retry_at"] - time.time())
+                        raise RelayLoginBackoffError(attempt_deadline - time.time())
 
                 attempt_at = max(issued, _session_event_stamp())
                 started_refresh = can_refresh(session)
                 if started_refresh:
                     if lease:
-                        lease.write_attempt(attempt_at, "pending")
+                        lease.write_attempt(
+                            attempt_at, "pending",
+                            retry_at=math.ceil(time.time() + self._login_pending_seconds()),
+                        )
                     headers = self._session_headers(session, user_id=recovery_account["user_id"], station_type=account["type"])
                     if renewed := self._refresh_rejected_session(recovery_account, session, headers):
                         return renewed
@@ -4831,7 +4849,10 @@ class RelayAccountsDomain:
                         lease.write_attempt(account["session_limit_at"] or attempt_at, state, retry_at=math.ceil(time.time() + remaining))
                     raise RelayLoginBackoffError(remaining)
                 if lease:
-                    lease.write_attempt(attempt_at, "pending")
+                    lease.write_attempt(
+                        attempt_at, "pending",
+                        retry_at=math.ceil(time.time() + self._login_pending_seconds()),
+                    )
                 self._login_progress(account_id, "running", "")
                 progress_state = "done"
                 try:
@@ -4859,7 +4880,12 @@ class RelayAccountsDomain:
                 detail=str(error) if isinstance(error, WebDAVLoginLeaseError) else "",
             )
             if not self._login_refusal_remaining(account_id):
-                self._login_failures[account_id] = failure.reason
+                self._note_shared_login_failure(account_id, failure.reason)
+            if getattr(error, "retry_after", 0.0):
+                # The sync host asked for a long pause; a minute-by-minute
+                # re-check would only wake the same answer, so the ordinary
+                # sweep owns the retry until that window is over.
+                self._login_failure_at[account_id] = time.monotonic() - self.SHARED_LOGIN_RETRY_SECONDS
             raise failure from None
 
     def _submit_saved_password(self, account_id: str) -> dict[str, Any]:
@@ -5267,7 +5293,29 @@ class RelayAccountsDomain:
         return [account["id"] for account in self._accounts if self._can_poll_session(account)]
 
     def waiting_for_shared_login_ids(self) -> list[str]:
-        return [account["id"] for account in self._accounts if self._login_failures.get(account["id"]) == "sync_waiting"]
+        """Accounts another device or the sync server may answer soon.
+
+        ``sync_waiting`` means another device holds the lease; its session can
+        arrive on the next sync, so the maintenance loop re-reads it on its
+        short window.  ``sync_unavailable`` means this device could not reach
+        or use the lease; that is often a throttled server that clears on its
+        own, so it gets the same short window for a bounded while.  A failure
+        that keeps repeating does not extend that window, so a server that
+        stays down falls back to the ordinary sweep instead of a request every
+        minute forever.
+        """
+
+        now = time.monotonic()
+        waiting: list[str] = []
+        for account in self._accounts:
+            reason = self._login_failures.get(account["id"])
+            if reason == "sync_waiting":
+                waiting.append(account["id"])
+            elif reason == "sync_unavailable":
+                since = self._login_failure_at.get(account["id"])
+                if since is not None and now - since < self.SHARED_LOGIN_RETRY_SECONDS:
+                    waiting.append(account["id"])
+        return waiting
 
     def _can_poll_session(self, account: Mapping[str, Any]) -> bool:
         return (
@@ -6072,6 +6120,43 @@ class RelayAccountsDomain:
     # had time to age out.
     LOGIN_SESSION_LIMIT_BACKOFF_SECONDS = 6 * 60 * 60.0
     LOGIN_SESSION_LIMIT_BACKOFF_KEY = "YOUNG_ROUTER_RELAY_SESSION_LIMIT_BACKOFF_SECONDS"
+    # A pending declaration is cancelled by the session it publishes, not by the
+    # attempt that wrote it: the next Core reads it only after the writer's lease
+    # is gone, so a session that sign-in minted can still arrive through a sync
+    # this device has not seen yet.  The window covers the sync a completed
+    # sign-in queues, its own retry, and the session probe that follows.  After
+    # it the declaration describes an attempt whose station answer was never
+    # recorded (its Core died, or its save and sync both failed); without a
+    # deadline the marker withheld automatic login for every later attempt,
+    # forever.
+    LOGIN_PENDING_SECONDS = 4 * 60.0
+    # How long a coordination failure keeps the maintenance loop's short
+    # re-check.  A throttled or briefly unreachable sync server deserves one;
+    # one that stays down belongs to the ordinary sweep.
+    SHARED_LOGIN_RETRY_SECONDS = 10 * 60.0
+
+    def _login_pending_seconds(self) -> float:
+        """How long a pending declaration may withhold the next attempt."""
+
+        return self.LOGIN_PENDING_SECONDS
+
+    def _login_attempt_deadline(self, attempt: Mapping[str, Any]) -> float:
+        """When the attempt recorded in ``attempt`` stops withholding login.
+
+        New records carry their own deadline.  A ``pending`` record written by an
+        older version carries ``retry_at == 0``; its attempt stamp starts the
+        same window so a stuck record expires instead of blocking a restart.
+        """
+
+        retry_at = attempt.get("retry_at")
+        if type(retry_at) is int and retry_at > 0:
+            return float(retry_at)
+        age = _observed_seconds_ago(attempt.get("at"))
+        if age is None:
+            # The record cannot say when it was written; let it withhold one
+            # window rather than turning an unreadable marker into a POST.
+            return time.time() + self._login_pending_seconds()
+        return time.time() + self._login_pending_seconds() - age
 
     def _login_refusal_seconds(self) -> float:
         """The configured wait after a refused sign-in, in seconds.
@@ -6111,6 +6196,18 @@ class RelayAccountsDomain:
             return default
         return seconds
 
+    def _note_shared_login_failure(self, account_id: str, reason: str) -> None:
+        """Record one coordination failure without restarting its window.
+
+        A repeating failure is the same server fact; extending the fast
+        re-check every time it repeats is what turns a down sync server into a
+        request every minute.
+        """
+
+        if self._login_failures.get(account_id) != reason:
+            self._login_failure_at[account_id] = time.monotonic()
+        self._login_failures[account_id] = reason
+
     def _login_refusal_remaining(self, account_id: str, *, ignore_session_limit: bool = False) -> float:
         """Seconds left of this account's post-refusal wait, or ``0``."""
 
@@ -6137,6 +6234,9 @@ class RelayAccountsDomain:
 
         self._login_refusals[str(account_id)] = time.monotonic()
         self._login_failures[str(account_id)] = reason
+        # This is a station answer, not a coordination state; the short
+        # coordination re-check does not apply to it.
+        self._login_failure_at.pop(str(account_id), None)
         if reason == "session_limit":
             account = self._accounts[self._index(account_id)]
             account["session_limit_at"] = _session_event_stamp()
@@ -6147,6 +6247,7 @@ class RelayAccountsDomain:
 
         self._login_refusals.pop(str(account_id), None)
         self._login_failures.pop(str(account_id), None)
+        self._login_failure_at.pop(str(account_id), None)
         self._accounts[self._index(account_id)]["session_limit_at"] = ""
 
     def _confirm_session(self, account_id: str) -> None:

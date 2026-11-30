@@ -6325,6 +6325,12 @@ class CoreStore:
                 failure = CoreError(code, safe_error_message(exc, known_secrets=(settings.password,)))
             else:
                 failure = CoreError("webdav_sync_failed", "WebDAV sync failed")
+            # The sync host's block is a wait, not a failed attempt: the
+            # scheduler reads this to park the loop for the server's window
+            # instead of asking again on its ordinary backoff.
+            retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
+            if retry_after > 0:
+                failure.retry_after = retry_after
             try:
                 webdav_core.save_sync_status(status_path, operation, False, failure.code)
             except Exception:

@@ -60,6 +60,14 @@ turned a conflict on lv into a proxy reload every two minutes overnight.
 UNSAVED_CODE = "webdav_sync_unsaved"
 """The run stood aside for a pane's unsaved edits, which is not a failure."""
 
+BLOCKED_CODE = "webdav_temporarily_blocked"
+"""The server asked this account to stop for hours, not retry on the interval.
+
+The client's request layer already refuses to send anything until the block
+ends; this code is how the loop knows not to keep waking it every interval and
+counting a server's deliberate silence as an ordinary failure.
+"""
+
 MAX_BACKOFF_FACTOR = 8.0
 """How far an ordinary failure may stretch the interval before it is retried.
 
@@ -111,6 +119,9 @@ class WebDAVSyncScheduler:
         #: A conflict is a question for the reader; the loop stays quiet until
         #: something changes (a settings edit, a manual sync, a resolution).
         self._blocked = False
+        #: When the sync host asked this account to stop; the request layer
+        #: enforces the same window, this keeps the loop from spinning on it.
+        self._blocked_until = 0.0
 
     # -- lifecycle ---------------------------------------------------------
     def start(self) -> None:
@@ -143,6 +154,7 @@ class WebDAVSyncScheduler:
 
         self._failures = 0
         self._blocked = False
+        self._blocked_until = 0.0
         self._wake.set()
 
     # -- scheduling --------------------------------------------------------
@@ -171,6 +183,12 @@ class WebDAVSyncScheduler:
             self._plan(None, None)
             return (None, False)
         due = 0.0 if self._session_changed.is_set() else self._due_in(interval, state.get("last_sync_at"))
+        if self._blocked_until:
+            remaining = self._blocked_until - self._clock()
+            if remaining <= 0:
+                self._blocked_until = 0.0
+            else:
+                due = max(due, remaining)
         if self._failures:
             # An ordinary failure keeps its own interval, stretched: doubling
             # per failure up to the cap.  A server that is down is worth asking
@@ -275,11 +293,17 @@ class WebDAVSyncScheduler:
         if self._tasks is not None:
             self._tasks.begin(WEBDAV_SYNC)
         detail: TaskFacts = {"phase": "sync"}
+        retry_after = 0.0
         try:
             outcome = self._sync()
         except Exception as exc:
-            code = getattr(exc, "code", None)
-            outcome = code if is_error_code(code) else "webdav_sync_failed"
+            retry_after = float(getattr(exc, "retry_after", 0.0) or 0.0)
+            if retry_after > 0:
+                self._blocked_until = self._clock() + retry_after
+                outcome = BLOCKED_CODE
+            else:
+                code = getattr(exc, "code", None)
+                outcome = code if is_error_code(code) else "webdav_sync_failed"
             detail = task_exception_detail(exc, phase="sync")
         self._observe(outcome)
         if self._tasks is not None:
@@ -288,7 +312,11 @@ class WebDAVSyncScheduler:
             self._tasks.finish(
                 WEBDAV_SYNC,
                 result,
-                detail={**detail, "code": code, "blocked": self._blocked, "consecutive_failures": self._failures},
+                detail={
+                    **detail, "code": code, "blocked": self._blocked,
+                    "blocked_until": self._blocked_until,
+                    "consecutive_failures": self._failures,
+                },
             )
 
     def _observe(self, outcome: object) -> None:
@@ -309,6 +337,11 @@ class WebDAVSyncScheduler:
             return
         if code == CONFLICT_CODE:
             self._blocked = True
+            self._failures = 0
+            return
+        if code == BLOCKED_CODE:
+            # The wait is the server's own; a normal failure ladder would ask
+            # again long before it is over.
             self._failures = 0
             return
         self._failures += 1
