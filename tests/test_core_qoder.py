@@ -426,6 +426,37 @@ class QoderProviderTests(unittest.TestCase):
                 "signed_in",
             )
 
+    def test_a_read_that_answers_the_account_is_news_for_the_projection(self) -> None:
+        """A Qoder read moves the row a window draws, and a repeat does not.
+
+        The read stages nothing, so the only thing that can tell Core its
+        projection is stale is ``take_auth_observation_change``.  That answer
+        covered only OpenAI's accounts, so a Qoder entry kept reporting the
+        sign-in state from before the read -- the pane painted the account and
+        its credit from the reply while 获取模型 stayed hidden.
+        """
+
+        runtime = StubRuntime()
+        directory, domain, _config = self._domain(runtime)
+        with directory:
+            # A create that states its models stages no account read.
+            domain.dispatch("service_provider.add", {"kind": "qoder_login", "name": "qd", "models": []})
+            domain.take_auth_observation_change()
+            self.assertNotEqual(domain.snapshot()["providers"][0]["auth_status"], "signed_in")
+            domain.dispatch("qoder_status", {"provider": "qoder", "refresh": True})
+            self.assertTrue(domain.take_auth_observation_change())
+            provider = domain.snapshot()["providers"][0]
+            self.assertEqual(provider["auth_status"], "signed_in")
+            self.assertEqual(provider["auth_observed"]["credits"]["total"], 92)
+            # The pane polls this; an answer that repeats the row is not news.
+            domain.dispatch("qoder_status", {"provider": "qoder", "refresh": True})
+            self.assertFalse(domain.take_auth_observation_change())
+            # A different account state is.
+            runtime.state = "signed-out"
+            domain.dispatch("qoder_status", {"provider": "qoder", "refresh": True})
+            self.assertTrue(domain.take_auth_observation_change())
+            self.assertEqual(domain.snapshot()["providers"][0]["auth_status"], "signed_out")
+
     def test_a_catalog_read_does_not_blank_the_observed_credit(self) -> None:
         """A status without a credit is "not stated", not a zero balance."""
 

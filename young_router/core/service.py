@@ -5681,8 +5681,16 @@ class CoreStore:
         quiet Apply moving the revision under a press turned one listing into a
         refused read and then, through the UI's rebase, into a second listing of
         the same key -- one press, two requests at the station.
+
+        Such a read can still move a row a window draws -- the desktop app's
+        sign-in, a catalog's account state -- and the projection that row lives
+        in is memoized on the shared revision.  The domain answers whether it
+        moved through ``take_auth_observation_change``; only then does this
+        publish a projection revision, so a poll that re-answers the same
+        account stays a plain read.
         """
         name = "providers_models"
+        observation_moved = False
         with self._domain_scope(name):
             adapter = self._domains.get(name)
             if adapter is None:
@@ -5693,12 +5701,27 @@ class CoreStore:
                 raise
             except Exception as exc:
                 raise CoreError(getattr(exc, "code", None) or "domain_error", safe_exception_message(exc)) from None
+            # A read stages nothing, so the draft cannot say whether a window's
+            # row moved: a WorkBuddy/Qoder read is what learns the desktop app's
+            # sign-in, and the provider row it answers is what the model pane
+            # reads before it offers 获取模型.  Advancing only when the domain
+            # says a drawn account row changed keeps a poll that re-answers the
+            # same account from repainting every window.
+            observation_moved = bool(
+                getattr(adapter, "take_auth_observation_change", None)
+                and adapter.take_auth_observation_change()
+            )
+            if observation_moved:
+                self._advance_projection_revision()
+                self._persist_metadata()
             entry = _safe_public(_action_summary_entry(name, result))
             self._last_actions[name] = entry
             response = {"revision": self._revision}
             summary = entry.get("operation_summary")
             if isinstance(summary, Mapping) and summary.get("operation") == operation:
                 response["action_summary"] = summary
+        if observation_moved:
+            self._request_emit()
         return response
 
     def _dispatch_relay_read(

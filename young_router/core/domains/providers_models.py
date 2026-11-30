@@ -98,6 +98,37 @@ IMPORTED_MODEL_ORDER = 0
 # instead of naming a product.
 _MANAGED_ACCOUNT_MODULES = (workbuddy_module, qoder_module)
 
+# The one field a managed lane's observation record carries that is not a fact
+# a pane draws.  Every read restamps it, so comparing it would make each poll
+# look like news and advance the shared revision for a row that did not change;
+# the age the pane applies Core's window to is derived from it at projection
+# time, so it stays accurate without being part of the compared value.
+_MANAGED_OBSERVED_STAMP = "observed_at"
+
+# Every action whose answer can move an account row a window draws.  The
+# OpenAI login actions stage nothing; a managed lane's read stages nothing
+# either, so Core learns whether either moved something through
+# ``take_auth_observation_change`` rather than through the draft.
+_ACCOUNT_OBSERVATION_ACTIONS = frozenset({
+    "provider_auth_status",
+    "service_provider_auth_status",
+    "provider_auth_start",
+    "service_provider_auth_start",
+    "provider_auth_cancel",
+    "provider_auth_logout",
+    "service_provider_auth_cancel",
+    "service_provider_auth_logout",
+    # The desktop-app lanes: each read answers the account question and, on the
+    # first one after a restart, is the only thing that ever observes it.  A
+    # Qoder PAT sign-in and sign-out are reads of that same account row.
+    "workbuddy_status",
+    "workbuddy_models",
+    "qoder_status",
+    "qoder_models",
+    "qoder_login",
+    "qoder_logout",
+})
+
 def _public_name_for_lane_id(model_id: str, name_case: object = "lower") -> str:
     """The public name an imported lane id starts on: the id, as an import files it.
 
@@ -1320,22 +1351,30 @@ class ProvidersModelsDomain:
     def snapshot(self) -> dict[str, Any]:
         providers = self._draft.get("providers", [])
         safe = [self._safe_provider(provider, index) for index, provider in enumerate(providers) if isinstance(provider, Mapping)]
-        # What this projection just drew, for the login rows.  A login read
-        # stages nothing, so the only thing that can make the memoized
-        # projection stale is the credential moving underneath it.  Recording
-        # the drawn state here is what gives ``auth_observation()`` a baseline
-        # to compare against, and it costs nothing: the rows above were already
-        # read to draw them.
+        # What this projection just drew, for the account rows.  A login or
+        # account read stages nothing, so the only thing that can make the
+        # memoized projection stale is the credential moving underneath it.
+        # Recording the drawn state here is what gives ``auth_observation()`` a
+        # baseline to compare against, and it costs nothing: the rows above were
+        # already read to draw them.
         drawn: dict[str, Any] = {}
         for row in safe:
-            if row.get("auth_kind") != "openai_login":
+            editor_id = str(row.get("editor_id", ""))
+            if row.get("auth_kind") == "openai_login":
+                drawn[editor_id] = {
+                    "status": row.get("auth_status"),
+                    "accounts": [
+                        {"ref": account.get("ref"), "status": account.get("status")}
+                        for account in (row.get("accounts") or [])
+                    ],
+                }
                 continue
-            drawn[str(row.get("editor_id", ""))] = {
+            kind = {"kind": row.get("auth_kind")}
+            if self._managed_account_module(kind) is None:
+                continue
+            drawn[editor_id] = {
                 "status": row.get("auth_status"),
-                "accounts": [
-                    {"ref": account.get("ref"), "status": account.get("status")}
-                    for account in (row.get("accounts") or [])
-                ],
+                "observed": self._managed_observation_facts(kind, observed=row.get("auth_observed")),
             }
         self._auth_observation = drawn
         return {
@@ -5745,6 +5784,28 @@ class ProvidersModelsDomain:
             return {}
         observed = self._managed_accounts_observed.get(provider_id)
         return copy.deepcopy(observed) if isinstance(observed, Mapping) else {}
+
+    def _managed_observation_facts(
+        self, auth: Mapping[str, Any], *, observed: object = None
+    ) -> dict[str, Any]:
+        """The managed account facts a projection draws, narrowed for comparison.
+
+        One producer for the two sides of ``auth_observation()``: a projection
+        passes the record it just drew (``observed``), while a read compares the
+        record it just wrote.  Both are the facts a pane paints, so a change here
+        is exactly a change a window would show.  Only the read's own timestamp
+        is left out: it moves on every answer without the account changing (see
+        ``_MANAGED_OBSERVED_STAMP``).
+        """
+
+        record = observed if observed is not None else self._managed_observed_account(auth)
+        if not isinstance(record, Mapping) or not record:
+            return {}
+        return {
+            key: copy.deepcopy(value)
+            for key, value in record.items()
+            if key != _MANAGED_OBSERVED_STAMP
+        }
 
     def _managed_account_observe(self, auth: Mapping[str, Any], entry: Mapping[str, Any]) -> None:
         """Remember what a live managed-account read just reported."""
@@ -10686,20 +10747,13 @@ class ProvidersModelsDomain:
             raise DomainError("The requested provider/model action is unavailable")
         if auth_status_draft_before is None or self._draft != auth_status_draft_before:
             self.revision += 1
-        if name in {
-            "provider_auth_status",
-            "service_provider_auth_status",
-            "provider_auth_start",
-            "service_provider_auth_start",
-            "provider_auth_cancel",
-            "provider_auth_logout",
-            "service_provider_auth_cancel",
-            "service_provider_auth_logout",
-        }:
-            # Every login action can move an account row, not only the status
-            # poll: 重新登录 itself is what turns 登录已过期 into 正在等待登录.  The
-            # marker starts from this action's own answer, so a mark left by an
-            # earlier one can never make an unchanged read look like news.
+        if name in _ACCOUNT_OBSERVATION_ACTIONS:
+            # Every action that answers the account question can move a row, not
+            # only the OpenAI status poll: 重新登录 itself is what turns 登录已过期
+            # into 正在等待登录, and a WorkBuddy/Qoder read is the only thing that
+            # ever learns whether the desktop app is signed in.  The marker
+            # starts from this action's own answer, so a mark left by an earlier
+            # one can never make an unchanged read look like news.
             self._auth_observation_changed = False
             self._record_auth_observation(data, drawn=auth_drawn_before)
         result = self.snapshot()
@@ -10727,14 +10781,22 @@ class ProvidersModelsDomain:
         return copy.deepcopy(self._current_auth_observation())
 
     def _current_auth_observation(self) -> dict[str, Any]:
-        """The login rows as a window draws them, keyed by provider.
+        """The account rows as a window draws them, keyed by provider.
 
-        Only the two facts a snapshot uses to draw an account row -- the row's
-        state and each account's state -- because that is what this value is
-        compared against.  Reading the whole account record here made every
-        read look like a change: the baseline recorded by ``snapshot`` keeps
-        just these two, and comparing a narrow record to a wide one marked
-        every poll as news.
+        Only the facts a snapshot uses to draw the row -- its state, each
+        account's state, and the account facts a managed lane's read last
+        observed -- because that is what this value is compared against.
+        Reading the whole account record here made every read look like a
+        change: the baseline recorded by ``snapshot`` keeps just these, and
+        comparing a narrow record to a wide one marked every poll as news.
+
+        A managed lane (WorkBuddy, Qoder) belongs here for the same reason
+        OpenAI's accounts do: its row's ``auth_status`` is the only thing the
+        model pane reads before it offers 获取模型, and the read that learns it
+        stages no draft.  Leaving it out meant the projection memoized on the
+        shared revision kept answering the state from before the read forever --
+        the pane showed the account and its credit from the read's own reply
+        while 获取模型 stayed hidden, until an unrelated edit moved the revision.
         """
 
         observed: dict[str, Any] = {}
@@ -10745,14 +10807,20 @@ class ProvidersModelsDomain:
             if not isinstance(provider, Mapping):
                 continue
             auth = self._provider_auth_state(provider)
-            if auth.get("kind") != "openai_login":
+            if auth.get("kind") == "openai_login":
+                observed[self._editor_id(provider)] = {
+                    "status": self._provider_auth_status(provider, auth),
+                    "accounts": [
+                        {"ref": account["ref"], "status": account["status"]}
+                        for account in self._provider_account_states(provider, auth)
+                    ],
+                }
+                continue
+            if self._managed_account_module(auth) is None:
                 continue
             observed[self._editor_id(provider)] = {
                 "status": self._provider_auth_status(provider, auth),
-                "accounts": [
-                    {"ref": account["ref"], "status": account["status"]}
-                    for account in self._provider_account_states(provider, auth)
-                ],
+                "observed": self._managed_observation_facts(auth),
             }
         return observed
 

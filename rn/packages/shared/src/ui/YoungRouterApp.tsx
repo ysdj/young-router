@@ -7697,6 +7697,12 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   // choice, but the lane's adapter publishes the roster 获取模型 reads; its own
   // availability, not a credential, is what the fetch row needs.  Hiding the
   // row here left that roster with no way to ask again.
+  // A WorkBuddy/Qoder sign-in belongs to its desktop app, so this gate reads
+  // Core's last observed account, not a key: the pane's own account read
+  // republishes that row (see `_current_auth_observation` in Core), which is
+  // what turns the row on.  A cached projection that omitted the read kept the
+  // button hidden while the same pane showed the account and its credits -- do
+  // not replace this with a local guess about the desktop app.
   const providerHasModelCredential = useMemo(() => {
     if (!provider) return false;
     if (providerKindSelected === "ourFreeModel") return providerAuthStatus(provider) === "signed_in";

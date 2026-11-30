@@ -763,16 +763,22 @@ class WorkBuddyProviderTests(unittest.TestCase):
             self.assertTrue(provider["models"])
             self.assertEqual(provider["models"][0]["upstream_url_surface"], "openai/chat")
 
-    def test_a_live_read_never_advances_the_shared_revision(self) -> None:
-        """A read that stages nothing is not a settings change.
+    def test_a_read_that_learns_the_account_advances_only_the_projection(self) -> None:
+        """A read is not a settings edit, but it can move a row a window draws.
 
         Every window keys its debounced Apply on Core's shared revision, so a
-        read that bumped it made the next Apply reconcile against a change the
-        user never made -- the pane reported its own commit back as "settings
-        changed outside this window".  A WorkBuddy entry reads the account and
-        the catalog on every visit, which is exactly the sequence that produced
-        that message; a read must answer from its own ``action_summary`` while
-        leaving the revision alone, and a real edit must still advance it.
+        read that bumped the *settings* floor made the next Apply reconcile
+        against a change the user never made -- the pane reported its own commit
+        back as "settings changed outside this window".  A WorkBuddy entry reads
+        the account and the catalog on every visit, which is exactly the
+        sequence that produced that message.
+
+        The two facts are separate: a read that learns the account (this create
+        stated no models, so nothing observed it) advances the *projection*
+        revision, because the row it answers is memoized on that number -- the
+        pane's 获取模型 depends on it, and a cached projection that omits the
+        read keeps the button hidden forever.  A poll that re-answers the same
+        account is not news, and no read claims a settings change.
         """
 
         runtime = StubRuntime()
@@ -787,15 +793,24 @@ class WorkBuddyProviderTests(unittest.TestCase):
                 expected_revision=core.revision,
             )
             revision = core.revision
-            # The pane's entry read, then the re-read a cold worker triggers:
-            # both must be accepted at the revision the window already holds.
-            for _ in range(2):
-                result = core.dispatch(
-                    {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
-                    expected_revision=revision,
-                )
-                self.assertEqual(revision, result["revision"])
-                self.assertEqual("workbuddy_status", result["action_summary"]["operation"])
+            settings_floor = core._settings_advanced_at
+            # The pane's entry read learns the account the create never read.
+            first = core.dispatch(
+                {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
+                expected_revision=revision,
+            )
+            self.assertGreater(first["revision"], revision)
+            self.assertEqual("workbuddy_status", first["action_summary"]["operation"])
+            # It advanced the projection only: no settings change to reconcile.
+            self.assertEqual(core._settings_advanced_at, settings_floor)
+            seen = first["revision"]
+            # The re-read a cold worker triggers answers the same account, and
+            # a poll that re-answers it must not repaint every window.
+            again = core.dispatch(
+                {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
+                expected_revision=seen,
+            )
+            self.assertEqual(seen, again["revision"])
             # The other two live reads answer the same way.
             for action, payload in (
                 ("workbuddy_models", {"provider": "workbuddy"}),
@@ -803,16 +818,18 @@ class WorkBuddyProviderTests(unittest.TestCase):
             ):
                 result = core.dispatch(
                     {"domain": "providers_models", "type": action, "payload": payload},
-                    expected_revision=revision,
+                    expected_revision=seen,
                 )
-                self.assertEqual(revision, result["revision"], action)
-            # A real edit is still a state change, and a repeated no-op is not.
+                self.assertEqual(seen, result["revision"], action)
+            # A real edit is still a settings change, and a repeated no-op is
+            # not.  The edit names the revision taken *before* the reads: a
+            # projection advance must not make it a conflict.
             provider_id = domain.snapshot()["providers"][0]["editor_id"]
             edited = core.dispatch(
                 {"domain": "providers_models", "type": "service_provider.patch", "payload": {"provider_id": provider_id, "provider": {"enabled": False}}},
                 expected_revision=revision,
             )
-            self.assertGreater(edited["revision"], revision)
+            self.assertGreater(edited["revision"], seen)
             again = core.dispatch(
                 {"domain": "providers_models", "type": "service_provider.patch", "payload": {"provider_id": provider_id, "provider": {"enabled": False}}},
                 expected_revision=edited["revision"],
@@ -994,6 +1011,68 @@ class WorkBuddyProviderTests(unittest.TestCase):
             self.assertIs(safe["auth_configured"], False)
             self.assertEqual(safe["auth_observed"], {})
             self.assertIn(safe["auth_status"], {"signed_out", "unsupported"})
+
+    def test_a_read_that_answers_the_account_republishes_the_row_it_changed(self) -> None:
+        """获取模型 is offered by the row a read just signed in, not by a later edit.
+
+        A WorkBuddy/Qoder read stages no draft, so whether it moved a row a
+        window draws is answered by ``take_auth_observation_change`` rather than
+        by the document.  That answer covered only OpenAI's accounts, so the
+        projection memoized on the shared revision kept reporting 未登录 (and no
+        ``auth_observed``) however many times the pane's own read answered
+        已登录.  The pane painted the account and its credit from the read's own
+        reply while 获取模型 stayed hidden -- it only returned after an unrelated
+        edit moved the revision.  Measured on the 供应商与模型 pane as a signed-in
+        ``wb`` entry showing its credits and no fetch button.
+        """
+
+        runtime = StubRuntime()
+        directory, domain, config = self._domain(runtime)
+        with directory:
+            domain.dispatch("service_provider.add", {"kind": "workbuddy_login", "name": "wb", "models": []})
+            domain.apply()
+            # A replacement Core on the same document: this process has observed
+            # nothing yet, which is the state the pane opens on.
+            root = Path(directory.name)
+            fresh = ProvidersModelsDomain(
+                config,
+                runtime_settings_path=root / "runtime-settings.env",
+                auth_manager=ProviderAuthManager(root),
+                workbuddy=runtime,
+            )
+            core = CoreStore(metadata_path=root / ".litellm-runtime" / "core-state.json", domains=[fresh])
+            opening = core.snapshot()
+            self.assertNotEqual(opening["domains"]["providers_models"]["providers"][0]["auth_status"], "signed_in")
+            base = core.revision
+            answer = core.dispatch(
+                {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
+                expected_revision=base,
+            )
+            # The read moved the row a window draws, so it published a revision;
+            # without it every snapshot went on answering the cached projection.
+            self.assertGreater(answer["revision"], base)
+            row = core.snapshot()["domains"]["providers_models"]["providers"][0]
+            self.assertEqual(row["auth_status"], "signed_in")
+            self.assertEqual(row["auth_observed"]["state"], "signed-in")
+            self.assertEqual(core.snapshot()["providers_models"]["providers"][0]["auth_status"], "signed_in")
+            # A poll that re-answers the same account is not news: the account
+            # pane asks once a second, and every tick must not repaint the app.
+            same = core.dispatch(
+                {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
+                expected_revision=core.revision,
+            )
+            self.assertEqual(same["revision"], answer["revision"])
+            # A real change is.
+            runtime.state = "signed-out"
+            signed_out = core.dispatch(
+                {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
+                expected_revision=core.revision,
+            )
+            self.assertGreater(signed_out["revision"], same["revision"])
+            self.assertEqual(
+                core.snapshot()["domains"]["providers_models"]["providers"][0]["auth_status"],
+                "signed_out",
+            )
 
     def test_the_login_action_opens_the_desktop_app(self) -> None:
         runtime = StubRuntime()
