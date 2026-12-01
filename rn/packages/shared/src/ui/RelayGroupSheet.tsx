@@ -333,6 +333,11 @@ export function RelayGroupSheet({ translate, copyKey }: {
   const pickerOptions = groups.length > 0 ? groups : [{ id: "", label: labels.ungroupedLabel, name: labels.ungroupedLabel, rate: "" }];
   const selectedGroupIndex = selected ? pickerOptions.findIndex((group) => group.id === selected.groupID) : -1;
   const selectedGroupLabel = selectedGroupIndex >= 0 ? pickerOptions[selectedGroupIndex].label : labels.ungroupedLabel;
+  // Dimming is the draft's own ink: a row this sheet will create or delete.
+  // 自动分组's preview rows are the layout the checked switch states, not edits
+  // waiting to happen, so they keep the list's normal ink — the same line the
+  // native hosts draw with `isStaged`.
+  const secondaryKeys = rows.filter(staged).map((row) => row.id);
 
   return <View style={styles.root}>
     <View style={styles.body}>
@@ -355,8 +360,8 @@ export function RelayGroupSheet({ translate, copyKey }: {
             cells: [row.name, groupLabelFor(row), rateFor(row)],
           }))}
           selectedKey={selectedID ?? ""}
-          secondaryRowKeys={rows.filter((row) => staged(row) || (autoGrouping && baseline.current?.keys.has(row.id))).map((row) => row.id)}
-          alertRowKeys={rows.filter((row) => row.deleted || invalidName(row)).map((row) => row.id)}
+          secondaryRowKeys={secondaryKeys}
+          alertRowKeys={rows.filter(invalidName).map((row) => row.id)}
           compact
           cellHorizontalPadding={8}
           firstColumnHorizontalPadding={8}

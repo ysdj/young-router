@@ -462,6 +462,26 @@ class ReactNativeUiParityTests(unittest.TestCase):
         relay_manager = (ROOT / "rn/packages/shared/src/ui/RelayAccountManager.tsx").read_text(encoding="utf-8")
         self.assertIn("  applyStagedQuietly: () => Promise<void>;", relay_manager)
 
+    def test_group_manager_dims_only_the_rows_its_draft_changes(self) -> None:
+        """自动分组's preview is the layout the checked switch states.
+
+        The browser sheet used to dim every row that predated the switch as
+        well as the rows its draft creates or deletes, so a checked 自动分组
+        painted the whole key list grey — a list of pending changes where the
+        native windows show the layout the switch means.  Both hosts draw the
+        same line: only a staged create or delete is secondary ink; the preview
+        rows are ordinary rows.  The warning ink belongs to the row the sheet
+        refuses to save (a cleared name), never to one its draft will delete.
+        """
+        sheet = (ROOT / "rn/packages/shared/src/ui/RelayGroupSheet.tsx").read_text(encoding="utf-8")
+        self.assertIn("const staged = (row: KeyRow): boolean => row.deleted || (row.draft && !row.preview);", sheet)
+        self.assertIn("const secondaryKeys = rows.filter(staged).map((row) => row.id);", sheet)
+        self.assertIn("secondaryRowKeys={secondaryKeys}", sheet)
+        self.assertNotIn("autoGrouping && baseline.current?.keys.has(row.id)", sheet)
+        self.assertIn("alertRowKeys={rows.filter(invalidName).map((row) => row.id)}", sheet)
+        self.assertIn("row.deleted || (row.isDraft && !row.isPreview)", self.macos_leaf)
+        self.assertIn("auto is_staged = [](SheetRow const& row) { return row.deleted || (row.draft && !row.preview); };", self.windows_leaf)
+
     def test_a_child_save_is_disabled_until_it_has_something_to_write(self) -> None:
         """An enabled 保存并关闭 that writes nothing says "there was a change".
 
