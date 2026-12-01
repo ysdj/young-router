@@ -1777,6 +1777,11 @@ class RelayAccountsDomain:
         # unreachable earns a few fast checks, then the ordinary sweep, instead
         # of a request every minute for as long as the process lives.
         self._login_failure_at: dict[str, float] = {}
+        # Accounts whose freshly minted session has not yet had a sync of its
+        # own.  The WebDAV claim that protected the attempt is deleted only
+        # after that sync has published the session, so a peer never sees the
+        # gap between a password POST and the bundle carrying its result.
+        self._completed_login_claims: dict[str, str] = {}
         # A native browser-session erase can fail after account deletion. Keep
         # only an opaque tombstone so the UI can retry after a restart.
         self._pending_credential_cleanups: list[dict[str, str]] = []
@@ -4513,6 +4518,11 @@ class RelayAccountsDomain:
         # out is answered: the wait only ever meant "this app is not asking
         # again yet", and there is nothing left to ask.
         self.clear_login_refusal(account_id)
+        if account.get("remember_session") is not False and account.get("session"):
+            # The claim that guarded this attempt is needed until the session
+            # it minted reaches the shared bundle.  Hold its identity here; the
+            # first successful sync after that publishes it can delete it.
+            self._completed_login_claims[account_id] = "\0".join(self._relay_login_identity(account))
         self.revision += 1
         fields = _VERIFIED_LOGIN_FIELDS
         if remember_password is not None or password and account["remember_password"]:
@@ -5316,6 +5326,32 @@ class RelayAccountsDomain:
                 if since is not None and now - since < self.SHARED_LOGIN_RETRY_SECONDS:
                     waiting.append(account["id"])
         return waiting
+
+    def pending_login_claim_identities(self) -> dict[str, str]:
+        """Accounts whose new session needs one published sync before cleanup.
+
+        The queue is read at the start of a sync, so a login that finishes while
+        that sync is running stays queued for the next one: its session was not
+        in the document this run published.
+        """
+
+        result: dict[str, str] = {}
+        for account_id, identity in list(self._completed_login_claims.items()):
+            try:
+                account = self._accounts[self._index(account_id)]
+            except RelayAccountsError:
+                self._completed_login_claims.pop(account_id, None)
+                continue
+            if account["login_status"] != "signed_in" or not self._has_session_credentials(account):
+                self._completed_login_claims.pop(account_id, None)
+                continue
+            result[account_id] = identity
+        return result
+
+    def forget_login_claim(self, account_id: str) -> None:
+        """The claim behind this session was deleted; stop tracking it."""
+
+        self._completed_login_claims.pop(str(account_id), None)
 
     def _can_poll_session(self, account: Mapping[str, Any]) -> bool:
         return (

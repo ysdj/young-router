@@ -6343,11 +6343,22 @@ class CoreStore:
         incoming = None
         outcome = operation
         action_summary: dict[str, Any] = {}
+        # Read before the sync publishes anything: a login that finishes while
+        # this run is in flight was not in the document it publishes, so its
+        # claim stays queued for the next successful sync.
+        completed_login_claims: dict[str, str] = {}
         flush_logins = getattr(relay, "flush_pending_login_saves", None)
         try:
             with self._domain_scope(*names):
                 if callable(flush_logins):
                     flush_logins()
+                if "relay_accounts" in sections:
+                    pending_claims = getattr(relay, "pending_login_claim_identities", None)
+                    if callable(pending_claims):
+                        try:
+                            completed_login_claims = pending_claims()
+                        except Exception:
+                            completed_login_claims = {}
                 # Capture the inputs to the decision before talking to the server.
                 if operation != "pull":
                     local = webdav_core.local_snapshot(config_path)
@@ -6536,6 +6547,18 @@ class CoreStore:
                             base_revision=self._revision + 1,
                         )
                 webdav_core.save_sync_status(status_path, operation, True)
+                # The session this claim protected is in the document this run
+                # just published (or the remote side superseded it), so the
+                # declaration has no reader left.  A live claim belongs to a
+                # sign-in still in flight and is left for the next run.
+                for account_id, identity in completed_login_claims.items():
+                    try:
+                        if client.discard_login_lease(identity):
+                            forgetter = getattr(relay, "forget_login_claim", None)
+                            if callable(forgetter):
+                                forgetter(account_id)
+                    except Exception:
+                        continue
                 # The two ends agree after a push, a pull, or a run that had
                 # nothing to do, so the kept-aside remote side has served its
                 # purpose.  Leaving it would offer a comparison of a conflict

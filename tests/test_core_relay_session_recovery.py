@@ -147,6 +147,9 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
                     self.answer(lock_status)
                 elif phantom_lock:
                     # Some sync servers return a token without excluding any other writer.
+                    # They still create the locked resource, which is what the
+                    # claim path has to clean up after it takes over.
+                    files.setdefault(self.path, b"")
                     token = f"opaquelocktoken:fixture-{len(calls)}"
                     self.answer(200, **{"Lock-Token": token if bare_lock_token else f"<{token}>"})
                 elif self.path in tokens:
@@ -524,18 +527,28 @@ def test_webdav_lease_blocks_a_second_core_until_it_can_reuse_the_session(tmp_pa
         second, second_relay = dav_core(tmp_path / "second", dav, direct_bundle=True)
         after_restart = second.restore_relay_session(**account, login_status="unknown")["login_status"]
         assert after_restart in {"expired", "signed_in"}
-        first.run_automatic_webdav_sync()
-        assert second.restore_relay_session(**account, login_status="unknown")["login_status"] == "signed_in"
-        endpoint = "/api/user/auth/refresh" if use_refresh else "/api/user/login"
-        assert [call for call in calls if call[0] == "POST"] == [("POST", endpoint)]
-        for relay in (first_relay, second_relay):
-            assert json.loads(relay.storage_path.read_bytes())["accounts"][0]["session"]["access_token"] == "fixture-live"
+        # Until the session is published, the record is what tells a peer that
+        # this attempt already happened.
         coordination = next(value for path, value in files.items() if "young-router-login-" in path)
         coordination_record = json.loads(coordination)
         if lock_status == 200:
             assert set(coordination_record) == {"at", "state", "retry_at"}
         else:
             assert set(coordination_record) == {"owner", "expires_at", "at", "state", "retry_at"}
+        first.run_automatic_webdav_sync()
+        if lock_status == 200:
+            # The LOCK record is the durable cross-device marker itself; a
+            # claim-based server removes its claim once the session is shared.
+            assert any("young-router-login-" in path for path in files)
+        else:
+            # The sync published the session, so the claim has no reader left
+            # and is removed instead of living in the collection forever.
+            assert not any("young-router-login-" in path for path in files)
+        assert second.restore_relay_session(**account, login_status="unknown")["login_status"] == "signed_in"
+        endpoint = "/api/user/auth/refresh" if use_refresh else "/api/user/login"
+        assert [call for call in calls if call[0] == "POST"] == [("POST", endpoint)]
+        for relay in (first_relay, second_relay):
+            assert json.loads(relay.storage_path.read_bytes())["accounts"][0]["session"]["access_token"] == "fixture-live"
 
 
 @pytest.mark.parametrize("lock_status,phantom_lock", [(405, False), (200, True)])
@@ -596,6 +609,10 @@ def test_webdav_atomic_move_claim_restores_login_once(tmp_path, lock_status, bar
         assert any(method == "MOVE" and status == 201 for method, _, status in dav_calls)
         assert not any(".young-router-login-probe-" in path for path in files)
         assert not any(".young-router-login-owner-" in path for path in files)
+        assert not any(
+            path.startswith("/dav/.young-router-login-") and path.endswith(".json")
+            and not path.endswith(".claim.json") for path in files
+        )
 
 
 def test_move_claim_keeps_the_attempt_marker_after_an_expired_lease(tmp_path):
@@ -944,6 +961,15 @@ def test_a_pending_declaration_expires_and_an_abandoned_login_recovers(tmp_path)
         assert record["state"] == "pending"
         assert record["retry_at"] > time.time()
 
+        # The saved session is now in the local document.  The next successful
+        # sync publishes it, which is the point at which the claim that guarded
+        # the attempt has no reader left.
+        core.run_automatic_webdav_sync()
+        assert not any(
+            ".young-router-login-" in path and path.endswith(".claim.json") for path in files
+        )
+        assert relay.pending_login_claim_identities() == {}
+
 
 def test_a_fresh_pending_declaration_still_withholds_the_password_post(tmp_path):
     with station() as (origin, calls), dav_server() as (dav, files, dav_calls):
@@ -993,7 +1019,8 @@ def test_an_unavailable_sync_server_gets_a_bounded_fast_recheck(tmp_path):
         assert relay.waiting_for_shared_login_ids() == []
 
 
-def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files():
+def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(webdav_core, "_LOGIN_ARTIFACT_SWEEP_SECONDS", 0.0)
     stale = {
         ".young-router-login-probe-old.json": b'{"probe": "first"}',
         ".young-router-login-probe-old-a.json": b"{}",
@@ -1008,16 +1035,18 @@ def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files():
         # The sweep is throttled per process and collection; a port this test
         # reused from another one must not carry its timestamp here.
         webdav_core._LOGIN_ARTIFACT_SWEEPS.clear()
-        client = webdav_core.WebDAVClient(webdav_core.Settings(url=dav, remote_name="fixture.json"))
+        client = webdav_core.WebDAVClient(
+            webdav_core.Settings(url=dav, remote_name="fixture.json", username="sweep-fixture"),
+        )
 
         lease = client.acquire_login_lease("sweep-account")
         lease.release()
 
         names = {path.rsplit("/", 1)[-1] for path in files}
-        assert not names.intersection(stale)
+        assert any(method == "PROPFIND" for method, _, _ in calls), calls
+        assert not names.intersection(stale), (names, calls)
         assert ".young-router-login-probe-fresh.json" in names
         assert "fixture.json" in names
-        assert any(method == "PROPFIND" for method, _, _ in calls)
 
 
 def test_a_blocked_sync_server_carries_its_wait_through_the_sync_failure(tmp_path, monkeypatch):
@@ -1057,3 +1086,19 @@ def test_a_blocked_sync_host_is_not_rechecked_every_minute(tmp_path, monkeypatch
 
         assert relay.snapshot()["accounts"][0]["login_failure"] == "sync_unavailable"
         assert relay.waiting_for_shared_login_ids() == []
+
+
+def test_a_login_claim_is_discarded_only_after_its_lease_is_released(tmp_path):
+    with dav_server(lock_status=405) as (dav, files, _):
+        settings = webdav_core.Settings(url=dav, remote_name="fixture.json")
+        client = webdav_core.WebDAVClient(settings)
+        claim_path = urlsplit(webdav_core.login_lease_claim_url(settings, "claim-cleanup")).path
+        lease = client.acquire_login_lease("claim-cleanup")
+        try:
+            assert client.discard_login_lease("claim-cleanup") is False
+            assert claim_path in files
+        finally:
+            lease.release()
+
+        assert client.discard_login_lease("claim-cleanup") is True
+        assert claim_path not in files

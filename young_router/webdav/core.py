@@ -2897,6 +2897,7 @@ class WebDAVClient:
         if not re.fullmatch(fr"<{token_uri}>", token):
             if re.fullmatch(token_uri, token):
                 WebDAVLoginLease(self, url, token).release()
+            self._discard_unlocked_legacy_lease(url)
             return self._acquire_conditional_login_lease(account_id, url, timeout)
 
         lease = WebDAVLoginLease(self, url, token)
@@ -2916,6 +2917,7 @@ class WebDAVClient:
                 return lease
             lease.release()
             if exc.code in {403, 405, 409, 501}:
+                self._discard_unlocked_legacy_lease(url)
                 return self._acquire_conditional_login_lease(account_id, url, timeout)
             raise WebDAVLoginLeaseError("WebDAV could not verify exclusive login coordination") from None
         except SyncError:
@@ -2926,7 +2928,65 @@ class WebDAVClient:
         if re.fullmatch(fr"<{token_uri}>", probe_token) or re.fullmatch(token_uri, probe_token):
             WebDAVLoginLease(self, url, probe_token).release()
         lease.release()
+        self._discard_unlocked_legacy_lease(url)
         return self._acquire_conditional_login_lease(account_id, url, timeout)
+
+    def _discard_unlocked_legacy_lease(self, url: str) -> None:
+        """Remove the empty record a non-exclusive LOCK probe leaves behind.
+
+        Some servers grant LOCK without excluding anyone; this client then
+        coordinates with a versioned claim, but the LOCK may still have created
+        the legacy record file.  Only an empty or explicitly unlocked record is
+        removed: a real attempt marker may still be the only evidence a peer
+        has that the attempt happened.
+        """
+
+        try:
+            status, headers, data = self.request(
+                "GET", url, headers={"Cache-Control": "no-cache"}, response_max_bytes=1024,
+            )
+        except (WebDAVHTTPError, SyncError, OSError):
+            return
+        if status != 200:
+            return
+        stripped = data.strip()
+        if stripped:
+            try:
+                if json.loads(stripped) != {"unlocked": True}:
+                    return
+            except (TypeError, ValueError):
+                return
+        etag = next((value.strip() for key, value in headers.items() if key.lower() == "etag"), "")
+        try:
+            self.request("DELETE", url, headers={"If-Match": etag} if etag else {})
+        except (WebDAVHTTPError, SyncError, OSError):
+            pass
+
+    def discard_login_lease(self, account_id: str) -> bool:
+        """Delete a released claim once its session is already shared.
+
+        Only an expired claim with a version can be removed: a live lease is
+        another device's sign-in in progress, and deleting it without the
+        version could take a claim another device acquired between this read
+        and the DELETE.  A server that does not version the claim keeps it.
+        """
+
+        claim_url = login_lease_claim_url(self.settings, account_id)
+        try:
+            row, etag = self._read_login_claim(claim_url)
+        except (WebDAVLoginLeaseError, WebDAVHTTPError, SyncError, OSError):
+            return False
+        if row is None:
+            return True
+        if row["expires_at"] > int(time.time()) or not etag:
+            return False
+        try:
+            self.request("DELETE", claim_url, headers={"If-Match": etag})
+        except WebDAVHTTPError as exc:
+            return exc.code == 404
+        except (SyncError, OSError):
+            return False
+        return True
 
     def _acquire_conditional_login_lease(
         self, account_id: str, url: str, timeout: int,
