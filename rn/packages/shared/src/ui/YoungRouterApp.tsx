@@ -14724,9 +14724,17 @@ function requestAbortedDetail(value: unknown, translate: Translate, fallback?: s
   const aborted = asRecord(value);
   const reason = compactLogValue(aborted.reason);
   if (!reason) return "";
+  const settledAt = reason === "service_restart" || reason === "worker_reload"
+    ? shortLogTimestamp(aborted.settled_at)
+    : "";
+  // An interrupted row carries the request's start time in its own time cell;
+  // the replacement that cut it happens later.  Without this the row read as a
+  // restart at 15:19 when the process was only replaced at 15:20:12.
+  const withSettledAt = (label: string): string => settledAt ? `${label} · ${settledAt}` : label;
   switch (reason) {
     case "no_terminal_callback": return translate("logs.aborted.reasonNoTerminalCallback");
-    case "service_restart": return translate("logs.aborted.reasonServiceRestart");
+    case "service_restart": return withSettledAt(translate("logs.aborted.reasonServiceRestart"));
+    case "worker_reload": return withSettledAt(translate("logs.aborted.reasonWorkerReload"));
     case "stale": return translate("logs.aborted.reasonStale");
     // The one ending a person caused: the client closed the turn, so the row
     // says so instead of borrowing the runtime's own words for a stream that

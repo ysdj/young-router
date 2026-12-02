@@ -133,6 +133,7 @@ export type TranslationKey =
   | "logs.recoverySending"
   | "logs.aborted.reasonNoTerminalCallback"
   | "logs.aborted.reasonServiceRestart"
+  | "logs.aborted.reasonWorkerReload"
   | "logs.aborted.reasonStale"
   | "logs.aborted.reasonClientDisconnect"
   | "logs.aborted.reasonHeadHedgeLost"

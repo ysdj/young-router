@@ -244,15 +244,15 @@ class YoungRouterHook(CustomLogger):
             if _routing_module._is_local_shutdown_exception(terminal_failure):
                 # This worker's own retirement cut the turn, and the stop the
                 # client was handed says so.  That is neither a delivered answer
-                # nor a route failure: the row belongs to the restart path's
-                # vocabulary (``service_restart``), so it is closed here with
-                # those words instead of the success the transport's normal
-                # close would otherwise write.  Live 2026-11-20 15:11 the
+                # nor a route failure: the row is closed as a worker handover
+                # (``worker_reload``), not as the success the transport's normal
+                # close would otherwise write and not as a service restart the
+                # still-serving proxy never performed.  Live 2026-11-20 15:11 the
                 # reference install logged 成功 for a Cherry Studio chat turn
                 # this exact retirement had cut with ``router_restarting``, and
                 # ``deployment_success`` cleared the route's failure count 0.3 s
                 # later.
-                _close_request_row_for_local_restart(kwargs)
+                _close_request_row_for_worker_handover(kwargs)
                 return
             previous_exception = kwargs.get("exception")
             if not isinstance(previous_exception, Exception):
@@ -1135,18 +1135,27 @@ def _settle_client_stopped_stream(request_data: dict) -> None:
         )
 
 
-def _close_request_row_for_local_restart(request_data: dict) -> bool:
-    """Close this turn's progress row as interrupted by this worker's restart.
+def _close_request_row_for_worker_handover(request_data: dict) -> bool:
+    """Close this turn's progress row as cut by this worker's retirement.
 
-    The restart path already owns these rows (``settle_stale_recent_requests``
-    settles whatever the previous process left in flight), but it only sees them
-    at the *next* start, and by then the success callback has replaced the row
-    with a delivered answer -- a stream that was cancelled at the wire boundary
+    The boot settlement already owns rows an earlier *process* left in flight
+    (``settle_stale_recent_requests``), but it only sees them at the next
+    start, and by then the success callback has replaced the row with a
+    delivered answer -- a stream that was cancelled at the wire boundary
     returns from its generator, so LiteLLM read the transport's close and wrote
     成功 for a turn the client was just told was cut.  Closing it at the moment
     the verdict is known keeps the log on the same side as the frame the client
     received, and the boot settlement then finds a terminal row and leaves it
     alone.
+
+    The reason is ``worker_reload``, not ``service_restart``: a graceful stop
+    of this worker is a rolling handover (a settings reload, or a reload the
+    user asked for) while the service itself keeps serving.  Naming it a
+    restart told the reader a service restart happened at the row's own
+    request time, even though the service was never stopped (live 2026-12-01
+    15:19: a C→C chat row said 服务重启 while the proxy had only rolled its
+    workers).  A real replacement process settles its leftovers through the
+    boot sweep, which keeps the ``service_restart`` words.
     """
 
     if not isinstance(request_data, dict):
@@ -1154,20 +1163,20 @@ def _close_request_row_for_local_restart(request_data: dict) -> bool:
     request_id = _routing_module._trace_request_id(request_data)
     if not request_id:
         return False
-    if not _state_module._settle_recent_request(request_id, "service_restart"):
+    if not _state_module._settle_recent_request(request_id, "worker_reload"):
         # Nothing of this attempt is still open: either another ending already
         # closed its row (a client stop, the stale watch) or the turn never
         # published one.  Inventing a second row here would be a second writer
         # for the same attempt, so the only thing worth leaving is the fact
         # that the success callback found nothing to close.
         _trace_module._request_route_trace(
-            "request_log_local_restart_row_missing",
+            "request_log_worker_handover_row_missing",
             request_data,
             request=_trace_module._trace_request_summary(request_data),
         )
         return False
     _trace_module._request_route_trace(
-        "request_log_closed_for_local_restart",
+        "request_log_closed_for_worker_handover",
         request_data,
         request=_trace_module._trace_request_summary(request_data),
     )

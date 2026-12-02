@@ -8014,6 +8014,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             ("logs.routeTrace.reasonRelayCapacity", "中转站暂无可用渠道", "No relay channel available"),
             ("logs.routeTrace.reasonModelUnavailable", "上游模型暂不可用", "Upstream model temporarily unavailable"),
             ("logs.routeTrace.reasonImageUnsupported", "所有路由都不支持图像工具", "No route supports the image tool"),
+            ("logs.aborted.reasonWorkerReload", "工作进程轮换", "Worker recycled"),
             ("logs.routeTrace.reasonCompactionUnsupported", "上游不支持 Codex 压缩", "Upstream does not support Codex compaction"),
             ("logs.routeTrace.reasonImageFallback", "图像工具运行时回退", "Image tool runtime fallback"),
             ("logs.routeTrace.reasonGatewayAuth", "本机网关拒绝了调用方的密钥", "The local gateway rejected the caller key"),
@@ -8031,6 +8032,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '"no-available-deployment": "logs.noAvailableRoute",',
             '"model-not-configured": "logs.modelNotConfigured",',
             '"local-gateway-auth-rejected": "logs.routeTrace.reasonGatewayAuth",',
+            'case "worker_reload": return withSettledAt(translate("logs.aborted.reasonWorkerReload"));',
             'routingState === "gateway_auth_rejected"',
             'translate("logs.gatewayAuthRejected")',
         ):

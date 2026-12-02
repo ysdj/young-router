@@ -2658,8 +2658,11 @@ def _close_cancelled_dispatch_attempt(
     retired said 发送中 until the viewer's stale window expired (live 2026-11-30
     03:38:15: a turn cut by a rolling restart kept 发送中 while the client was
     shown HTTP 500).  The cancellation is what ended the attempt, and the
-    reason names which side ended it: this worker's own teardown, or the
-    reader closing the turn.
+    reason names which side ended it: this worker's own retirement, or the
+    reader closing the turn.  A graceful retirement is a rolling worker
+    handover, not a service restart -- the service keeps serving and only this
+    worker is replaced -- so it is named ``worker_reload``; the boot sweep
+    keeps the ``service_restart`` words for a process a real restart replaced.
 
     Only an attempt that published a row (its marker is not the one this hop
     inherited) has one to close.
@@ -2672,7 +2675,7 @@ def _close_cancelled_dispatch_attempt(
         return False
     local_restart = _routing_module._is_local_shutdown_exception(cancellation)
     cancelled_request = dict(request) if isinstance(request, dict) else {}
-    reason = "service_restart" if local_restart else "client_disconnect"
+    reason = "worker_reload" if local_restart else "client_disconnect"
     from . import state as _state_module
 
     if not _state_module._settle_recent_request(request_id, reason):

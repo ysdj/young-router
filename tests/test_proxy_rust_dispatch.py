@@ -762,7 +762,7 @@ class RustDispatchTests(unittest.TestCase):
                     ]
                     last = rows[-1]
                     assert last["status"] == "aborted", rows
-                    expected = "service_restart" if restart else "client_disconnect"
+                    expected = "worker_reload" if restart else "client_disconnect"
                     assert last["aborted"]["reason"] == expected, rows
 
             with patch.object(trace, "_route_trace"):

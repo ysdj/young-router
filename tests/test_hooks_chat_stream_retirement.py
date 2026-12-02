@@ -285,8 +285,10 @@ class ChatStreamRetirementTests(HookTestCase):
         clearing that route's failure count.  The stream *did* close normally:
         the synthesized stop is its last frame, so nothing but the turn's own
         verdict can tell LiteLLM's logging callback what happened.  The row is
-        closed with the restart path's own words, which is also what the boot
-        settlement would have written had the success row not replaced it.
+        closed as a worker handover (``worker_reload``) -- the service kept
+        serving while this worker was retired -- instead of the boot sweep's
+        ``service_restart``, which is reserved for a process a real restart
+        replaced.
         """
         hooks, _proxy_server = load_hook_module()
         hook = hooks.YoungRouterHook()
@@ -346,7 +348,7 @@ class ChatStreamRetirementTests(HookTestCase):
 
         statuses = [record["status"] for record in records]
         self.assertEqual(["pending", "aborted"], statuses)
-        self.assertEqual("service_restart", records[-1]["aborted"]["reason"])
+        self.assertEqual("worker_reload", records[-1]["aborted"]["reason"])
         self.assertEqual(
             "cut-turn-1",
             records[-1]["request_id"],

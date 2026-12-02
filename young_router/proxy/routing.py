@@ -419,7 +419,8 @@ def _settle_failed_attempt(
     whichever side gets there first finds it.
 
     A local shutdown is not a route failure: the restart path closes those rows
-    with its own reason (service_restart), so this leaves them alone.  Neither
+    with its own reason (``worker_reload`` for a retired worker, ``service_restart``
+    for leftovers a replaced process finds), so this leaves them alone.  Neither
     is the reader going away: a socket error while writing to the client says
     nothing about the route.
     """
