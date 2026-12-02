@@ -769,6 +769,16 @@ class HookResponsesToolBridgeTests(HookTestCase):
         self.assertIn("inspect repository files", exec_tool["description"])
         self.assertIn("run project commands", exec_tool["description"])
         self.assertIn("Use this for file edits", patch_tool["description"])
+        patch_description = patch_tool["description"].casefold()
+        self.assertIn("apply a patch.", patch_description)
+        self.assertRegex(patch_description, r"\b(?:one|single)\s+patch\b")
+        self.assertIn("multiple files", patch_description)
+        self.assertIn("multiple hunks", patch_description)
+        self.assertRegex(
+            patch_description,
+            r"(?:fail\w*|does not apply|cannot be applied)",
+        )
+        self.assertRegex(patch_description, r"re[- ]?read")
         self.assertIn("executable JavaScript", code_exec_tool["description"])
         self.assertIn("Never pass a bare *** Begin Patch", code_exec_tool["description"])
         self.assertIn("tools.apply_patch", code_exec_tool["description"])

@@ -1,0 +1,154 @@
+"""Recognize literal edits in Codex replay records without running the script."""
+
+import ast
+import json
+import re
+from typing import Any
+
+_LEGACY_LOOP_RECOVERY_MESSAGE = (
+    "The recent tool results repeat an earlier result or return an edit to a "
+    "previous version. Use the evidence already collected. Compare the current "
+    "state with the user's requested deliverable. If anything is missing, take "
+    "a different concrete step to finish or verify it; the tools remain available. "
+    "If the requirements are already met, deliver the result now instead of "
+    "repeating checks or polishing the same wording."
+)
+LOOP_RECOVERY_MESSAGE = (
+    "The recent tool results repeat an earlier result or return an edit to a "
+    "previous version. Compare the current state with the user's requested "
+    "deliverable and use the evidence already collected to finish it. For "
+    "remaining file edits, inspect the affected current contents and, when "
+    "apply_patch is available, combine related replacements into one patch "
+    "with multiple hunks or file sections. After a patch context mismatch, "
+    "re-read the affected files and rebuild the remaining edits against their "
+    "current contents. The tools remain available to complete and verify the "
+    "work. Once the requested deliverable is verified, return the result."
+)
+LOOP_RECOVERY_MESSAGES = frozenset({LOOP_RECOVERY_MESSAGE, _LEGACY_LOOP_RECOVERY_MESSAGE})
+
+_Edit = tuple[tuple[str, str], str, str]
+_MAX_COMMAND = 8192
+_EMPTY_SUCCESS = re.compile(
+    r"Process exited with code 0(?:\r?\n)?|"
+    r"Chunk ID: [0-9a-fA-F]{6}\r?\n"
+    r"Wall time: [0-9]+(?:\.[0-9]+)? seconds\r?\n"
+    r"Process exited with code 0\r?\nOriginal token count: 0\r?\nOutput:\r?\n"
+)
+_HEADER = re.compile(
+    r"""[ \t]*python3?(?:[ \t]+-)?[ \t]*<<[ \t]*(['"])([A-Za-z_][A-Za-z0-9_]{0,63})\1[ \t]*"""
+)
+_CODING_COOKIE = re.compile(r"[ \t\f]*#.*?coding[:=][ \t]*[-\w.]+", re.ASCII)
+_POSIX_SHELL = re.compile(r"(?:(?:/usr)?/bin/)?(?:sh|bash|dash|zsh)")
+
+
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate exec argument")
+    return fields
+
+
+def _heredoc_edit(command: str, workdir: str) -> _Edit | None:
+    if len(command) > _MAX_COMMAND or "\r" in command or "\0" in command:
+        return None
+    lines = command.rstrip("\n").split("\n")
+    header = _HEADER.fullmatch(lines[0])
+    if not header or lines[-1] != header[2]:
+        return None
+    body = lines[1:-1]
+    # The shell stops at the *first* delimiter, even inside a Python string.
+    # A coding cookie could make Python decode stdin differently from this AST.
+    if header[2] in body or any(_CODING_COOKIE.match(line) for line in body[:2]):
+        return None
+    try:
+        statements = ast.parse("\n".join(body) + "\n").body
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+
+    match statements:
+        case [
+            ast.ImportFrom("pathlib", [ast.alias("Path", None)], 0),
+            ast.Assign([ast.Name(p)], ast.Call(ast.Name("Path"), [ast.Constant(str() as path)], [])),
+            ast.Assign([ast.Name(t)], ast.Call(ast.Attribute(ast.Name(reader), "read_text"), [], [])),
+            ast.Assign(
+                [ast.Name(dst)],
+                ast.Call(ast.Attribute(ast.Name(src), "replace"),
+                         [ast.Constant(str() as old), ast.Constant(str() as new)], []),
+            ),
+            ast.Expr(ast.Call(ast.Attribute(ast.Name(writer), "write_text"), [ast.Name(text)], [])),
+        ] if (
+            p == reader == writer and t == src == dst == text and p != t
+            and path and "\0" not in path
+        ):
+            return (workdir, path), old, new
+    return None
+
+
+def literal_edit(call: dict, output: Any, *, codex_client: bool) -> _Edit | None:
+    """Return ((literal workdir, literal path), old, new), or no evidence."""
+    if not isinstance(call, dict) or call.get("type") != "function_call":
+        return None
+    name, namespace = call.get("name"), call.get("namespace")
+    if (
+        call.get("status") not in (None, "completed")
+        or namespace not in (None, "functions")
+        or name not in ("exec_command", "functions__exec_command")
+        or (namespace is None and name == "exec_command" and codex_client is not True)
+        or not isinstance(output, str)
+        or len(output) > 256
+        or not _EMPTY_SUCCESS.fullmatch(output)
+    ):
+        return None
+    args = call.get("arguments")
+    if isinstance(args, str):
+        if len(args) > 65_536:
+            return None
+        try:
+            args = json.loads(args, object_pairs_hook=_unique_fields)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(args, dict):
+        return None
+    shell = args.get("shell")
+    if shell is not None and (not isinstance(shell, str) or not _POSIX_SHELL.fullmatch(shell)):
+        return None
+    command, workdir = args.get("cmd"), args.get("workdir")
+    if (
+        not isinstance(command, str) or not isinstance(workdir, str)
+        or len(workdir) > 4096 or not workdir.strip() or "\0" in workdir
+    ):
+        return None
+    return _heredoc_edit(command, workdir)
+
+
+class EditRun:
+    """Current same-target no-op streak and revisits within a connected chain."""
+
+    def __init__(self) -> None:
+        self._target: tuple[str, str] | None = None
+        self._last: str | None = None
+        self._seen: set[str] = set()
+        self._noops = self._revisits = 0
+
+    def observe(self, edit_or_none: _Edit | None) -> int:
+        if edit_or_none is None:
+            self._target = self._last = None
+            self._seen.clear()
+            self._noops = self._revisits = 0
+            return 0
+
+        target, old, new = edit_or_none
+        if target != self._target:
+            self._noops = 0
+        if target != self._target or old != self._last:
+            self._seen = {old}
+            self._revisits = 0
+        self._noops = self._noops + 1 if old == new else 0
+        revisited = old != new and new in self._seen
+        if revisited:
+            self._revisits += 1
+        self._seen.add(new)
+        self._target, self._last = target, new
+        # A fresh value is progress even when the file and edit chain are the
+        # same. Remember earlier revisits, but don't prompt on this action.
+        return max(self._noops, self._revisits if revisited else 0)

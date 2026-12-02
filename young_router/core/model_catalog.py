@@ -206,6 +206,8 @@ def _fallback_catalog_model(name: str, priority: int) -> dict[str, Any]:
         "default_reasoning_level": default_reasoning_level,
         "supported_reasoning_levels": [dict(level) for level in supported_reasoning_levels],
         "shell_type": "shell_command",
+        "tool_mode": "direct",
+        "apply_patch_tool_type": "freeform",
         "visibility": "list",
         "supported_in_api": True,
         "priority": priority,

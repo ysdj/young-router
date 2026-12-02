@@ -99,6 +99,9 @@ class ModelCatalogTests(unittest.TestCase):
                 return_value=[],
             ):
                 write_catalog(path, ["public-model"])
+                fallback = json.loads(path.read_text(encoding="utf-8"))["models"][0]
+                self.assertEqual("direct", fallback["tool_mode"])
+                self.assertEqual("freeform", fallback["apply_patch_tool_type"])
             with mock.patch(
                 "young_router.core.model_catalog.load_native_catalog",
                 return_value=native_models,
@@ -131,6 +134,9 @@ class ModelCatalogTests(unittest.TestCase):
                 return_value=[],
             ):
                 write_catalog(path, ["public-model"])
+                fallback = json.loads(path.read_text(encoding="utf-8"))["models"][0]
+                self.assertEqual("direct", fallback["tool_mode"])
+                self.assertEqual("freeform", fallback["apply_patch_tool_type"])
             with mock.patch(
                 "young_router.core.model_catalog.load_native_catalog",
                 return_value=[native_profile],

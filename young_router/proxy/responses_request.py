@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from typing import NamedTuple
+
 from .. import browser_identity as _browser_identity
+from . import codex_edit_replay as _edit_replay
 from . import request_context as _request_context_module
 from . import routing as _routing_module
 from . import streaming as _streaming_module
@@ -2760,24 +2763,42 @@ _CODEX_TOOL_LOOP_CALL_TYPES = frozenset({"function_call", "custom_tool_call"})
 _CODEX_TOOL_LOOP_OUTPUT_TYPES = frozenset(
     {"function_call_output", "custom_tool_call_output"}
 )
+_CODEX_EXEC_RECEIPT_HEADER = re.compile(
+    r"\AChunk ID: [0-9a-fA-F]+\r?\nWall time: [^\r\n]+\r?\n"
+    r"(?=Process exited with code -?\d+\r?\n)"
+)
+
+
+class _ToolLoopEvidence(NamedTuple):
+    repeated_pairs: int = 0
+    edit_revisits: int = 0
+    tail_tool: Optional[str] = None
+    active_repeated_pairs: int = 0
+    active_edit_revisits: int = 0
+
+    @property
+    def confirmed(self) -> bool:
+        return max(self.active_repeated_pairs, self.active_edit_revisits) >= 3
 
 
 def _codex_replay_tool_loop_pairs(request_kwargs: dict) -> int:
-    """Count identical completed tool calls at the end of a Codex replay.
+    return _codex_replay_tool_loop_evidence(request_kwargs).repeated_pairs
 
-    A normal continuation can repeat a command when its result changes, so the
-    call and its result are compared together.  Only a consecutive tail after
-    the latest user message counts; a new user turn or assistant text resets
-    the run.  The count is used by the request contract to stop a provider
-    from spinning on a command whose result never changes.
-    """
 
-    input_value = request_kwargs.get("input")
+def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoopEvidence:
+    """Keep the strongest completed run since the latest user message."""
+
+    input_value = (request_kwargs or {}).get("input")
     if not isinstance(input_value, list):
-        return 0
+        return _ToolLoopEvidence()
 
     def normalize_tool_output(value: Any) -> Any:
         if isinstance(value, str):
+            header = _CODEX_EXEC_RECEIPT_HEADER.match(value)
+            if header:
+                # The per-execution id and time are not stdout. Keep the
+                # entire exit status and output, even header-like body lines.
+                return value[header.end():]
             normalized = re.sub(
                 r"(?im)^\s*Wall time:\s*[^\r\n]*$",
                 "",
@@ -2822,104 +2843,165 @@ def _codex_replay_tool_loop_pairs(request_kwargs: dict) -> int:
                 return value
         return None
 
-    pending: dict[str, tuple[str, str]] = {}
-    repeated = 0
-    maximum_repeated = 0
-    previous_pair: Optional[tuple[str, str, str]] = None
-    tail_is_output = False
+    # Older turns cannot contribute evidence. In particular, do not parse
+    # all of a long thread's shell history to decide its next user request.
+    start = len(input_value)
+    while start and not (
+        isinstance(input_value[start - 1], dict)
+        and input_value[start - 1].get("role") == "user"
+    ):
+        start -= 1
+    codex_client = _request_has_codex_client_evidence(request_kwargs)
+    edits = _edit_replay.EditRun()
+    pending: dict[str, dict] = {}
+    parallel = False
+    repeated = maximum_repeated = maximum_edits = 0
+    active_edits = 0
+    previous_pair = None
+    tail_tool = None
 
-    for item in input_value:
+    for index in range(start, len(input_value)):
+        item = input_value[index]
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
         role = str(item.get("role") or "").lower()
-        if role == "user":
+        if (
+            role == "developer"
+            and _codex_message_text(item) in _edit_replay.LOOP_RECOVERY_MESSAGES
+        ):
+            # A recovery checkpoint starts a fresh active segment. Keep the
+            # historical maximum for trace metrics, but let a new successful
+            # action proceed without inheriting the old loop budget.
             pending.clear()
+            parallel = False
             repeated = 0
-            maximum_repeated = 0
             previous_pair = None
-            tail_is_output = False
+            active_edits = 0
+            edits.observe(None)
             continue
         if role == "assistant" and _codex_message_text(item).strip():
-            # Codex records a progress sentence between each automatic
-            # continuation.  Keep the pair history across that text: a model
-            # that says "done" and then runs the same command again is still
-            # repeating the same work.  The next user message resets the
-            # sequence above, while a different completed pair resets it at
-            # the comparison below.
+            # A progress sentence is not a new task. Unanswered calls,
+            # however, cannot be evidence of an ordered edit sequence.
+            if pending:
+                edits.observe(None)
+                active_edits = 0
+                repeated = 0
+                previous_pair = None
             pending.clear()
-            tail_is_output = False
+            parallel = False
+            tail_tool = None
             continue
         if item_type in _CODEX_TOOL_LOOP_CALL_TYPES:
+            tail_tool = None
             identifier = item_identifier(item)
-            name = item.get("name")
-            if identifier is None or not isinstance(name, str) or not name:
-                continue
-            argument_key = "input" if item_type == "custom_tool_call" else "arguments"
-            pending[identifier] = (name, canonical(item.get(argument_key)))
-            tail_is_output = False
+            if identifier is not None:
+                parallel = parallel or bool(pending)
+                pending[identifier] = item
             continue
         if item_type not in _CODEX_TOOL_LOOP_OUTPUT_TYPES:
             continue
         identifier = item_identifier(item)
-        if identifier is None:
-            continue
         call = pending.pop(identifier, None)
-        if call is None:
+        serial = not parallel
+        if not pending:
+            parallel = False
+        name = call.get("name") if call else None
+        if (not name or not isinstance(name, str) or call.get("status") not in (None, "completed")
+                or item.get("status") not in (None, "completed") or not serial):
+            previous_pair = tail_tool = None
+            repeated = 0
+            active_edits = 0
+            edits.observe(None)
             continue
-        pair = (*call, canonical(item.get("output"), tool_output=True))
-        if pair == previous_pair:
-            repeated += 1
-        else:
-            maximum_repeated = max(maximum_repeated, repeated)
-            repeated = 1
-            previous_pair = pair
-        tail_is_output = True
-
-    if tail_is_output:
+        output = item.get("output")
+        active_edits = edits.observe(
+            _edit_replay.literal_edit(call, output, codex_client=codex_client)
+        )
+        maximum_edits = max(maximum_edits, active_edits)
+        argument_key = "input" if call.get("type") == "custom_tool_call" else "arguments"
+        pair = (
+            call.get("namespace"), name, canonical(call.get(argument_key)),
+            canonical(output, tool_output=True),
+        )
+        repeated = repeated + 1 if pair == previous_pair else 1
+        previous_pair = pair
         maximum_repeated = max(maximum_repeated, repeated)
-    return maximum_repeated if tail_is_output else 0
+        tail_tool = name
+
+    if not tail_tool or pending:
+        return _ToolLoopEvidence()
+    return _ToolLoopEvidence(
+        maximum_repeated,
+        maximum_edits,
+        tail_tool,
+        repeated,
+        active_edits,
+    )
 
 
-def _codex_replay_tool_loop_tail_name(request_kwargs: dict) -> Optional[str]:
-    """Return the name of the last completed replayed tool call.
+def _codex_replay_apply_patch_context_failure(request_kwargs: Optional[dict]) -> bool:
+    """Return whether the current replay ends after a failed patch context.
 
-    The repeated-pair count deliberately stays a small integer API.  The
-    cleanup contract also needs to distinguish a stuck ordinary command from
-    a lifecycle call, though, because only the latter must retain the
-    descendant barrier.
+    A failed patch is recoverable work, not a completed turn.  Keep this
+    narrow: only the latest ``apply_patch`` output after the last recovery
+    checkpoint can trigger the batch-edit checkpoint.
     """
-
-    input_value = request_kwargs.get("input")
+    input_value = (request_kwargs or {}).get("input")
     if not isinstance(input_value, list):
+        return False
+
+    pending: dict[str, dict[str, Any]] = {}
+    latest_failure = False
+
+    def item_identifier(item: dict[str, Any]) -> Optional[str]:
+        for key in ("call_id", "id"):
+            value = item.get(key)
+            if isinstance(value, str) and value:
+                return value
         return None
 
-    pending: dict[str, str] = {}
-    latest_name: Optional[str] = None
     for item in input_value:
         if not isinstance(item, dict):
             continue
+        role = str(item.get("role") or "").lower()
+        if role == "user":
+            # A new task must not inherit a stale patch failure from the
+            # previous turn.
+            pending.clear()
+            latest_failure = False
+            continue
+        if role == "developer" and _codex_message_text(item) in _edit_replay.LOOP_RECOVERY_MESSAGES:
+            pending.clear()
+            latest_failure = False
+            continue
         item_type = item.get("type")
         if item_type in _CODEX_TOOL_LOOP_CALL_TYPES:
-            identifier = item.get("call_id") or item.get("id")
-            name = item.get("name")
-            if (
-                isinstance(identifier, str)
-                and identifier
-                and isinstance(name, str)
-                and name
-            ):
-                pending[identifier] = name
+            latest_failure = False
+            identifier = item_identifier(item)
+            if identifier is not None:
+                pending[identifier] = item
             continue
         if item_type not in _CODEX_TOOL_LOOP_OUTPUT_TYPES:
             continue
-        identifier = item.get("call_id") or item.get("id")
-        if not isinstance(identifier, str):
+        identifier = item_identifier(item)
+        call = pending.pop(identifier, None)
+        if not call or call.get("name") != "apply_patch":
             continue
-        name = pending.pop(identifier, None)
-        if name is not None:
-            latest_name = name
-    return latest_name
+        if call.get("status") not in (None, "completed") or item.get("status") not in (None, "completed"):
+            continue
+        output = item.get("output")
+        if not isinstance(output, str):
+            output = json.dumps(output, ensure_ascii=False, sort_keys=True)
+        normalized = output.casefold()
+        latest_failure = (
+            "failed to find" in normalized
+            or "could not find" in normalized
+            or "context mismatch" in normalized
+            or "patch failed" in normalized
+            or "does not apply" in normalized
+        )
+    return latest_failure
 
 
 def _codex_replay_trailing_progress_messages(request_kwargs: dict) -> int:

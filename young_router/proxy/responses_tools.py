@@ -239,7 +239,11 @@ def _responses_bridge_tool_description(tool: dict, namespace: Optional[str] = No
         notes.append("Use this only to continue a running exec_command session.")
     elif tool_name == "apply_patch":
         notes.append(
-            "Use this for file edits; inspect files with local read/search commands first."
+            "Use this for file edits after inspecting the current files. Combine related "
+            "edits in one patch with multiple files and multiple hunks as needed. If a "
+            "patch fails because its context no longer matches, re-read the affected "
+            "files and rebuild one patch for the remaining edits against their current "
+            "contents. Verify the edited files before reporting completion."
         )
     elif tool_name in {"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}:
         notes.append("Use this for MCP resources, not normal workspace files.")

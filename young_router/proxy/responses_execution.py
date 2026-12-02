@@ -1577,6 +1577,9 @@ def _wrap_generic_function_for_deployment_failover(
         # native-capable route can receive the local search pair.
         _routing_module._apply_current_selected_deployment_to_request(kwargs)
         for update_request in (
+            # Direct Chat streaming can bypass the deployment pre-call hook.
+            # Decide on the original replay, before either adapter flattens it.
+            _codex_contract_module.with_repeated_tool_loop_contract,
             _responses_request_module._with_codex_openrouter_native_web_search_tool,
             *_responses_request_module._CODEX_REQUEST_INSTRUCTION_STEPS,
         ):
@@ -1624,14 +1627,11 @@ def _wrap_generic_function_for_deployment_failover(
             )
         )
         if responses_tool_adapter_kwargs is not None:
-            # The adapter rebuilds the request after client tools have been
-            # promoted. Re-apply the no-progress contract to that exact body so
-            # the primary upstream call sees ``tool_choice: none`` instead of
-            # only the later hedge/fallback attempt seeing it.
+            # The adapter rebuilds the input after promoting client tools.
+            # Keep the recovery note if that body still needs it.
             repeated_loop_kwargs = (
                 _codex_contract_module.with_repeated_tool_loop_contract(
                     responses_tool_adapter_kwargs,
-                    allow_existing_tool_choice=True,
                 )
             )
             if repeated_loop_kwargs is not None:

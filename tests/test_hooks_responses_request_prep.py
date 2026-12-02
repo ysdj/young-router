@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 
 from hook_test_utils import *
 
@@ -765,11 +766,338 @@ class HookResponsesRequestPrepTests(HookTestCase):
 
         self.assertIsNone(contract.with_progress_message_contract(request))
 
-    def test_codex_repeated_tool_loop_forces_one_final_text_response(self) -> None:
+    # Each old/new pair generates a distinct command, even if the exact-pair
+    # checker strips every volatile line from the output.
+    _EDIT_REVISITS = ("AB", "BC", "CA", "AD", "DA", "AE", "EA")
+    _EDIT_NOOPS = ("AA", "BB", "CC")
+
+    @staticmethod
+    def _custom_pair(index, cmd="pwd", output="same"):
+        call_id = f"call-exec-{index}"
+        return (
+            {"type": "custom_tool_call", "call_id": call_id, "name": "exec",
+             "input": cmd, "status": "completed"},
+            {"type": "custom_tool_call_output", "call_id": call_id, "output": output},
+        )
+
+    @staticmethod
+    def _exec_pair(index, cmd, *, workdir="/repo", status="completed", exit_code=0, stdout=""):
+        call_id = f"call-edit-{index}"
+        return (
+            {
+                "type": "function_call", "name": "exec_command", "namespace": "functions",
+                "call_id": call_id, "status": status,
+                "arguments": json.dumps({"cmd": cmd, "workdir": workdir}),
+            },
+            {
+                "type": "function_call_output", "call_id": call_id,
+                "output": (
+                    f"Chunk ID: {index:06x}\nWall time: 0.{index:04d} seconds\n"
+                    f"Process exited with code {exit_code}\n"
+                    f"Original token count: {len(stdout.split())}\nOutput:\n{stdout}"
+                ),
+            },
+        )
+
+    def _edit_pair(self, index, old, new, *, path="draft.txt", after_write="", **exec_args):
+        cmd = (
+            "python3 - <<'PY'\nfrom pathlib import Path\n"
+            f"p = Path({path!r})\nt = p.read_text()\n"
+            f"t = t.replace({old!r}, {new!r})\np.write_text(t)\n{after_write}PY"
+        )
+        return self._exec_pair(index, cmd, **exec_args)
+
+    def _edit_request(self, items=(), *, codex=True) -> dict:
+        tool = {"type": "function", "name": "exec_command"}
+        if codex:
+            request = self._codex_collaboration_request()
+            request["input"][0]["tools"].append(
+                {"type": "namespace", "name": "functions", "tools": [tool]}
+            )
+        else:
+            request = {
+                "call_type": "aresponses", "tools": [tool],
+                "input": [{"role": "user", "content": "Edit the draft."}],
+            }
+            items = [{k: v for k, v in item.items() if k != "namespace"} for item in items]
+        request["input"].extend(items)
+        return request
+
+    def _assert_no_loop_recovery(self, contract, request):
+        before = deepcopy(request)
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(request))
+        self.assertEqual(request, before)
+
+    def _assert_loop_recovery(self, contract, request):
+        before = deepcopy(request)
+        modified = contract.with_repeated_tool_loop_contract(request)
+        self.assertEqual(request, before)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertIsNot(modified["input"], request["input"])
+
+        note = {
+            "type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": contract._LOOP_RECOVERY_MESSAGE}],
+        }
+        wire = modified.copy()
+        metadata = wire.pop("litellm_metadata", {})
+        for key, value in before.pop("litellm_metadata", {}).items():
+            self.assertEqual(metadata[key], value)
+        self.assertNotIn("codex_repeated_tool_loop_barrier", metadata)
+        self.assertNotIn(contract._INJECTED_TOOL_CHOICE_KEY, metadata)
+        self.assertEqual(wire, {**before, "input": [*before["input"], note]})
+
+        self._assert_no_loop_recovery(contract, modified)
+        # A wire replay loses only the router's metadata, not client fields.
+        self._assert_no_loop_recovery(contract, deepcopy(wire))
+        return modified
+
+    def test_codex_edit_recovery_requests_a_verified_batch_patch(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._edit_request()
+        request["input"][0]["tools"][-1]["tools"].append(
+            {"type": "custom", "name": "apply_patch", "description": "Edit files."}
+        )
+        for index, (old, new) in enumerate(self._EDIT_NOOPS):
+            request["input"].extend(self._edit_pair(index, old, new))
+
+        modified = self._assert_loop_recovery(contract, request)
+
+        message = modified["input"][-1]["content"][0]["text"]
+        self.assertIn("apply_patch", message)
+        self.assertIn("one patch", message)
+        self.assertIn("multiple hunks or file sections", message)
+        self.assertIn("re-read the affected files", message)
+        self.assertIn("deliverable is verified", message)
+
+    def test_codex_patch_context_failure_requests_one_batch_rebuild_then_allows_success(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._edit_request()
+        request["tool_choice"] = "auto"
+        request["input"][0]["tools"].append(
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [{"type": "custom", "name": "apply_patch"}],
+            }
+        )
+        failed_call = {
+            "type": "custom_tool_call",
+            "namespace": "functions",
+            "name": "apply_patch",
+            "call_id": "patch-1",
+            "input": "*** Begin Patch\\n*** Update File: draft.txt\\n@@\\n-old\\n+new\\n*** End Patch",
+            "status": "completed",
+        }
+        failed_output = {
+            "type": "custom_tool_call_output",
+            "call_id": "patch-1",
+            "output": "Failed to find expected context in draft.txt; patch failed.",
+            "status": "completed",
+        }
+        request["input"].extend([failed_call, failed_output])
+
+        recovered = self._assert_loop_recovery(contract, request)
+        self.assertEqual(recovered["tool_choice"], "auto")
+        self.assertEqual(recovered["input"][0]["tools"], request["input"][0]["tools"])
+
+        successful_call = {
+            **failed_call,
+            "call_id": "patch-2",
+            "input": "*** Begin Patch\\n*** Update File: draft.txt\\n@@\\n-old\\n+new\\n*** End Patch",
+        }
+        successful_output = {
+            **failed_output,
+            "call_id": "patch-2",
+            "output": "Applied patch successfully.",
+        }
+        recovered["input"].extend([successful_call, successful_output])
+        self._assert_no_loop_recovery(contract, recovered)
+
+    def test_codex_patch_context_failure_does_not_cross_user_turn(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._edit_request()
+        request["tool_choice"] = "auto"
+        request["input"][0]["tools"].append(
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [{"type": "custom", "name": "apply_patch"}],
+            }
+        )
+        request["input"].extend(
+            [
+                {
+                    "type": "custom_tool_call",
+                    "namespace": "functions",
+                    "name": "apply_patch",
+                    "call_id": "old-patch",
+                    "input": "*** Begin Patch\\n*** Update File: old.txt\\n@@\\n-old\\n+new\\n*** End Patch",
+                    "status": "completed",
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "old-patch",
+                    "output": "Failed to find expected context in old.txt; patch failed.",
+                    "status": "completed",
+                },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Start a new task."}],
+                },
+            ]
+        )
+
+        self._assert_no_loop_recovery(contract, request)
+
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        replay = hooks._responses_request_module
+        for message in replay._edit_replay.LOOP_RECOVERY_MESSAGES:
+            with self.subTest(message=message):
+                request = self._edit_request()
+                for index, (old, new) in enumerate(self._EDIT_NOOPS):
+                    request["input"].extend(self._edit_pair(index, old, new))
+                request["input"].append(
+                    {"role": "developer", "content": [{"type": "input_text", "text": message}]}
+                )
+
+                evidence = replay._codex_replay_tool_loop_evidence(request)
+
+                self.assertEqual(3, evidence.edit_revisits)
+                self.assertEqual(0, evidence.active_edit_revisits)
+                self._assert_no_loop_recovery(contract, request)
+
+    def test_codex_edit_loop_threshold_and_later_completed_call(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        for case, edits, recovers in (
+            ("three returns to A", self._EDIT_REVISITS, True),
+            ("three consecutive no-ops", self._EDIT_NOOPS, True),
+            ("fresh text in the same file", ("AB", "BC", "CD", "DE", "EF"), False),
+            ("one rollback", ("AB", "BA", "AC", "CD"), False),
+            ("interrupted no-ops", ("AA", "BB", "BC", "CC"), False),
+        ):
+            pairs = [self._edit_pair(i, old, new) for i, (old, new) in enumerate(edits)]
+            pairs.append(self._exec_pair(len(edits), "git diff --check"))
+            history = []
+            for count, pair in enumerate(pairs, 1):
+                history.extend(pair)
+                with self.subTest(case=case, completed=count):
+                    request = self._edit_request(history)
+                    if recovers and count == len(edits):
+                        self._assert_loop_recovery(contract, request)
+                    else:
+                        self._assert_no_loop_recovery(contract, request)
+                    if recovers and count > len(edits):
+                        evidence = hooks._responses_request_module._codex_replay_tool_loop_evidence(request)
+                        self.assertEqual(evidence.edit_revisits, 3)
+
+    def test_codex_edit_loop_allows_a_fresh_edit_on_the_same_file_after_recovery(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        for edits in (self._EDIT_REVISITS, self._EDIT_NOOPS):
+            with self.subTest(edits=edits):
+                request = self._edit_request()
+                for i, (old, new) in enumerate(edits):
+                    request["input"].extend(self._edit_pair(i, old, new))
+                recovered = self._assert_loop_recovery(contract, request)
+                recovered["input"].extend(self._edit_pair(len(edits), edits[-1][1], "F"))
+                self._assert_no_loop_recovery(contract, recovered)
+
+    def test_codex_edit_loop_clears_active_revisit_after_a_fresh_same_file_edit(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._edit_request()
+        for index, (old, new) in enumerate(self._EDIT_REVISITS):
+            request["input"].extend(self._edit_pair(index, old, new))
+
+        recovered = self._assert_loop_recovery(contract, request)
+        # The next edit is on the same target and starts at the previous edit's
+        # new value, but reaches a value never seen in the loop.  The historical
+        # maximum remains useful for metrics; it must not keep this new action
+        # under the recovery prompt.
+        recovered["input"].extend(
+            self._edit_pair(len(self._EDIT_REVISITS), self._EDIT_REVISITS[-1][1], "F")
+        )
+        evidence = hooks._responses_request_module._codex_replay_tool_loop_evidence(
+            recovered
+        )
+        self.assertEqual(evidence.edit_revisits, 3)
+        self.assertEqual(evidence.active_edit_revisits, 0)
+        self._assert_no_loop_recovery(contract, recovered)
+
+    def test_codex_edit_loop_requires_successful_isolated_edits_on_one_target(self) -> None:
+        hooks, _ = load_hook_module()
+        apply = hooks._codex_contract_module.with_repeated_tool_loop_contract
+        for case, options in (
+            ("different workdirs", lambda i: {"workdir": f"/repo/{i}"}),
+            ("different files", lambda i: {"path": f"draft-{i}.txt"}),
+            ("different stdout", lambda i: {"stdout": f"{i}\n"}),
+            ("exit 1", lambda i: {"exit_code": 1 if i == 2 else 0}),
+            ("exit 12", lambda i: {"exit_code": 12 if i == 2 else 0}),
+            ("in progress", lambda i: {"status": "in_progress" if i == 2 else "completed"}),
+            ("extra write", lambda _: {"after_write": "with open('audit.log', 'a') as f: f.write('.')\n"}),
+        ):
+            for edits in (self._EDIT_REVISITS, self._EDIT_NOOPS):
+                with self.subTest(case=case, edits=edits):
+                    request = self._edit_request()
+                    for i, (old, new) in enumerate(edits):
+                        request["input"].extend(self._edit_pair(i, old, new, **options(i)))
+                    self.assertIsNone(apply(request))
+
+    def test_codex_edit_loop_requires_serial_pairs_in_the_current_codex_turn(self) -> None:
+        hooks, _ = load_hook_module()
+        apply = hooks._codex_contract_module.with_repeated_tool_loop_contract
+        pairs = [self._edit_pair(i, old, new) for i, (old, new) in enumerate(self._EDIT_NOOPS)]
+        calls, outputs = zip(*pairs)
+        serial = [item for pair in pairs for item in pair]
+        later = self._exec_pair(len(pairs), "git diff --check")
+        user = {"role": "user", "content": "Check the next change."}
+        for case, items in (
+            ("parallel", [*calls, *outputs]),
+            ("unpaired output", [*serial[:-1], {**outputs[-1], "call_id": "unmatched"}]),
+            ("new user turn", [*serial, user, *later]),
+            ("unfinished tail", [*serial, later[0]]),
+        ):
+            with self.subTest(case=case):
+                self.assertIsNone(apply(self._edit_request(items)))
+        with self.subTest(case="plain Responses function without Codex identity"):
+            self.assertIsNone(apply(self._edit_request(serial, codex=False)))
+
+    def test_codex_tool_loops_preserve_explicit_choices_without_a_note(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        for kind, pairs in (
+            ("exact", [self._exec_pair(i, "git diff --check") for i in range(3)]),
+            ("edit", [self._edit_pair(i, *edit) for i, edit in enumerate(self._EDIT_NOOPS)]),
+        ):
+            request = self._edit_request(item for pair in pairs for item in pair)
+            self._assert_loop_recovery(contract, request)
+            for choice in ("required", "none", {"type": "function", "name": "exec_command"}):
+                for field in ("request", "extra_body", "litellm_params"):
+                    with self.subTest(kind=kind, choice=choice, field=field):
+                        fields = {"tool_choice": choice}
+                        if field != "request":
+                            fields = {"tool_choice": "auto", field: fields}
+                        self._assert_no_loop_recovery(contract, {**request, **fields})
+
+    def test_codex_repeated_tool_loop_appends_one_note_to_intact_history(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
         request = self._codex_collaboration_request()
+        request["tool_choice"] = "auto"
+        request["tools"] = [{"type": "custom", "name": "exec"}, {"type": "web_search"}]
+        request["metadata"] = {"origin": "caller"}
+        request["litellm_metadata"] = {"trace_label": "keep"}
         for index in range(3):
+            if index == 1:
+                request["input"].append({"type": "reasoning", "encrypted_content": "opaque+/sig=="})
             request["input"].append(
                 {
                     "role": "assistant",
@@ -781,32 +1109,20 @@ class HookResponsesRequestPrepTests(HookTestCase):
                     ],
                 }
             )
-            call_id = f"call-exec-{index}"
             request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": call_id,
-                        "name": "exec",
-                        "input": 'text(await tools.exec_command({"cmd":"git diff --check"}));',
-                        "status": "completed",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": call_id,
-                        "output": "",
-                    },
-                ]
+                self._custom_pair(index, 'text(await tools.exec_command({"cmd":"git diff --check"}));',
+                                  [{"type": "input_text", "text": "  exact result\r\n"}])
             )
+            if index < 2:
+                self._assert_no_loop_recovery(contract, request)
 
         with self.assertLogs("young_router.route_trace", level="WARNING") as logs:
-            modified = contract.with_repeated_tool_loop_contract(request)
+            self._assert_loop_recovery(contract, request)
 
-        self.assertIsNotNone(modified)
-        assert modified is not None
-        self.assertEqual(modified["tool_choice"], "none")
-        self.assertIn("codex_repeated_tool_loop_barrier", logs.output[0])
-        self.assertIn('"repeated_tool_pairs": 3', logs.output[0])
+        self.assertEqual(len(logs.records), 1)
+        event = json.loads(logs.records[0].getMessage().removeprefix("litellm_route_trace "))
+        self.assertEqual(event["event"], "codex_tool_loop_recovery")
+        self.assertEqual(event["repeated_tool_pairs"], 3)
 
     def test_codex_repeated_tool_loop_requires_the_same_result(self) -> None:
         hooks, _ = load_hook_module()
@@ -841,79 +1157,51 @@ class HookResponsesRequestPrepTests(HookTestCase):
         contract = hooks._codex_contract_module
         request = self._codex_collaboration_request()
         for index, elapsed in enumerate(("0.1s", "0.2s", "0.3s")):
-            call_id = f"call-exec-{index}"
             request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": call_id,
-                        "name": "exec",
-                        "input": 'text(await tools.exec_command({"cmd":"git diff --check"}));',
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": call_id,
-                        "output": f"\nWall time: {elapsed}\nProcess exited with code 0\nFinal output:\n",
-                    },
-                ]
+                self._custom_pair(index, 'text(await tools.exec_command({"cmd":"git diff --check"}));',
+                                  f"\nWall time: {elapsed}\nProcess exited with code 0\nFinal output:\n")
             )
 
         self.assertEqual(
             hooks._responses_request_module._codex_replay_tool_loop_pairs(request),
             3,
         )
-        modified = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(modified)
-        assert modified is not None
-        self.assertEqual(modified["tool_choice"], "none")
+        self._assert_loop_recovery(contract, request)
 
-    def test_codex_repeated_tool_loop_keeps_maximum_run_after_a_later_command(self) -> None:
+    def test_codex_repeated_tool_loop_keeps_maximum_without_blocking_a_new_action(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
         request = self._codex_collaboration_request()
         for index in range(3):
-            call_id = f"call-exec-{index}"
-            request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": call_id,
-                        "name": "exec",
-                        "input": "git diff --check",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": call_id,
-                        "output": "same",
-                    },
-                ]
-            )
-        request["input"].extend(
-            [
-                {
-                    "type": "custom_tool_call",
-                    "call_id": "call-status",
-                    "name": "exec",
-                    "input": "git status --short",
-                },
-                {
-                    "type": "custom_tool_call_output",
-                    "call_id": "call-status",
-                    "output": " M file",
-                },
-            ]
-        )
+            request["input"].extend(self._custom_pair(index, "git diff --check"))
+        recovered = self._assert_loop_recovery(contract, request)
+        for cmd, output in (("git status --short", "same"), ("git diff --check", "changed")):
+            for history in (request["input"], recovered["input"]):
+                with self.subTest(cmd=cmd, output=output, already_prompted=history is recovered["input"]):
+                    later = {**request, "input": [*history, *self._custom_pair(3, cmd, output)]}
+                    self.assertEqual(hooks._responses_request_module._codex_replay_tool_loop_pairs(later), 3)
+                    self._assert_no_loop_recovery(contract, later)
 
-        self.assertEqual(
-            hooks._responses_request_module._codex_replay_tool_loop_pairs(request),
-            3,
-        )
-        modified = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(modified)
-        assert modified is not None
-        self.assertEqual(modified["tool_choice"], "none")
+    def test_codex_exact_loop_requires_paired_calls_in_the_current_turn(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        pairs = [self._custom_pair(i) for i in range(3)]
+        calls, outputs = zip(*pairs)
+        history = [item for pair in pairs for item in pair]
+        user = {"role": "user", "content": "Check again."}
+        for case, items in (
+            ("parallel calls", [*calls, *outputs]),
+            ("unmatched result", [*history[:-1], {**outputs[-1], "call_id": "unmatched"}]),
+            ("next action still pending", [*history, self._custom_pair(3)[0]]),
+            ("new turn after loop", [*history, user]),
+            ("same action across turns", [*history[:2], user, *history[2:]]),
+        ):
+            with self.subTest(case=case):
+                request = self._codex_collaboration_request()
+                request["input"].extend(items)
+                self._assert_no_loop_recovery(contract, request)
 
-    def test_repeated_custom_tool_loop_is_evidence_after_metadata_is_removed(self) -> None:
+    def test_non_codex_exact_tool_loop_does_not_append_recovery_message(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
         request = {
@@ -924,101 +1212,16 @@ class HookResponsesRequestPrepTests(HookTestCase):
             ],
         }
         for index in range(3):
-            request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": f"call-{index}",
-                        "name": "exec",
-                        "input": "pwd",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": f"call-{index}",
-                        "output": "same",
-                    },
-                ]
-            )
+            request["input"].extend(self._custom_pair(index))
 
-        self.assertTrue(contract._is_codex_responses_request(request))
-        modified = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(modified)
-        assert modified is not None
-        self.assertEqual(modified["tool_choice"], "none")
-
-    def test_codex_repeated_tool_loop_does_not_override_an_existing_choice(self) -> None:
-        hooks, _ = load_hook_module()
-        contract = hooks._codex_contract_module
-        request = self._codex_collaboration_request()
-        request["tool_choice"] = "required"
-        for index in range(3):
-            call_id = f"call-exec-{index}"
-            request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": call_id,
-                        "name": "exec",
-                        "input": "pwd",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": call_id,
-                        "output": "same",
-                    },
-                ]
-            )
-
-        self.assertIsNone(contract.with_repeated_tool_loop_contract(request))
-
-    def test_codex_repeated_tool_loop_overrides_an_injected_cleanup_choice(self) -> None:
-        hooks, _ = load_hook_module()
-        contract = hooks._codex_contract_module
-        request = self._as_root_collaboration_request(
-            self._codex_collaboration_request()
-        )
-        self._append_collaboration_call(
-            request,
-            call_id="call-spawn",
-            name="spawn_agent",
-            arguments='{"task_name":"audit","message":"check"}',
-            output='{"agent_name":"/root/audit"}',
-        )
-        for index in range(3):
-            request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": f"call-exec-{index}",
-                        "name": "exec",
-                        "input": "pwd",
-                        "status": "completed",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": f"call-exec-{index}",
-                        "output": "same",
-                    },
-                ]
-            )
-
-        modified = request
-        for step in contract.CODEX_CONTRACT_REQUEST_STEPS:
-            updated = step(modified)
-            if updated is not None:
-                modified = updated
-
-        self.assertEqual(modified["tool_choice"], "none")
+        self.assertFalse(contract._is_codex_responses_request(request))
         self.assertEqual(
-            modified["litellm_metadata"][contract._INJECTED_TOOL_CHOICE_KEY][
-                "original"
-            ],
-            "auto",
+            hooks._responses_request_module._codex_replay_tool_loop_pairs(request),
+            3,
         )
+        self._assert_no_loop_recovery(contract, request)
 
-    def test_codex_repeated_tool_loop_overrides_cleanup_choice_after_marker_loss(self) -> None:
-        hooks, _ = load_hook_module()
-        contract = hooks._codex_contract_module
+    def _loop_request_with_descendant(self):
         request = self._as_root_collaboration_request(
             self._codex_collaboration_request()
         )
@@ -1029,51 +1232,13 @@ class HookResponsesRequestPrepTests(HookTestCase):
             arguments='{"task_name":"audit","message":"check"}',
             output='{"agent_name":"/root/audit"}',
         )
-        request["tool_choice"] = "required"
-        request["litellm_metadata"] = {
-            contract._responses_request_module._CODEX_DESCENDANT_CLEANUP_METADATA_KEY: {
-                "state": "active_descendants",
-                "tool_call_required": True,
-            }
-        }
-        for index in range(3):
-            request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": f"call-exec-{index}",
-                        "name": "exec",
-                        "input": "pwd",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": f"call-exec-{index}",
-                        "output": "same",
-                    },
-                ]
-            )
+        request["tools"] = [{"type": "custom", "name": "exec"}]
+        return request
 
-        modified = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(modified)
-        assert modified is not None
-        self.assertEqual(modified["tool_choice"], "none")
-
-    def test_codex_repeated_ordinary_tool_loop_breaks_stale_active_cleanup(self) -> None:
-        hooks, _ = load_hook_module()
-        contract = hooks._codex_contract_module
-        request = self._as_root_collaboration_request(
-            self._codex_collaboration_request()
-        )
+    def _append_active_loop_snapshot(self, request, index):
         self._append_collaboration_call(
             request,
-            call_id="call-spawn",
-            name="spawn_agent",
-            arguments='{"task_name":"audit","message":"check"}',
-            output='{"agent_name":"/root/audit"}',
-        )
-        self._append_collaboration_call(
-            request,
-            call_id="call-list",
+            call_id=f"call-list-{index}",
             name="list_agents",
             arguments='{"path_prefix":"/root"}',
             output=json.dumps(
@@ -1085,73 +1250,55 @@ class HookResponsesRequestPrepTests(HookTestCase):
                 }
             ),
         )
-        for index in range(3):
-            request["input"].extend(
-                [
-                    {
-                        "type": "custom_tool_call",
-                        "call_id": f"call-exec-{index}",
-                        "name": "exec",
-                        "input": "pwd",
-                        "status": "completed",
-                    },
-                    {
-                        "type": "custom_tool_call_output",
-                        "call_id": f"call-exec-{index}",
-                        "output": "same",
-                    },
-                ]
-            )
 
-        modified = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(modified)
-        assert modified is not None
-        self.assertEqual(modified["tool_choice"], "none")
-
-    def test_codex_repeated_lifecycle_tool_loop_keeps_active_descendant_cleanup(self) -> None:
+    def test_codex_repeated_tool_loop_preserves_injected_cleanup_choices_even_after_marker_loss(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
-        request = self._as_root_collaboration_request(
-            self._codex_collaboration_request()
-        )
-        self._append_collaboration_call(
-            request,
-            call_id="call-spawn",
-            name="spawn_agent",
-            arguments='{"task_name":"audit","message":"check"}',
-            output='{"agent_name":"/root/audit"}',
-        )
-        self._append_collaboration_call(
-            request,
-            call_id="call-list",
-            name="list_agents",
-            arguments='{"path_prefix":"/root"}',
-            output=json.dumps(
-                {
-                    "agents": [
-                        {"agent_name": "/root", "agent_status": "running"},
-                        {"agent_name": "/root/audit", "agent_status": "running"},
-                    ]
-                }
-            ),
-        )
-        for index in range(3):
-            self._append_collaboration_call(
-                request,
-                call_id=f"call-list-{index}",
-                name="list_agents",
-                arguments='{"path_prefix":"/root"}',
-                output=json.dumps(
-                    {
-                        "agents": [
-                            {"agent_name": "/root", "agent_status": "running"},
-                            {"agent_name": "/root/audit", "agent_status": "running"},
-                        ]
-                    }
-                ),
-            )
+        for state, choice in (
+            ("snapshot_invalidated", {"type": "function", "name": "list_agents"}),
+            ("active_descendants", "required"),
+        ):
+            with self.subTest(state=state):
+                request = self._loop_request_with_descendant()
+                if state == "active_descendants":
+                    self._append_active_loop_snapshot(request, 0)
+                for i in range(3):
+                    request["input"].extend(self._custom_pair(i))
 
-        self.assertIsNone(contract.with_repeated_tool_loop_contract(request))
+                before = deepcopy(request)
+                modified = request
+                for step in contract.CODEX_CONTRACT_REQUEST_STEPS:
+                    updated = step(modified)
+                    if updated is not None:
+                        modified = updated
+                self.assertEqual(request, before)
+                self.assertEqual(modified["input"], before["input"])
+                self.assertEqual(modified["tool_choice"], choice)
+                metadata = modified["litellm_metadata"]
+                self.assertEqual(metadata[hooks._CODEX_DESCENDANT_CLEANUP_METADATA_KEY],
+                                 {"state": state, "tool_call_required": True})
+                self.assertEqual(metadata[contract._INJECTED_TOOL_CHOICE_KEY]["original"], "auto")
+                self.assertEqual(metadata[contract._INJECTED_TOOL_CHOICE_KEY]["injected"], choice)
+                self._assert_no_loop_recovery(contract, modified)
+
+                markerless = deepcopy(modified)
+                del markerless["litellm_metadata"][contract._INJECTED_TOOL_CHOICE_KEY]
+                self._assert_no_loop_recovery(contract, markerless)
+
+    def test_codex_loop_recovery_distinguishes_active_lifecycle_calls_from_ordinary_work(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._loop_request_with_descendant()
+        for index in range(3):
+            self._append_active_loop_snapshot(request, index)
+        self.assertEqual(hooks._codex_descendant_cleanup_runtime_state(request), "active_descendants")
+        self.assertEqual(hooks._responses_request_module._codex_replay_tool_loop_pairs(request), 3)
+        self._assert_no_loop_recovery(contract, request)
+
+        for index in range(3):
+            request["input"].extend(self._custom_pair(index))
+        recovered = self._assert_loop_recovery(contract, request)
+        self.assertEqual(hooks._codex_descendant_cleanup_runtime_state(recovered), "active_descendants")
 
     def test_codex_evidence_survives_native_tool_passthrough(self) -> None:
         hooks, _ = load_hook_module()

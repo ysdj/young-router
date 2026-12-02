@@ -1287,6 +1287,155 @@ class HookStreamingToolEventTests(HookTestCase):
         self.assertEqual(events[-1]["response"]["output"][0]["type"], "custom_tool_call")
         self.assertEqual(events[-1]["response"]["output"][0]["id"], "ctc_patch")
 
+    async def test_guarded_responses_stream_round_trips_namespaced_multifile_patch(self) -> None:
+        hooks, _ = load_hook_module()
+        patch = """*** Begin Patch
+*** Update File: src/one.txt
+@@
+-old one
++new one
+@@
+-old one tail
++new one tail
+*** Update File: src/two.txt
+@@
+-old two
++new two
+@@
+-old two tail
++new two tail
+*** End Patch"""
+        arguments = json.dumps({"input": patch}, ensure_ascii=False)
+        split_at = arguments.index("*** Update File: src/two.txt")
+        argument_deltas = (arguments[:split_at], arguments[split_at:])
+
+        async def upstream_stream():
+            yield {
+                "type": "response.created",
+                "response": {"id": "resp_namespaced_patch", "status": "in_progress", "output": []},
+            }
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_apply_patch",
+                    "call_id": "call_apply_patch",
+                    "name": "apply_patch",
+                    "arguments": "",
+                    "status": "in_progress",
+                },
+            }
+            for delta in argument_deltas:
+                yield {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "fc_apply_patch",
+                    "output_index": 0,
+                    "delta": delta,
+                }
+            yield {
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_apply_patch",
+                "output_index": 0,
+                "arguments": arguments,
+            }
+            yield {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_apply_patch",
+                    "call_id": "call_apply_patch",
+                    "name": "apply_patch",
+                    "arguments": arguments,
+                    "status": "completed",
+                },
+            }
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_namespaced_patch",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "function_call",
+                            "id": "fc_apply_patch",
+                            "call_id": "call_apply_patch",
+                            "name": "apply_patch",
+                            "arguments": arguments,
+                            "status": "completed",
+                        }
+                    ],
+                },
+            }
+
+        request_data = {
+            "model": "default-chat",
+            "input": "edit both files",
+            "stream": True,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "apply_patch",
+                    "description": "Apply a patch.",
+                    "parameters": {"type": "object"},
+                    hooks._RESPONSES_BRIDGE_CUSTOM_TOOL_KEY: True,
+                    hooks._RESPONSES_BRIDGE_NAMESPACE_KEY: "functions",
+                }
+            ],
+        }
+        events = [
+            jsonable_stream_chunk(chunk)
+            async for chunk in hooks._yield_guarded_original_stream(
+                [], upstream_stream(), request_data
+            )
+        ]
+
+        added = next(
+            event for event in events if event["type"] == "response.output_item.added"
+        )
+        delta_events = [
+            event
+            for event in events
+            if event["type"] == "response.custom_tool_call_input.delta"
+        ]
+        input_done = next(
+            event
+            for event in events
+            if event["type"] == "response.custom_tool_call_input.done"
+        )
+        item_done = next(
+            event for event in events if event["type"] == "response.output_item.done"
+        )
+        completed = events[-1]["response"]
+        completed_item = completed["output"][0]
+
+        self.assertEqual(added["item"]["type"], "custom_tool_call")
+        self.assertEqual(added["item"]["id"], "ctc_apply_patch")
+        self.assertEqual(added["item"]["call_id"], "call_apply_patch")
+        self.assertEqual(added["item"]["name"], "apply_patch")
+        self.assertEqual(added["item"]["namespace"], "functions")
+        self.assertEqual(
+            [event["item_id"] for event in delta_events],
+            ["ctc_apply_patch", "ctc_apply_patch"],
+        )
+        self.assertEqual("".join(event["delta"] for event in delta_events), patch)
+        self.assertEqual(input_done["item_id"], "ctc_apply_patch")
+        self.assertEqual(input_done["input"], patch)
+        self.assertEqual(item_done["item"]["type"], "custom_tool_call")
+        self.assertEqual(item_done["item"]["id"], "ctc_apply_patch")
+        self.assertEqual(item_done["item"]["call_id"], "call_apply_patch")
+        self.assertEqual(item_done["item"]["name"], "apply_patch")
+        self.assertEqual(item_done["item"]["namespace"], "functions")
+        self.assertEqual(len(completed["output"]), 1)
+        self.assertEqual(completed_item["type"], "custom_tool_call")
+        self.assertEqual(completed_item["id"], "ctc_apply_patch")
+        self.assertEqual(completed_item["call_id"], "call_apply_patch")
+        self.assertEqual(completed_item["name"], "apply_patch")
+        self.assertEqual(completed_item["namespace"], "functions")
+        self.assertEqual(completed_item["input"], patch)
+        self.assertNotIn('"name": "exec"', json.dumps(events, ensure_ascii=False))
+
     async def test_guarded_responses_stream_restores_function_call_from_bare_json_chunks(self) -> None:
         hooks, _ = load_hook_module()
 

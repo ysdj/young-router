@@ -279,6 +279,165 @@ class HookResponsesChatBridgeTests(HookTestCase):
         self.assertEqual(len(calls), 1)
         self.assertNotIn("use_chat_completions_api", calls[0])
 
+    async def test_namespaced_apply_patch_function_fallback_round_trips_one_raw_patch(self) -> None:
+        hooks, _ = load_hook_module()
+        patch = """*** Begin Patch
+*** Update File: src/one.txt
+@@
+-old one
++new one
+@@
+-old one tail
++new one tail
+*** Update File: src/two.txt
+@@
+-old two
++new two
+@@
+-old two tail
++new two tail
+*** End Patch"""
+        history = [
+            {"role": "user", "content": "Apply this change."},
+            {
+                "type": "custom_tool_call",
+                "id": "ctc_apply_patch",
+                "call_id": "call_apply_patch",
+                "name": "apply_patch",
+                "namespace": "functions",
+                "input": patch,
+                "status": "completed",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "id": "ctco_apply_patch",
+                "call_id": "call_apply_patch",
+                "output": "applied",
+            },
+        ]
+        tools = [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a patch.",
+                    }
+                ],
+            }
+        ]
+        calls = []
+
+        class UnsupportedClientTool(Exception):
+            status_code = 400
+
+        async def original_generic_function(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise UnsupportedClientTool(
+                    "Invalid tool type 'namespace': supported values are function."
+                )
+            return {
+                "id": "resp_apply_patch",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "function_call",
+                        "id": "fc_apply_patch",
+                        "call_id": "call_apply_patch",
+                        "name": "apply_patch",
+                        "arguments": json.dumps(
+                            {"input": patch}, ensure_ascii=False
+                        ),
+                        "status": "completed",
+                    }
+                ],
+            }
+
+        request_kwargs = {"original_generic_function": original_generic_function}
+        hooks._with_generic_deployment_failover_wrapper(request_kwargs)
+
+        response = await request_kwargs["original_generic_function"](
+            call_type="aresponses",
+            model="default-chat",
+            input=history,
+            stream=True,
+            tools=tools,
+            model_info={
+                "id": "third-party-responses",
+                "provider": "third-party",
+                "upstream_url_surface": "openai/responses",
+                "supports_responses_function_tools": True,
+            },
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([tool["type"] for tool in calls[0]["tools"]], ["namespace"])
+        self.assertEqual(
+            [tool["type"] for tool in calls[0]["tools"][0]["tools"]],
+            ["custom"],
+        )
+        self.assertEqual(len(calls[1]["tools"]), 1)
+        fallback_tool = calls[1]["tools"][0]
+        self.assertEqual(fallback_tool["type"], "function")
+        self.assertEqual(fallback_tool["name"], "apply_patch")
+        self.assertEqual(
+            fallback_tool[hooks._RESPONSES_BRIDGE_NAMESPACE_KEY],
+            "functions",
+        )
+        self.assertTrue(
+            fallback_tool[hooks._RESPONSES_BRIDGE_CUSTOM_TOOL_KEY]
+        )
+        self.assertIn("Apply a patch.", fallback_tool["description"])
+        self.assertNotIn("exec", fallback_tool["name"])
+        self.assertFalse(calls[1]["parallel_tool_calls"])
+        self.assertEqual(
+            calls[1]["litellm_metadata"][
+                hooks._RESPONSES_TOOL_ADAPTER_FALLBACK_REASON_KEY
+            ],
+            "native_client_tools_unsupported",
+        )
+
+        replayed_call = next(
+            item
+            for item in calls[1]["input"]
+            if item.get("type") == "function_call"
+        )
+        self.assertEqual(replayed_call["name"], "apply_patch")
+        self.assertEqual(replayed_call["call_id"], "call_apply_patch")
+        self.assertEqual(replayed_call["id"], "fc_apply_patch")
+        self.assertEqual(json.loads(replayed_call["arguments"]), {"input": patch})
+        self.assertEqual(
+            len(
+                [
+                    item
+                    for item in calls[1]["input"]
+                    if item.get("type") == "function_call"
+                ]
+            ),
+            1,
+        )
+        self.assertEqual(history[1]["type"], "custom_tool_call")
+        self.assertEqual(history[1]["namespace"], "functions")
+        self.assertEqual(history[1]["input"], patch)
+
+        restored = hooks._normalize_response_tool_search_output(
+            hooks._jsonable(response),
+            hooks._responses_namespace_tool_map(calls[1]["input"], calls[1]),
+            hooks._responses_custom_tool_names(calls[1]["input"], calls[1]),
+        )
+        returned_call = restored["output"][0]
+        self.assertEqual(len(restored["output"]), 1)
+        self.assertEqual(returned_call["type"], "custom_tool_call")
+        self.assertEqual(returned_call["id"], "ctc_apply_patch")
+        self.assertEqual(returned_call["call_id"], "call_apply_patch")
+        self.assertEqual(returned_call["name"], "apply_patch")
+        self.assertEqual(returned_call["namespace"], "functions")
+        self.assertEqual(returned_call["input"], patch)
+        self.assertNotIn("exec", returned_call["name"])
+
     async def test_unknown_client_tools_retry_with_function_bridge_after_native_error(self) -> None:
         hooks, _ = load_hook_module()
         calls = []

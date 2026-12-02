@@ -41,7 +41,7 @@
 - fallback 只在仍有可用兄弟部署时移除失败路线；只有一条路线时不能把同一份字节无界重放。派发、首响应和首帧是不同计时阶段；head/first-frame hedge 不用于生图请求，任何已经交付给客户端的输出都不能被重复重放。
 - 对 `response.incomplete`、工具调用、reasoning、搜索和流结束按 wire 的真实事件处理，不按 HTTP 是否正常关闭猜结局。跨 worker 的冷却、终止、重放缩短和 hedge 记账必须放在共享状态中。
 - Codex 流遇到 `response.incomplete`（`max_messages`）时，只结束本次采样。保留已生成的进度和完整工具调用，让 Codex 自动续跑原任务；不重放已交付内容。只有无生成输出且历史过重时才尝试缩短历史；短请求即使空截断也要续跑，不能因此冷却唯一可用的部署。
-- `incomplete`/`max_messages` 不能被适配器边界误判为完成：重复工具循环的证据须跨请求适配和流式路径传递；比较调用与结果时忽略 `Wall time` 等易变包装字段，并统计本轮历史中的最大重复段。只有确认无进展后才注入 `tool_choice: none` 收口，不能因元数据丢失或后续一次不同调用而放弃保护。
+- `incomplete`/`max_messages` 只结束本次采样，任务继续遵循真实工具结果。重复工具循环证据跨请求适配共享，比较时忽略 `Wall time` 等易变包装字段。确认当前仍无进展后，通过 developer checkpoint 引导模型核对交付、合并剩余编辑并验证，工具声明和客户端 `tool_choice` 继续有效。历史最大重复段用于诊断，恢复 checkpoint 或新进展启动新的活跃段。任务完成由实际交付和模型答复确认。
 - reasoning/image 的 presence 和块顺序是协议的一部分；图片上下文的 Codex/Claude 开关和 wire 形状分别处理，模型上下文统一从 `ModelContextRegistry` 读取。历史压缩或 reasoning 修复第一次只能由上游拒绝触发，后续可依据共享的拒绝记录，且必须保持工具、图片、签名和消息顺序。
 - 协议默认值由上游模型名和已写入的用户字段决定；生图模型走 Images 探测，其他模型按实际 wire 探测。客户端自带的 hosted tools 要保持声明形状；本路由不执行不支持的 computer-use，也不把 hosted 工具静默桥成普通 chat。
 - 1M 上下文是模型 id 的一部分（如 `<id>[1m]`），不能依赖客户端本机偏好；带后缀和裸 id 的路由、上下文记录和客户端 picker 必须由同一套解析规则关联。推理等级和图像模型过滤也要使用共享解析器，不能在 listing、catalog 和请求入口各写一套。

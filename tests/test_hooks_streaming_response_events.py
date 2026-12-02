@@ -5732,3 +5732,143 @@ class TerminalFailureHandoffTests(HookTestCase):
         self.assertIs(
             exception, hooks._take_terminal_failure_for_request(logging_copy)
         )
+
+
+class CodexRepeatedToolLoopResponseBoundaryTests(HookTestCase):
+    def setUp(self) -> None:
+        hooks, _ = load_hook_module()
+        self.hook = hooks.YoungRouterHook()
+
+    def _request(self, *next_items: dict) -> dict:
+        history = [{"role": "user", "content": "List the changed files."}]
+        for i in range(3):
+            call_id = f"call-check-{i}"
+            history.extend((
+                {"type": "function_call", "name": "exec_command", "call_id": call_id,
+                 "status": "completed", "arguments": '{"cmd":"git diff --check"}'},
+                {"type": "function_call_output", "call_id": call_id,
+                 "output": f"Wall time: 0.0{i + 1}s\nProcess exited with code 0\nFinal output:\n"},
+            ))
+        return {
+            "model": "default-chat",
+            "input": [*history, *next_items],
+            "tools": [{"type": "function", "name": "exec_command"}, {"type": "custom", "name": "exec"}],
+            "client_metadata": {"x-codex-turn-metadata": '{"request_kind":"turn"}'},
+            "stream": True,
+            "tool_choice": "auto",
+            "call_type": "aresponses",
+            "proxy_server_request": {"path": "/v1/responses"},
+        }
+
+    async def _deliver(self, request: dict, events: list[dict], snapshot: dict) -> list[dict]:
+        async def upstream():
+            yield {
+                "type": "response.created",
+                "response": {"id": snapshot["id"], "object": "response", "status": "in_progress", "output": []},
+            }
+            for event in events:
+                yield event
+            yield {"type": f"response.{snapshot['status']}", "response": snapshot}
+
+        return [
+            jsonable_stream_chunk(chunk)
+            async for chunk in self.hook.async_post_call_streaming_iterator_hook(None, upstream(), request)
+        ]
+
+    async def test_streamed_exec_and_its_followup_answer_reach_codex(self) -> None:
+        usage = {"input_tokens": 71, "output_tokens": 9, "total_tokens": 80}
+        args = ('{"cmd":"git diff', ' --name-only"}')
+        call = {
+            "type": "function_call", "id": "fc-list", "call_id": "call-list", "name": "exec_command",
+            "arguments": "".join(args), "status": "completed",
+        }
+        pos = {"item_id": call["id"], "output_index": 0}
+        tool_events = [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**call, "arguments": "", "status": "in_progress"}},
+            *({"type": "response.function_call_arguments.delta", **pos, "delta": part} for part in args),
+            {"type": "response.function_call_arguments.done", **pos, "arguments": call["arguments"]},
+            {"type": "response.output_item.done", "output_index": 0, "item": call},
+        ]
+        chunks = await self._deliver(self._request(), tool_events, {
+            "id": "resp-list", "status": "completed", "output": [call], "usage": usage,
+        })
+        self.assertEqual(tool_events, chunks[2:-1])  # after created/in_progress
+        self.assertEqual("response.completed", chunks[-1]["type"])
+        step = chunks[-1]["response"]
+        self.assertEqual([call], step["output"])
+        self.assertFalse(step.get("end_turn"))
+        self.assertEqual(usage, {key: step["usage"][key] for key in usage})
+
+        # Codex replies to the delivered call_id in the next sample of this same task.
+        request = self._request(*step["output"], {
+            "type": "function_call_output", "call_id": step["output"][0]["call_id"], "output": "draft.txt\n",
+        })
+        text = "Only draft.txt changed."
+        answer = {
+            "id": "msg-result", "type": "message", "role": "assistant", "status": "completed",
+            "phase": "final_answer", "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        pos = {"item_id": answer["id"], "output_index": 0, "content_index": 0}
+        answer_events = [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**answer, "content": [], "status": "in_progress"}},
+            {"type": "response.output_text.delta", **pos, "delta": text},
+            {"type": "response.output_text.done", **pos, "text": text},
+            {"type": "response.output_item.done", "output_index": 0, "item": answer},
+        ]
+        chunks = await self._deliver(request, answer_events, {
+            "id": "resp-answer", "status": "completed", "end_turn": True, "output": [answer],
+        })
+        self.assertEqual(answer_events, chunks[2:-1])
+        self.assertEqual("response.completed", chunks[-1]["type"])
+        self.assertIs(True, chunks[-1]["response"]["end_turn"])
+        self.assertEqual([answer], chunks[-1]["response"]["output"])
+
+    async def test_custom_tool_snapshot_max_messages_and_failure_preserve_boundary(self) -> None:
+        call = {
+            "id": "ct-status", "call_id": "call-status", "type": "custom_tool_call", "name": "exec",
+            "input": 'text(await tools.exec_command({cmd:"git status --short"}));', "status": "completed",
+        }
+        progress = {
+            "id": "msg-check", "type": "message", "role": "assistant", "status": "completed",
+            "phase": "commentary", "content": [{"type": "output_text", "text": "Checking file names."}],
+        }
+        usage = {"input_tokens": 63, "output_tokens": 12, "total_tokens": 75}
+        for status in ("completed", "incomplete"):
+            with self.subTest(status=status):
+                snapshot = {"id": "resp-status", "status": status, "output": [progress, call], "usage": usage}
+                if status == "incomplete":
+                    snapshot["incomplete_details"] = {"reason": "max_messages"}
+                chunks = await self._deliver(self._request(), [
+                    {"type": "response.output_item.done", "output_index": 0, "item": progress},
+                ], snapshot)
+                self.assertEqual(
+                    ["response.output_item.done", "response.output_item.added", "response.output_item.done",
+                     "response.completed"], [chunk["type"] for chunk in chunks[2:]],
+                )
+                self.assertEqual((1, 1), (chunks[-3]["output_index"], chunks[-2]["output_index"]))
+                self.assertEqual({**call, "status": "in_progress"}, chunks[-3]["item"])
+                self.assertEqual(call, chunks[-2]["item"])
+                step = chunks[-1]["response"]
+                self.assertEqual([progress, call], step["output"])
+                self.assertEqual(usage, {key: step["usage"][key] for key in usage})
+                if status == "incomplete":
+                    self.assertIs(False, step["end_turn"])
+
+        # A named upstream failure remains a failure even after the same replay
+        # has proved a tool loop; the boundary must not turn it into a final answer.
+        opening = {
+            "type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "custom_tool_call", "name": "exec", "id": "ct-partial", "call_id": "call-partial",
+                     "input": "", "status": "in_progress"},
+        }
+        delta = {"type": "response.custom_tool_call_input.delta", "item_id": "ct-partial",
+                 "output_index": 0, "delta": "text(await "}
+        error = {"code": "insufficient_quota", "message": "This account has no remaining quota."}
+        chunks = await self._deliver(self._request(), [opening, delta], {
+            "id": "resp-refused", "status": "failed", "output": [], "error": error,
+        })
+        self.assertEqual([opening, delta], chunks[2:-1])
+        self.assertEqual("response.failed", chunks[-1]["type"])
+        self.assertEqual(error, chunks[-1]["response"]["error"])
