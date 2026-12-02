@@ -14437,7 +14437,8 @@ const ROUTE_REASON_KEYS: Record<string, Parameters<Translate>[0]> = {
   "upstream-compatible-bad-request": "logs.routeTrace.reasonCompatibility",
   "upstream-gateway-bad-request": "logs.routeTrace.reasonGateway",
   "responses-schema-unsupported": "logs.routeTrace.reasonResponses",
-  "image-parameter-or-capability-bad-request": "logs.routeTrace.reasonResponses",
+  "image-parameter-or-capability-bad-request": "logs.routeTrace.reasonImageCapability",
+  "upstream-request-unprocessable": "logs.routeTrace.reasonUnprocessable",
   "upstream-network-connectivity": "logs.routeTrace.reasonNetwork",
   // The upstream put this model in its own queue and stated when to come back.
   // Without this branch the reason fell to ``other`` and the cell said only
@@ -14478,9 +14479,23 @@ function routeTraceReasonLabel(value: string, translate: Translate): string {
     ?? translate(ROUTE_REASON_KEYS[normalized.toLowerCase()] ?? "logs.routeTrace.reasonUnknown");
 }
 
-function requestErrorReasonLabel(value: string, translate: Translate, fallback = value.trim()): string {
+function requestErrorReasonLabel(value: string, translate: Translate, fallback = value.trim(), record?: Record<string, unknown>): string {
   const normalized = value.trim();
-  const key = ROUTE_REASON_KEYS[normalized.toLowerCase()];
+  let key = ROUTE_REASON_KEYS[normalized.toLowerCase()];
+  // Records written before the image classifier was narrowed stored this
+  // reason for an upstream's generic "reduce the size of the prompt" 400.  A
+  // row that names no image input, no image tool and no Images wire cannot be
+  // describing an image refusal, so it says only what the record still
+  // proves.  New records get ``upstream-request-unprocessable`` instead.
+  if (
+    key === "logs.routeTrace.reasonImageCapability"
+    && record
+    && record.has_image_input !== true
+    && record.has_image_generation_tool !== true
+    && !/image/i.test(`${compactLogValue(record.client_surface)} ${compactLogValue(record.upstream_surface)}`)
+  ) {
+    key = "logs.routeTrace.reasonRequestRefused";
+  }
   // Details retain unrecognized reasons verbatim; the status cell only uses
   // a known label or the HTTP status the record actually carries.
   return upstreamStatusReasonLabel(normalized, translate) ?? (key ? translate(key) : fallback);
@@ -14520,7 +14535,7 @@ function requestStatusLabel(value: string, translate: Translate, record?: Record
     const error = asRecord(record.error);
     const reasonCode = compactLogValue(error.reason);
     const httpStatus = compactLogValue(error.status_code);
-    details.push(requestErrorReasonLabel(reasonCode === "other" ? "" : reasonCode, translate, httpStatus ? `HTTP ${httpStatus}` : ""));
+    details.push(requestErrorReasonLabel(reasonCode === "other" ? "" : reasonCode, translate, httpStatus ? `HTTP ${httpStatus}` : "", record));
     // A queued upstream states its own wait.  The cell carries the delay the
     // way the route trace does, so the reader sees the same number the router
     // will obey instead of guessing from two rows thirty seconds apart.

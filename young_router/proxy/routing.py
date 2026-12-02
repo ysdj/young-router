@@ -7144,6 +7144,12 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         reason = "upstream-request-body-too-large"
     elif _is_responses_schema_unsupported_error(exception):
         reason = "responses-schema-unsupported"
+    elif _is_upstream_request_unprocessable_error(exception):
+        # The upstream's own generic refusal ("The request could not be
+        # processed by the model").  Read as an image capability refusal it
+        # claimed a chat-to-chat turn was a Responses request the route did not
+        # support; the upstream said neither.
+        reason = "upstream-request-unprocessable"
     elif _is_image_parameter_or_capability_bad_request_error(exception):
         reason = "image-parameter-or-capability-bad-request"
     elif _is_upstream_model_not_found_error(exception):
@@ -8208,6 +8214,28 @@ def _is_terminal_prompt_or_policy_error(exception: Exception) -> bool:
     }
 
 
+def _is_upstream_request_unprocessable_error(exception: Exception) -> bool:
+    """Whether the upstream said it could not process the request it was sent.
+
+    A relay passes Gemini's generic refusal through unchanged: "The request
+    could not be processed by the model. Please retry; if the error persists,
+    reduce the size of the prompt or conversation history."  The sentence names
+    no image and no Responses wire, so classifying it as an image capability
+    refusal made a chat-to-chat turn read as 上游不支持 Responses 请求格式.  It
+    is a request-level refusal a sibling route can still answer, which is why
+    the failover walk treats it like the other 400s above.
+    """
+
+    if _exception_status_code(exception) not in (400, 422):
+        return False
+    if _is_terminal_prompt_or_policy_error(exception):
+        return False
+    text = _exception_text(exception)
+    if not text:
+        return False
+    return "could not be processed by the model" in text
+
+
 def _is_image_parameter_or_capability_bad_request_error(exception: Exception) -> bool:
     if _exception_status_code(exception) not in (400, 422):
         return False
@@ -8218,6 +8246,10 @@ def _is_image_parameter_or_capability_bad_request_error(exception: Exception) ->
     text = _exception_text(exception)
     if not text:
         return False
+    # ``size``, ``quality``, ``resolution`` and ``dimension`` describe a text
+    # request too -- "reduce the size of the prompt" is the upstream asking for
+    # a shorter history, not an Images parameter.  Only a marker that names an
+    # image, or the parameter phrase itself, identifies an image refusal.
     image_markers = (
         "image",
         "images/",
@@ -8227,11 +8259,15 @@ def _is_image_parameter_or_capability_bad_request_error(exception: Exception) ->
         "output_format",
         "output format",
         "output_compression",
-        "quality",
-        "size",
-        "resolution",
-        "dimension",
-        "aspect ratio",
+        "invalid size",
+        "unsupported size",
+        "size must",
+        "invalid quality",
+        "unsupported quality",
+        "invalid dimensions",
+        "unsupported dimensions",
+        "invalid aspect ratio",
+        "unsupported aspect ratio",
     )
     if not any(marker in text for marker in image_markers):
         return False
@@ -9168,6 +9204,10 @@ def _is_priority_deployment_failover_error(exception: Exception) -> bool:
     if _is_upstream_deployment_failover_error(exception):
         return True
     if _is_upstream_gateway_bad_request_error(exception):
+        return True
+    if _is_upstream_request_unprocessable_error(exception):
+        # The route could not process these bytes; a sibling of the same group
+        # may, so the attempt advances instead of ending the turn here.
         return True
     if _is_image_parameter_or_capability_bad_request_error(exception):
         return True

@@ -4058,6 +4058,54 @@ class HookRoutingTests(HookTestCase):
         self.assertTrue(hooks._is_image_parameter_or_capability_bad_request_error(exc))
         self.assertTrue(hooks._is_priority_deployment_failover_error(exc))
 
+    def test_unprocessable_model_request_is_not_an_image_or_responses_refusal(self) -> None:
+        """A chat-to-chat turn must not be labeled a Responses refusal.
+
+        Live 2026-12-01 15:19: a C→C chat request whose upstream answered
+        ``the request could not be processed by the model ... reduce the size
+        of the prompt or conversation history`` was read as an image capability
+        refusal, and the Log tab then told the reader 上游不支持 Responses 请求
+        格式.  The upstream named neither an image nor the Responses wire.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        exc = RuntimeError(
+            "litellm.BadRequestError: OpenAIException - upstream 400 "
+            "invalid_argument: the request could not be processed by the "
+            "model. please retry; if the error persists, reduce the size of "
+            "the prompt or conversation history. "
+            '{"error":{"message":"the request could not be processed by the '
+            'model.","type":"invalid_request_error",'
+            '"code":"invalid_argument"}}'
+        )
+        exc.status_code = 400
+
+        self.assertTrue(hooks._is_upstream_request_unprocessable_error(exc))
+        self.assertFalse(hooks._is_image_parameter_or_capability_bad_request_error(exc))
+        self.assertFalse(hooks._is_responses_schema_unsupported_error(exc))
+        self.assertTrue(hooks._is_priority_deployment_failover_error(exc))
+        self.assertEqual(
+            hooks._trace_exception(exc)["reason"],
+            "upstream-request-unprocessable",
+        )
+
+    def test_a_text_size_refusal_is_not_an_image_parameter_refusal(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        exc = RuntimeError(
+            "invalid_request_error: reduce the size of the prompt or "
+            "conversation history"
+        )
+        exc.status_code = 400
+
+        self.assertFalse(hooks._is_image_parameter_or_capability_bad_request_error(exc))
+
+    def test_an_image_size_refusal_still_is_one(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        exc = RuntimeError("invalid_request_error: invalid size for image output")
+        exc.status_code = 400
+
+        self.assertTrue(hooks._is_image_parameter_or_capability_bad_request_error(exc))
+
     def test_responses_schema_bad_request_is_not_deployment_failover(self) -> None:
         hooks, _proxy_server = load_hook_module()
         exc = RuntimeError(
