@@ -63,6 +63,7 @@ $ConnectWorkBuddyWork = Join-Path $StagingCache "connect-workbuddy"
 $ConnectQoderWork = Join-Path $StagingCache "connect-qoder"
 $OurFreeModelWork = Join-Path $StagingCache "our-free-model"
 $DshVisionRouterWork = Join-Path $StagingCache "dsh-vision-router"
+$AntigravityAddModelWork = Join-Path $StagingCache "antigravity-add-model"
 $ContextAttachmentManagerWork = Join-Path $StagingCache "context-attachment-manager"
 
 function Copy-CoreSource {
@@ -139,6 +140,14 @@ try {
   $DshVisionRouterUpdater = Join-Path $ProjectRoot "scripts\update_dsh_vision_router.py"
   & uv run --no-project --python 3.12 $DshVisionRouterUpdater --output $DshVisionRouterWork
   if ($LASTEXITCODE -ne 0) { throw "Could not update the bundled dsh-vision-router package." }
+  # The native-model addon is what lets Antigravity list beyond the Enterprise
+  # Gateway's 32-placeholder ring.  Ask upstream for its current default-branch
+  # commit before staging; an unreachable upstream is never treated as current.
+  $AntigravityAddModelUpdater = Join-Path $ProjectRoot "scripts\update_antigravity_add_model.py"
+  & uv run --no-project --python 3.12 $AntigravityAddModelUpdater --output $AntigravityAddModelWork --check
+  if ($LASTEXITCODE -eq 4) { throw "Could not reach the antigravity-add-model upstream; the native catalog support cannot be verified." }
+  & uv run --no-project --python 3.12 $AntigravityAddModelUpdater --output $AntigravityAddModelWork
+  if ($LASTEXITCODE -ne 0) { throw "Could not update the bundled antigravity-add-model addon." }
   # The image-context pass copies Context Attachment Manager's placeholder wording
   # and reads its selection file, so every build re-checks that release.
   $ContextAttachmentManagerUpdater = Join-Path $ProjectRoot "scripts\update_context_attachment_manager.py"
@@ -195,6 +204,7 @@ try {
   Copy-CoreSource $ConnectQoderWork (Join-Path $Core "young_router\adapters\connect-qoder")
   Copy-CoreSource $OurFreeModelWork (Join-Path $Core "young_router\adapters\our-free-model")
   Copy-CoreSource $DshVisionRouterWork (Join-Path $Core "young_router\adapters\dsh-vision-router")
+  Copy-CoreSource $AntigravityAddModelWork (Join-Path $Core "young_router\adapters\antigravity-add-model")
   Get-ChildItem -LiteralPath $Core -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
   Get-ChildItem -LiteralPath $Core -Recurse -File -Include "*.pyc", "*.pyo" | Remove-Item -Force
 
@@ -363,6 +373,9 @@ print('young-router-modelprint-tables-ok')
   if (-not (Test-Path (Join-Path $Core "young_router\adapters\our-free-model\src\core\runtime.js")) -or
       -not (Test-Path (Join-Path $Core "young_router\adapters\our-free-model\src\forward.js"))) {
     throw "The bundled Our Free Model sources are missing."
+  }
+  if (-not (Test-Path (Join-Path $Core "young_router\adapters\antigravity-add-model\scripts\deploy.mjs"))) {
+    throw "The bundled antigravity-add-model addon is missing."
   }
   if (-not (Test-Path (Join-Path $Core "young_router\adapters\dsh-vision-router\lib\core-primitives.js"))) {
     throw "The bundled dsh-vision-router package is missing."

@@ -4596,6 +4596,23 @@ def install_all() -> None:
         _claude_desktop_listing.install_patch()
 
     _install_one("install_patch", _install_claude_desktop_listing)
+    # Antigravity's catalog is another envelope over the same authenticated
+    # listing.  The POSIX launcher registers it in ``proxy.gateway``; Windows
+    # starts LiteLLM's own app, so the startup patch installs the same view
+    # here.  ``register`` is idempotent, and a host that already served it
+    # through ``gateway`` is not wired twice.
+    def _install_antigravity_catalog() -> None:
+        from . import antigravity as _antigravity
+
+        # A stub or a host without the LiteLLM app has nothing to wrap; the
+        # POSIX launcher registers the view itself, so this is not a failure.
+        try:
+            from litellm.proxy.proxy_server import app
+        except (ImportError, AttributeError):
+            return
+        _antigravity.register(app)
+
+    _install_one("install_antigravity_catalog", _install_antigravity_catalog)
     _install_one('_install_chatgpt_account_credential_patch', lambda: _install_chatgpt_account_credential_patch())
     _install_one('_install_pre_call_token_count_patch', lambda: _install_pre_call_token_count_patch())
     _install_one('_install_integer_order_tiers_patch', lambda: _install_integer_order_tiers_patch())

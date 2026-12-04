@@ -190,6 +190,9 @@ _DOMAIN_ALIASES = {
     "codex_settings": "codex",
     "claude-settings": "claude",
     "claude_settings": "claude",
+    "antigravity": "antigravity",
+    "antigravity-settings": "antigravity",
+    "antigravity_settings": "antigravity",
     "runtime-settings": "runtime",
     "runtime_settings": "runtime",
     "webdav-settings": "webdav",
@@ -267,6 +270,8 @@ def _default_domain_state(name: str) -> dict[str, Any]:
         return {"tabs": list(LOG_TABS), "revision": 0}
     if name == "codex":
         return {"config_exists": False, "auth_file_exists": False, "revision": 0}
+    if name == "antigravity":
+        return {"config_exists": False, "uses_local_api": False, "uses_yrapi_api": False, "revision": 0}
     return {"revision": 0}
 
 
@@ -2069,6 +2074,7 @@ class CoreStore:
 
         from .domains._shared import _default_provider_config_path, _default_runtime_root, runtime_settings_path_for
         from ..webdav import core as webdav_core
+        from .domains.antigravity import AntigravitySettingsDomain
         from .domains.claude import ClaudeSettingsDomain
         from .domains.clients import ClientSettingsDomain
         from .domains.codex import CodexSettingsDomain
@@ -2252,6 +2258,15 @@ class CoreStore:
             adapters.append(claude_factory())
         except Exception:
             adapters.append(RecoverableDomain("claude", claude_factory))
+        antigravity_factory: Callable[[], DomainAdapter] = lambda: AntigravitySettingsDomain(
+            config_path,
+            runtime_settings_path=resolved_runtime_settings_path,
+            runtime_root=resolved_runtime_root,
+        )
+        try:
+            adapters.append(antigravity_factory())
+        except Exception:
+            adapters.append(RecoverableDomain("antigravity", antigravity_factory))
         clients_factory: Callable[[], DomainAdapter] = lambda: ClientSettingsDomain()
         try:
             adapters.append(clients_factory())
@@ -3761,6 +3776,11 @@ class CoreStore:
         elif name == "claude":
             if document not in {"settings", "desktop", "developer"}:
                 raise CoreError("invalid_editor", "The requested editor is unavailable")
+        elif name == "antigravity":
+            # The App and its CLI read one gateway document.  It is the only
+            # file this domain owns, and the UI can name no path of its own.
+            if document != "config":
+                raise CoreError("invalid_editor", "The requested editor is unavailable")
         elif name == "clients":
             # Every external-client file is a registered document; the UI can
             # never name a path, only one of these Core-owned ids.
@@ -3785,15 +3805,15 @@ class CoreStore:
 
         This read-only operation is the single Core surface that returns a
         local path, and it only ever names the registered files owned by the
-        Codex, Claude, and external-client adapters.  File contents never
-        travel here; they stay behind the authenticated editor lease.  Every
-        row carries the file's real ``path`` for the pane's own actions next to
-        the home-shortened ``display_path`` it shows.
+        Codex, Claude, Antigravity, and external-client adapters.  File
+        contents never travel here; they stay behind the authenticated editor
+        lease.  Every row carries the file's real ``path`` for the pane's own
+        actions next to the home-shortened ``display_path`` it shows.
         """
 
-        with self._domain_scope("codex", "claude", "clients"):
+        with self._domain_scope("codex", "claude", "antigravity", "clients"):
             files: list[dict[str, Any]] = []
-            for name in ("codex", "claude", "clients"):
+            for name in ("codex", "claude", "antigravity", "clients"):
                 adapter = self._domains.get(name)
                 provider = getattr(adapter, "client_files", None)
                 if not callable(provider):
@@ -3852,6 +3872,9 @@ class CoreStore:
             elif name == "clients":
                 reader = getattr(adapter, "raw_text", None)
                 text = reader(document) if callable(reader) else None
+            elif name == "antigravity":
+                reader = getattr(adapter, "raw_text", None)
+                text = reader(document=document, include_sensitive=True) if callable(reader) else None
             elif name == "webdav":
                 # The local side of the comparison: the file as it is on disk,
                 # which is the state the stopped sync compared.
@@ -3890,6 +3913,9 @@ class CoreStore:
             elif name == "clients":
                 reader = getattr(_adapter, "baseline_text", None)
                 text = reader(document) if callable(reader) else None
+            elif name == "antigravity":
+                reader = getattr(_adapter, "baseline_text", None)
+                text = reader(document=document) if callable(reader) else None
             elif name == "webdav":
                 # What the local side is compared against: the remote copy the
                 # stopped run kept aside, so the diff is the same two texts the
@@ -3968,7 +3994,7 @@ class CoreStore:
                 revision = self._revision
             self._check_revision(revision)
             payload: dict[str, Any]
-            if name == "codex" or name == "clients":
+            if name == "codex" or name == "clients" or name == "antigravity":
                 payload = {"document": document, "text": text}
             else:
                 payload = {"document": document, "raw_json": text}

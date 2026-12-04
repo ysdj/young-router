@@ -48,6 +48,7 @@ export type ConfigDomain =
   | "providers_models"
   | "codex"
   | "claude"
+  | "antigravity"
   | "clients"
   | "runtime"
   | "webdav"
@@ -62,7 +63,7 @@ export type LanguagePreference = "system" | "en" | "zh-Hans";
  * their own structured settings; ``clients`` owns the remaining external
  * desktop client configuration files.
  */
-export type EditorDomain = "codex" | "claude" | "clients" | "webdav";
+export type EditorDomain = "codex" | "claude" | "antigravity" | "clients" | "webdav";
 
 /** Documents the authenticated raw editor can open, per owning domain. */
 export type EditorDocument =
@@ -96,9 +97,9 @@ export interface ClientFile {
    * their own documents but share the pane's one Claude entry, so ``app`` is
    * what tells the two file groups apart.
    */
-  client: "codex" | "claude" | "pi" | "dsh" | "opencode";
+  client: "codex" | "claude" | "antigravity" | "pi" | "dsh" | "opencode";
   app?: "claudeCode" | "claudeDesktop";
-  domain: "codex" | "claude" | "clients";
+  domain: "codex" | "claude" | "antigravity" | "clients";
   document:
     | "config"
     | "auth"
@@ -546,7 +547,7 @@ export interface IpcParams {
   logs: { tab: LogTab; revision?: number };
   editor:
     | {
-      domain: "codex" | "claude" | "clients" | "webdav";
+      domain: "codex" | "claude" | "antigravity" | "clients" | "webdav";
       document:
         | "config"
         | "auth"
@@ -584,7 +585,7 @@ export interface IpcResults {
   disk_state: { revision: number; disk: Partial<Record<ConfigDomain, DiskState>> };
   logs: { changed: boolean; revision: number; log: LogView | null };
   editor: {
-    domain: "codex" | "claude" | "clients" | "webdav";
+    domain: "codex" | "claude" | "antigravity" | "clients" | "webdav";
     document:
       | "config"
       | "auth"

@@ -52,6 +52,7 @@ HOOK_MODULE_NAMES = (
     "adapters.dsh_vision_router",
     "proxy.streaming_recovery",
     "proxy.streaming",
+    "proxy.antigravity",
     "proxy.hook",
 )
 

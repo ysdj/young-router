@@ -582,7 +582,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
 
     def test_assistant_settings_use_one_shared_surface_with_active_domain_actions(self) -> None:
         for marker in (
-            'type AssistantSettingsDomain = "codex" | "claude" | "clients";',
+            'type AssistantSettingsDomain = "codex" | "claude" | "antigravity" | "clients";',
             'const settingsRoute = isAssistantSettingsRoute(route);',
             'const domain = settingsRoute ? undefined : domainForRoute(route);',
             '<AssistantSettingsWorkspace',
@@ -592,7 +592,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "<SettingsActionRow",
             'const stagedDomainsForRoute = useCallback((currentSnapshot: { drafts: CoreSnapshot["drafts"] } | undefined): ConfigDomain[] => {',
             'if (settingsRoute) {',
-            'return (["codex", "claude", "clients"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);',
+            'return (["codex", "claude", "antigravity", "clients"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);',
             'const dirtyDomains = stagedDomainsForRoute(current);',
             'for (const name of dirtyDomains) {',
             'const needsDiscardConfirmation = routeHasStagedChanges(current);',
@@ -4637,6 +4637,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # rightmost column is the shared header band's own divider. A rule per
         # switch and per file (plus a trailing one) turned the pane into a
         # stack of separators.
+        self.assertIn('{ client: "antigravity", titleKey: "clients.antigravity", hintKey: "clients.antigravityFilesHint" },', self.ui)
+        self.assertIn('{selectedClient === "antigravity" ? <>', self.ui)
+        # The pane explains the catalog; it does not surface a default model
+        # the client owns and the user cannot edit from here.
+        self.assertNotIn("antigravity.defaultModel", self.ui)
+        self.assertNotIn("antigravityDefaultModel", self.ui)
+        self.assertNotIn("antigravity.restartHint", self.ui)
         self.assertIn('const SETTINGS_FIELD: ViewStyle = { minWidth: 0, alignSelf: "stretch", gap: 2 };', self.ui)
         self.assertIn('const SETTINGS_FIELD_LIST: ViewStyle = { gap: 10 };', self.ui)
         # The client files below the fields start on the fields' own label x.

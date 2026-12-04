@@ -12,6 +12,7 @@ everything it imports is imported once for every worker.
 
 from litellm.proxy.proxy_server import app as app  # noqa: F401  (uvicorn target)
 
+from . import antigravity as _antigravity
 from . import claude_desktop_listing as _claude_desktop_listing
 from . import image_context_endpoint as _image_context_endpoint
 from . import local_listing_key as _local_listing_key
@@ -40,6 +41,11 @@ _local_listing_key.register(app)
 # every other client's /v1/models read.
 _claude_desktop_listing.register(app)
 _claude_desktop_listing.install_patch()
+# Antigravity's own catalog read is the same authenticated listing in another
+# envelope.  Registered after the Claude view so it is the outermost rewrite:
+# it sees the answer LiteLLM already authorised, including a keyless localhost
+# discovery that ``local_listing_key`` supplied the master key for.
+_antigravity.register(app)
 # The fetch tool of the image-context pass, when this host has to serve it
 # itself: a gateway whose client is elsewhere has no configuration file to edit.
 _image_context_endpoint.register(app)

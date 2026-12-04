@@ -1819,6 +1819,17 @@ class ModelContextRegistry:
         self._route_index_cache = index
         return index
 
+    def public_names(self) -> list[str]:
+        """The public model names this registry's route document declares.
+
+        Ordered as the configuration states them.  A client-side view that has
+        to resolve one of the router's own ids before deployment selection (the
+        Antigravity catalog's ``<name>:<level>`` spelling) uses this when the
+        running router is not available to answer ``public_model_names``.
+        """
+
+        return list(self._route_index())
+
     def _load_route_deployments(self, public_name: str) -> list[dict[str, Any]]:
         """Return full deployment mappings for every route of a public model."""
 
@@ -1829,6 +1840,27 @@ class ModelContextRegistry:
         # ``model_info`` mappings are shared with the cached index, so callers
         # must treat the result as read-only.
         return [dict(deployment) for deployment in deployments]
+
+    def vision_for(self, public_name: str) -> bool | None:
+        """Whether every route of this public model accepts image input.
+
+        ``None`` means no route states the capability.  A mixed group answers
+        ``False``: a client offered an image on a route that cannot read it
+        would fail the turn, so the conservative answer is the one that keeps
+        the image out.  The routes' own ``model_info`` is the only source; a
+        model's public name may be an alias the provider catalog never saw.
+        """
+
+        values: list[bool] = []
+        for deployment in self._load_route_deployments(public_name):
+            model_info = deployment.get("model_info")
+            if not isinstance(model_info, Mapping):
+                continue
+            for key in ("supports_vision", "supports_responses_image_input"):
+                value = model_info.get(key)
+                if isinstance(value, bool):
+                    values.append(value)
+        return all(values) if values else None
 
     def search_tool_capability_for(self, public_name: str) -> str | None:
         """Resolve how this public model can search the web."""

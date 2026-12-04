@@ -121,7 +121,7 @@ type ServiceOperation = "start" | "stop" | "restart" | "reload" | "health";
 // whole set because a staged draft and a disk marker are answered per domain,
 // and one list keeps both questions in a single small round trip instead of a
 // projection that carries every settings document.
-const APPLY_PLAN_DOMAINS: ConfigDomain[] = ["providers_models", "relay_accounts", "runtime", "language", "codex", "claude", "clients", "webdav", "logs"];
+const APPLY_PLAN_DOMAINS: ConfigDomain[] = ["providers_models", "relay_accounts", "runtime", "language", "codex", "claude", "antigravity", "clients", "webdav", "logs"];
 // Launch-time service starts are retried on this backoff: a login-time launch
 // competes with every other start-up item, and a proxy whose workers failed to
 // spawn then must come back without the user relaunching the app.
@@ -151,9 +151,9 @@ const SERVICE_SETTLED_RECONCILE_MS = 15_000;
 // interval because this is the state the user is standing in front of.
 const SERVICE_UNHEALTHY_RECONCILE_MS = 5_000;
 const CORE_SNAPSHOT_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000, 4_000, 8_000, 15_000] as const;
-type EditableDiskDomain = "codex" | "claude" | "clients" | "providers_models" | "runtime" | "webdav";
+type EditableDiskDomain = "codex" | "claude" | "antigravity" | "clients" | "providers_models" | "runtime" | "webdav";
 type RawEditorConflictResolution = "reload" | "keep";
-type AssistantSettingsDomain = "codex" | "claude" | "clients";
+type AssistantSettingsDomain = "codex" | "claude" | "antigravity" | "clients";
 type RawEditorConflictHandler = (domain: AssistantSettingsDomain, document: EditorDocument) => Promise<RawEditorConflictResolution>;
 type RawEditorDocument = EditorDocument;
 type DataManagementTab = "import" | "export" | "webdav";
@@ -1989,7 +1989,7 @@ function isSettingsRoute(route: AppRoute): boolean {
 }
 
 function isEditableDiskDomain(value: ConfigDomain | undefined): value is EditableDiskDomain {
-  return value === "providers_models" || value === "codex" || value === "claude" || value === "clients" || value === "runtime" || value === "webdav";
+  return value === "providers_models" || value === "codex" || value === "claude" || value === "antigravity" || value === "clients" || value === "runtime" || value === "webdav";
 }
 
 function ensureSelectedOption(options: AssistantSettingOption[], value: string): AssistantSettingOption[] {
@@ -3320,7 +3320,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     if (settingsRoute) {
       // The external-settings pane stages the raw client documents of all
       // three owning domains together; one Apply writes every dirty file.
-      return (["codex", "claude", "clients"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);
+      return (["codex", "claude", "antigravity", "clients"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);
     }
     if (route === "data-management") {
       return DATA_MANAGEMENT_DIRTY_DOMAINS.filter((name) => currentSnapshot?.drafts[name]?.dirty);
@@ -3390,7 +3390,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     try {
       const preferred: ConfigDomain[] = code === "provider_model_invalid" || code === "apply_failed"
         ? [domain ?? "providers_models"]
-        : domain ? [domain] : ["providers_models", "relay_accounts", "codex", "claude", "clients", "runtime", "webdav"];
+        : domain ? [domain] : ["providers_models", "relay_accounts", "codex", "claude", "antigravity", "clients", "runtime", "webdav"];
       // Core keeps the validation that refused the Apply across its rollback,
       // and that summary is the only one describing the draft the user still
       // holds.  Read it first: asking for a fresh `validate` would re-check the
@@ -3637,7 +3637,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     const providerDeletion = targetDomain === "providers_models" && isPriorityMutationAction(type);
     const staged = await runOutcome(async () => {
       const result = await enqueueDispatch(type, payload, targetDomain);
-      if (targetDomain === "codex" || targetDomain === "claude") {
+      if (targetDomain === "codex" || targetDomain === "claude" || targetDomain === "antigravity") {
         setSettingsRawReloadToken((current) => current + 1);
       }
       return result;
@@ -3782,7 +3782,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // configuration every few seconds.
   const monitoredDiskDomains = useMemo<EditableDiskDomain[]>(() => {
     if (!isSettingsRoute(route)) return [];
-    if (settingsRoute) return ["codex", "claude", "clients"];
+    if (settingsRoute) return ["codex", "claude", "antigravity", "clients"];
     return isEditableDiskDomain(domain) ? [domain] : [];
   }, [domain, route, settingsRoute]);
   useEffect(() => {
@@ -4048,7 +4048,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
           revision.current = nextRevision;
         }
       }
-      if (domains.includes("codex") || domains.includes("claude") || domains.includes("clients")) {
+      if (domains.includes("codex") || domains.includes("claude") || domains.includes("antigravity") || domains.includes("clients")) {
         setSettingsRawBaselineToken((current) => current + 1);
       }
       // Core restarts the managed proxy for providers_models and runtime
@@ -4717,6 +4717,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // catalog, unchecked removes the pointer so Codex keeps its built-in list.
   const claudeState = asRecord(domainState(snapshot, "claude"));
   const claudeClients = asRecord(claudeState.clients);
+  const antigravityState = asRecord(domainState(snapshot, "antigravity"));
   // One strip per window. Backup & sync reports per tab, so the strip shows the
   // active tab's own result; every other route reports its own work here.
   // A wait is never Ready.  A counted run clears its result before it starts,
@@ -4765,6 +4766,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       onToggleClaudeAutoMode={(enabled) => dispatch("claude.auto_mode.set", { enabled }, "claude")}
       onToggleClaudeAutoMemory={(enabled) => dispatch("claude.auto_memory.set", { enabled }, "claude")}
       claudeRevision={numberValue(claudeState.revision)}
+      antigravityActive={booleanValue(antigravityState.uses_yrapi_api)}
+      onAntigravityUseLocalApi={() => dispatch("use_local_api", {}, "antigravity")}
+      onAntigravityLeaveLocalApi={() => dispatch("leave_local_api", {}, "antigravity")}
       translate={translate} ipc={ipc} filesToken={settingsRawBaselineToken} onOpenFile={openAssistantFile} onStatus={setResult}
     /> : null}
     {route === "logs" ? <LogsWorkspace snapshot={snapshot} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} onStatus={setResult} onStatusBar={setStatusBarControls} requestedTab={nativeAction?.id === "open-recovery" ? "recovery" : logTabRequest} requestedTabKey={nativeAction?.sequence ?? 0} /> : null}
@@ -11289,6 +11293,7 @@ const CLIENT_FILE_GROUPS: ReadonlyArray<{ client: ClientFile["client"]; titleKey
   // keep separate files, so the detail lists both apps' files under one entry
   // instead of the rail offering the same product twice.
   { client: "claude", titleKey: "clients.claude", hintKey: "clients.claudeFilesHint" },
+  { client: "antigravity", titleKey: "clients.antigravity", hintKey: "clients.antigravityFilesHint" },
   { client: "pi", titleKey: "clients.pi", hintKey: "clients.piFilesHint" },
   { client: "dsh", titleKey: "clients.dsh", hintKey: "clients.dshFilesHint" },
   { client: "opencode", titleKey: "clients.opencode", hintKey: "clients.opencodeFilesHint" },
@@ -11521,7 +11526,7 @@ function FileEditorWorkspace({ file, fileId, nativeAction, ipc, native, translat
     void (async () => {
       await onFlushPendingFields();
       const refreshed = await ipc.snapshot();
-      const domains = (["codex", "claude", "clients"] as const).filter((name) => refreshed.drafts[name]?.dirty);
+      const domains = (["codex", "claude", "antigravity", "clients"] as const).filter((name) => refreshed.drafts[name]?.dirty);
       if (domains.length > 0) {
         try {
           await ipc.applyDomains([...domains], refreshed.revision);
@@ -11610,7 +11615,7 @@ function ModelListPluginFields({ info, busy, pending, translate, onAction }: {
   </View>;
 }
 
-type DirectApiClient = "codex" | "claude";
+type DirectApiClient = "codex" | "claude" | "antigravity";
 
 function ClientBackendFields({ client, native, apiActive, busy, onUseLocalApi, onLeaveLocalApi, translate }: {
   client: DirectApiClient;
@@ -11626,7 +11631,13 @@ function ClientBackendFields({ client, native, apiActive, busy, onUseLocalApi, o
   const [clientActionBusy, setClientActionBusy] = useState(false);
   const [switchGeneration, setSwitchGeneration] = useState(0);
   const label = translate("settings.useLocalApi");
+  // Antigravity has one connection form: its own app's settings.  The Edit API
+  // button belongs to Codex and Claude, whose connections are JSON fields this
+  // pane edits; showing it for Antigravity would open a form that writes a
+  // document this client never reads.
+  const editable = client !== "antigravity";
   const openDirectApi = (): void => {
+    if (!editable) return;
     const route = client === "codex" ? "codex-api-settings" : "claude-api-settings";
     native.window.open(route);
     native.window.focus(route);
@@ -11665,7 +11676,7 @@ function ClientBackendFields({ client, native, apiActive, busy, onUseLocalApi, o
         </View>
       </View>
       <View style={SETTINGS_FIELD_HELP_SLOT}>
-        <NativeButton title={translate("settings.directApiEdit")} disabled={busy || clientActionBusy} onPress={openDirectApi} style={SETTINGS_FIELD_SLOT_ACTION} />
+        {editable ? <NativeButton title={translate("settings.directApiEdit")} disabled={busy || clientActionBusy} onPress={openDirectApi} style={SETTINGS_FIELD_SLOT_ACTION} /> : null}
       </View>
   </View>;
 }
@@ -12026,7 +12037,7 @@ function ClientFileRows({ files, revealFileLabel, revealFile, busy, translate, o
   return <>{files.map(row)}</>;
 }
 
-function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSearch, onToggleStandaloneSearch, codexFeatures, localApiActive, yrapiActive, onToggleCodexFeature, onApplyClientSettings, onUseLocalApi, onLeaveLocalApi, claudeClients, claudeDesktopAvailable, onClaudeUseLocalApi, onClaudeLeaveLocalApi, onToggleClaudeNonstreamFallback, onToggleClaudeAutoMode, onToggleClaudeAutoMemory, translate, ipc, claudeRevision, filesToken, onOpenFile, onStatus }: {
+function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSearch, onToggleStandaloneSearch, codexFeatures, localApiActive, yrapiActive, onToggleCodexFeature, onApplyClientSettings, onUseLocalApi, onLeaveLocalApi, claudeClients, claudeDesktopAvailable, onClaudeUseLocalApi, onClaudeLeaveLocalApi, onToggleClaudeNonstreamFallback, onToggleClaudeAutoMode, onToggleClaudeAutoMemory, antigravityActive, onAntigravityUseLocalApi, onAntigravityLeaveLocalApi, translate, ipc, claudeRevision, filesToken, onOpenFile, onStatus }: {
   /** The client the route named, when it named one (`claude-settings`). */
   initialClient?: ClientFile["client"];
   busy: boolean;
@@ -12051,6 +12062,10 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
   onToggleClaudeNonstreamFallback: (enabled: boolean) => Promise<unknown>;
   onToggleClaudeAutoMode: (enabled: boolean) => Promise<unknown>;
   onToggleClaudeAutoMemory: (enabled: boolean) => Promise<unknown>;
+  /** The Antigravity switch's on side: the gateway block this app writes. */
+  antigravityActive: boolean;
+  onAntigravityUseLocalApi: () => Promise<unknown>;
+  onAntigravityLeaveLocalApi: () => Promise<unknown>;
   translate: Translate;
   ipc: IpcClient;
   claudeRevision: number;
@@ -12392,7 +12407,31 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
             onOpenFile={openClientFile}
           />
         </> : null}
-        {selectedClient === "claude" ? null : (error !== undefined
+        {selectedClient === "antigravity" ? <>
+          <ClientBackendFields
+            client="antigravity"
+            native={native}
+            apiActive={antigravityActive}
+            busy={busy}
+            onUseLocalApi={() => saveLocalApi(onAntigravityUseLocalApi)}
+            onLeaveLocalApi={() => saveLocalApi(onAntigravityLeaveLocalApi)}
+            translate={translate}
+          />
+          <Text style={SETTINGS_FIELD_HELP_TEXT}>{translate("antigravity.catalogHint")}</Text>
+          {error !== undefined
+            ? <Text style={assistantFileSurfaceStyles.filesStatus}>{error}</Text>
+            : files === undefined
+              ? <Text style={assistantFileSurfaceStyles.filesStatus}>{translate("common.loading")}</Text>
+              : <ClientFileRows
+                  files={clientFiles("antigravity")}
+                  revealFileLabel={revealFileLabel}
+                  revealFile={native.revealFile}
+                  busy={busy}
+                  translate={translate}
+                  onOpenFile={openClientFile}
+                />}
+        </> : null}
+        {selectedClient === "claude" || selectedClient === "antigravity" ? null : (error !== undefined
           ? <Text style={assistantFileSurfaceStyles.filesStatus}>{error}</Text>
           : files === undefined
             ? <Text style={assistantFileSurfaceStyles.filesStatus}>{translate("common.loading")}</Text>

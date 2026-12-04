@@ -8,6 +8,7 @@ from .claude import (
     apply_litellm_deployment,
     risk_confirmation_codes,
 )
+from .antigravity import AntigravitySettingsDomain
 from .clients import ClientSettingsDomain
 from .language import (
     LANGUAGE_OPTIONS,
@@ -36,6 +37,7 @@ __all__ = [
     "create_translator",
     "resolve_language",
     "CodexSettingsDomain",
+    "AntigravitySettingsDomain",
     "ClientSettingsDomain",
     "DomainError",
     "ProvidersModelsDomain",

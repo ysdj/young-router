@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .. import claude_aliases as _claude_aliases_module
 from . import anthropic_non_stream as _anthropic_non_stream_module
+from . import antigravity as _antigravity_module
 from . import image_generation as _image_generation_module
 from . import image_context as _image_context_module
 from . import image_inputs as _image_inputs_module
@@ -66,6 +67,18 @@ class YoungRouterHook(CustomLogger):
         # runs before deployment selection, so the alias has to become the
         # public name here or the router refuses it as an unknown model.
         _claude_aliases_module.rewrite_request_model(data)
+        # Antigravity's picker sends a reasoning variant as ``<public>:<high>``.
+        # The suffix is not a route name; split it here, beside the Claude alias
+        # rewrite, so deployment selection sees the public name and the route's
+        # own reasoning mapping sees the level.  The body this hook hands back
+        # must be the rewritten one: a later pass that changes nothing returns
+        # ``rewritten``, and leaving it ``None`` would hand LiteLLM the original
+        # suffixed model.
+        rewritten = None
+        _antigravity_model = _antigravity_module.rewrite_request_model(data)
+        if _antigravity_model is not None:
+            data = _antigravity_model
+            rewritten = data
         # This hook runs once per client turn, before any deployment is chosen,
         # so it is where the turn gets the identifier its hops share.  A model's
         # concurrency cap is counted per turn: the hop that advances to a peer
@@ -87,9 +100,10 @@ class YoungRouterHook(CustomLogger):
         #: earlier one replaced.  ``return paired`` did exactly that: the
         #: picture lift ran, logged its five pictures, and the hook then handed
         #: the original body back.
-        rewritten = _tool_history_module.paired_request(data)
-        if rewritten is not None:
-            data = rewritten
+        paired = _tool_history_module.paired_request(data)
+        if paired is not None:
+            data = paired
+            rewritten = paired
         # A picture inside a tool result is a shape the client's wire allows and
         # an OpenAI-compatible upstream cannot read: the bridge serialises it as
         # a data URL and the upstream tokenizes the base64 as prose.  Measured
