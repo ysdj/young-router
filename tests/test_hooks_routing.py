@@ -1010,6 +1010,26 @@ class HookRoutingTests(HookTestCase):
         )
         self.assertEqual(filtered, [deployments[1]])
 
+    def test_native_stream_incomplete_uses_default_cooldown_threshold(self) -> None:
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, None)
+        deployment = {
+            "litellm_params": {"model": "openai/x-cheap"},
+            "model_info": {"id": "x-cheap"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "deployment-cooldowns.json"
+            self.set_env(hooks._DEPLOYMENT_COOLDOWN_FILE_ENV, str(state_path))
+            for attempt in (1, 2):
+                hooks._native_stream_incomplete_exception(
+                    {"model": "default-chat", "stream": True, **deployment},
+                    buffered_chunks=8002,
+                )
+                state = runtime_store.read_document(state_path)["cooldowns"]["id:x-cheap"]
+                self.assertEqual(state["failures"], attempt)
+                available, _, _ = hooks._with_active_deployment_cooldowns([deployment])
+                self.assertEqual(available, [deployment] if attempt == 1 else [])
+
     def test_deployment_cooldown_defaults_split_ordinary_and_compaction_writes(self) -> None:
         hooks, _ = load_hook_module()
         self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, None)

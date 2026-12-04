@@ -413,7 +413,7 @@ class HookStreamingFailoverTests(HookTestCase):
         self.assertNotIn(incomplete_start, chunks)
         self.assertIn("id:messages-original", hooks._DEPLOYMENT_COOLDOWNS)
 
-    async def test_native_stream_partial_output_without_terminal_cools_route(self) -> None:
+    async def test_native_stream_partial_output_without_terminal_counts_one_failure(self) -> None:
         hooks, _proxy_server = load_hook_module()
         hooks._DEPLOYMENT_COOLDOWNS.clear()
         self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
@@ -451,7 +451,9 @@ class HookStreamingFailoverTests(HookTestCase):
                 delivered.append(chunk)
 
         self.assertEqual(delivered[0]["choices"][0]["delta"]["content"], "Partial")
-        self.assertIn("id:partial-chat-route", hooks._DEPLOYMENT_COOLDOWNS)
+        cooldown = hooks._DEPLOYMENT_COOLDOWNS["id:partial-chat-route"]
+        self.assertEqual(cooldown["failures"], 1)
+        self.assertFalse(cooldown.get("cooldown_until"))
 
     async def test_a_committed_thinking_only_native_stream_still_recovers(self) -> None:
         """Committing the buffered start must not cost a thinking turn its peer.
@@ -631,7 +633,7 @@ class HookStreamingFailoverTests(HookTestCase):
         self.assertEqual(len(delivered), 24)
         self.assertEqual(delivered[-1]["choices"][0]["delta"]["content"], "part 23 ")
 
-    async def test_incomplete_responses_stream_after_tool_activity_cools_route_immediately(self) -> None:
+    async def test_incomplete_responses_stream_after_tool_activity_counts_one_failure(self) -> None:
         hooks, _proxy_server = load_hook_module()
         hooks._DEPLOYMENT_COOLDOWNS.clear()
         self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
@@ -684,7 +686,7 @@ class HookStreamingFailoverTests(HookTestCase):
         self.assertEqual(chunks[-1]["type"], "response.failed")
         cooldown = hooks._DEPLOYMENT_COOLDOWNS["id:partial-tool-route"]
         self.assertEqual(cooldown["failures"], 1)
-        self.assertGreater(cooldown["cooldown_until"], time.time())
+        self.assertFalse(cooldown.get("cooldown_until"))
 
     def _capped_turn(self, text: str = "") -> "callable":
         def capped():

@@ -9547,13 +9547,12 @@ def _record_deployment_failure_for_cooldown(
     except Exception:
         pass
 
-    # An upstream stream that terminates before its protocol terminal event
-    # has already forced the client to reconnect. Unlike an ordinary
-    # transient request error, another attempt through that route would
-    # surface another user-visible stream failure, so quarantine it after the
-    # first occurrence regardless of the client protocol.  A body the upstream
-    # closed mid-stream is the same evidence: the route cut a turn the reader
-    # was already consuming, and the next request must not select it again.
+    # A body the upstream demonstrably closed mid-stream is strong route
+    # evidence: the route cut a turn the reader was already consuming, and the
+    # next request must not select it again. A generic ``stream_incomplete``
+    # marker is weaker: it also covers a clean EOF without a protocol terminal
+    # and synthesized 503s, which can be transient. Those use the configured
+    # failure threshold like ordinary server errors.
     start_timeout = _is_local_stream_start_timeout_error(exception)
     # A dispatch-clock expiry on an ordinary request is not the silence the
     # one-strike rule is about.  A relay that buffers its answer does not write
@@ -9592,8 +9591,7 @@ def _record_deployment_failure_for_cooldown(
         _deployment_cooldown_failure_threshold()
         if item_cap_cut
         else 1
-        if getattr(exception, "stream_incomplete", False)
-        or _is_route_cut_stream_error(exception)
+        if _is_route_cut_stream_error(exception)
         or (
             start_timeout
             and not hedge_loss

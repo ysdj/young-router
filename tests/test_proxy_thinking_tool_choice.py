@@ -358,6 +358,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
         routing = hooks._routing_module
         streaming = hooks._streaming_module
         routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
 
         for _ in range(5):
             empty = streaming._responses_incomplete_stream_exception(
@@ -370,8 +371,8 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
 
         self.assertFalse(self._parked_states(routing), routing._DEPLOYMENT_COOLDOWNS)
 
-        # The same stream label without that verdict is still a cut stream, and
-        # a cut stream parks on the first occurrence.
+        # A missing terminal without the empty-completion verdict does count
+        # and therefore trips the explicitly configured threshold of one.
         cut = streaming._responses_incomplete_stream_exception(
             "stream ended before response.completed",
             buffer=[],
