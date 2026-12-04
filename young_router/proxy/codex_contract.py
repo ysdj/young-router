@@ -12,11 +12,16 @@ what this module builds:
 
 * The declared tool set is request data.  A call naming a tool outside it is
   caught on the response side, where the answer is a fact rather than a hope.
-* The descendant barrier is a lifecycle state machine.  Its one enforceable
-  half is ``tool_choice``, which the model cannot decline.
+* The descendant barrier is a lifecycle state machine.  Its request half is
+  ``tool_choice``; an OpenAI-compatible route may accept that field and still
+  answer in text, so the response half keeps such a tool-free answer in the
+  commentary phase and, after bounded continuations, states the turn as
+  unanswered instead of recording a final reply.
 * A tool-free progress message is only a turn outcome because the client
-  records it as one.  Where the replay already proves a turn ended that way,
-  ``tool_choice`` holds the next response open.
+  records it as one. Where the replay already proves a turn ended that way,
+  ``tool_choice`` holds the next response open; after a repeated progress
+  response, a developer checkpoint survives providers that only support
+  automatic choice.
 * Repeated identical results or literal edits that repeatedly return to a prior
   value are a no-progress loop. The next request receives a recovery checkpoint
   while keeping the normal tool surface available, so the model can inspect the
@@ -34,7 +39,10 @@ import sys
 from urllib.parse import SplitResult, urlsplit
 
 from . import request_context as _request_context_module
-from .codex_edit_replay import LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE
+from .codex_edit_replay import (
+    LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE,
+    PROGRESS_LOOP_RECOVERY_MESSAGE as _PROGRESS_LOOP_RECOVERY_MESSAGE,
+)
 from .base import (
     Any,
     Optional,
@@ -449,6 +457,74 @@ def with_descendant_cleanup_barrier(
     return modified_kwargs if changed else None
 
 
+def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
+    """The descendant call this root still owes, or ``None``.
+
+    Only the descendant lifecycle state is a fact about the turn: a root with an
+    unresolved tree cannot finish, so a tool-free message is never its answer.
+    The progress-only tail is evidence of a loop rather than proof that the
+    task is unfinished, so it is not enforced here.
+
+    The snapshot states name ``list_agents`` because that is the only recovery
+    action; an active tree accepts any call.  The caller's own forced choice is
+    not part of this contract and is never reported here.
+    """
+
+    if not _is_codex_responses_request(request_kwargs):
+        return None
+    # The client's own choice is not the router's to override.  A named call
+    # other than the snapshot recovery, or an explicit ``none``, means the
+    # client asked this turn not to call that tool; a text answer is then its
+    # own decision, not a lost required call.
+    request_choice = request_kwargs.get("tool_choice")
+    if isinstance(request_choice, str):
+        if request_choice.strip().casefold() not in {"", "auto", "required"}:
+            return None
+    elif isinstance(request_choice, dict):
+        request_choice_type = str(request_choice.get("type") or "").strip().casefold()
+        if request_choice_type == "none":
+            return None
+        request_choice_name = _responses_request_module._codex_tool_choice_name(
+            request_choice
+        )
+        if request_choice_name and request_choice_name != "list_agents":
+            return None
+    metadata = _request_context_module._request_metadata_dict(
+        request_kwargs, "litellm_metadata"
+    ) or {}
+    descendant = metadata.get(_metadata_key())
+    if isinstance(descendant, dict) and descendant.get("tool_call_required") is True:
+        state = descendant.get("state")
+    else:
+        # A Responses tool adapter or a stream fallback can rebuild the request
+        # that reaches the deployment, leaving the outer request without the
+        # metadata the pre-call step wrote.  The replay still states the same
+        # lifecycle fact, so read the state from it instead of letting the
+        # answer end the turn.
+        state = _responses_request_module._codex_descendant_cleanup_runtime_state(
+            request_kwargs
+        )
+    if state is None:
+        return None
+    if state in {"snapshot_missing", "snapshot_invalidated"}:
+        return "list_agents"
+    return "required"
+
+
+def required_tool_call_trailing_progress(request_kwargs: dict) -> int:
+    """How many tool-free assistant responses this turn already replayed.
+
+    Codex keeps the model's commentary message in history but not a
+    terminal-only continuation, so this tail is the number of ignored samples
+    that led to the current response.  It is what bounds the router's own
+    continuations.
+    """
+
+    return _responses_request_module._codex_replay_trailing_progress_messages(
+        request_kwargs
+    )
+
+
 # The string ``reasoning`` spelling and the block's ``effort`` name the same
 # ladder, so one set decides for both whether thinking was asked for: a split
 # here flips the progress barrier with the spelling alone.
@@ -479,6 +555,55 @@ def _request_thinks(request_kwargs: dict) -> bool:
     return False
 
 
+def _progress_loop_checkpoint_present(request_kwargs: dict) -> bool:
+    """Whether this user turn already carries the progress-loop checkpoint."""
+
+    input_value = request_kwargs.get("input")
+    if not isinstance(input_value, list):
+        return False
+    latest_user = -1
+    for index, item in enumerate(input_value):
+        if isinstance(item, dict) and str(item.get("role") or "").lower() == "user":
+            latest_user = index
+    for item in input_value[latest_user + 1 :]:
+        if (
+            isinstance(item, dict)
+            and str(item.get("role") or "").lower() == "developer"
+            and _responses_request_module._codex_message_text(item)
+            == _PROGRESS_LOOP_RECOVERY_MESSAGE
+        ):
+            return True
+    return False
+
+
+def progress_loop_checkpoint_present(request_kwargs: dict) -> bool:
+    """Whether this replay already carries the progress-loop checkpoint."""
+
+    return _progress_loop_checkpoint_present(request_kwargs)
+
+
+def _with_progress_loop_checkpoint(request_kwargs: dict) -> Optional[dict]:
+    """Append one developer checkpoint to the current Codex replay."""
+
+    if _progress_loop_checkpoint_present(request_kwargs):
+        return None
+    input_value = request_kwargs.get("input")
+    if not isinstance(input_value, list):
+        return None
+    modified_kwargs = request_kwargs.copy()
+    modified_kwargs["input"] = [
+        *input_value,
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [
+                {"type": "input_text", "text": _PROGRESS_LOOP_RECOVERY_MESSAGE}
+            ],
+        },
+    ]
+    return modified_kwargs
+
+
 def with_progress_message_contract(
     request_kwargs: dict,
 ) -> Optional[dict]:
@@ -491,7 +616,9 @@ def with_progress_message_contract(
 
     The official DeepSeek thinking API accepts automatic choice but rejects
     required or named choices. On that route the model chooses whether to call
-    a tool, so this request-side barrier cannot enforce a call.
+    a tool, so this request-side barrier cannot enforce a call; a repeated
+    progress tail still receives a developer checkpoint that survives the
+    automatic-choice retry.
     """
 
     if not _routing_module._env_bool(_CODEX_COMMENTARY_DISCIPLINE_ENV, True):
@@ -508,17 +635,49 @@ def with_progress_message_contract(
     )
     if trailing_progress < 1:
         return None
-    if _routing_module._protocol_fallback_relax_tool_choice(request_kwargs):
-        return None
-    if _deepseek_thinking_rejects_forced_choice(request_kwargs):
-        return None
-    if request_kwargs.get("tool_choice") not in (None, "auto"):
+    if (
+        request_kwargs.get("tool_choice") not in (None, "auto")
+        and not _has_injected_tool_choice(request_kwargs)
+    ):
         return None
     thinking = _request_thinks(request_kwargs)
     if thinking and trailing_progress < _CODEX_PROGRESS_LOOP_MESSAGES:
         return None
 
-    modified_kwargs = _with_injected_tool_choice(request_kwargs, "required")
+    protocol_fallback_relaxed = _routing_module._protocol_fallback_relax_tool_choice(
+        request_kwargs
+    )
+    forced_choice_unsupported = _deepseek_thinking_rejects_forced_choice(
+        request_kwargs
+    )
+    if forced_choice_unsupported and not thinking and not protocol_fallback_relaxed:
+        # Preserve the existing DeepSeek non-thinking behavior: the endpoint's
+        # capability probe says a forced choice is unavailable, but this
+        # request has not yet shown the repeated-tail failure that warrants a
+        # checkpoint.
+        return None
+    checkpointed_kwargs = request_kwargs
+    if trailing_progress >= _CODEX_PROGRESS_LOOP_MESSAGES:
+        checkpoint = _with_progress_loop_checkpoint(request_kwargs)
+        if checkpoint is not None:
+            checkpointed_kwargs = checkpoint
+        if protocol_fallback_relaxed or forced_choice_unsupported:
+            if checkpoint is None:
+                return None
+            from . import trace as _trace_module
+
+            _trace_module._request_route_trace(
+                "codex_progress_loop_recovery",
+                request_kwargs,
+                trailing_progress_messages=trailing_progress,
+                thinking=thinking,
+                forced_tool_choice="auto",
+            )
+            return checkpoint
+    elif protocol_fallback_relaxed or forced_choice_unsupported:
+        return None
+
+    modified_kwargs = _with_injected_tool_choice(checkpointed_kwargs, "required")
     # The request summary is taken before the deployment pre-call hook runs, so
     # a metadata flag written here would never appear in a trace.  The event is
     # what makes an injected ``required`` tell itself apart from a client's own
@@ -615,6 +774,9 @@ __all__ = [
     "UNDECLARED_TOOL_CODE",
     "declared_tool_names",
     "is_undeclared_tool_call",
+    "required_tool_call_choice",
+    "required_tool_call_trailing_progress",
+    "progress_loop_checkpoint_present",
     "undeclared_tool_response_event",
     "with_descendant_cleanup_barrier",
     "with_progress_message_contract",

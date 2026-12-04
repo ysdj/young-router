@@ -3885,6 +3885,125 @@ class ContextWindowRefusalTerminalTests(HookTestCase):
         self.assertTrue(all(item.get("phase") == "commentary" for item in messages))
         self.assertTrue(any("Continue the original request" in item["content"][0]["text"] for item in messages))
 
+    async def test_a_second_max_messages_after_progress_checkpoint_stops_the_replay(self) -> None:
+        """A model that ignores the checkpoint cannot create an endless replay."""
+
+        hooks, _ = load_hook_module()
+        streaming = importlib.import_module("young_router.proxy.streaming")
+        checkpoint = hooks._codex_contract_module._PROGRESS_LOOP_RECOVERY_MESSAGE
+
+        async def incomplete_stream():
+            yield {"type": "response.created", "response": {"id": "resp-cap-loop"}}
+            yield {"type": "response.output_text.delta", "delta": "still waiting"}
+            yield {
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp-cap-loop",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_messages"},
+                    "output": [{"type": "reasoning", "id": "rs-loop"}],
+                },
+            }
+
+        request_data = {
+            "model": "default-chat",
+            "input": [
+                {"type": "message", "role": "user", "content": "Finish the task."},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "progress one"}],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "progress two"}],
+                },
+                {
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": checkpoint}],
+                },
+            ],
+            "stream": True,
+            "proxy_server_request": {"path": "/v1/responses"},
+            "client_metadata": {"thread_id": "thread-progress-loop"},
+            "model_info": {"id": "order-0", "order": 0},
+        }
+
+        chunks = [
+            chunk
+            async for chunk in streaming._yield_guarded_original_stream(
+                [],
+                incomplete_stream(),
+                request_data,
+                reading_upstream_stream=True,
+            )
+        ]
+
+        self.assertEqual("response.failed", chunks[-1]["type"])
+        self.assertEqual("invalid_prompt", chunks[-1]["response"]["error"]["code"])
+        self.assertIn("progress-only commentary", chunks[-1]["response"]["error"]["message"])
+
+    async def test_a_completed_commentary_after_progress_checkpoint_stops_the_replay(self) -> None:
+        """A normal completed commentary must not reopen the same task forever."""
+
+        hooks, _proxy_server = load_hook_module()
+        streaming = importlib.import_module("young_router.proxy.streaming")
+        checkpoint = hooks._codex_contract_module._PROGRESS_LOOP_RECOVERY_MESSAGE
+        message = {
+            "id": "msg-loop",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "commentary",
+            "content": [{"type": "output_text", "text": "已完成核验。", "annotations": []}],
+        }
+
+        async def completed_commentary_stream():
+            yield {"type": "response.created", "response": {"id": "resp-loop"}}
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {**message, "status": "in_progress", "content": []},
+            }
+            yield {
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "item_id": "msg-loop",
+                "delta": "已完成核验。",
+            }
+            yield {"type": "response.output_item.done", "output_index": 0, "item": message}
+            yield {
+                "type": "response.completed",
+                "response": {"id": "resp-loop", "status": "completed", "output": [message]},
+            }
+
+        request_data = {
+            "model": "default-chat",
+            "input": [
+                {"type": "message", "role": "user", "content": "Finish the task."},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "检查一。"}]},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "检查二。"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": checkpoint}]},
+            ],
+            "stream": True,
+            "proxy_server_request": {"path": "/v1/responses"},
+            "model_info": {"id": "order-0", "order": 0},
+        }
+
+        chunks = [
+            chunk
+            async for chunk in streaming._yield_guarded_original_stream(
+                [], completed_commentary_stream(), request_data, reading_upstream_stream=True
+            )
+        ]
+
+        self.assertEqual("response.failed", chunks[-1]["type"])
+        self.assertEqual("invalid_prompt", chunks[-1]["response"]["error"]["code"])
+        self.assertIn("progress-only commentary", chunks[-1]["response"]["error"]["message"])
+
     async def test_a_bare_max_messages_terminal_returns_a_continuation_step(self) -> None:
         """A second item cap with no output must not escape as incomplete."""
 

@@ -1,0 +1,323 @@
+from __future__ import annotations
+
+from hook_test_utils import *
+
+
+class RequiredToolCallResponseTests(HookTestCase):
+    """A root that still owes its descendants cannot end on a text answer."""
+
+    @staticmethod
+    def _root_request() -> dict:
+        return {
+            "call_type": "aresponses",
+            "model": "default-chat",
+            "stream": True,
+            "model_info": {"supports_responses_web_search": False},
+            "instructions": "Keep the requested implementation complete and tested.",
+            "client_metadata": {
+                "x-codex-turn-metadata": '{"request_kind":"turn"}',
+            },
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "collaboration",
+                            "tools": [
+                                {"type": "function", "name": "list_agents"},
+                                {"type": "function", "name": "interrupt_agent"},
+                                {"type": "function", "name": "spawn_agent"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "role": "developer",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "You are `/root`, the primary agent in a team of agents.",
+                        }
+                    ],
+                },
+                {"role": "user", "content": "Implement the change."},
+                {
+                    "type": "function_call",
+                    "call_id": "call-spawn",
+                    "name": "spawn_agent",
+                    "namespace": "collaboration",
+                    "arguments": '{"task_name":"audit","message":"check"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-spawn",
+                    "output": '{"agent_name":"/root/audit"}',
+                },
+            ],
+            "tools": [],
+        }
+
+    async def _contract_request(self) -> tuple[object, dict]:
+        hooks, _ = load_hook_module()
+        modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
+            self._root_request(),
+            call_type="aresponses",
+        )
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(
+            {"type": "function", "name": "list_agents"},
+            modified.get("tool_choice"),
+        )
+        return hooks, modified
+
+    @staticmethod
+    def _message_stream(text: str):
+        message = {
+            "id": "msg-answer",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        terminal = {
+            "id": "resp-answer",
+            "object": "response",
+            "status": "completed",
+            "output": [message],
+            "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+        }
+
+        async def stream():
+            yield {"type": "response.created", "response": {"id": "resp-answer"}}
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {**message, "status": "in_progress", "content": []},
+            }
+            yield {
+                "type": "response.output_text.delta",
+                "item_id": "msg-answer",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": text,
+            }
+            yield {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": message,
+            }
+            yield {"type": "response.completed", "response": terminal}
+
+        return stream()
+
+    async def test_an_ignored_descendant_call_closes_as_commentary(self) -> None:
+        hooks, request = await self._contract_request()
+        from young_router.proxy import codex_edit_replay
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream('::browser-complete{title="done"}'),
+                request,
+            )
+        ]
+
+        item_phases = [
+            chunk.get("item", {}).get("phase")
+            for chunk in chunks
+            if chunk.get("type") in {"response.output_item.added", "response.output_item.done"}
+        ]
+        self.assertEqual(["commentary", "commentary"], item_phases)
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        response = terminal["response"]
+        self.assertIs(False, response["end_turn"])
+        messages = [
+            item for item in response["output"] if item.get("type") == "message"
+        ]
+        self.assertTrue(messages)
+        self.assertTrue(all(item.get("phase") == "commentary" for item in messages))
+        self.assertIn(
+            codex_edit_replay.REQUIRED_CALL_CONTINUATION_MESSAGE,
+            [item["content"][0]["text"] for item in messages],
+        )
+
+    async def test_two_ignored_descendant_calls_stop_the_replay(self) -> None:
+        hooks, request = await self._contract_request()
+
+        # Codex replays the model's commentary, not the terminal-only
+        # continuation text, so the replay tail is the bound.
+        request["input"] = [
+            *request["input"],
+            {
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": "progress one"}],
+            },
+            {
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": "progress two"}],
+            },
+        ]
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("still working"),
+                request,
+            )
+        ]
+
+        self.assertEqual("response.failed", chunks[-1]["type"])
+        error = chunks[-1]["response"]["error"]
+        self.assertEqual("invalid_prompt", error["code"])
+        self.assertIn("list_agents", error["message"])
+        self.assertIn("continued the step twice", error["message"])
+
+    async def test_a_descendant_call_the_route_makes_is_delivered(self) -> None:
+        hooks, request = await self._contract_request()
+
+        call = {
+            "id": "fc-list",
+            "call_id": "call-list",
+            "type": "function_call",
+            "name": "list_agents",
+            "namespace": "collaboration",
+            "arguments": '{"path_prefix":"/root"}',
+            "status": "completed",
+        }
+        terminal = {
+            "id": "resp-call",
+            "object": "response",
+            "status": "completed",
+            "output": [call],
+            "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+        }
+
+        async def stream():
+            yield {"type": "response.created", "response": {"id": "resp-call"}}
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {**call, "arguments": "", "status": "in_progress"},
+            }
+            yield {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": call,
+            }
+            yield {"type": "response.completed", "response": terminal}
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                stream(),
+                request,
+            )
+        ]
+
+        self.assertEqual("response.completed", chunks[-1]["type"])
+        response = chunks[-1]["response"]
+        self.assertEqual([call], response["output"])
+        self.assertNotIn("end_turn", response)
+        self.assertFalse(
+            any(
+                item.get("type") == "message"
+                and item.get("phase") == "commentary"
+                for item in response["output"]
+            )
+        )
+
+    async def test_a_clients_own_forced_choice_is_not_a_descendant_barrier(self) -> None:
+        hooks, _ = load_hook_module()
+        request = self._root_request()
+        # No descendant history: the client's own named choice is the only
+        # reason to call list_agents, and that is not the router's barrier.
+        request["input"] = request["input"][:-2]
+        request["tool_choice"] = {"type": "function", "name": "list_agents"}
+
+        self.assertIsNone(
+            hooks._codex_contract_module.required_tool_call_choice(request)
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("final answer"),
+                request,
+            )
+        ]
+        self.assertEqual("response.completed", chunks[-1]["type"])
+        response = chunks[-1]["response"]
+        self.assertNotIn("end_turn", response)
+        self.assertFalse(
+            any(item.get("phase") == "commentary" for item in response["output"])
+        )
+
+    async def test_an_explicit_none_choice_is_not_overridden(self) -> None:
+        for choice in ("none", {"type": "none"}):
+            with self.subTest(choice=choice):
+                hooks, request = await self._contract_request()
+                request["tool_choice"] = choice
+
+                self.assertIsNone(
+                    hooks._codex_contract_module.required_tool_call_choice(request)
+                )
+
+                chunks = [
+                    chunk
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        None,
+                        self._message_stream("final answer"),
+                        request,
+                    )
+                ]
+                self.assertEqual("response.completed", chunks[-1]["type"])
+                response = chunks[-1]["response"]
+                self.assertNotIn("end_turn", response)
+                self.assertFalse(
+                    any(
+                        item.get("phase") == "commentary"
+                        for item in response["output"]
+                    )
+                )
+
+    async def test_the_replay_states_the_barrier_without_contract_metadata(self) -> None:
+        hooks, _ = load_hook_module()
+        request = self._root_request()
+
+        self.assertIsNone(
+            hooks._request_context_module._request_metadata_dict(
+                request, "litellm_metadata"
+            )
+        )
+        self.assertEqual(
+            "list_agents",
+            hooks._codex_contract_module.required_tool_call_choice(request),
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("::browser-complete"),
+                request,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        self.assertIs(False, terminal["response"]["end_turn"])
+        self.assertTrue(
+            any(
+                item.get("phase") == "commentary"
+                for item in terminal["response"]["output"]
+            )
+        )

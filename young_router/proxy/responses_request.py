@@ -3037,6 +3037,16 @@ def _codex_replay_trailing_progress_messages(request_kwargs: dict) -> int:
             trailing = 0
             continue
         role = str(item.get("role") or "").lower()
+        if (
+            role == "developer"
+            and _codex_message_text(item)
+            in _edit_replay.PROGRESS_LOOP_RECOVERY_MESSAGES
+        ):
+            # The router's checkpoint is a recovery instruction, not a new
+            # turn boundary. Keep counting the assistant-only tail after it so
+            # a model that ignores the checkpoint cannot restart the ordinary
+            # one-message continuation path indefinitely.
+            continue
         if role and role != "assistant":
             # A replayed user/developer message starts a request of its own;
             # assistant text before it is not the tail the client continued.

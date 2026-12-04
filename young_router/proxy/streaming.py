@@ -11,6 +11,7 @@ from typing import Callable
 
 from . import codex_fast_tier as _codex_fast_tier_module
 from . import codex_contract as _codex_contract_module
+from . import codex_edit_replay as _edit_replay_module
 from . import anthropic_dsml as _anthropic_dsml_module
 from . import anthropic_sse as _anthropic_sse_module
 from . import image_generation as _image_generation_module
@@ -2273,6 +2274,39 @@ def _synthesized_failed_response_event(
     elif isinstance(exception, _historical_note_module.MissingAnswer):
         message = str(exception)
         error_type, error_code = "server_error", "upstream_stream_incomplete"
+    elif getattr(exception, "_young_router_progress_loop_exhausted", False):
+        model_group = (
+            _responses_execution_module._request_model_group(request_data)
+            or request_data.get("model")
+            or "the requested model"
+        )
+        message = (
+            f"{model_group} continued returning progress-only commentary after "
+            "the router's recovery checkpoint. The router stopped this turn to "
+            "prevent an infinite replay; review the current work and start a "
+            "new turn."
+        )
+        error_type, error_code = "invalid_request_error", "invalid_prompt"
+    elif getattr(exception, "_young_router_required_call_unanswered", False):
+        model_group = (
+            _responses_execution_module._request_model_group(request_data)
+            or request_data.get("model")
+            or "the requested model"
+        )
+        required = getattr(exception, "_young_router_required_call_choice", None)
+        target = (
+            f"`{required}`"
+            if isinstance(required, str) and required and required != "required"
+            else "a tool call"
+        )
+        message = (
+            f"{model_group} answered in text without making {target}, which this "
+            "turn requires before it can finish. The router continued the step "
+            "twice and the route still returned no call, so it stopped the turn "
+            "instead of replaying it forever; review the current work and start "
+            "a new turn."
+        )
+        error_type, error_code = "invalid_request_error", "invalid_prompt"
     elif _routing_module._is_sanitized_upstream_route_failure_error(exception):
         # The sentence was already decided where the turn ended; choosing a new
         # one from this wrapper replaces its cause with the wrapper's own status.
@@ -2763,6 +2797,35 @@ def _synthesized_failed_response_event(
         pass
     _register_terminal_turn_failure(request_data, exception)
     return terminal_event
+
+
+def _progress_loop_exhausted_exception() -> RuntimeError:
+    exception = RuntimeError(
+        "progress-only response after the Codex recovery checkpoint"
+    )
+    exception._young_router_progress_loop_exhausted = True  # type: ignore[attr-defined]
+    return exception
+
+
+#: How many router continuations one required tool call may cost before the
+#: turn is stated as unanswered.  The progress checkpoint reaches the model on
+#: the second sample, so this lets it act on that checkpoint once before the
+#: replay is stopped.
+_REQUIRED_CALL_CONTINUATION_LIMIT = 2
+
+
+def _required_call_unanswered_exception(choice: Optional[str]) -> RuntimeError:
+    target = (
+        f"`{choice}`"
+        if isinstance(choice, str) and choice and choice != "required"
+        else "a tool call"
+    )
+    exception = RuntimeError(
+        f"answered without making {target} after the router continued the turn"
+    )
+    exception._young_router_required_call_unanswered = True  # type: ignore[attr-defined]
+    exception._young_router_required_call_choice = choice  # type: ignore[attr-defined]
+    return exception
 
 def _register_terminal_turn_failure(
     request_data: dict,
@@ -7699,6 +7762,13 @@ async def _yield_guarded_original_stream(
         on_responses_completed()
 
     completion_state = _ResponsesStreamCompletionState(request_data)
+    # The contract can only ask for a call through ``tool_choice``; a route may
+    # accept the field and still answer in text.  Read the contract's own
+    # requirement once, so the response side can tell that tool-free answer
+    # apart from an ordinary final reply.
+    required_call_choice = _codex_contract_module.required_tool_call_choice(
+        request_data
+    )
     saw_image_generation_activity = False
     namespace_by_name = _responses_output_module._responses_namespace_tool_map(
         request_data.get("input"),
@@ -7713,14 +7783,45 @@ async def _yield_guarded_original_stream(
     custom_tool_input_delta_tracker = _responses_output_module._CustomToolInputDeltaTracker()
     raw_tool_call_text_filter = _web_search_native_module._RawToolCallTextFilter()
 
+    def shape_required_call_item(chunk: Any) -> Any:
+        """Keep an assistant message in the commentary phase this turn needs.
+
+        Codex records a completed assistant message without ``phase`` as the
+        turn's final answer.  A required call that the route skipped is not
+        that answer, so the item's opening and closing frames say commentary
+        before the terminal arrives; the terminal then carries the same phase.
+        """
+
+        if required_call_choice is None:
+            return chunk
+        dumped = _stream_chunk_dump(chunk)
+        if not isinstance(dumped, dict):
+            return chunk
+        if _stream_chunk_type(dumped) not in {
+            "response.output_item.added",
+            "response.output_item.done",
+        }:
+            return chunk
+        item = dumped.get("item")
+        if not isinstance(item, dict) or item.get("type") != "message":
+            return chunk
+        if str(item.get("role") or "").lower() != "assistant":
+            return chunk
+        if str(item.get("phase") or "").lower() == "commentary":
+            return chunk
+        copied = copy.deepcopy(dumped)
+        copied["item"]["phase"] = "commentary"
+        return _json_stream_event(copied)
+
     def normalize_tool_bridge_chunk(chunk: Any) -> Any:
-        return _responses_output_module._normalize_response_stream_tool_bridge_chunk(
+        normalized = _responses_output_module._normalize_response_stream_tool_bridge_chunk(
             chunk,
             namespace_by_name,
             custom_tool_names,
             custom_tool_item_ids,
             custom_tool_input_delta_tracker,
         )
+        return shape_required_call_item(normalized)
 
     def sanitize_visible_text_chunk(chunk: Any) -> Optional[Any]:
         return _web_search_native_module._sanitize_raw_tool_call_text_stream_chunk(
@@ -8098,6 +8199,28 @@ async def _yield_guarded_original_stream(
                 and item.get("role") == "assistant"
                 and _response_item_has_assistant_text(item)
             ]
+            trailing_progress = (
+                _responses_request_module._codex_replay_trailing_progress_messages(
+                    request_data
+                )
+            )
+            if (
+                trailing_progress >= _codex_contract_module._CODEX_PROGRESS_LOOP_MESSAGES
+                and (not has_completed_tool or assistant_messages)
+            ):
+                exhausted = _progress_loop_exhausted_exception()
+                _trace_module._request_route_trace(
+                    "codex_progress_loop_terminal",
+                    request_data,
+                    reason="max_messages_after_repeated_progress",
+                    trailing_progress_messages=trailing_progress,
+                )
+                return [
+                    failed_terminal_event(
+                        "progress-only response after recovery checkpoint",
+                        exhausted,
+                    )
+                ]
             if not has_completed_tool:
                 # Preserve streamed partial text only when the terminal output
                 # does not already contain it. Duplicating it in the completed
@@ -8228,6 +8351,178 @@ async def _yield_guarded_original_stream(
             after_visible_output=True,
         )
 
+    def required_call_terminal(chunk: Any) -> Optional[_JSONStreamEvent]:
+        """Close a text-only completed step as unfinished, or stop the replay.
+
+        The contract asked for a tool call; a response with no call is not the
+        turn's answer, even when the upstream writes a complete message.  The
+        client is given the text as commentary and samples the task again.  Two
+        continuations are allowed; the third request carries the progress
+        checkpoint, and an answer that still skips the call is stated as
+        unanswered instead of continuing forever.
+        """
+
+        if required_call_choice is None:
+            return None
+        dumped = _stream_chunk_dump(chunk)
+        if _stream_chunk_type(dumped) != "response.completed":
+            return None
+        response = dumped.get("response")
+        if not isinstance(response, dict):
+            return None
+        output = response.get("output")
+        output_items = output if isinstance(output, list) else []
+        if any(
+            isinstance(item, dict)
+            and _stream_output_item_is_tool_call(item.get("type"))
+            for item in output_items
+        ):
+            return None
+        assistant_items = [
+            item
+            for item in output_items
+            if isinstance(item, dict)
+            and item.get("type") == "message"
+            and str(item.get("role") or "").lower() == "assistant"
+        ]
+        if (
+            response.get("end_turn") is False
+            and assistant_items
+            and all(item.get("phase") == "commentary" for item in assistant_items)
+        ):
+            # This step already closed as unfinished commentary (an item-cap
+            # continuation, for example); adding a second one would repeat the
+            # same instruction in the transcript.
+            return None
+
+        trailing_progress = _codex_contract_module.required_tool_call_trailing_progress(
+            request_data
+        )
+        assistant_messages = sum(
+            1
+            for item in output_items
+            if isinstance(item, dict)
+            and item.get("type") == "message"
+            and str(item.get("role") or "").lower() == "assistant"
+        )
+        if trailing_progress >= _REQUIRED_CALL_CONTINUATION_LIMIT:
+            exception = _required_call_unanswered_exception(required_call_choice)
+            _trace_module._request_route_trace(
+                "codex_required_call_terminal",
+                request_data,
+                choice=required_call_choice,
+                tool_free_responses=trailing_progress,
+                assistant_messages=assistant_messages,
+                reason="required_tool_call_unanswered",
+            )
+            return failed_terminal_event(
+                "required tool call unanswered",
+                exception,
+            )
+
+        modified = copy.deepcopy(dumped)
+        modified_response = modified.get("response")
+        if not isinstance(modified_response, dict):
+            return None
+        modified_output = modified_response.get("output")
+        if not isinstance(modified_output, list):
+            modified_output = []
+            modified_response["output"] = modified_output
+        for item in modified_output:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") != "message":
+                continue
+            if str(item.get("role") or "").lower() != "assistant":
+                continue
+            item["phase"] = "commentary"
+            item["status"] = "completed"
+        continuation_text = _edit_replay_module.REQUIRED_CALL_CONTINUATION_MESSAGE
+        modified_output.append(
+            {
+                "id": f"msg_required_call_{os.getpid()}_{time.time_ns()}",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": continuation_text,
+                        "annotations": [],
+                    }
+                ],
+            }
+        )
+        modified_response["status"] = "completed"
+        modified_response.pop("incomplete_details", None)
+        modified_response["end_turn"] = False
+        _trace_module._request_route_trace(
+            "codex_required_call_continuation",
+            request_data,
+            choice=required_call_choice,
+            tool_free_responses=trailing_progress,
+            assistant_messages=assistant_messages,
+        )
+        return _json_stream_event(modified)
+
+    def progress_loop_terminal(chunk: Any) -> Optional[_JSONStreamEvent]:
+        """Stop a normal completed response that ignored loop recovery.
+
+        The max-messages path already stops after a recovery checkpoint, but a
+        provider can return an ordinary ``response.completed`` with another
+        commentary-only message.  Treating that as a successful step lets the
+        client sample the same task again forever, which is the exact loop the
+        checkpoint was meant to break.
+        """
+
+        dumped = _stream_chunk_dump(chunk)
+        if _stream_chunk_type(dumped) != "response.completed":
+            return None
+        trailing_progress = (
+            _codex_contract_module.required_tool_call_trailing_progress(request_data)
+        )
+        if (
+            trailing_progress < _codex_contract_module._CODEX_PROGRESS_LOOP_MESSAGES
+            and not _codex_contract_module.progress_loop_checkpoint_present(request_data)
+        ):
+            return None
+        response_data = dumped.get("response")
+        if not isinstance(response_data, dict):
+            return None
+        output_items = response_data.get("output")
+        if not isinstance(output_items, list):
+            return None
+        assistant_messages = [
+            item
+            for item in output_items
+            if isinstance(item, dict)
+            and item.get("type") == "message"
+            and str(item.get("role") or "").lower() == "assistant"
+        ]
+        if not assistant_messages or not all(
+            str(item.get("phase") or "").lower() == "commentary"
+            for item in assistant_messages
+        ):
+            return None
+        if any(
+            isinstance(item, dict)
+            and _stream_output_item_is_tool_call(item.get("type"))
+            for item in output_items
+        ):
+            return None
+        exhausted = _progress_loop_exhausted_exception()
+        _trace_module._request_route_trace(
+            "codex_progress_loop_terminal",
+            request_data,
+            reason="completed_commentary_after_recovery_checkpoint",
+            trailing_progress_messages=trailing_progress,
+        )
+        return failed_terminal_event(
+            "progress-only response after recovery checkpoint",
+            exhausted,
+        )
+
     for chunk in buffer:
         _web_search_native_module._mark_provider_native_web_search_event(
             request_data, chunk
@@ -8253,6 +8548,18 @@ async def _yield_guarded_original_stream(
             chunk = completed_compat_chunk
             remember(chunk)
         if _responses_stream_chunk_is_completed(chunk):
+            progress_terminal = progress_loop_terminal(chunk)
+            if progress_terminal is not None:
+                remember(progress_terminal)
+                yield progress_terminal
+                await _close_async_iterator_safely(response)
+                return
+            required_terminal = required_call_terminal(chunk)
+            if required_terminal is not None:
+                remember(required_terminal)
+                yield required_terminal
+                await _close_async_iterator_safely(response)
+                return
             empty_completed = _responses_completed_chunk_is_empty(chunk, request_data)
             if empty_completed and _proxy_shutdown_in_progress():
                 # The terminal was fabricated while this worker was exiting, so
@@ -8489,6 +8796,18 @@ async def _yield_guarded_original_stream(
                 chunk = completed_compat_chunk
                 remember(chunk)
             if _responses_stream_chunk_is_completed(chunk):
+                progress_terminal = progress_loop_terminal(chunk)
+                if progress_terminal is not None:
+                    remember(progress_terminal)
+                    yield progress_terminal
+                    await _close_async_iterator_safely(response)
+                    return
+                required_terminal = required_call_terminal(chunk)
+                if required_terminal is not None:
+                    remember(required_terminal)
+                    yield required_terminal
+                    await _close_async_iterator_safely(response)
+                    return
                 empty_completed = _responses_completed_chunk_is_empty(chunk, request_data)
                 if empty_completed and _proxy_shutdown_in_progress():
                     # See the buffer branch above: a terminal fabricated by this

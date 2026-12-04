@@ -24,7 +24,27 @@ LOOP_RECOVERY_MESSAGE = (
     "current contents. The tools remain available to complete and verify the "
     "work. Once the requested deliverable is verified, return the result."
 )
-LOOP_RECOVERY_MESSAGES = frozenset({LOOP_RECOVERY_MESSAGE, _LEGACY_LOOP_RECOVERY_MESSAGE})
+PROGRESS_LOOP_RECOVERY_MESSAGE = (
+    "The previous two responses contained only progress commentary and no tool "
+    "call. Treat that as a stalled turn. Use the available tools to complete or "
+    "verify the user's request now; do not send another progress-only response. "
+    "If the requested work is complete, return the result."
+)
+#: The assistant-facing close of a step the route ended without the call the
+#: turn required.  It is delivered as commentary, not as the turn's answer, so
+#: the client samples the same task again instead of recording a final reply.
+REQUIRED_CALL_CONTINUATION_MESSAGE = (
+    "The task is unfinished. The turn still requires a tool call before it can "
+    "finish, so continue the original request from the progress so far."
+)
+PROGRESS_LOOP_RECOVERY_MESSAGES = frozenset({PROGRESS_LOOP_RECOVERY_MESSAGE})
+LOOP_RECOVERY_MESSAGES = frozenset(
+    {
+        LOOP_RECOVERY_MESSAGE,
+        _LEGACY_LOOP_RECOVERY_MESSAGE,
+        PROGRESS_LOOP_RECOVERY_MESSAGE,
+    }
+)
 
 _Edit = tuple[tuple[str, str], str, str]
 _MAX_COMMAND = 8192

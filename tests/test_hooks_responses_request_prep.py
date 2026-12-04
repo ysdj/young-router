@@ -732,6 +732,120 @@ class HookResponsesRequestPrepTests(HookTestCase):
         self.assertIn("codex_progress_barrier", logs.output[0])
         self.assertIn("\"trailing_progress_messages\": 2", logs.output[0])
         self.assertIn('"thinking": true', logs.output[0])
+        self.assertEqual(
+            sum(
+                1
+                for item in modified["input"]
+                if isinstance(item, dict)
+                and item.get("role") == "developer"
+                and contract._responses_request_module._codex_message_text(item)
+                == contract._PROGRESS_LOOP_RECOVERY_MESSAGE
+            ),
+            1,
+        )
+
+    def test_codex_progress_checkpoint_survives_forced_choice_auto_fallback(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._codex_collaboration_request()
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        request["input"].extend(
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}],
+            }
+            for text in ("**完成核对**", "**完成复核**")
+        )
+
+        forced = contract.with_progress_message_contract(request)
+        self.assertIsNotNone(forced)
+        assert forced is not None
+        self.assertEqual(forced["tool_choice"], "required")
+
+        error = RuntimeError("thinking mode does not support tool_choice required")
+        error.status_code = 400
+        retry = hooks._forced_tool_choice_auto_retry_kwargs(error, forced)
+
+        self.assertIsNotNone(retry)
+        assert retry is not None
+        self.assertEqual(retry["tool_choice"], "auto")
+        checkpoint_count = sum(
+            1
+            for item in retry["input"]
+            if isinstance(item, dict)
+            and item.get("role") == "developer"
+            and contract._responses_request_module._codex_message_text(item)
+            == contract._PROGRESS_LOOP_RECOVERY_MESSAGE
+        )
+        self.assertEqual(checkpoint_count, 1)
+        # The retry can pass through the request contract again, but it must
+        # reuse the checkpoint instead of growing the replay on every hop.
+        self.assertIsNone(contract.with_progress_message_contract(retry))
+        self.assertEqual(
+            sum(
+                1
+                for item in retry["input"]
+                if isinstance(item, dict)
+                and item.get("role") == "developer"
+                and contract._responses_request_module._codex_message_text(item)
+                == contract._PROGRESS_LOOP_RECOVERY_MESSAGE
+            ),
+            1,
+        )
+
+    def test_codex_progress_checkpoint_survives_another_router_barrier(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._codex_collaboration_request()
+        request["input"].extend(
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}],
+            }
+            for text in ("已完成。", "交付完成。")
+        )
+        request["tool_choice"] = "auto"
+
+        # Descendant cleanup runs before commentary discipline and may already
+        # have injected the same required choice. That router-owned choice must
+        # not suppress the progress-loop checkpoint.
+        request = contract._with_injected_tool_choice(request, "required")
+        modified = contract.with_progress_message_contract(request)
+
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(modified["tool_choice"], "required")
+        self.assertEqual(
+            sum(
+                1
+                for item in modified["input"]
+                if isinstance(item, dict)
+                and item.get("role") == "developer"
+                and contract._responses_request_module._codex_message_text(item)
+                == contract._PROGRESS_LOOP_RECOVERY_MESSAGE
+            ),
+            1,
+        )
+
+    def test_codex_progress_checkpoint_does_not_cross_a_new_user_turn(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._codex_collaboration_request()
+        request["input"].extend(
+            [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "**完成核对**"}],
+                },
+                {
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "**完成复核**"}],
+                },
+                {"role": "user", "content": "开始一个新请求。"},
+            ]
+        )
+
+        self.assertIsNone(contract.with_progress_message_contract(request))
 
     def test_codex_progress_contract_counts_only_the_tail_after_a_call(self) -> None:
         """A call between two progress messages is work, not the loop."""
