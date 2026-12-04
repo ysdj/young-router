@@ -128,6 +128,7 @@ from .base import (
     _REQUEST_BODY_SIZE_REJECTION_MARKERS,
     _ROUTE_RECOVERY_POLL_METADATA_KEY,
     _ROUTE_FAILURE_POLICY_ATTR,
+    _TOOL_HISTORY_TERMINAL_ATTR,
     _RouteOrder,
     _SAME_DEPLOYMENT_RETRY_EXHAUSTED_ATTR,
     _RouteRecoveryStreamResponse,
@@ -1426,6 +1427,12 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
     error is transient. A deployment-specific 400 is still deterministic until
     a protocol/input compatibility bridge fixes it.
     """
+    if _is_tool_history_terminal(exception):
+        # A peer may accept an incomplete replay, but once every candidate has
+        # refused it there is no route-recovery action left. Keep the final
+        # verdict ahead of the per-route policy marker, otherwise the exhausted
+        # request enters the recovery poll and replays the same missing output.
+        return _RECOVERY_POLICY_ERROR
     if _is_image_generation_all_deployments_unsupported_error(exception):
         return _RECOVERY_POLICY_ERROR
     if _is_thinking_tool_choice_unsupported_error(exception):
@@ -7349,8 +7356,8 @@ def _recovery_diagnostic(exception: Exception) -> dict[str, Any]:
             "title": "Replayed tool records incomplete",
             "detail": (
                 "The upstream refused this replay because a tool call has no "
-                "matching output. Start a new task so the history sent upstream "
-                "is smaller than the upstream limit."
+                "matching output. Start a new task after the interrupted tool "
+                "call so the history sent upstream is complete."
             ),
         }
     elif _is_encrypted_replay_refused_error(exception):
@@ -10373,6 +10380,22 @@ def _is_upstream_tool_history_rejected_error(exception: Exception) -> bool:
     return any(
         marker in text for marker in _UPSTREAM_TOOL_HISTORY_REJECTION_MARKERS
     )
+
+
+def _mark_tool_history_terminal(exception: Exception) -> None:
+    """Make an exhausted tool-history refusal terminal for this request."""
+
+    try:
+        setattr(exception, _TOOL_HISTORY_TERMINAL_ATTR, True)
+        # Failover marking may already have preserved ``recovery`` on this
+        # exception. Override it once no peer accepted the replay.
+        setattr(exception, _ROUTE_FAILURE_POLICY_ATTR, _RECOVERY_POLICY_ERROR)
+    except Exception:
+        pass
+
+
+def _is_tool_history_terminal(exception: Exception) -> bool:
+    return bool(getattr(exception, _TOOL_HISTORY_TERMINAL_ATTR, False))
 
 
 def _upstream_account_restricted_message(model_group: str) -> str:

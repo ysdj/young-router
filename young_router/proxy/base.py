@@ -937,6 +937,7 @@ def _is_local_shutdown_exception(exception: Exception) -> bool:
 
 
 _ROUTE_FAILURE_POLICY_ATTR = "_young_router_route_failure_recovery_policy"
+_TOOL_HISTORY_TERMINAL_ATTR = "_young_router_tool_history_terminal"
 _SAME_DEPLOYMENT_RETRY_EXHAUSTED_ATTR = (
     "_young_router_same_deployment_retry_exhausted"
 )
@@ -1593,6 +1594,10 @@ _UPSTREAM_TOOL_HISTORY_REJECTION_MARKERS = (
     "each `tool_use` block must have a corresponding `tool_result` block",
     "each `tool_result` block must have a corresponding `tool_use` block",
     "no tool call found for function call output",
+    "no tool output found for tool call",
+    "no tool output found for function call",
+    "no tool result found for tool call",
+    "no tool result found for function call",
     "tool_use ids were found without tool_result blocks",
     "tool_result blocks were found without tool_use blocks",
     "duplicate tool_use id",

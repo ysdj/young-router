@@ -2024,6 +2024,7 @@ def _install_order_peer_failover_patch() -> None:
             _routing_module._mark_same_deployment_retry_exhausted(e)
             _routing_module._mark_exception_for_deployment_failover(e, kwargs)
         _routing_module._sync_failed_deployment_exclusions(kwargs, e)
+        peer_entry = None
         if disable_fallbacks is not True:
             peer_entry = _responses_execution_module._ordered_deployment_fallback_entry(self, e, kwargs)
             if peer_entry is not None:
@@ -2056,6 +2057,12 @@ def _install_order_peer_failover_patch() -> None:
                     exception=_routing_module._trace_exception(e),
                 )
                 return await run_async_fallback(*args, **peer_kwargs)
+
+        if (
+            peer_entry is None
+            and _routing_module._is_upstream_tool_history_rejected_error(e)
+        ):
+            _routing_module._mark_tool_history_terminal(e)
 
         if _routing_module._is_request_scoped_priority_deployment_failover_error(
             e,
@@ -2478,6 +2485,10 @@ def _install_generic_deployment_failover_patch() -> None:
                         exception=_routing_module._trace_exception(exc),
                     )
                     continue
+                if (
+                    _routing_module._is_upstream_tool_history_rejected_error(exc)
+                ):
+                    _routing_module._mark_tool_history_terminal(exc)
                 if (
                     not external_web_search_internal
                     and _routing_module._should_return_route_recovery_stream(exc, decision_kwargs, self)

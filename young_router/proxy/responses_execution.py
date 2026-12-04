@@ -2174,7 +2174,10 @@ def _ordered_deployment_fallback_entry(
     exception: Exception,
     request_kwargs: dict,
 ) -> Optional[dict]:
-    if _routing_module._is_terminal_prompt_or_policy_error(exception):
+    if (
+        _routing_module._is_terminal_prompt_or_policy_error(exception)
+        or _routing_module._is_tool_history_terminal(exception)
+    ):
         _trace_module._request_route_trace(
             "terminal_error_fallback_suppressed", request_kwargs,
             request=_trace_module._trace_request_summary(request_kwargs),

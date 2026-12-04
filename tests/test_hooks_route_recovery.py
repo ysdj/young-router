@@ -868,6 +868,7 @@ class HookRouteRecoveryTests(HookTestCase):
             status_code = 400
 
         calls = []
+        refusals = []
 
         async def tolerant_peer_stream():
             yield {"type": "response.output_text.delta", "delta": "peer answered"}
@@ -877,11 +878,13 @@ class HookRouteRecoveryTests(HookTestCase):
             calls.append(kwargs.get("_target_order"))
             if kwargs.get("_target_order") == 1:
                 return tolerant_peer_stream()
-            raise StrictHistoryError(
+            error = StrictHistoryError(
                 "litellm.BadRequestError: OpenAIException - workbuddy upstream "
                 "client (http 400): 工具记录不完整，请新建任务 {'message': "
                 "'workbuddy upstream client (http 400): 工具记录不完整，请新建任务'}"
             )
+            refusals.append(error)
+            raise error
 
         response = await Router()._ageneric_api_call_with_fallbacks_helper(
             "logical-chat",
@@ -897,6 +900,12 @@ class HookRouteRecoveryTests(HookTestCase):
 
         self.assertFalse(hooks._is_failed_responses_stream_response(response))
         self.assertEqual(calls, [None, 1])
+        self.assertEqual(len(refusals), 1)
+        self.assertFalse(hooks._is_tool_history_terminal(refusals[0]))
+        self.assertEqual(
+            hooks._recovery_policy_for_exception(refusals[0]),
+            hooks._RECOVERY_POLICY_RECOVERY,
+        )
         chunks = [chunk async for chunk in response]
         self.assertIn(
             {"type": "response.output_text.delta", "delta": "peer answered"},
@@ -910,6 +919,161 @@ class HookRouteRecoveryTests(HookTestCase):
             ),
             "recovery",
         )
+
+    async def test_exhausted_tool_history_refusals_end_without_a_recovery_poll(
+        self,
+    ) -> None:
+        """The last route's missing tool output is a terminal request error.
+
+        The Responses adapter's exact 400 says ``no tool output found for tool
+        call``. A peer may still accept that history, but once both routes refuse
+        it a recovery poll can only resend the identical, incomplete history.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        self.set_env(hooks._SAME_DEPLOYMENT_RETRIES_ENV, "0")
+        self.set_env(hooks._RECOVERY_MAX_SECONDS_ENV, "3600")
+        deployments = [
+            {
+                "litellm_params": {"order": 0},
+                "model_info": {"id": "strict-primary", "route_key": "model=logical-chat / order=0"},
+            },
+            {
+                "litellm_params": {"order": 1},
+                "model_info": {"id": "strict-peer", "route_key": "model=logical-chat / order=1"},
+            },
+        ]
+        router_module = types.ModuleType("litellm.router")
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return deployments if model_name == "logical-chat" else []
+
+            async def _ageneric_api_call_with_fallbacks_helper(
+                self,
+                model,
+                original_generic_function,
+                **kwargs,
+            ):
+                return await original_generic_function(**kwargs)
+
+        router_module.Router = Router
+        sys.modules["litellm.router"] = router_module
+        hooks._install_generic_deployment_failover_patch()
+
+        class MissingToolOutput(Exception):
+            status_code = 400
+
+        calls = []
+
+        async def refuse_on_every_route(**kwargs):
+            order = kwargs.get("_target_order", 0)
+            deployment_id = "strict-peer" if order == 1 else "strict-primary"
+            calls.append(deployment_id)
+            error = MissingToolOutput(
+                "Responses adapter: no tool output found for tool call "
+                "call_00_bbdqd6jlswtugdkeprg5808"
+            )
+            error.failed_deployment_id = deployment_id
+            error.failed_deployment_order = order
+            raise error
+
+        request = {
+            "call_type": "aresponses",
+            "input": [{"role": "user", "content": "Continue."}],
+            "stream": True,
+            "model_info": {"id": "strict-primary", "order": 0},
+        }
+        with mock.patch.object(
+            hooks._streaming_module,
+            "_stream_route_recovery_poll",
+            side_effect=AssertionError("terminal tool-history errors must not poll"),
+        ):
+            response = await Router()._ageneric_api_call_with_fallbacks_helper(
+                "logical-chat",
+                refuse_on_every_route,
+                **request,
+            )
+            self.assertTrue(hooks._is_failed_responses_stream_response(response))
+            self.assertFalse(hooks._is_route_recovery_stream_response(response))
+            chunks = [chunk async for chunk in response]
+
+        self.assertEqual(calls, ["strict-primary", "strict-peer"])
+        self.assertEqual(chunks[-1]["type"], "response.failed")
+        error = chunks[-1]["response"]["error"]
+        self.assertEqual(error["code"], "invalid_prompt")
+        self.assertIn("tool records", error["message"])
+        self.assertIn("new task", error["message"])
+        self.assertFalse(hooks._is_route_recovery_poll_error(response.exception))
+        self.assertEqual(
+            hooks._recovery_policy_for_exception(response.exception),
+            hooks._RECOVERY_POLICY_ERROR,
+        )
+
+    async def test_single_route_tool_history_refusal_is_terminal(self) -> None:
+        """A one-route group must not replay an incomplete history for an hour."""
+
+        hooks, _proxy_server = load_hook_module()
+        self.set_env(hooks._SAME_DEPLOYMENT_RETRIES_ENV, "0")
+        self.set_env(hooks._RECOVERY_MAX_SECONDS_ENV, "3600")
+        deployments = [
+            {
+                "litellm_params": {"order": 0},
+                "model_info": {"id": "only-route", "route_key": "model=logical-chat / order=0"},
+            }
+        ]
+        router_module = types.ModuleType("litellm.router")
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return deployments if model_name == "logical-chat" else []
+
+            async def _ageneric_api_call_with_fallbacks_helper(
+                self,
+                model,
+                original_generic_function,
+                **kwargs,
+            ):
+                return await original_generic_function(**kwargs)
+
+        router_module.Router = Router
+        sys.modules["litellm.router"] = router_module
+        hooks._install_generic_deployment_failover_patch()
+
+        class MissingToolOutput(Exception):
+            status_code = 400
+
+        calls = []
+
+        async def refuse(**kwargs):
+            calls.append(1)
+            error = MissingToolOutput(
+                "no tool output found for tool call call_00_bbdqd6jlswtugdkeprg5808"
+            )
+            error.failed_deployment_id = "only-route"
+            error.failed_deployment_order = 0
+            raise error
+
+        with mock.patch.object(
+            hooks._streaming_module,
+            "_stream_route_recovery_poll",
+            side_effect=AssertionError("single-route tool-history errors must not poll"),
+        ):
+            response = await Router()._ageneric_api_call_with_fallbacks_helper(
+                "logical-chat",
+                refuse,
+                call_type="aresponses",
+                input=[{"role": "user", "content": "Continue."}],
+                stream=True,
+                model_info={"id": "only-route", "order": 0},
+            )
+            self.assertTrue(hooks._is_failed_responses_stream_response(response))
+            self.assertFalse(hooks._is_route_recovery_stream_response(response))
+            chunks = [chunk async for chunk in response]
+
+        self.assertEqual(calls, [1])
+        self.assertEqual(chunks[-1]["type"], "response.failed")
+        self.assertEqual(chunks[-1]["response"]["error"]["code"], "invalid_prompt")
 
     def test_every_wire_spelling_of_an_unpaired_history_is_recognized(self) -> None:
         """The pairing invariant is stated differently by each surface.
@@ -933,6 +1097,7 @@ class HookRouteRecoveryTests(HookTestCase):
             "recover the conversation.",
             "litellm.BadRequestError: OpenAIException - 400 No tool call found "
             "for function call output with call_id call_abc.",
+            "no tool output found for tool call call_00_bbdqd6jlswtugdkeprg5808",
             "messages.2.content.3: unexpected `tool_use_id` found in "
             "`tool_result` blocks: toolu_01Mhh3CD3BeVEU2mUPenc1X3.",
             "工具记录不完整，请新建任务",
