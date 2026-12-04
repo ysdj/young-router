@@ -340,7 +340,8 @@ bool IsServiceLifecycleOperation(winrt::Windows::Data::Json::JsonObject const& r
       return static_cast<char>(std::tolower(character));
     });
     return type == "service.start" || type == "service.stop" ||
-           type == "service.restart" || type == "service.reload";
+           type == "service.restart" || type == "service.reclaim_port" ||
+           type == "service.reload";
   } catch (...) {
     return false;
   }

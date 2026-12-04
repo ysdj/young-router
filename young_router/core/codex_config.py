@@ -327,15 +327,17 @@ def _pid_is_running(pid: int) -> bool:
 def _recorded_service_port(config_path: pathlib.Path | None = None) -> str | None:
     """The port the managed proxy actually bound, while that proxy runs.
 
-    ``LITELLM_PORT`` is a *preference*: a port something else already holds
-    makes the managed service step forward, and the port it bound is recorded
-    beside the owner record (``RuntimePaths.port``).  Writing a client document
-    from the preference then names an address nothing listens on, and the
-    client waits out a turn that never reaches the proxy -- observed live
-    2026-11-04, a leftover benchmark proxy held 12390 while this installation's
-    proxy ran on 12391, so Codex streamed no thinking and no answer at all.
-    The recorded port wins only while the pid that recorded it is alive, so a
-    crashed service cannot pin the next start to its port.
+    ``LITELLM_PORT`` is a *preference*: a host states its port from its own
+    environment, and a proxy started by an older build may have bound one the
+    preference does not name, so the port it bound is recorded beside the owner
+    record (``RuntimePaths.port``).  Writing a client document from the
+    preference then names an address nothing listens on, and the client waits
+    out a turn that never reaches the proxy -- observed live 2026-11-04, a
+    leftover benchmark proxy held 12390 while this installation's proxy ran on
+    12391, so Codex streamed no thinking and no answer at all; a start now
+    refuses an occupied port rather than moving to one.  The recorded port wins
+    only while the pid that recorded it is alive, so a crashed service cannot
+    pin the next start to its port.
     """
 
     if config_path is None and not (

@@ -367,7 +367,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("controls::TextBlock footer_status;", windows_leaf)
         # 常规 states the action that landed; the 服务 row already prints the
         # state, so the strip never repeats that word.
-        self.assert_ui_has('onStatus(translate(serviceRestart ? "service.restarted" : "service.started"));')
+        self.assert_ui_has('onStatus(translate(serviceReclaim ? "service.reclaimedPort" : serviceRestart ? "service.restarted" : "service.started", { port: portConflictPort }));')
         self.assert_ui_not_has('onStatus(translate("service.running"));')
 
     def test_a_refused_write_reports_not_applied_in_the_strip_only(self) -> None:
@@ -940,7 +940,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.assertIn(f'"{operation}"', macos_bridge)
         self.assertIn('private static func serviceLifecycleOperation(in data: Data) -> String? {', macos_bridge)
         self.assertIn('guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],\n              let params = object["params"] as? [String: Any],\n              let action = params["action"] as? [String: Any],\n              action["domain"] == nil else { return nil }', macos_bridge)
-        self.assertIn('return ["service.start", "service.stop", "service.restart", "service.reload"].contains(type) ? type : nil', macos_bridge)
+        self.assertIn('return ["service.start", "service.stop", "service.restart", "service.reclaim_port", "service.reload"].contains(type) ? type : nil', macos_bridge)
         self.assertIn("timeoutInterval: Self.responseTimeoutInterval(for: metadata.method, request: data)", macos_bridge)
         self.assertIn('const int receive_timeout_ms = slow_remote_operation ? 900000 : 30000;', windows_bridge)
         self.assertIn('bool IsServiceLifecycleOperation(winrt::Windows::Data::Json::JsonObject const& request) {', windows_bridge)
@@ -7318,7 +7318,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.ui,
         )
         self.assertIn('const serviceRestart = serviceState === "unhealthy" || serviceState === "starting";', general)
-        self.assertIn('const serviceActionAvailable = serviceState === "stopped" || serviceRestart;', general)
+        self.assertIn('const serviceActionAvailable = serviceState === "stopped" || serviceRestart || serviceReclaim;', general)
         # A transitional state is a claim about Core, and Core is the authority
         # that clears it; a window re-reads while it draws one, so a replacement
         # that outlives the request budget cannot leave the pane stating 启动中
@@ -7360,10 +7360,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "const timer = setInterval(() => { void refreshServiceState().catch(() => undefined); }, SERVICE_SETTLED_RECONCILE_MS);",
             self.ui,
         )
-        self.assertIn('await dispatchServiceAction(serviceRestart ? "service.restart" : "service.start");', general)
+        self.assertIn('await dispatchServiceAction(serviceReclaim ? "service.reclaim_port" : serviceRestart ? "service.restart" : "service.start");', general)
         # The strip names the action that landed; the 服务 row already states the
         # state, so the same word is never printed twice on one screen.
-        self.assertIn('onStatus(translate(serviceRestart ? "service.restarted" : "service.started"));', general)
+        self.assertIn('onStatus(translate(serviceReclaim ? "service.reclaimedPort" : serviceRestart ? "service.restarted" : "service.started", { port: portConflictPort }));', general)
 
     def test_the_web_page_is_one_key_and_no_second_port(self) -> None:
         """The page lives on the proxy's own port, so General states no port.
@@ -7460,7 +7460,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
         for locale in (self.zh, self.en):
             self.assertIn('"service.started"', locale)
             self.assertIn('"service.restarted"', locale)
-        self.assertIn('title={serviceRestart ? translate("service.restart") : translate("service.start")}', general)
+            self.assertIn('"service.reclaimPort"', locale)
+            self.assertIn('"general.portOccupied"', locale)
+        self.assertIn('title={serviceReclaim ? translate("service.reclaimPort") : serviceRestart ? translate("service.restart") : translate("service.start")}', general)
         # The action reports its own progress instead of swapping its title or
         # graying out while the service restarts.
         self.assertIn("busy={serviceBusy} disabled={snapshot === undefined || (busy && !serviceBusy)}", general)

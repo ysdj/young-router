@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
@@ -25,7 +26,7 @@ import time
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -83,6 +84,10 @@ MAX_SERVICE_HEALTH_WAIT_SECONDS = 600.0
 #: a drain: the processes were signalled with SIGKILL, so the wait is the kernel
 #: tearing them down and the Core collecting its own child.
 _STOP_SETTLE_SECONDS = 5.0
+#: How long reclaiming the port waits for the process it ended to release it.
+#: ``SIGTERM`` gets this long to be honoured, then ``SIGKILL`` gets it again: the
+#: holder is somebody else's process, so the wait is the kernel tearing it down.
+_PORT_RELEASE_SECONDS = 3.0
 #: How long a rolling reload waits for its replaced workers to answer again.
 _RELOAD_READY_WAIT_SECONDS = 30.0
 # How long start/restart waits for the liveness endpoint when no runtime
@@ -116,6 +121,21 @@ _RUNTIME_SETTINGS_PROCESS_AUTHORITATIVE_KEYS = frozenset(
         "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_FETCH",
     }
 )
+
+
+class PortUnavailable(RuntimeError):
+    """The port this installation serves on is held by another process.
+
+    Not a generic start failure: the port is the address every client was
+    handed, so an occupied one is a fact about the machine that a person can
+    act on (end the holder).  Core answers it under its own error code so the
+    pane can say what to do in the window's own language instead of printing
+    an English sentence at a reader of the Chinese UI.
+    """
+
+    def __init__(self, port: int) -> None:
+        self.port = int(port)
+        super().__init__("The local port is occupied: %d" % self.port)
 
 
 @dataclass(frozen=True)
@@ -1097,9 +1117,10 @@ class CoreServiceController:
     def _effective_port(self) -> int:
         """Prefer the bound port of the managed service over the preference.
 
-        A configured port that was occupied at start steps forward, so health
-        checks and the reported status must follow the recorded port while the
-        service owns it.
+        A host states its port in a reverse proxy and in a health probe, and a
+        proxy started by an older build may have recorded one that is not the
+        preference; health checks and the reported status must follow the port
+        the owned process actually bound.
         """
 
         if self._read_owner_record() is not None:
@@ -1165,15 +1186,103 @@ class CoreServiceController:
                 return False
         return True
 
-    def _first_free_port(self, start: int, address: str) -> int:
-        """Step forward from the configured port until one can be bound."""
+    @staticmethod
+    def _listening_pids(port: int) -> list[int] | None:
+        """The pids listening on ``port``, or ``None`` when this host cannot say.
 
-        candidate = start
-        while candidate <= 65535:
-            if self._port_available(candidate, address):
-                return candidate
-            candidate += 1
-        return start
+        ``None`` and ``[]`` are different answers here: an empty list is the
+        tools stating that nothing listens, while ``None`` is a host whose tools
+        are missing or refused the question -- which is why the caller words
+        those two apart instead of reporting "nothing holds the port" for a port
+        it just failed to bind.
+
+        Nothing new is required: ``lsof`` is what macOS ships and what the
+        gateway image carries, ``ss`` is the Linux fallback for an image that
+        trimmed lsof, and ``netstat`` is the Windows answer.
+        """
+
+        environment = os.environ.copy()
+        environment["LC_ALL"] = "C"
+        if os.name == "nt":
+            return CoreServiceController._windows_listening_pids(port, environment)
+        attempts = (
+            (["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"], CoreServiceController._parse_lsof_pids),
+            (["ss", "-H", "-ltnp", "sport = :%d" % port], CoreServiceController._parse_ss_pids),
+        )
+        answered = False
+        found: list[int] = []
+        for command, parse in attempts:
+            try:
+                result = subprocess.run(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                    env=environment,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            # A tool that ran is the answer even when it matched nothing:
+            # lsof exits 1 for "no open files", which is not a failure here.
+            answered = True
+            found.extend(parse(result.stdout))
+            if found:
+                break
+        if not answered:
+            return None
+        return list(dict.fromkeys(pid for pid in found if pid > 0))
+
+    @staticmethod
+    def _parse_lsof_pids(output: str) -> list[int]:
+        pids: list[int] = []
+        for line in output.splitlines():
+            try:
+                pids.append(int(line.strip()))
+            except ValueError:
+                continue
+        return pids
+
+    @staticmethod
+    def _parse_ss_pids(output: str) -> list[int]:
+        pids: list[int] = []
+        for line in output.splitlines():
+            for match in re.finditer(r"pid=(\d+)", line):
+                pids.append(int(match.group(1)))
+        return pids
+
+    @staticmethod
+    def _windows_listening_pids(port: int, environment: Mapping[str, str]) -> list[int] | None:
+        try:
+            result = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5.0,
+                check=False,
+                env=dict(environment),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0:
+            return None
+        pids: list[int] = []
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            # proto, local address, foreign address, state, pid
+            if len(fields) < 5 or fields[0].upper() != "TCP" or fields[3].upper() != "LISTENING":
+                continue
+            if fields[1].rsplit(":", 1)[-1] != str(port):
+                continue
+            try:
+                pids.append(int(fields[4]))
+            except ValueError:
+                continue
+        return list(dict.fromkeys(pid for pid in pids if pid > 0))
 
     def _recorded_pid(self) -> int | None:
         try:
@@ -1556,10 +1665,41 @@ class CoreServiceController:
             result["pid"] = pid
         if state == "running":
             result["port"] = port
+        else:
+            # A port this machine will not let this installation bind is the
+            # fact behind a start that refuses to run, and the one state a
+            # person remedies by ending the process holding it.  It is asked
+            # only while no proxy of this installation is alive: a live proxy
+            # holds its own port, which is not a conflict, and a port it does
+            # not hold is not the port the next start would use.
+            conflict = self._port_conflict() if pid is None else None
+            if conflict is not None:
+                result["port_conflict"] = conflict
         result["route_recovery"] = self._recovery_summary()
         result["webdav"] = self._webdav_summary()
         self._status_cache = (now, copy.deepcopy(result))
         return result
+
+    def _port_conflict(self) -> dict[str, Any] | None:
+        """The port this installation serves on, when it cannot bind it.
+
+        A host that inherits its listener from systemd already owns the port, so
+        nothing can hold it away from the proxy; that case is never a conflict.
+        Which process holds it is deliberately not in this projection: naming
+        one costs a spawned ``lsof`` on every window's poll, and a name read a
+        moment ago is exactly the kind of stale fact a destructive confirmation
+        must not carry.  The action that ends the holder resolves it itself, at
+        the moment it acts.
+        """
+
+        if self._inherited_gateway_socket() is not None:
+            return None
+        from . import host_profile
+
+        port = self._configured_port()
+        if self._port_available(port, host_profile.proxy_bind()):
+            return None
+        return {"port": port}
 
     def dispatch(self, operation: str) -> dict[str, Any]:
         """Execute one supported lifecycle/menu operation and return status."""
@@ -1569,6 +1709,7 @@ class CoreServiceController:
             "start": self.start,
             "stop": self.stop,
             "restart": self.restart,
+            "reclaim_port": self.reclaim_port,
             "reload": self.reload,
             "health": lambda: self.status(force=True),
             "status": lambda: self.status(force=False),
@@ -1641,38 +1782,31 @@ class CoreServiceController:
         _note("managed workers answered; launching the proxy")
         owner_token = secrets.token_urlsafe(OWNER_TOKEN_BYTES)
         environment[OWNER_TOKEN_ENV] = owner_token
-        # An occupied configured port steps forward to the next free port; the
-        # effective port is recorded beside the owner record so health checks
-        # and the status projection follow the listener that actually started.
-        # A host is the exception: it publishes its port in a reverse proxy and
-        # a health probe, so landing on the next free one answers every client
-        # with 502 while every status line still says "running".  There an
-        # occupied port is the failure, stated before the child is spawned.
+        # The port is the address every client was handed, so an occupied one
+        # is stated before the child is spawned rather than answered by a proxy
+        # on some other port: stepping forward leaves every status line reading
+        # "running" while every client is pointed at a port nothing serves
+        # (measured 2026-11-04: a leftover proxy on 12390 while the install had
+        # silently moved to 12391).  Ending the process that holds it is a
+        # person's decision, offered in the General pane (``reclaim_port``).
         configured_port = self._configured_port(environment)
         stated_port = host_profile.stated_port()
         listen_fd = self._inherited_gateway_socket()
         if listen_fd is not None:
-            # The descriptor names the port; stepping forward from an occupied
-            # one would report and health-check a port nothing listens on while
-            # the inherited listener answers on the real one (measured: it
-            # recorded 4402 and served 4401).
+            # The descriptor names the port; health checks must probe the port
+            # the inherited listener actually answers on, not the preference
+            # (measured: it recorded 4402 and served 4401).
             inherited_port = self._inherited_gateway_port(listen_fd)
             if inherited_port is not None:
                 stated_port = inherited_port
         if listen_fd is not None:
-            # Already bound: this is the port, and there is nothing to step
-            # forward from.  Searching here recorded 4402 while the inherited
-            # listener answered on 4401, so every health check probed a port
-            # nothing was listening on.
+            # Already bound by this host: this is the port, and nothing here can
+            # be occupied -- the listener is what this process serves with.
             port = stated_port if stated_port is not None else configured_port
-        elif stated_port is not None:
-            if not self._port_available(stated_port, proxy_bind):
-                raise RuntimeError(
-                    "The port this host publishes is occupied: %d" % stated_port
-                )
-            port = stated_port
         else:
-            port = self._first_free_port(configured_port, proxy_bind)
+            port = stated_port if stated_port is not None else configured_port
+            if not self._port_available(port, proxy_bind):
+                raise PortUnavailable(port)
         environment["LITELLM_PORT"] = str(port)
         if listen_fd is not None:
             # The child serves the descriptor systemd owns instead of binding a
@@ -1900,6 +2034,116 @@ class CoreServiceController:
         # is mid-turn retries either way.
         self.stop()
         return self.start()
+
+    def reclaim_port(self) -> dict[str, Any]:
+        """End whatever holds this installation's port, then serve on it again.
+
+        The port is the address every client was handed, so an occupied one is
+        not something this app may route around by starting elsewhere: it used
+        to step forward, which left every window stating 运行中 on a port
+        nothing answered.  The remedy is the person's own -- the General pane
+        offers it beside the port -- and it is exactly this: end the process
+        listening there and start the proxy on that same number.
+
+        Nothing here guesses.  A port that is already free runs the ordinary
+        start; a proxy of this installation that already owns it is left alone;
+        and a listener that cannot be named is an error rather than a restart
+        into the same refusal.
+        """
+
+        if self._pid() is not None:
+            # This installation's own proxy owns the port; there is nothing
+            # behind it to end, and the row already offers 重启服务.
+            return self.status(force=True)
+        from . import host_profile
+
+        if self._inherited_gateway_socket() is not None:
+            raise RuntimeError("The proxy serves the socket this host passes to it")
+        port = self._configured_port()
+        bind = host_profile.proxy_bind()
+        if not self._port_available(port, bind):
+            pids = self._listening_pids(port)
+            if not pids:
+                # Nothing was named for a port this process just failed to
+                # bind: restarting here would only repeat the same refusal.
+                raise RuntimeError(
+                    "The process listening on port %d could not be identified" % port
+                )
+            # A listener of this installation is not a foreign occupant: a
+            # proxy left behind by an earlier Core is cleaned up by the start
+            # below, which is the same repair 启动服务 performs, and its own
+            # teardown order is the one that owns it.
+            owned = {pid for pid in (self._recorded_pid(), self._recorded_proxy_is_orphaned()) if pid is not None}
+            targets = [
+                pid for pid in pids
+                if pid > 1 and pid != os.getpid() and pid not in owned
+            ]
+            if targets:
+                _note("ending pid(s) %s holding port %d" % (", ".join(str(pid) for pid in targets), port))
+                self._end_port_holder(targets, port, bind)
+        return self.start()
+
+    def _end_port_holder(self, pids: Sequence[int], port: int, bind: str) -> None:
+        """Stop the processes listening on ``port`` and wait for the port back.
+
+        ``SIGTERM`` first, because a program that can close its listener should
+        be allowed to; ``SIGKILL`` after it, because the port this app must serve
+        on is not negotiable.  The holder is not this process's child, so there
+        is nothing to collect -- only the port to wait for.
+        """
+
+        def released() -> bool:
+            return self._port_available(port, bind)
+
+        def signal_all(number: int) -> None:
+            for pid in pids:
+                try:
+                    os.kill(pid, number)
+                except OSError:
+                    # Gone already, or owned by somebody who will refuse the
+                    # signal; the wait below is what reports the difference.
+                    continue
+
+        signal_all(signal.SIGTERM)
+        if self._await_port_release(released, pids):
+            return
+        signal_all(signal.SIGKILL)
+        if self._await_port_release(released, pids):
+            return
+        raise RuntimeError("Port %d is still in use" % port)
+
+    def _await_port_release(self, released: Callable[[], bool], pids: Sequence[int]) -> bool:
+        """Wait out one signal, then report whether the port came back."""
+
+        deadline = time.monotonic() + _PORT_RELEASE_SECONDS
+        while time.monotonic() < deadline:
+            if released():
+                return True
+            # Every holder is gone but the port is not: something this pass
+            # cannot reach owns it now (or the kernel has not let go), so
+            # waiting out the second signal would only delay the same answer.
+            if not any(self._pid_exists(pid) for pid in pids):
+                return released()
+            time.sleep(0.05)
+        return released()
+
+    @staticmethod
+    def _pid_exists(pid: int) -> bool:
+        """Whether ``pid`` is a live process, without spawning ``ps`` per poll.
+
+        ``os.kill(pid, 0)`` is the POSIX answer and costs a syscall; Windows has
+        no such probe, so only there does a wait fall back to the handle check.
+        """
+
+        if os.name == "nt":
+            return CoreServiceController._process_alive(pid)
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
 
     def reload(self) -> dict[str, Any]:
         """Reload the served document without a moment of refused service.

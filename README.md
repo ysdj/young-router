@@ -8,7 +8,7 @@ Young Router is a native macOS and Windows app that runs a local AI gateway (bui
 
 ## Highlights
 
-- **Never stops.** Every model can have several routes, failing over same-order → next-order → wraparound. Incompatible protocols switch automatically and are remembered for 10 minutes. Failing routes cool down (2 failures / 300 s by default) and a background loop restores them as soon as they answer; stalled streams fail over instead of hanging. The app owns the service — start, health checks, shutdown — and the local port steps forward when busy.
+- **Never stops.** Every model can have several routes, failing over same-order → next-order → wraparound. Incompatible protocols switch automatically and are remembered for 10 minutes. Failing routes cool down (2 failures / 300 s by default) and a background loop restores them as soon as they answer; stalled streams fail over instead of hanging. The app owns the service — start, health checks, shutdown — and an occupied local port refuses the start instead of moving: General ends the process holding it and starts on that same port.
 - **Public-model context you control.** The **Routes** view groups every route under its public model; click a group to rename it across all of its routes and set the context window the whole group declares (**Public context**). The model detail states that number read-only under **Public model**, with a **Set** button that opens the public-model pane where it is written: the window tells a Codex client (with the model catalog enabled) how much conversation the model can hold before it compacts on its own — it does not cap the proxy. Leave the field empty to keep the value pi.dev and the built-in registry resolve.
 - **A model's own concurrency cap.** A route can say how many requests it serves at once — the model detail sets one per route, and **Runtime** sets the default every route without its own number follows. A request arriving while a route is full is answered by the model's next route exactly as a cooled route is skipped; when every route of a model is full, a streaming turn queues with its stream kept open and is served as soon as a slot frees; a non-streaming request is told the limit was reached. Neither is sent to a different model. One route can also opt out of the cap entirely.
 - **Vision bridge.** When a route explicitly rejects image input, Young Router describes the image (local OCR, Ollama / LM Studio, your HTTP vision providers, or a free fallback) and retries the same route with text context. Routes that support vision always get the original image untouched.
@@ -141,7 +141,7 @@ MIT License. See [LICENSE](./LICENSE).
 
 ## 核心优势
 
-- **永不停歇。** 每个模型可以配置多条线路，按同序 → 下一顺序 → 环绕自动回退；协议不兼容时自动切换并记忆 10 分钟；失败线路默认冷却（连续 2 次 / 300 秒），后台每 5 秒探测、恢复后自动重新启用；流式响应卡住会改走其他线路而不是一直挂起。服务由应用托管（启动、健康检查、退出关闭），本地端口被占用时自动顺延。
+- **永不停歇。** 每个模型可以配置多条线路，按同序 → 下一顺序 → 环绕自动回退；协议不兼容时自动切换并记忆 10 分钟；失败线路默认冷却（连续 2 次 / 300 秒），后台每 5 秒探测、恢复后自动重新启用；流式响应卡住会改走其他线路而不是一直挂起。服务由应用托管（启动、健康检查、退出关闭）；本地端口被占用时服务不会换端口启动，「常规」里可以结束占用它的进程，然后在同一端口重启服务。
 - **公开模型的上下文由你决定。** **路由**视图把每条线路归到它的公开模型之下；点击一个分组，可以在它的全部线路上统一改名，并设置整个分组声明的上下文窗口（**公开上下文**）。模型详情在**公开模型**下只读显示这个数值，旁边的**设置**按钮打开写入它的公开模型面板：这个窗口告诉（开启了模型目录的）Codex 客户端，模型在自行压缩之前能容纳多少对话——它不限制代理本身。留空则沿用 pi.dev 与内置注册表解析出的值。
 - **模型自带的并发上限。** 每条线路都能声明自己同时服务多少个请求——模型详情里按线路设置，**运行时**里设置所有未单独设置的路由所跟随的默认值。线路满时，请求交给同一公开模型的下一条线路，和路由冷却一样被跳过；某个模型的每条线路都满时，流式回合会排队等待、客户端流保持开启，名额空出后继续服务；非流式请求会看到明确的并发上限提示。两者都不会被换到别的模型。单条线路也可以完全退出该限制。
 - **识图桥接。** 线路明确拒绝图片输入时，自动生成图片描述（本机 OCR、Ollama / LM Studio、你配置的 HTTP 视觉供应商或免费回退），转成文本后重试原线路；真正支持视觉的线路始终收到未被改动的原图。

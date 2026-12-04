@@ -21,10 +21,10 @@ credits, the ordering -- but a few facts belong to one machine:
   still answers 200.
 * The port a host serves on is published in a reverse proxy and a health probe,
   both of which name a number rather than ask.  A value that travelled here in
-  the document must not move the listener they already point at, and a host may
-  not step forward to the next free port either: every status line would still
-  read "running" while every client got 502.  A desktop has neither contract,
-  so there the setting chooses and an occupied port may step.
+  the document must not move the listener they already point at.  No host steps
+  forward from an occupied port either: every status line would still read
+  "running" while every client got 502, and a desktop's clients are pointed at
+  the number it chose just as literally.
 
 This used to live in a shell script in the deployment repository, which meant a
 host's behaviour was described in two places and only one of them was in the
@@ -106,8 +106,8 @@ def stated_port() -> int | None:
     """The port this host publishes, or ``None`` when it states none.
 
     ``None`` is the desktop's answer, and it is not a fallback to the setting:
-    it is the statement that the setting is the only writer, which is why the
-    caller may still step forward from an occupied port there.
+    it is the statement that the setting is the only writer, so the caller
+    binds the number the person chose and refuses an occupied one there too.
     """
 
     if not active():

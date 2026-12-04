@@ -1734,6 +1734,10 @@ function errorMessage(reason: unknown, translate: Translate): string {
     webdav_sync_conflict: "error.webdavSyncConflict",
     webdav_sync_unsaved: "error.webdavSyncUnsaved",
     webdav_sync_failed: "error.webdavSyncFailed",
+    // A start refused by an occupied port is not a generic service failure:
+    // the row already offers the one remedy, and this says to use it instead of
+    // printing Core's English sentence in a Chinese window.
+    port_occupied: "error.portOccupied",
   };
   const known = keyByCode[code];
   if (known) return translate(known);
@@ -12661,7 +12665,14 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
   // request budget otherwise leaves this pane stating 启动中 with no control at
   // all, and the only way out was the status menu's Stop.
   const serviceRestart = serviceState === "unhealthy" || serviceState === "starting";
-  const serviceActionAvailable = serviceState === "stopped" || serviceRestart;
+  // A port another program holds is not a generic start failure: the start
+  // refuses to move to another one, so the only remedy is ending that program.
+  // Core names the port it would serve on (``port_conflict``); while that answer
+  // stands, this row's control is the reclaim action rather than a start that
+  // can only fail.
+  const portConflictPort = snapshot?.service.port_conflict ? String(snapshot.service.port_conflict.port ?? "") : "";
+  const serviceReclaim = portConflictPort !== "" && !serviceRestart;
+  const serviceActionAvailable = serviceState === "stopped" || serviceRestart || serviceReclaim;
   const setLanguagePreference = async (next: LanguagePreference): Promise<void> => {
     if (!snapshot || languageBusy || next === languageChoice) return;
     setLanguageBusy(true);
@@ -12689,15 +12700,28 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
   };
   const runServiceAction = async (): Promise<void> => {
     if (!snapshot || serviceBusy) return;
+    if (serviceReclaim) {
+      // Ending somebody else's process is destructive, so it asks the host's own
+      // confirmation first and names the port it ends.  The dialog is answered
+      // before this pane reports busy: a spinner behind a modal that may be
+      // dismissed reads as work that never happened.
+      const accepted = await native.showConfirmation({
+        title: translate("service.reclaimPortConfirmTitle", { port: portConflictPort }),
+        message: translate("service.reclaimPortConfirmBody", { port: portConflictPort }),
+        confirmLabel: translate("service.reclaimPort"),
+        destructive: true,
+      }).catch(() => false);
+      if (!accepted) return;
+    }
     setServiceBusy(true);
     // Pane results belong to the window's one permanent status strip.
     onStatus(undefined);
     try {
-      await dispatchServiceAction(serviceRestart ? "service.restart" : "service.start");
+      await dispatchServiceAction(serviceReclaim ? "service.reclaim_port" : serviceRestart ? "service.restart" : "service.start");
       onSnapshot(await ipc.snapshot());
       // The 服务 row states the state itself; the strip names the action that
       // just landed instead of repeating the state word beside it.
-      onStatus(translate(serviceRestart ? "service.restarted" : "service.started"));
+      onStatus(translate(serviceReclaim ? "service.reclaimedPort" : serviceRestart ? "service.restarted" : "service.started", { port: portConflictPort }));
     } catch (reason: unknown) {
       onStatus(errorMessage(reason, translate));
     } finally {
@@ -12852,7 +12876,7 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
             {/* The action keeps the grid's action column so a row's buttons line
                 up with every other row's, instead of sitting wherever its own
                 text happens to end. */}
-            <View style={SETTINGS_FIELD_ACTION_SLOT}>{serviceActionAvailable ? <NativeButton compact primary={!serviceRestart} busy={serviceBusy} disabled={snapshot === undefined || (busy && !serviceBusy)} title={serviceRestart ? translate("service.restart") : translate("service.start")} accessibilityLabel={serviceRestart ? translate("service.restart") : translate("service.start")} onPress={() => { void runServiceAction(); }} style={styles.generalServiceAction} /> : null}</View>
+            <View style={SETTINGS_FIELD_ACTION_SLOT}>{serviceActionAvailable ? <NativeButton compact primary={!serviceRestart} busy={serviceBusy} disabled={snapshot === undefined || (busy && !serviceBusy)} title={serviceReclaim ? translate("service.reclaimPort") : serviceRestart ? translate("service.restart") : translate("service.start")} accessibilityLabel={serviceReclaim ? translate("service.reclaimPort") : serviceRestart ? translate("service.restart") : translate("service.start")} onPress={() => { void runServiceAction(); }} style={styles.generalServiceAction} /> : null}</View>
           </View>
         </View>
         <View style={SETTINGS_FIELD}>
@@ -12862,7 +12886,7 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
               <RuntimeValueField label={translate("general.port")} width="number" value={portValue} keyboardType="numeric" editable={!portStated} validate={validatePort} onCommit={(next) => dispatch("set_setting", { key: "LITELLM_PORT", value: next }, "runtime")} />
             </View>
           </View>
-          <View style={SETTINGS_FIELD_HELP_SLOT}><Text style={SETTINGS_FIELD_HELP_TEXT}>{portStated ? translate("general.portHostStated") : translate("general.portHint", { default: portDefault })}</Text></View>
+          <View style={SETTINGS_FIELD_HELP_SLOT}><Text style={SETTINGS_FIELD_HELP_TEXT}>{serviceReclaim ? translate("general.portOccupied", { port: portConflictPort }) : portStated ? translate("general.portHostStated") : translate("general.portHint", { default: portDefault })}</Text></View>
         </View>
         <View style={SETTINGS_FIELD}>
           <View style={SETTINGS_FIELD_ROW_INDENTED}>

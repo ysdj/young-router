@@ -252,7 +252,7 @@ class AppProcessesTests(unittest.TestCase):
         # outlived the tree has to be noticed; it is reported, not waited out.
         self.assertIn("port_taken()", script)
         self.assertIn('-iTCP:"$recorded_port" -sTCP:LISTEN', script)
-        self.assertIn("is still held; the new proxy will step forward", script)
+        self.assertIn("is still held; the new proxy will refuse to start on it", script)
         self.assertNotIn("gating_any()", script)
 
 

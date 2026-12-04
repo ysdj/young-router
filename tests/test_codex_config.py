@@ -1563,8 +1563,9 @@ class ProviderDocumentParseCacheTests(unittest.TestCase):
 class LocalPortTests(unittest.TestCase):
     """The client document must name the port the proxy is listening on.
 
-    ``LITELLM_PORT`` is the preference, and an occupied port makes the managed
-    service step forward.  Writing the client's ``base_url`` from the
+    ``LITELLM_PORT`` is the preference, and the port a proxy actually bound can
+    differ from it -- a host states its own, and a proxy left by an older build
+    may have stepped forward.  Writing the client's ``base_url`` from the
     preference then hands the client a dead address, which reads as a silent
     turn: no thinking, no answer, nothing in the request log (observed live
     2026-11-04, a leftover benchmark proxy on 12390 while the install ran on

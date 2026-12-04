@@ -150,6 +150,15 @@ export interface ServiceStatus {
    */
   launch_background_state?: "enabled" | "disabled";
   auto_update_enabled?: boolean;
+  /**
+   * The local port a start would serve on, when something else already holds
+   * it.  A start refuses to run rather than moving to another port every
+   * client would miss, so this is the pane's cue to offer the one remedy: end
+   * the process listening there and start the proxy on that same number.
+   */
+  port_conflict?: {
+    port: number;
+  };
   route_recovery?: {
     recovering?: number;
     cooldown?: number;

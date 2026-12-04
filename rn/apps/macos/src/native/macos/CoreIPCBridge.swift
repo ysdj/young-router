@@ -1229,7 +1229,9 @@ import Foundation
               let action = params["action"] as? [String: Any],
               action["domain"] == nil else { return nil }
         let type = ((action["type"] as? String) ?? (action["action"] as? String) ?? "").lowercased()
-        return ["service.start", "service.stop", "service.restart", "service.reload"].contains(type) ? type : nil
+        // The proxy's own lifecycle: `start`/`restart`/`reclaim_port` create or
+        // replace the whole process, and `reload` rolls its workers.
+        return ["service.start", "service.stop", "service.restart", "service.reclaim_port", "service.reload"].contains(type) ? type : nil
     }
 
     /// The usage read inside a dispatch request, when it has one.  It is a

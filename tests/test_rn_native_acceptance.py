@@ -1345,7 +1345,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
 
         self.assertIn('await ipc.dispatch({ type: `service.${operation}` });', ui)
         self.assertIn("return await refreshSnapshot();", ui)
-        self.assertIn('await dispatchServiceAction(serviceRestart ? "service.restart" : "service.start");', ui)
+        self.assertIn('await dispatchServiceAction(serviceReclaim ? "service.reclaim_port" : serviceRestart ? "service.restart" : "service.start");', ui)
         self.assertIn('if (operation === "stop") serviceShouldBeRunning.current = false;', ui)
         # The launch start retries on a bounded backoff: a login-time launch
         # competes with every other start-up item, so a start that failed while

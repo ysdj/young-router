@@ -2888,9 +2888,10 @@ class CodexSettingsDomain:
             str(self._draft.get("auth_text", "{}\n")),
         ) != (config_text, auth_text):
             return False
-        # Resolved against this installation's own records, so a start that had
-        # to step past an occupied port rewrites the client onto the port it
-        # actually bound instead of the preference the document already names.
+        # Resolved against this installation's own records, so a proxy that
+        # bound a port other than the preference -- a host that states one, or a
+        # proxy left by an older build -- rewrites the client onto the port it
+        # actually answers on instead of the number the document already names.
         base_url, key = local_proxy_endpoint(self.runtime_config_path)
         self._local_api_base_url = base_url
         structured = self._draft.get("structured")

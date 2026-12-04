@@ -1717,13 +1717,182 @@ class CoreOperationsTests(unittest.TestCase):
                 "os.environ", {"YOUNG_ROUTER_HOST_PROFILE": "gateway", "LITELLM_PORT": "4401"}
             ), mock.patch.object(
                 controller, "_port_available", return_value=False
-            ), mock.patch.object(controller, "_first_free_port") as stepped, mock.patch(
+            ), mock.patch(
                 "young_router.core.operations.subprocess.Popen"
             ) as popen:
                 with self.assertRaisesRegex(RuntimeError, "occupied: 4401"):
                     controller.start()
             popen.assert_not_called()
-            stepped.assert_not_called()
+
+    def test_a_desktop_refuses_an_occupied_port_too(self) -> None:
+        """The configured port is not negotiable anywhere, so no start moves.
+
+        Stepping forward was never a host-only problem: the client files point
+        at the number the user chose, so a proxy on the next free port answers
+        nobody (measured 2026-11-04: a leftover proxy on 12390 while the install
+        had moved to 12391).
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            with mock.patch.object(controller, "status", return_value={"state": "stopped"}), mock.patch.object(
+                controller, "_stage_runtime_config"
+            ), mock.patch.object(
+                controller, "_runtime_env", return_value={"LITELLM_PORT": "12390", "LITELLM_HEALTH_WAIT_SECONDS": "1"}
+            ), mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(
+                controller, "_port_available", return_value=False
+            ) as preflight, mock.patch(
+                "young_router.core.operations.subprocess.Popen"
+            ) as popen:
+                os.environ.pop("YOUNG_ROUTER_HOST_PROFILE", None)
+                os.environ.pop("LITELLM_PORT", None)
+                with self.assertRaisesRegex(RuntimeError, "occupied: 12390"):
+                    controller.start()
+            preflight.assert_called_once()
+            popen.assert_not_called()
+
+    def test_status_reports_the_port_another_program_holds(self) -> None:
+        """The pane's reclaim control is Core's fact, not a guessed state."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            with mock.patch.object(controller, "_pid", return_value=None), mock.patch.object(
+                controller, "_health", return_value=False
+            ), mock.patch.object(controller, "_recorded_proxy_is_orphaned", return_value=None), mock.patch.object(
+                controller, "_port_available", return_value=False
+            ), mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("YOUNG_ROUTER_HOST_PROFILE", None)
+                os.environ.pop("LITELLM_PORT", None)
+                status = controller.status(force=True)
+            self.assertEqual("stopped", status["state"])
+            self.assertEqual({"port": 12390}, status["port_conflict"])
+
+    def test_status_keeps_no_port_conflict_while_the_port_is_free(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            with mock.patch.object(controller, "_pid", return_value=None), mock.patch.object(
+                controller, "_health", return_value=False
+            ), mock.patch.object(controller, "_recorded_proxy_is_orphaned", return_value=None), mock.patch.object(
+                controller, "_port_available", return_value=True
+            ):
+                self.assertNotIn("port_conflict", controller.status(force=True))
+
+    def test_status_never_calls_the_owns_proxy_a_port_conflict(self) -> None:
+        """A proxy of this installation holds its own port; that is not a conflict."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            with mock.patch.object(controller, "_pid", return_value=4819), mock.patch.object(
+                controller, "_health", return_value=False
+            ), mock.patch.object(controller, "_recorded_proxy_within_startup_grace", return_value=True), mock.patch.object(
+                controller, "_port_available", return_value=False
+            ) as preflight:
+                status = controller.status(force=True)
+            self.assertEqual("starting", status["state"])
+            self.assertNotIn("port_conflict", status)
+            preflight.assert_not_called()
+
+    def test_reclaiming_the_port_ends_the_holder_then_starts(self) -> None:
+        """The button's whole action: end what holds the port, serve on it."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            signals: list[tuple[int, int]] = []
+            released = {"now": False}
+
+            def available(_port: int, _address: str) -> bool:
+                return released["now"]
+
+            def send(pid: int, number: int) -> None:
+                signals.append((pid, number))
+                released["now"] = True
+
+            with mock.patch.object(controller, "_pid", return_value=None), mock.patch.object(
+                controller, "_listening_pids", return_value=[4242]
+            ), mock.patch.object(controller, "_port_available", side_effect=available), mock.patch.object(
+                controller, "_inherited_gateway_socket", return_value=None
+            ), mock.patch("young_router.core.operations.os.kill", side_effect=send), mock.patch.object(
+                controller, "start", return_value={"state": "running", "port": 12390}
+            ) as start:
+                result = controller.reclaim_port()
+            self.assertEqual("running", result["state"])
+            self.assertEqual([(4242, operations_module.signal.SIGTERM)], signals)
+            start.assert_called_once_with()
+
+    def test_reclaiming_a_free_port_only_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            with mock.patch.object(controller, "_pid", return_value=None), mock.patch.object(
+                controller, "_inherited_gateway_socket", return_value=None
+            ), mock.patch.object(controller, "_port_available", return_value=True), mock.patch.object(
+                controller, "_listening_pids"
+            ) as pids, mock.patch("young_router.core.operations.os.kill") as kill, mock.patch.object(
+                controller, "start", return_value={"state": "running", "port": 12390}
+            ) as start:
+                controller.reclaim_port()
+            pids.assert_not_called()
+            kill.assert_not_called()
+            start.assert_called_once_with()
+
+    def test_reclaiming_leaves_the_owned_proxy_alone(self) -> None:
+        """A proxy of this installation owns the port; 重启服务 is its control."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            controller = CoreServiceController(directory)
+            with mock.patch.object(controller, "_pid", return_value=4819), mock.patch.object(
+                controller, "_listening_pids"
+            ) as pids, mock.patch("young_router.core.operations.os.kill") as kill, mock.patch.object(
+                controller, "status", return_value={"state": "running", "port": 12390}
+            ), mock.patch.object(controller, "start") as start:
+                result = controller.reclaim_port()
+            self.assertEqual("running", result["state"])
+            pids.assert_not_called()
+            kill.assert_not_called()
+            start.assert_not_called()
+
+    def test_reclaiming_a_port_it_cannot_name_is_an_error_not_a_restart(self) -> None:
+        """No tool answered, or one answered "nothing" on a held port.
+
+        Both leave nothing to end, and a start would only refuse again, so the
+        action states the port instead of pretending it repaired anything.
+        """
+
+        for answer in (None, []):
+            with tempfile.TemporaryDirectory() as directory:
+                controller = CoreServiceController(directory)
+                with mock.patch.object(controller, "_pid", return_value=None), mock.patch.object(
+                    controller, "_inherited_gateway_socket", return_value=None
+                ), mock.patch.object(controller, "_port_available", return_value=False), mock.patch.object(
+                    controller, "_listening_pids", return_value=answer
+                ), mock.patch("young_router.core.operations.os.kill") as kill, mock.patch.object(
+                    controller, "start"
+                ) as start:
+                    with self.assertRaisesRegex(RuntimeError, "could not be identified"):
+                        controller.reclaim_port()
+                kill.assert_not_called()
+                start.assert_not_called()
+
+    def test_a_start_refused_by_an_occupied_port_names_that_reason(self) -> None:
+        """The pane says "port occupied" in its own language, not Core's English."""
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch(
+            "young_router.core.operations.CoreServiceController"
+        ) as controller_type:
+            config = Path(directory) / "config.yaml"
+            config.write_text("providers: {}\nmodel_list: []\n", encoding="utf-8")
+            controller = controller_type.return_value
+            controller.status.return_value = {"state": "stopped"}
+
+            def dispatch(operation: str) -> dict[str, object]:
+                if operation == "start":
+                    raise operations_module.PortUnavailable(12390)
+                return {"state": "stopped", "port_conflict": {"port": 12390}}
+
+            controller.dispatch.side_effect = dispatch
+            core = CoreStore.with_default_domains(runtime_root=directory, config_path=config)
+            with self.assertRaises(CoreError) as raised:
+                core.dispatch({"type": "service.start"})
+        self.assertEqual("port_occupied", raised.exception.code)
 
     def test_a_host_launches_on_the_port_it_states(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1739,7 +1908,7 @@ class CoreOperationsTests(unittest.TestCase):
                 "os.environ", {"YOUNG_ROUTER_HOST_PROFILE": "gateway", "LITELLM_PORT": "4401", "YOUNG_ROUTER_PROXY_BIND": "0.0.0.0"}
             ), mock.patch.object(
                 controller, "_port_available", return_value=True
-            ) as preflight, mock.patch.object(controller, "_first_free_port") as stepped, mock.patch.object(
+            ) as preflight, mock.patch.object(
                 controller, "_write_owner_record"
             ), mock.patch.object(
                 controller, "_health", return_value=True
@@ -1747,7 +1916,6 @@ class CoreOperationsTests(unittest.TestCase):
                 "young_router.core.operations.subprocess.Popen", return_value=process
             ) as popen:
                 controller.start()
-            stepped.assert_not_called()
             command = popen.call_args[0][0]
             address = "127.0.0.1" if os.name == "nt" else "0.0.0.0"
             preflight.assert_called_once_with(4401, address)
@@ -3137,14 +3305,12 @@ class InheritedGatewaySocketTests(unittest.TestCase):
                 mock.patch.object(controller, "_posix_process_has_token", return_value=True),
                 mock.patch.object(controller, "_health", side_effect=[False, True, True]) as health,
                 mock.patch.object(controller, "_port_available") as available,
-                mock.patch.object(controller, "_first_free_port") as stepped,
                 mock.patch.object(controller, "_stop_process_group"),
                 mock.patch.object(operations_module.subprocess, "Popen", return_value=process) as popen,
             ):
                 result = controller.start()
 
             available.assert_not_called()
-            stepped.assert_not_called()
             self.assertEqual("running", result["state"])
             self.assertEqual(port, result["port"])
             self.assertEqual(port, controller._recorded_port())

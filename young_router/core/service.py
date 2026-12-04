@@ -214,11 +214,13 @@ _VALIDATES_ON_APPLY = frozenset({"providers_models"})
 # status read is not one of them: each of these can wait out the whole drain
 # budget while the proxy finishes the turns it already accepted, so none may run
 # under the store lock that every snapshot needs.
-SERVICE_PROXY_OPERATIONS = frozenset({"start", "start_async", "restart", "reload", "stop"})
+SERVICE_PROXY_OPERATIONS = frozenset({"start", "start_async", "restart", "reclaim_port", "reload", "stop"})
 # The subset that answers by replacing (or first creating) the proxy. Their
 # transitional answer is "starting", so a window that asked for one sees the
 # proxy leave its state immediately instead of after the whole replacement.
-SERVICE_TRANSITION_OPERATIONS = frozenset({"start", "start_async", "restart", "reload"})
+# ``reclaim_port`` ends the process holding the port and then starts the proxy,
+# so it is one replacement from the window's point of view.
+SERVICE_TRANSITION_OPERATIONS = frozenset({"start", "start_async", "restart", "reclaim_port", "reload"})
 # What the person last asked of the proxy.  It is recorded beside the service
 # state because the two answer different questions: the state says what the
 # child is doing now, the intent says whether this installation is supposed to
@@ -242,6 +244,21 @@ def _service_recovery_delay(failed_attempts: int) -> float:
 
     index = min(max(int(failed_attempts), 1), len(SERVICE_RECOVERY_RETRY_SECONDS)) - 1
     return SERVICE_RECOVERY_RETRY_SECONDS[index]
+
+
+def _port_is_occupied(exc: BaseException) -> bool:
+    """Whether one failed lifecycle call was refused by a port it cannot bind.
+
+    The controller lives in ``operations``, which this module deliberately does
+    not import at load time (it pulls in the process and browser machinery);
+    the answer is needed only on a failure path that already involved it.
+    """
+
+    try:
+        from .operations import PortUnavailable
+    except Exception:
+        return False
+    return isinstance(exc, PortUnavailable)
 
 # Import previews identify only settings that have a Core-owned adapter. Logs
 # are a read-only projection and must never become a staged configuration
@@ -2304,6 +2321,7 @@ class CoreStore:
             "start",
             "stop",
             "restart",
+            "reclaim_port",
             "reload",
             "health",
             "status",
@@ -7560,7 +7578,7 @@ class CoreStore:
         if handler is None:
             # Test-only stores can use an injected handler. Never use this
             # optimistic fallback in production construction.
-            state = {"start": "starting", "start_async": "starting", "running": "running", "stop": "stopped", "stopped": "stopped", "restart": "starting", "reload": self._service.get("state", "unknown"), "health": self._service.get("state", "unknown")}.get(operation)
+            state = {"start": "starting", "start_async": "starting", "running": "running", "stop": "stopped", "stopped": "stopped", "restart": "starting", "reclaim_port": "starting", "reload": self._service.get("state", "unknown"), "health": self._service.get("state", "unknown")}.get(operation)
             with self._lock:
                 previous_service = copy.deepcopy(self._service)
                 if state in SERVICE_STATES:
@@ -7611,7 +7629,7 @@ class CoreStore:
         try:
             # A manual restart and a background post-apply restart must never
             # replace the proxy at the same time.
-            full_replacement = operation in {"start", "start_async", "restart"}
+            full_replacement = operation in {"start", "start_async", "restart", "reclaim_port"}
             with self._service_transition_guard:
                 with self._service_reload_guard:
                     owed = full_replacement and self._service_reload_replace_process
@@ -7639,8 +7657,13 @@ class CoreStore:
             raise
         except Exception as exc:
             # The proxy's real state decides what the window shows next; the
-            # failed operation itself is still reported to its caller.
+            # failed operation itself is still reported to its caller.  An
+            # occupied port is its own answer, not a generic service failure:
+            # the pane says what to do about it in the window's own language
+            # instead of printing this sentence untranslated.
             self._project_service_reload_failure()
+            if _port_is_occupied(exc):
+                raise CoreError("port_occupied", safe_exception_message(exc)) from None
             raise CoreError("service_error", safe_exception_message(exc)) from None
         finally:
             # Every exit path releases the count, including a persist failure
@@ -7663,6 +7686,7 @@ class CoreStore:
             "start": "running",
             "start_async": "running",
             "restart": "running",
+            "reclaim_port": "running",
             "stop": "stopped",
         }.get(operation)
         if intent is None or intent == self._service_intent:
@@ -7721,6 +7745,7 @@ class CoreStore:
             "auto_update_enabled",
             "route_recovery",
             "webdav",
+            "port_conflict",
         ):
             value = result.get(key)
             if value is not None:

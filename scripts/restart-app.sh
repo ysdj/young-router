@@ -81,22 +81,23 @@ if [[ -n "$("$APP_PROCESSES" hosts "$APP")" ]]; then
   if [[ -n "$survivors" ]]; then
     # SIGKILL cannot be escalated, so there is no ladder left to climb: these
     # are processes the kernel has not ended yet.  They are named rather than
-    # hidden, because one of them can be what makes the new proxy step forward.
+    # hidden, because one of them can be what keeps the new proxy from starting
+    # on its port.
     for pid in $survivors; do
       echo "Young Router: process $pid survived being stopped" >&2
     done
   fi
   # One check, not a wait: the new proxy binds the recorded port, and clients
   # are pointed at that port by hand, so a listener that somehow outlived the
-  # pids above would send it forward to the next one.  A held port here is
-  # reported rather than waited out; a second is enough for a listener that was
-  # already closing to finish.
+  # pids above makes that start refuse to run.  A held port here is reported
+  # rather than waited out; a second is enough for a listener that was already
+  # closing to finish.
   for _ in $(seq 1 10); do
     port_taken || break
     sleep 0.1
   done
   if port_taken; then
-    echo "Young Router: port $recorded_port is still held; the new proxy will step forward" >&2
+    echo "Young Router: port $recorded_port is still held; the new proxy will refuse to start on it" >&2
   fi
   still_running="$("$APP_PROCESSES" alive $STOPPING_PIDS | tr '\n' ' ')"
   if [[ -n "$still_running" ]]; then
