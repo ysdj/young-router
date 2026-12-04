@@ -3395,8 +3395,9 @@ private final class NativeGroupManagerScrollView: NSScrollView {
 }
 
 /// The 模型列表 view: the selected key's models, one aligned line each, in the
-/// detail column.  The window sizes it for the longest list it shows, and the
-/// persistent scroller takes over when the list is taller than that.
+/// detail column.  The window keeps room for the longest list it shows and fills
+/// the list down to the key list's bottom edge; the persistent scroller takes
+/// over when a list is taller than that box.
 private final class NativeModelsListView: NSScrollView {
     private let textView = NSTextView(frame: .zero)
     private let emptyText: String
@@ -3737,7 +3738,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
     /// wheel only swaps images and never re-lays the header out.
     private var loadingTimer: Timer?
     private var loadingStep = 0
-    /// The 模型列表 grid's height, which a later snapshot can grow.
+    /// The 模型列表 grid's minimum height, which a later snapshot can grow.
     private var modelsListHeight: NSLayoutConstraint?
 
     /// Save and Close stays disabled until the draft would change the account:
@@ -3882,9 +3883,9 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         return names
     }
 
-    /// The 模型列表 grid's row count: room for the longest key's list, at least
-    /// the three rows a short list reads in, at most the twelve it shows a
-    /// scroll for.
+    /// The 模型列表 grid's floor in rows: room for the longest key's list, at
+    /// least the three rows a short list reads in, at most the twelve a window
+    /// grows to show before the list fills the rest of the detail column.
     private static func modelGridRows(_ rows: [KeyRow]) -> Int {
         max(3, min(12, rows.map { $0.modelNames.count }.max() ?? 0))
     }
@@ -4135,13 +4136,16 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
             field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         }
         // 模型列表 sits in the detail column under the key's own facts: one
-        // aligned line per model, sized for the longest list any key carries so
-        // switching groups never resizes the window.
+        // aligned line per model, filling the column down to the key list's own
+        // bottom edge so the two columns end together instead of the model list
+        // stopping short of the window's last line.  The longest list any key
+        // carries is the floor rather than the height, so switching groups
+        // never resizes the window.
         let modelsTitle = NSTextField(labelWithString: label("modelsLabel"))
         modelsTitle.font = nativeHeadingFont
         let modelsList = NativeModelsListView(font: detailFont, emptyText: label("emptyLabel"))
         self.modelsList = modelsList
-        let modelsHeight = modelsList.heightAnchor.constraint(equalToConstant: CGFloat(NativeGroupManagerController.modelGridRows(rows)) * 17)
+        let modelsHeight = modelsList.heightAnchor.constraint(greaterThanOrEqualToConstant: CGFloat(NativeGroupManagerController.modelGridRows(rows)) * 17)
         self.modelsListHeight = modelsHeight
 
         let toggle = NSButton(checkboxWithTitle: label("autoGroupingLabel"), target: self, action: #selector(toggleAutoGrouping(_:)))
@@ -4264,9 +4268,9 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
             copyButton.trailingAnchor.constraint(equalTo: detailGuide.trailingAnchor),
             copyButton.widthAnchor.constraint(equalToConstant: 22),
             copyButton.centerYAnchor.constraint(equalTo: valueField.centerYAnchor),
-            // 模型列表 takes the detail column's width under the key's facts;
-            // the list scrolls when the station reports more models than the
-            // window shows at once.
+            // 模型列表 takes the detail column's width under the key's facts and
+            // runs down to the key list's bottom edge; the list scrolls when the
+            // station reports more models than that box shows at once.
             modelsTitle.leadingAnchor.constraint(equalTo: enabledCheckbox.leadingAnchor),
             modelsTitle.trailingAnchor.constraint(equalTo: detailGuide.trailingAnchor),
             modelsTitle.topAnchor.constraint(equalTo: valueField.bottomAnchor, constant: 10),
@@ -4274,10 +4278,10 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
             modelsList.trailingAnchor.constraint(equalTo: detailGuide.trailingAnchor),
             modelsList.topAnchor.constraint(equalTo: modelsTitle.bottomAnchor, constant: 6),
             modelsHeight,
-            // The detail column's last line ends above the footer, and the
-            // window grows to fit the rows it carries (the key list stretches
-            // with it).
-            modelsList.bottomAnchor.constraint(lessThanOrEqualTo: toggle.topAnchor, constant: -14),
+            // The detail column's last line ends on the key list's own bottom
+            // edge, and the window grows to fit the rows it carries (both
+            // columns stretch with it).
+            modelsList.bottomAnchor.constraint(equalTo: listFrame.bottomAnchor),
             toggle.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             toggle.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -nativePanelInset),
             // The help mark rides the switch's own trailing edge, so the footer

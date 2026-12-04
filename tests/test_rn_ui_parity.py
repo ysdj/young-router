@@ -8556,7 +8556,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # The sheet explains itself through its rows: the staged-changes tip
         # is gone, so the copy result is the detail column's last line.
         self.assertNotIn("hint: translate(\"relay.groupManagerHint\")", relay)
-        self.assertIn("modelsList.bottomAnchor.constraint(lessThanOrEqualTo: toggle.topAnchor, constant: -14),", mac_leaf)
+        # 模型列表 ends on the key list's own bottom edge, so the two columns
+        # end together instead of the model list stopping short of the footer.
+        self.assertIn("modelsList.bottomAnchor.constraint(equalTo: listFrame.bottomAnchor),", mac_leaf)
         # Close drops the draft, so a sheet that would lose edits confirms.
         self.assertIn('discardTitle: translate("relay.groupManagerDiscardTitle"),', relay)
         self.assertIn('discardBody: translate("relay.groupManagerDiscardBody"),', relay)
@@ -8701,7 +8703,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("let modelsTitle = NSTextField(labelWithString: label(\"modelsLabel\"))", mac_leaf)
         self.assertIn("let modelsList = NativeModelsListView(font: detailFont, emptyText: label(\"emptyLabel\"))", mac_leaf)
         self.assertIn("modelsList?.setModels(row.modelNames)", mac_leaf)
-        self.assertIn("let modelsHeight = modelsList.heightAnchor.constraint(equalToConstant: CGFloat(NativeGroupManagerController.modelGridRows(rows)) * 17)", mac_leaf)
+        # The longest list a key carries is the floor the window grows to show,
+        # not the grid's height: the list fills whatever the column has left.
+        self.assertIn("let modelsHeight = modelsList.heightAnchor.constraint(greaterThanOrEqualToConstant: CGFloat(NativeGroupManagerController.modelGridRows(rows)) * 17)", mac_leaf)
         self.assertIn("modelsListHeight?.constant = CGFloat(NativeGroupManagerController.modelGridRows(rows)) * 17", mac_leaf)
         self.assertIn("listFrame.bottomAnchor.constraint(equalTo: toggle.topAnchor, constant: -14),", mac_leaf)
         self.assertIn("usePersistentScrollers(horizontal: false, vertical: true)", mac_leaf)
