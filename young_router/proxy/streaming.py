@@ -4070,6 +4070,12 @@ async def _dispatch_stream_hedge(
     if payload is None:
         return None
     excluded = _responses_request_module._request_excluded_deployment_ids(request_data)
+    # A route this turn was already refused by is not a sibling: asking it again
+    # sends the same prefill to the account that just judged it (live
+    # 2026-12-03 02:04: the walk had moved off a refusing order-0 relay, the
+    # hedge dropped ``_target_order`` and put the turn back on that relay while
+    # two older orders had never answered for this turn at all).
+    excluded.update(_routing_module._refused_deployments_for_request(request_data))
     current_id = _routing_module._deployment_id_from_request(request_data)
     if not current_id:
         # Without a route to exclude the "sibling" would be the same deployment,

@@ -3421,6 +3421,58 @@ class HookHeadHedgeTests(HookTestCase):
             dispatch.cancel()
         await asyncio.gather(dispatch, return_exceptions=True)
 
+    async def test_the_hedge_never_asks_a_route_this_turn_was_refused_by(self) -> None:
+        """A refused route is not a sibling for the bytes it just judged.
+
+        Live 2026-12-03 02:04: a 1.18 MB chat turn was refused by the order-0
+        relay (the upstream's own "reduce the size of the prompt" 400), the
+        walk moved the turn to the order-1 relay, and the head hedge then
+        dropped ``_target_order`` and dispatched the same prefill back to the
+        order-0 relay -- 11 s of a second copy while the order-2 and order-3
+        routes had never answered for this turn at all.  The refusal is this
+        turn's own fact, so it is recorded where the hop's identity is settled
+        and read where the hedge picks its sibling.
+        """
+
+        hooks, proxy_server = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        routing = sys.modules["young_router.proxy.routing"]
+        routing._REFUSED_ROUTE_REQUESTS.clear()
+        self.addCleanup(routing._REFUSED_ROUTE_REQUESTS.clear)
+        request = self._chat_request()
+        request.update(model="openai/wire-model", request_id="turn-refused-hedge")
+        request["model_info"]["route_key"] = "model=public-alias / order=1"
+        calls: list = []
+
+        class Router:
+            async def acompletion(self, **payload):
+                calls.append(sorted(payload["_excluded_deployment_ids"]))
+                return _HedgeStream([])
+
+        proxy_server.llm_router = Router()
+        refusal = RuntimeError(
+            "OpenAIException - upstream 400 invalid_argument: the request could "
+            "not be processed by the model. please retry; if the error persists, "
+            "reduce the size of the prompt or conversation history."
+        )
+        refusal.status_code = 400
+        refusal.failed_deployment_id = "order0-a"
+        hooks._mark_exception_for_deployment_failover(refusal, request)
+        # LiteLLM rebuilds the kwargs between the failed hop and the attempt the
+        # hedge is dispatched from: the exclusion list the failure wrote is not
+        # in the copy the hedge reads (live: the rebuilt request carried
+        # ``_target_order`` and an empty ``excluded_deployment_ids``).  Only the
+        # turn-level ledger survives that copy, which is why the hedge needs it.
+        rebuilt = dict(request)
+        rebuilt.pop("_excluded_deployment_ids", None)
+        rebuilt["litellm_metadata"] = {}
+        rebuilt["_target_order"] = 1
+
+        await streaming._dispatch_stream_hedge(rebuilt)
+
+        # The route the walk is on now, plus the one this turn was refused by.
+        self.assertEqual([["order0-a", "order1-a"]], calls)
+
     def test_a_hedge_dispatch_row_is_marked_as_internal(self) -> None:
         """The request log can tell a sibling race from a hop of the turn."""
 

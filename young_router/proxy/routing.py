@@ -5582,6 +5582,76 @@ _ATTEMPT_ROUTE_REQUESTS_LOCK = threading.Lock()
 _ATTEMPT_ROUTE_REQUEST_LIMIT = 4096
 
 
+# Routes this turn has already asked and been refused by, keyed by the same
+# turn identifiers.  A refusal is this turn's own fact, not the walk's: the
+# head hedge reads it so its "sibling" is a route the turn has not asked yet.
+# Live 2026-12-03 02:04 one 1.18 MB chat turn was refused by the order-0 relay,
+# moved to the order-1 relay, and then hedged back onto the order-0 relay -- the
+# same prefill a second time, while two routes this turn had never asked were
+# left untouched.  Nothing has to remember the refusal for a *later* turn (the
+# same bytes still fit a different history), so the ledger answers only for the
+# turn it was written for.
+_REFUSED_ROUTE_REQUESTS: dict[str, tuple[float, frozenset[str]]] = {}
+_REFUSED_ROUTE_REQUESTS_LOCK = threading.Lock()
+_REFUSED_ROUTE_REQUEST_LIMIT = 4096
+
+
+def _remember_refused_deployment(
+    request_kwargs: Optional[dict],
+    deployment_id: Optional[str],
+) -> None:
+    """Record that this turn's attempt on ``deployment_id`` was refused."""
+
+    if not isinstance(request_kwargs, dict):
+        return
+    if not isinstance(deployment_id, str) or not deployment_id.strip():
+        return
+    names = _lease_identifier_candidates(request_kwargs)
+    if not names:
+        return
+    refused = deployment_id.strip()
+    now = time.time()
+    with _REFUSED_ROUTE_REQUESTS_LOCK:
+        for name, (marked_at, _ids) in list(_REFUSED_ROUTE_REQUESTS.items()):
+            if now - marked_at > _TERMINAL_FAILURE_REQUEST_TTL_SECONDS:
+                _REFUSED_ROUTE_REQUESTS.pop(name, None)
+        if len(_REFUSED_ROUTE_REQUESTS) > _REFUSED_ROUTE_REQUEST_LIMIT:
+            oldest = sorted(
+                _REFUSED_ROUTE_REQUESTS.items(), key=lambda item: item[1][0]
+            )
+            for name, _entry in oldest[
+                : len(_REFUSED_ROUTE_REQUESTS) - _REFUSED_ROUTE_REQUEST_LIMIT
+            ]:
+                _REFUSED_ROUTE_REQUESTS.pop(name, None)
+        for name in names:
+            entry = _REFUSED_ROUTE_REQUESTS.get(name)
+            known = entry[1] if entry is not None else frozenset()
+            _REFUSED_ROUTE_REQUESTS[name] = (now, known | {refused})
+
+
+def _refused_deployments_for_request(
+    request_kwargs: Optional[dict],
+) -> set[str]:
+    """The routes this turn has already been refused by."""
+
+    names = _lease_identifier_candidates(request_kwargs)
+    if not names:
+        return set()
+    refused: set[str] = set()
+    now = time.time()
+    with _REFUSED_ROUTE_REQUESTS_LOCK:
+        for name in names:
+            entry = _REFUSED_ROUTE_REQUESTS.get(name)
+            if entry is None:
+                continue
+            marked_at, ids = entry
+            if now - marked_at > _TERMINAL_FAILURE_REQUEST_TTL_SECONDS:
+                _REFUSED_ROUTE_REQUESTS.pop(name, None)
+                continue
+            refused.update(ids)
+    return refused
+
+
 def _remember_attempt_route(
     request_kwargs: Optional[dict],
     marker: Any,
@@ -8888,6 +8958,11 @@ def _mark_exception_for_deployment_failover(
             exception.failed_deployment_route_key = route_key  # type: ignore[attr-defined]
         except Exception:
             pass
+    # The hedge's next sibling must be a route this turn has not asked yet; the
+    # route that just answered is not a sibling for the same bytes.  A pool
+    # answering "nothing available" named no route at all, so it records none.
+    if deployment_id and not pool_answered:
+        _remember_refused_deployment(request_kwargs, deployment_id)
     deployment_order = _responses_execution_module._failed_deployment_order(exception)
     if deployment_order is None and isinstance(selected_marker, dict):
         marker_info = selected_marker.get("model_info")
