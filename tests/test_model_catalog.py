@@ -1659,6 +1659,125 @@ class PublicModelLimitTests(unittest.TestCase):
         self.assertEqual(500_000, record.context_window)
 
 
+class RelayGptPublicWindowTests(unittest.TestCase):
+    """A relay GPT route keeps this app's window over a narrower API entry.
+
+    A deployment on a relay spells its wire ``openai/<id>``, and the downloaded
+    profiles that match that spelling describe OpenAI's own API product.  Its
+    input cap is not the subscription lane's window: observed live 2026-12-04,
+    ``gpt-6.2-astra(fast)`` routes on three relays and pi.dev's
+    ``openai/gpt-6.2-astra`` entry states 272,000, so the pane, the managed
+    catalogue and every client were handed 272,000 even though the app's GPT
+    policy is 500,000.  The recommendation beside the field stays pi.dev's
+    number; what an empty field publishes is the app's policy.
+    """
+
+    @staticmethod
+    def _registry(root: Path, body: str, records: dict) -> ModelContextRegistry:
+        runtime = root / "config.yaml"
+        runtime.write_text(f"model_list:\n{body}", encoding="utf-8")
+        cache = root / "contexts.json"
+        cache.write_text(
+            json.dumps(
+                {
+                    "fetched_at": 1_000_000.0,
+                    "records": {
+                        key: {
+                            "context_window": window,
+                            "max_context_window": window,
+                            "source": MODEL_CONTEXT_SOURCES[0],
+                            "priority": 40,
+                        }
+                        for key, window in records.items()
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return ModelContextRegistry(
+            runtime_config_path=runtime,
+            cache_path=cache,
+            refresh_enabled=False,
+        )
+
+    def test_a_relay_gpt_alias_publishes_the_apps_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = self._registry(
+                root,
+                "  - model_name: gpt-6.2-astra(fast)\n"
+                "    litellm_params:\n"
+                "      model: openai/gpt-6.2-astra\n"
+                "      api_base: https://relay.test/v1\n",
+                {"openai/gpt-6.2-astra": 272_000},
+            )
+            effective = registry.record_for("gpt-6.2-astra(fast)")
+            default = registry.default_record_for("gpt-6.2-astra(fast)")
+            recommended = registry.recommended_record_for("gpt-6.2-astra(fast)")
+            catalog = catalog_payload(
+                ["gpt-6.2-astra(fast)"], registry=registry
+            )["models"][0]
+
+        self.assertEqual(500_000, effective.context_window)
+        self.assertEqual(500_000, effective.max_context_window)
+        self.assertEqual(500_000, default.context_window)
+        # The recommendation is still the catalogue's own number, and it is not
+        # reported back as what the app publishes.
+        self.assertEqual(272_000, recommended.context_window)
+        self.assertEqual(500_000, catalog["context_window"])
+        self.assertEqual(500_000, catalog["max_context_window"])
+
+    def test_the_providers_own_address_keeps_the_api_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for api_base in (
+                "      api_base: https://api.openai.com/v1\n",
+                "",
+            ):
+                registry = self._registry(
+                    root,
+                    "  - model_name: gpt-6.2-astra\n"
+                    "    litellm_params:\n"
+                    "      model: openai/gpt-6.2-astra\n"
+                    f"{api_base}",
+                    {"openai/gpt-6.2-astra": 272_000},
+                )
+                record = registry.record_for("gpt-6.2-astra")
+                self.assertEqual(272_000, record.context_window)
+
+    def test_a_relay_route_of_another_model_keeps_its_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = self._registry(
+                root,
+                "  - model_name: gpt-5.2\n"
+                "    litellm_params:\n"
+                "      model: openai/kimi-k3\n"
+                "      api_base: https://relay.test/v1\n",
+                {"openai/kimi-k3": 262_144},
+            )
+            record = registry.record_for("gpt-5.2")
+
+        self.assertEqual(262_144, record.context_window)
+
+    def test_an_explicit_route_window_still_wins(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            registry = self._registry(
+                root,
+                "  - model_name: gpt-6.2-astra(fast)\n"
+                "    litellm_params:\n"
+                "      model: openai/gpt-6.2-astra\n"
+                "      api_base: https://relay.test/v1\n"
+                "    model_info:\n"
+                "      max_input_tokens: 300000\n",
+                {"openai/gpt-6.2-astra": 272_000},
+            )
+            record = registry.record_for("gpt-6.2-astra(fast)")
+
+        self.assertEqual(300_000, record.context_window)
+
+
 class SharedContextCacheTests(unittest.TestCase):
     """One cache file, read by more than one registry instance.
 

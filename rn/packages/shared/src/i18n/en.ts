@@ -856,7 +856,7 @@ export const en: Record<TranslationKey, string> = {
   "providers.publicModelSettings": "Set",
   "providers.publicModelSettingsHint": "Change this model's context in the public model's own settings",
   "providers.contextWindowRowHelpTitle": "Public context and the recommendation",
-  "providers.contextWindowRowHelp": "An unset public context takes the recommended value above. Once set, the two are separate, and the recommendation is retained alongside it.",
+  "providers.contextWindowRowHelp": "An unset public context takes the window this app publishes for the model; a GPT route on a relay keeps this app\u2019s default rather than the API entry\u2019s narrower cap. The recommendation is retained alongside it.",
   // The window the route's own upstream states for it. The row is a reading,
   // not a setting, so the help line says where the number comes from: there is
   // no control beside it that could explain the absence of one.

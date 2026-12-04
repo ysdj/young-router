@@ -2553,14 +2553,16 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # which route happened to answer.
         self.assertIn('dispatch("public.model_patch", { public_model: group.name, changes: { max_input_tokens: next.trim() } })', inspector)
         self.assertIn('placeholder={contextHint}', inspector)
-        # The hint states only the number an empty field falls back to: the
-        # recommendation is the mark's own line, and the tagged pair this
-        # placeholder used to spell out needed ~241 pt where the control column
-        # has ~175, so it truncated mid-number.
-        self.assertIn('translate("providers.publicModelDefaultHint", { value: publicModelTokensText(customContext ?? defaultContext, translate) })', inspector)
+        # The hint states only the number an empty field actually publishes:
+        # the recommendation is the mark's own line and can be a different
+        # number on a GPT relay route, and the tagged pair this placeholder
+        # used to spell out needed ~241 pt where the control column has ~175,
+        # so it truncated mid-number.
+        self.assertIn('translate("providers.publicModelDefaultHint", { value: publicModelTokensText(customContext ?? fallbackContext, translate) })', inspector)
         self.assertIn('publicModelDefault(modelContexts, savedPublicName)', inspector)
+        self.assertIn('publicModelFallback(modelContexts, savedPublicName)', inspector)
         self.assertNotIn("publicModelCeiling", inspector)
-        self.assertIn('accessory={<ContextWindowHelp recommended={defaultContext} translate={translate} />}', inspector)
+        self.assertIn('accessory={<ContextWindowHelp recommended={recommendedContext} translate={translate} />}', inspector)
         self.assertNotIn("max_output_tokens", inspector)
         # Arriving from a model detail keeps a link back to that model, and the
         # header is the provider editor's own shape: the title takes the row and
@@ -2591,11 +2593,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         model_detail = self.ui.split("function ModelInspector(", 1)[1].split("// The protocol-mode sentence is a tip", 1)[0]
         self.assertIn('publicModelCustomLimit(providers, publicModelName, "max_input_tokens")', model_detail)
         # The row states one number — this public model's own window, falling
-        # back to the recommendation while it declares nothing — and the value
-        # pi.dev recommends rides the help mark beside it.
+        # back to what the app publishes while it declares nothing — and the
+        # catalogue recommendation rides the help mark beside it, which is a
+        # different question on a GPT relay route.
         self.assertIn('publicModelDefault(modelContexts ?? {}, publicModelName)', model_detail)
+        self.assertIn('publicModelFallback(modelContexts ?? {}, publicModelName)', model_detail)
         self.assertIn('{publicModelTokensText(declaredWindow, translate)}', model_detail)
-        self.assertIn('const declaredWindow = customWindow !== undefined ? customWindow : recommendedWindow;', model_detail)
+        self.assertIn('const declaredWindow = customWindow !== undefined ? customWindow : fallbackWindow;', model_detail)
         self.assertNotIn('contextWindowPairText', self.ui)
         self.assertIn('title={translate("providers.publicModelSettings")}', model_detail)
         self.assertIn('accessibilityLabel={translate("providers.publicModelSettingsHint")}', model_detail)

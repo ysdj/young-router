@@ -9484,19 +9484,20 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
   // The group's own value is the smallest one its routes declare, so the field
   // shows what every route can honour and a commit writes it to all of them.
   const customContext = publicModelCustomLimit(providers, savedPublicName, "max_input_tokens");
-  const defaultContext = publicModelDefault(modelContexts, savedPublicName);
+  const recommendedContext = publicModelDefault(modelContexts, savedPublicName);
+  const fallbackContext = publicModelFallback(modelContexts, savedPublicName);
   // This pane is where the context window is *set*: it is the public model's
   // own declaration, written to every route of the group in one staged action,
   // and the model detail states it read-only with a 设置 button that lands
-  // here.  The hint names the pair — the declaration this field writes, and
-  // the value pi.dev recommends — so an empty field says both the number that
-  // stands in for it and the one it is measured against.
-  // The pane's hint carries only the number an empty field falls back to: the
-  // recommendation the pair used to spell out is already the mark's own line
-  // (`providers.contextWindowRecommendedLine`), and the tagged pair in this
-  // placeholder needed ~241 pt where the field's control column has ~175, so
-  // it truncated mid-number.
-  const contextHint = translate("providers.publicModelDefaultHint", { value: publicModelTokensText(customContext ?? defaultContext, translate) });
+  // here.  The hint names the number an empty field actually publishes, which
+  // is not always the recommendation beside it: for a GPT route on a relay,
+  // Core keeps this app's own window instead of a narrower API entry, and the
+  // recommendation still names the catalogue's value.  The two are separate
+  // statements, so the hint reads the fallback and the mark reads the
+  // recommendation; the tagged pair this placeholder used to spell out needed
+  // ~241 pt where the field's control column has ~175, and it truncated
+  // mid-number.
+  const contextHint = translate("providers.publicModelDefaultHint", { value: publicModelTokensText(customContext ?? fallbackContext, translate) });
   return <View style={styles.inspectorContent}>
     {/* The provider editor's own header shape: the title takes the row and the
         return link sits on the trailing edge, never in front of the title.  A
@@ -9518,7 +9519,7 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
         if (!renamed || renamed === group.name) return undefined;
         return onRename(group.name, renamed);
       }} />
-      <TextField label={translate("providers.contextWindow")} labelWidth={MODEL_INSPECTOR_LABEL_WIDTH} value={customContext !== undefined ? String(customContext) : ""} placeholder={contextHint} keyboardType="numeric" disabled={busy} onCommit={(next) => dispatch("public.model_patch", { public_model: group.name, changes: { max_input_tokens: next.trim() } })} accessory={<ContextWindowHelp recommended={defaultContext} translate={translate} />} />
+      <TextField label={translate("providers.contextWindow")} labelWidth={MODEL_INSPECTOR_LABEL_WIDTH} value={customContext !== undefined ? String(customContext) : ""} placeholder={contextHint} keyboardType="numeric" disabled={busy} onCommit={(next) => dispatch("public.model_patch", { public_model: group.name, changes: { max_input_tokens: next.trim() } })} accessory={<ContextWindowHelp recommended={recommendedContext} translate={translate} />} />
     </View>
   </View>;
 }
@@ -9579,16 +9580,18 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   // name is set while validation still reports it missing.
   const modelFieldName = stringValue(model.model_name, stringValue(model.name));
   // The public model's client-facing context window, stated as the pair it
-  // is: what this group declares, and what pi.dev recommends for the name.
-  // The declaration is the *group's* — one number for every route that
+  // is: what this group publishes, and what the catalogues recommend for the
+  // name.  The declaration is the *group's* — one number for every route that
   // serves the name — so this pane states it and hands the edit to the
-  // public-model pane, which writes it to all of them at once.  The
-  // recommendation stands in for a declaration the user has not made, which
-  // is why the two agree by default and differ only once one is written.
+  // public-model pane, which writes it to all of them at once.  The fallback
+  // stands in for a declaration the user has not made; on a GPT relay route it
+  // is this app's own window, which is why the row and the mark beside it can
+  // name two different numbers.
   const publicModelName = modelFieldName.trim();
   const recommendedWindow = publicModelDefault(modelContexts ?? {}, publicModelName);
+  const fallbackWindow = publicModelFallback(modelContexts ?? {}, publicModelName);
   const customWindow = publicModelCustomLimit(providers, publicModelName, "max_input_tokens");
-  const declaredWindow = customWindow !== undefined ? customWindow : recommendedWindow;
+  const declaredWindow = customWindow !== undefined ? customWindow : fallbackWindow;
   // A route that only generates images holds no conversation, so a context
   // window is not a fact about it: the row, its 设置 button and its help mark
   // would all describe a number nothing reads.  Core states the modality, so
@@ -10389,6 +10392,18 @@ function publicModelCustomLimit(providers: UnknownRecord[], publicModel: string,
     }
   }
   return values.length > 0 ? Math.min(...values) : undefined;
+}
+
+// The window an empty field actually publishes.  Core resolves it through
+// ``record_for``: the group's declaration when it has one, else the app's
+// fallback -- which includes this app's GPT policy for a relay route, so it is
+// not always the catalogue recommendation the mark beside the field states.
+function publicModelFallback(contexts: UnknownRecord, publicModel: string): number | undefined {
+  const record = asRecord(contexts[publicModelContextKey(contexts, publicModel)]);
+  // A stated zero is a generator's "no window", so it is kept as zero rather
+  // than read as "no answer" and replaced by the recommendation.
+  const declared = numberValue(record.context_window, Number.NaN);
+  return Number.isFinite(declared) ? declared : undefined;
 }
 
 function publicModelDefault(contexts: UnknownRecord, publicModel: string): number | undefined {

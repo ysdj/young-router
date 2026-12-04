@@ -32,6 +32,12 @@ from .persistence import PersistenceError, atomic_write_json, read_json
 
 
 UNKNOWN_MODEL_CONTEXT_WINDOW = 500_000
+#: The public window this app publishes for GPT-family routes that state none
+#: of their own.  It is the policy the bundled GPT records below carry, and it
+#: is the floor a relay route keeps when the API catalogue's entry for the same
+#: id states a narrower input cap: a relay's ``openai/<id>`` names the wire, not
+#: the API product, and its subscription lane can accept more than that entry.
+GPT_DEFAULT_CONTEXT_WINDOW = 500_000
 DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95
 
 # How far an upstream's stated window must sit from an *inferred* one before the
@@ -331,16 +337,18 @@ def _record(
 
 # These are the policy values used when the process is offline.  GPT routes
 # default to a 500k public window, which Codex's 95% effective display shows
-# as about 475k; an explicit route window or a higher-priority downloaded
-# profile replaces this policy.  Other current Young Router routes use the
-# provider limits as their starting policy and can be refreshed below.
+# as about 475k; an explicit route window always wins.  A route pointed at the
+# provider's own API keeps the downloaded profile, while a relay route keeps
+# this policy as its floor (see ``_relay_gpt_window``).  Other current Young
+# Router routes use the provider limits as their starting policy and can be
+# refreshed below.
 _BUNDLED_RECORDS: dict[str, dict[str, Any]] = {
-    "gpt-5.6": _record(500_000, priority=25),
-    "gpt-5.6-sol": _record(500_000, priority=25),
-    "gpt-5.6-terra": _record(500_000, priority=25),
-    "gpt-5.6-luna": _record(500_000, priority=25),
-    "gpt-5.5": _record(500_000, priority=25),
-    "gpt-5.2": _record(500_000, priority=25),
+    "gpt-5.6": _record(GPT_DEFAULT_CONTEXT_WINDOW, priority=25),
+    "gpt-5.6-sol": _record(GPT_DEFAULT_CONTEXT_WINDOW, priority=25),
+    "gpt-5.6-terra": _record(GPT_DEFAULT_CONTEXT_WINDOW, priority=25),
+    "gpt-5.6-luna": _record(GPT_DEFAULT_CONTEXT_WINDOW, priority=25),
+    "gpt-5.5": _record(GPT_DEFAULT_CONTEXT_WINDOW, priority=25),
+    "gpt-5.2": _record(GPT_DEFAULT_CONTEXT_WINDOW, priority=25),
     "gemini-3.1-pro-preview": _record(1_048_576),
     "gemini-3.1-flash-lite": _record(1_048_576),
     "gemini-3.1-flash-lite-preview": _record(1_048_576),
@@ -2227,11 +2235,16 @@ class ModelContextRegistry:
         )
 
     def default_record_for(self, public_name: str) -> ContextRecord:
-        """Resolve registry metadata while ignoring the user's own limits.
+        """Resolve the window a public model falls back to.
 
         The model inspector shows this window as the value a public model
         falls back to when the user has not customized it; ``record_for`` is
-        the effective policy the managed catalog writes.
+        the effective policy the managed catalog writes.  It is not the same
+        question as ``recommended_record_for``: the pane states that
+        recommendation beside the field, and this answer is what an empty field
+        actually publishes.  They differ where this app's own GPT policy
+        replaces a narrower API entry for a relay route
+        (``_relay_gpt_window``).
 
         A name no profile resolves has no recommendation to offer, so the
         answer in that case is the one its routes' own catalogs stated
@@ -2241,10 +2254,26 @@ class ModelContextRegistry:
         the route's own catalog is the one piece of evidence about the route.
         Where that answer belongs to only some routes of the group, the others
         keep their resolved windows: the group still reports its narrowest route.
-        Both surfaces read this one answer, which is what keeps the pane's field
-        and the recommendation beside it from naming two different numbers for a
-        model nothing knows.
         """
+
+        return self._public_record_for(public_name, relay_gpt_window=True)
+
+    def recommended_record_for(self, public_name: str) -> ContextRecord:
+        """The window the public catalogues recommend, before this app's policy.
+
+        The pane's help mark names this number; ``default_record_for`` is the
+        value an empty field publishes.  Reading one through the other is how
+        the mark said 272,000 beside a field that published 500,000 -- or, in
+        the other direction, how a field with no declaration was reported as
+        the API entry's input cap rather than the app's own policy.
+        """
+
+        return self._public_record_for(public_name, relay_gpt_window=False)
+
+    def _public_record_for(
+        self, public_name: str, *, relay_gpt_window: bool
+    ) -> ContextRecord:
+        """The shared resolution behind both windows, before the policy split."""
 
         self._sync_cache()
         unknown, _ = self._runtime_values()
@@ -2266,7 +2295,11 @@ class ModelContextRegistry:
         )
         stated = self._stated_contexts(public_name)
         if not stated:
-            return resolved
+            return (
+                self._relay_gpt_window(public_name, resolved)
+                if relay_gpt_window
+                else resolved
+            )
         window = min(stated)
         # The readings answer for their own routes; the routes the registry did
         # resolve keep their window in the group's minimum.
@@ -2278,6 +2311,68 @@ class ModelContextRegistry:
             max_context_window=window,
             effective_context_window_percent=DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
         )
+
+    def _relay_gpt_window(
+        self, public_name: str, record: ContextRecord
+    ) -> ContextRecord:
+        """Keep this app's GPT default for a relay route the API entry narrows.
+
+        ``openai/<id>`` in a deployment names the wire, not the service: a relay
+        route addresses ``openai/gpt-6.2-astra`` through the OpenAI adapter, and
+        the downloaded profiles that match that spelling
+        describe OpenAI's own API product.  Its input cap is not the window a
+        subscription relay lane accepts -- ``gpt-6.2-astra(fast)`` routes on
+        three different relays, and pi.dev's ``openai/gpt-6.2-astra`` entry
+        states 272,000 while the lanes serve the model's larger subscription
+        window.  The app's GPT policy is the conservative number to publish
+        there; a route pointed at the provider's own address keeps the profile,
+        an explicit route window still wins (``record_for``), and a reading the
+        resolution already accepted is used as stated instead of being floored --
+        this fills the case where no reading answered.
+
+        The floor is a *policy*, not a capability claim: the model's own copies
+        state a ceiling at or above it (Codex's gpt-6.2-astra states 872,000),
+        so publishing 500,000 compacts within what the model can hold.
+        """
+
+        if not 0 < record.context_window < GPT_DEFAULT_CONTEXT_WINDOW:
+            return record
+        if not self._serves_relay_gpt(public_name):
+            return record
+        return ContextRecord(
+            context_window=GPT_DEFAULT_CONTEXT_WINDOW,
+            max_context_window=max(
+                record.max_context_window, GPT_DEFAULT_CONTEXT_WINDOW
+            ),
+            effective_context_window_percent=record.effective_context_window_percent,
+        )
+
+    def _serves_relay_gpt(self, public_name: str) -> bool:
+        """Whether every route is a GPT model on an address that is not OpenAI's.
+
+        The wire's own model id has to be GPT-family: an alias named ``gpt-5.2``
+        that points at ``openai/kimi-k3`` is that other model, and inheriting
+        the GPT policy for it is the alias defect the route-first lookup exists
+        to avoid.  Every route has to be on a relay: one official route in the
+        group keeps the profile, because that route's API entry is the window
+        the group's narrowest member will enforce.  An empty ``api_base`` is
+        LiteLLM's default, which is the provider's own endpoint for an
+        ``openai/`` route, so it keeps the profile the catalogs state.
+        """
+
+        deployments = self._load_route_deployments(public_name)
+        if not deployments:
+            return False
+        for deployment in deployments:
+            params = deployment.get("litellm_params")
+            params = params if isinstance(params, Mapping) else {}
+            model_id = str(params.get("model") or "").strip()
+            if not gpt_family_model_name(model_id.rsplit("/", 1)[-1]):
+                return False
+            host = _api_base_host(params.get("api_base"))
+            if not host or host == "api.openai.com":
+                return False
+        return True
 
     def _public_name_generates_images(self, public_name: str) -> bool:
         """Whether this route's model is one the app can state serves images.

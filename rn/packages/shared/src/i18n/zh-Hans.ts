@@ -866,7 +866,7 @@ export const zhHans: Record<TranslationKey, string> = {
   "providers.publicModelSettings": "设置",
   "providers.publicModelSettingsHint": "在公开模型设置中修改该模型的上下文",
   "providers.contextWindowRowHelpTitle": "公开上下文与推荐值",
-  "providers.contextWindowRowHelp": "未自定义公开上下文时，该值取上面的推荐值。自定义后两者分离，推荐值仍单独保留。",
+  "providers.contextWindowRowHelp": "未自定义公开上下文时，该值取本应用为该模型发布的默认窗口；GPT 线路经中转站提供时保留本应用的默认值，而不是该 API 条目的更窄上限。推荐值仍单独保留。",
   // 上游上下文 is the window the route's own upstream states for it, so the row
   // is a reading rather than a setting: the help line says where the number
   // comes from, because there is no control beside it to explain the absence.

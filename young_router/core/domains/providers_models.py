@@ -1648,14 +1648,15 @@ class ProvidersModelsDomain:
                 # Two numbers, two questions, so both are published rather than
                 # one standing in for the other.  ``context_window`` is what this
                 # app hands a client -- the group's declaration when it has one,
-                # the registry's profile otherwise -- and it is the same number
+                # else the app's fallback (``default_record_for``, which keeps
+                # its GPT floor for a relay route) -- and it is the same number
                 # the managed catalog writes, because both resolve through
                 # ``record_for``.  ``recommended_context_window`` is the value
-                # pi.dev recommends for the name, which the pane's help mark
-                # states beside it; a declaration must not be reported back as
-                # the recommendation.
+                # the public catalogues recommend for the name, which the pane's
+                # help mark states beside it; neither a declaration nor the
+                # app's own floor is reported back as the recommendation.
                 record = registry.record_for(name)
-                recommended = registry.default_record_for(name)
+                recommended = registry.recommended_record_for(name)
             except Exception:
                 continue
             projection[name] = {

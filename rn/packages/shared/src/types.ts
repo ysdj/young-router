@@ -424,7 +424,7 @@ export interface ProviderModelSummary {
 }
 
 export interface PublicModelContext {
-  /** The window this app hands a client: the group's declaration, else the registry's profile. */
+  /** The window this app hands a client: the group's declaration, else the app's fallback (which keeps its GPT policy for a relay route). */
   context_window: number;
   max_context_window: number;
   /** The value pi.dev recommends for the name, which the pane states beside the field. */

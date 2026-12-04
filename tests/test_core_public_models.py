@@ -1346,5 +1346,67 @@ class ContradictedInferenceTakesTheUpstreamsWindowTests(unittest.TestCase):
             self.assertEqual(1_000_000, contexts["context_window"])
 
 
+class RelayGptPublicWindowTests(unittest.TestCase):
+    """The pane publishes this app's GPT window and recommends the catalogue's.
+
+    The two questions were read from one answer, so a GPT route on a relay was
+    drawn with the API entry's 272,000 as both the fallback and the
+    recommendation, and the app's own 500,000 policy never appeared in the
+    pane, the managed catalogue or the client documents.
+    """
+
+    def test_the_published_window_and_the_recommendation_are_two_answers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "model-contexts.json").write_text(
+                json.dumps(
+                    {
+                        "fetched_at": 1_000_000.0,
+                        "records": {
+                            "openai/gpt-6.2-astra": {
+                                "context_window": 272_000,
+                                "max_context_window": 272_000,
+                                "effective_context_window_percent": 95,
+                                "source": "https://pi.dev/api/models",
+                                "priority": 40,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = root / "config.yaml"
+            config.write_text(
+                "providers:\n"
+                "  primary:\n"
+                '    api_base: "https://relay.test/v1"\n'
+                "    api_keys:\n"
+                "      - name: default\n"
+                '        value: "replace-me-secret"\n'
+                "model_list:\n"
+                "  - model_name: gpt-6.2-astra(fast)\n"
+                "    litellm_params:\n"
+                "      model: openai/gpt-6.2-astra\n"
+                '      api_base: "https://relay.test/v1"\n'
+                '      api_key: "replace-me-secret"\n'
+                "    model_info:\n"
+                '      id: "00000001"\n'
+                "      provider: primary\n",
+                encoding="utf-8",
+            )
+            domain = ProvidersModelsDomain(config)
+            contexts = domain.snapshot()["model_contexts"]["gpt-6.2-astra(fast)"]
+            catalog = catalog_payload(
+                ["gpt-6.2-astra(fast)"], registry=domain._context_registry()
+            )["models"][0]
+
+        self.assertEqual(500_000, contexts["context_window"])
+        self.assertEqual(500_000, contexts["max_context_window"])
+        # The mark beside the field still names the catalogue's number; it is
+        # not the app's policy reported back as a recommendation.
+        self.assertEqual(272_000, contexts["recommended_context_window"])
+        self.assertEqual(500_000, catalog["context_window"])
+
+
 if __name__ == "__main__":
     unittest.main()
