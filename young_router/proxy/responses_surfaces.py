@@ -860,9 +860,14 @@ def _with_responses_native_client_tool_passthrough(
         # namespaces on this one request answers 400 "currently custom tools
         # are not allowed inside a namespace" before the model sees the
         # history.  Flatten only the declarations and keep every input item.
+        # The namespace marker stays off this wire: the upstream validates the
+        # declaration objects, refuses this router's key as an unknown
+        # parameter, and a compaction answer carries no client tool call whose
+        # namespace would need restoring.
         flat_tools, flat_stats = (
             _responses_tools_module._responses_flatten_namespace_declarations(
                 merged_tools,
+                bridge_namespace=False,
             )
         )
         if flat_tools is not None and flat_stats.get("changed"):

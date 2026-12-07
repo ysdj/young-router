@@ -24,6 +24,43 @@ from .base import (
     re,
 )
 
+#: The one tool declaration marker that has no constant in ``base``: a bridged
+#: ``tool_search`` records how the client executes the search it returns.
+_RESPONSES_BRIDGE_TOOL_SEARCH_EXECUTION_KEY = (
+    "x-young-router-responses-tool-search-execution"
+)
+#: This proxy's own tool-declaration markers.  They exist so the response path
+#: can find a declaration again; a provider that validates tool objects treats
+#: them as unknown parameters, so they must never travel on a Responses wire.
+_RESPONSES_BRIDGE_TOOL_MARKER_KEYS = (
+    _RESPONSES_BRIDGE_NAMESPACE_KEY,
+    _RESPONSES_BRIDGE_CUSTOM_TOOL_KEY,
+    _RESPONSES_BRIDGE_TOOL_SEARCH_EXECUTION_KEY,
+)
+
+
+def _responses_tools_for_wire(tools: list[dict]) -> list[dict]:
+    """Return tool declarations without this proxy's bridge markers.
+
+    A Codex compaction replaces namespaced declarations with flat ones and
+    replays its signed history byte-exact.  The history still names every tool
+    the response path could need; the declaration list itself is validated by
+    the upstream as an object schema, where ``x-young-router-*`` is an unknown
+    parameter.  A compaction answer carries a summary or one encrypted item,
+    never a client tool call, so nothing is lost by keeping the markers off
+    that wire.
+    """
+
+    wire_tools: list[dict] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        cleaned = copy.deepcopy(tool)
+        for key in _RESPONSES_BRIDGE_TOOL_MARKER_KEYS:
+            cleaned.pop(key, None)
+        wire_tools.append(cleaned)
+    return wire_tools
+
 
 def _responses_chat_bridge_tool_schema(value: Any) -> Any:
     """Sanitize one JSON-schema fragment for the bridged tool surface.
@@ -299,7 +336,7 @@ def _responses_bridge_tool_search_tool(tool: Any) -> Optional[dict]:
         "parameters": _responses_chat_bridge_function_parameters(parameters),
     }
     if isinstance(tool.get("execution"), str):
-        converted["x-young-router-responses-tool-search-execution"] = tool["execution"]
+        converted[_RESPONSES_BRIDGE_TOOL_SEARCH_EXECUTION_KEY] = tool["execution"]
     return converted
 
 
@@ -1255,15 +1292,23 @@ def _responses_chat_bridge_sanitize_tools(
 
 def _responses_flatten_namespace_declarations(
     tools: Any,
+    *,
+    bridge_namespace: bool = True,
 ) -> tuple[list[dict], dict[str, Any]]:
     """Unwrap Codex client-tool namespaces without changing the child types.
 
     A native Responses route already understands top-level ``function``,
     ``custom`` and ``tool_search`` declarations; it only refuses some of them
     when a Codex ``namespace`` wraps them.  Unwrapping keeps each child's wire
-    type intact and records the namespace under the bridge marker so the
-    response path can restore ``function_call.namespace``/``custom_tool_call``
-    for the client.  The caller keeps the replayed input untouched.
+    type intact.  With ``bridge_namespace`` the namespace is recorded under the
+    bridge marker so the response path can restore
+    ``function_call.namespace``/``custom_tool_call`` for the client.  A Codex
+    compaction must pass ``bridge_namespace=False``: its wire is validated as
+    an object schema, so this router's marker is refused as an unknown
+    parameter before the model runs (measured live 2026-12-08:
+    ``Unknown parameter: 'input[0].tools[7].x-young-router-responses-namespace'``),
+    and a compaction answer carries no client tool call to restore.  The
+    caller keeps the replayed input untouched either way.
     """
 
     if not isinstance(tools, list):
@@ -1306,8 +1351,14 @@ def _responses_flatten_namespace_declarations(
             # no namespace left to disambiguate them, so keep the first
             # declaration exactly as the chat adapter does.
             return
-        if namespace:
-            updated[_RESPONSES_BRIDGE_NAMESPACE_KEY] = namespace
+        if bridge_namespace:
+            if namespace:
+                updated[_RESPONSES_BRIDGE_NAMESPACE_KEY] = namespace
+        else:
+            # A repeated pass, or a declaration that already carries another
+            # bridge marker, must not put a router key on the validated wire.
+            for marker_key in _RESPONSES_BRIDGE_TOOL_MARKER_KEYS:
+                updated.pop(marker_key, None)
         if isinstance(name, str):
             seen_names.add(name)
         if inherited_namespace:
@@ -1348,7 +1399,11 @@ def _responses_flat_client_tool_declarations(
     This is a tools-only transformation: the caller keeps the replayed history
     byte-exact, which a Codex compaction requires for its signed items.  It is
     also what the pre-dispatch tool adapter sends, so a route that already
-    needed that adapter sees no new wire shape.
+    needed that adapter sees no new wire shape.  The bridge markers used to be
+    kept for the response path, but the upstream validates this declaration
+    list as an object schema and refuses ``x-young-router-*`` as an unknown
+    parameter (measured live 2026-12-08 on a Codex compaction).  A compaction
+    answer carries no client tool call, so the wire copy carries no marker.
     """
 
     sanitized, _web_search_options, stats = _responses_chat_bridge_sanitize_tools(
@@ -1358,7 +1413,7 @@ def _responses_flat_client_tool_declarations(
     )
     if sanitized is None:
         return None, stats
-    return sanitized, stats
+    return _responses_tools_for_wire(sanitized), stats
 
 
 def _append_responses_chat_bridge_instruction(

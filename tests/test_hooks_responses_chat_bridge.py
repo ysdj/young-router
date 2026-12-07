@@ -1020,10 +1020,15 @@ class HookResponsesChatBridgeTests(HookTestCase):
             [tool["type"] for tool in calls[0]["tools"]],
             ["function", "custom"],
         )
-        self.assertTrue(
-            all(
-                tool[hooks._RESPONSES_BRIDGE_NAMESPACE_KEY] == "functions"
+        # The declaration list is validated by the upstream as an object
+        # schema, so this router's bridge marker must not travel on it.  The
+        # reported failure was exactly this key inside a flattened tool:
+        # ``Unknown parameter: 'input[0].tools[7].x-young-router-responses-namespace'``.
+        self.assertFalse(
+            any(
+                key in tool
                 for tool in calls[0]["tools"]
+                for key in hooks._RESPONSES_BRIDGE_TOOL_MARKER_KEYS
             )
         )
         self.assertEqual(calls[0]["extra_body"]["tools"], calls[0]["tools"])
@@ -1123,14 +1128,15 @@ class HookResponsesChatBridgeTests(HookTestCase):
         self.assertEqual(calls[1]["input"], history)
         self.assertEqual(calls[1]["input"][1]["type"], "custom_tool_call")
         self.assertEqual([tool["type"] for tool in calls[1]["tools"]], ["function", "function"])
-        self.assertTrue(
-            all(
-                tool[hooks._RESPONSES_BRIDGE_NAMESPACE_KEY] == "functions"
+        # Flattening the declarations is what the route asked for; the
+        # markers only serve this proxy's response path and are refused as
+        # unknown parameters by a route that validates tool objects.
+        self.assertFalse(
+            any(
+                key in tool
                 for tool in calls[1]["tools"]
+                for key in hooks._RESPONSES_BRIDGE_TOOL_MARKER_KEYS
             )
-        )
-        self.assertTrue(
-            calls[1]["tools"][1][hooks._RESPONSES_BRIDGE_CUSTOM_TOOL_KEY]
         )
         self.assertEqual(calls[1]["extra_body"]["tools"], calls[1]["tools"])
         self.assertEqual(
