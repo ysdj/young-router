@@ -37,6 +37,7 @@ adaptation, so the ordered step lists in :mod:`young_router.proxy.hook` and
 from __future__ import annotations
 
 import os
+import re
 import sys
 from urllib.parse import SplitResult, urlsplit
 
@@ -88,6 +89,93 @@ _INJECTED_TOOL_CHOICE_KEY = "codex_contract_injected_tool_choice"
 #: progress sentence, and the client will ask again forever (2026-11-19: one
 #: Codex turn spent an hour and forty-two minutes emitting them).
 _CODEX_PROGRESS_LOOP_MESSAGES = 2
+
+#: The CUA browser service closes an activity with this standalone assistant
+#: commentary.  It is not the turn's answer; Codex only records it as a final
+#: answer when the route sends it in that phase (live 2026-12-07: a long
+#: research turn ended with only this marker).  The router keeps it in the
+#: commentary phase and asks the model for the real answer instead.
+BROWSER_COMPLETE_CONTINUATION = (
+    "The browser activity is complete. Continue the original request and "
+    "provide the final answer to the user."
+)
+_BROWSER_COMPLETE_MARKER = re.compile(
+    r"^\s*::browser-complete\{.*\}\s*$",
+    re.DOTALL,
+)
+
+
+def is_browser_complete_marker(text: Any) -> bool:
+    """Whether ``text`` is only the CUA activity-completion marker."""
+
+    return bool(isinstance(text, str) and _BROWSER_COMPLETE_MARKER.match(text))
+
+
+def browser_complete_continuation_item(item_id: str) -> dict[str, Any]:
+    """A commentary message that asks for the answer the marker displaced."""
+
+    return {
+        "id": item_id,
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "phase": "commentary",
+        "content": [{
+            "type": "output_text",
+            "text": BROWSER_COMPLETE_CONTINUATION,
+            "annotations": [],
+        }],
+    }
+
+
+def _request_message_text(item: Any) -> str:
+    if not isinstance(item, dict):
+        return ""
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        text = part.get("text") or part.get("input_text") or part.get("output_text")
+        if isinstance(text, str):
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def trailing_browser_complete_markers(request_kwargs: dict) -> int:
+    """How many marker-only assistant messages the replay already holds.
+
+    One continuation is allowed.  A second marker means the model answered
+    the continuation with the control marker again; another sample would
+    repeat the same turn forever, so the caller must not continue it.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return 0
+    items = request_kwargs.get("input")
+    if not isinstance(items, list):
+        return 0
+    count = 0
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "message" and str(item.get("role") or "").lower() == "assistant":
+            if is_browser_complete_marker(_request_message_text(item)):
+                count += 1
+                continue
+            if _request_message_text(item).strip():
+                break
+            continue
+        if item.get("type") in {
+            "function_call", "custom_tool_call", "computer_call", "tool_search_call",
+        }:
+            break
+    return count
+
 
 # A call whose arguments name a tool the request never declared is answered
 # with this code so the turn ends as a stated protocol fact.
@@ -833,4 +921,7 @@ __all__ = [
     "with_progress_message_contract",
     "with_repeated_tool_loop_contract",
     "with_tool_registry_contract",
+    "is_browser_complete_marker",
+    "browser_complete_continuation_item",
+    "trailing_browser_complete_markers",
 ]

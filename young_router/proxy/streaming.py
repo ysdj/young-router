@@ -7707,6 +7707,123 @@ async def _yield_native_stream_with_output_limit_continuation(
             yield fallback_chunk
         return
 
+def _response_assistant_text(item: Any) -> str:
+    if not isinstance(item, dict):
+        return ""
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        text = part.get("text") or part.get("output_text")
+        if isinstance(text, str):
+            parts.append(text)
+    return "\n".join(parts)
+
+def _shape_browser_complete_chunk(chunk: Any, request_data: dict) -> Any:
+    """Keep CUA's completion marker out of the final-answer phase.
+
+    The browser service closes an activity with a standalone assistant
+    commentary.  A route that reports it as a final answer makes Codex end
+    the turn with no user-facing answer (live 2026-12-07: a 42-minute
+    research turn stopped on ``::browser-complete``).  The marker remains
+    in the commentary history so the activity still closes, and a
+    commentary continuation asks the model for the answer it displaced.
+    """
+
+    dumped = _stream_chunk_dump(chunk)
+    if not isinstance(dumped, dict):
+        return chunk
+    event_type = _stream_chunk_type(dumped)
+    if event_type in {"response.output_item.added", "response.output_item.done"}:
+        item = dumped.get("item")
+        if not isinstance(item, dict) or item.get("type") != "message":
+            return chunk
+        if str(item.get("role") or "").lower() != "assistant":
+            return chunk
+        if not _codex_contract_module.is_browser_complete_marker(
+            _response_assistant_text(item)
+        ):
+            return chunk
+        if str(item.get("phase") or "").lower() == "commentary":
+            return chunk
+        copied = copy.deepcopy(dumped)
+        copied["item"]["phase"] = "commentary"
+        return _json_stream_event(copied)
+    if event_type != "response.completed":
+        return chunk
+    response = dumped.get("response")
+    if not isinstance(response, dict):
+        return chunk
+    output = response.get("output")
+    if not isinstance(output, list):
+        output = []
+    if any(
+        isinstance(item, dict) and _stream_output_item_is_tool_call(item.get("type"))
+        for item in output
+    ):
+        return chunk
+    messages = [
+        item
+        for item in output
+        if isinstance(item, dict)
+        and item.get("type") == "message"
+        and str(item.get("role") or "").lower() == "assistant"
+        and _response_assistant_text(item).strip()
+    ]
+    if not messages:
+        mirror = response.get("output_text")
+        if not _codex_contract_module.is_browser_complete_marker(mirror):
+            return chunk
+        copied = copy.deepcopy(dumped)
+        copied["response"]["output"] = [{
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "phase": "final_answer",
+            "content": [{"type": "output_text", "text": mirror}],
+        }]
+        return _shape_browser_complete_chunk(copied, request_data)
+    if not all(
+        _codex_contract_module.is_browser_complete_marker(
+            _response_assistant_text(item)
+        )
+        for item in messages
+    ):
+        return chunk
+    previous = _codex_contract_module.trailing_browser_complete_markers(request_data)
+    if previous:
+        # The model answered the continuation with the control marker
+        # again.  Continuing again would repeat this turn forever.
+        return chunk
+    copied = copy.deepcopy(dumped)
+    copied_response = copied["response"]
+    copied_response["end_turn"] = False
+    copied_response["output_text"] = _codex_contract_module.BROWSER_COMPLETE_CONTINUATION
+    for item in copied_response.get("output") or []:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "message"
+            and str(item.get("role") or "").lower() == "assistant"
+        ):
+            item["phase"] = "commentary"
+            item["status"] = "completed"
+    copied_response.setdefault("output", []).append(
+        _codex_contract_module.browser_complete_continuation_item(
+            f"msg_browser_complete_{uuid.uuid4().hex}"
+        )
+    )
+    _trace_module._request_route_trace(
+        "codex_browser_complete_continued",
+        request_data,
+        previous_markers=previous,
+    )
+    return _json_stream_event(copied)
+
 async def _yield_guarded_original_stream(
     buffer: List[Any],
     response: Any,
@@ -7854,6 +7971,8 @@ async def _yield_guarded_original_stream(
             completion_state.chunk_for_delivery(chunk, request_data),
             request_data,
         )
+        if delivered is not None:
+            delivered = _shape_browser_complete_chunk(delivered, request_data)
         if delivered is not None:
             yield delivered
 
