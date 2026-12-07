@@ -10,6 +10,7 @@ from . import images_wire_bridge as _images_wire_bridge_module
 from . import messages_web_search as _messages_web_search_module
 from . import codex_contract as _codex_contract_module
 from . import context_window as _context_window_module
+from . import responses_fragments as _responses_fragments_module
 from . import responses_output as _responses_output_module
 from . import responses_request as _responses_request_module
 from . import codex_fast_tier as _codex_fast_tier_module
@@ -780,14 +781,14 @@ class YoungRouterHook(CustomLogger):
         # that stopped reading does to it.  A stream that simply finished ends
         # by leaving the loop normally and must not be reported as a stop.
         _stream_ended_by_its_reader = False
+        delivery = self._post_call_streaming_iterator_pipeline(
+            user_api_key_dict, response, request_data,
+        )
+        if _codex_contract_module._is_codex_responses_request(request_data):
+            delivery = _responses_fragments_module.rejoin(delivery, request_data)
         try:
             async for chunk in _streaming_module._yield_downstream_keepalive_stream(
-                self._post_call_streaming_iterator_pipeline(
-                    user_api_key_dict,
-                    response,
-                    request_data,
-                ),
-                request_data,
+                delivery, request_data,
             ):
                 # A dropped chunk is not a frame.  ``deliver_chunk`` answers
                 # ``None`` for an event this client must not see (a reasoning

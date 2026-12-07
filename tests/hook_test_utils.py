@@ -38,6 +38,7 @@ HOOK_MODULE_NAMES = (
     "proxy.messages_web_search",
     "proxy.tool_history",
     "proxy.web_search_native",
+    "proxy.responses_fragments",
     "proxy.responses_output",
     "proxy.image_inputs",
     "proxy.image_context",

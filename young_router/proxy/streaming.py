@@ -6548,7 +6548,9 @@ def _completed_response_payload(response: Any, request_data: Optional[dict]) -> 
         ),
     )
     payload["status"] = "completed"
-    payload = _web_search_native_module._sanitize_response_stream_payload(payload)
+    # Tool-argument repair also rebuilds native terminals. Keep the reasoning
+    # the request opted into, so output indexes still name the streamed items.
+    payload = _web_search_native_module._sanitize_response_stream_payload(payload, request_data)
     return payload
 
 def _stream_function_arguments_key(dumped: dict[str, Any]) -> Optional[str]:
