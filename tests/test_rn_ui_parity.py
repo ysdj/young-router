@@ -3859,27 +3859,45 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('onSelectionChange={(key) => setSelectedKeys((current) => ({ ...current, [selected]: key }))}')
         self.assertNotIn('compact followBottom onSelectionChange=', self.ui)
         self.assert_ui_has('requestedTabKey={nativeAction?.sequence ?? 0}')
-        self.assert_ui_has('const clearTabRef = useRef<typeof LOG_TABS[number] | undefined>(undefined);')
-        self.assert_ui_has('if (clearTabRef.current) return;')
         self.assert_ui_has('const [selectedKeys, setSelectedKeys] = useState<Partial<Record<LogTab, string>>>({});')
         self.assert_ui_has('const activeRequestKey = useRowSelection(requestKeys, selectedKey || undefined, (key) => onSelect(key ?? ""), {')
         self.assert_ui_has('const selected = visibleRequests.find((request) => request.key === activeRequestKey);')
-        self.assert_ui_has('type PauseIntent = { tab: typeof LOG_TABS[number]; paused: boolean; token: number };')
-        self.assert_ui_has('type ClearIntent = { tab: typeof LOG_TABS[number]; token: number };')
-        self.assert_ui_has('const paused = pauseIntent?.tab === selected ? pauseIntent.paused : active?.paused ?? false;')
-        self.assert_ui_has('const nextPaused = !paused;')
         self.assert_ui_has('const result = await ipc.logs(tab);')
-        self.assert_ui_has('const clearing = clearIntent?.tab === selected;')
-        self.assert_ui_has('setSelectedKeys((current) => ({ ...current, [tab]: undefined }));')
-        self.assert_ui_has('void dispatch("logs.clear", { tab }, "logs").then(async () => {')
-        self.assert_ui_has('const lineCount = clearing ? 0 : active?.line_count ?? rows.length;')
         self.assert_ui_has('void dispatch("logs.clear_recovery_and_cooldowns", { tab }, "logs").then(async () => {')
         self.assert_ui_has('NativeButton title={translate("logs.clearRecoveryCooldown")}')
         self.assert_ui_has('NativeButton title={translate("logs.loadOlder")}')
         self.assert_ui_has('void dispatch("logs.load_older", { tab }, "logs").then(async () => {')
         self.assert_ui_has('active?.has_older ? loadOlder : undefined')
-        self.assert_ui_has('IconButton label="" symbol={paused ? "play" : "pause"}')
-        self.assert_ui_has('IconButton label={Platform.OS === "web" ? translate("common.clear") : ""} symbol="trash" title={translate("common.clearView")} disabled={busy} onPress={clearLogs}')
+        # The window has no pause and no view-clear control: the strip states
+        # the line count alone, and a reader who wants a fresh read reopens the
+        # tab.  The buttons and the intents that drove them are gone with them.
+        self.assert_ui_has('const lineCount = active?.line_count ?? rows.length;')
+        for removed in (
+            "pauseIntent",
+            "clearIntent",
+            "clearTabRef",
+            "togglePaused",
+            "clearLogs",
+            'dispatch("logs.clear"',
+            'dispatch("logs.pause"',
+            'dispatch("logs.resume"',
+            'symbol="trash"',
+        ):
+            self.assertNotIn(removed, self.ui)
+        # The vocabulary those controls used left with them, in both languages
+        # and in the key union, so no later pane can grow a second pause state
+        # from the strings of the one that was removed.
+        translation_keys = (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8")
+        for removed in (
+            "logs.paused",
+            "common.pause",
+            "common.resume",
+            "common.clearView",
+            "logs.clearConfirmTitle",
+            "logs.clearConfirmBody",
+        ):
+            for source in (self.ui, self.en, self.zh, translation_keys):
+                self.assertNotIn(f'"{removed}"', source)
         self.assertNotIn('dispatch("logs.refresh", { tab: selected }, "logs")', self.ui)
         self.assert_ui_has('translate("logs.apiKeyName")')
         self.assert_ui_has('value.api_key_name')
@@ -5182,9 +5200,20 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # selection is what scopes the read.
         self.assertIn('<NativePicker overlayLayer labels={onlineUsageSourceLabels}', logs)
         self.assertIn("refreshOnlineUsage(source, onlineUsageSourceLabels[nativeEvent.index] ?? \"\")", logs)
-        # Entering the tab reads nothing until a relay is chosen, so the surface
-        # can ask for one instead of reporting that no relay had rows.
-        self.assertIn('if (selected === "online-usage" && onlineUsageSourceIdRef.current && !onlineUsageTimePendingRef.current) {', logs)
+        # Entering the tab reads nothing until a relay is chosen, and the read a
+        # visit owes follows the selection Core reports. Asking at mount read
+        # the selection before the poll had delivered it, started nothing, and
+        # left the pane hiding the rows it held behind a loading sentence with
+        # no read behind it.
+        self.assertIn('if (selected !== "online-usage") {', logs)
+        self.assertIn("onlineUsageEntryReadSources.current.has(onlineUsageSourceId)", logs)
+        self.assertIn("void refreshOnlineUsageRef.current(onlineUsageSourceId);", logs)
+        self.assertIn("onlineUsageEntryReadSources.current.add(sourceId);", refresh)
+        # The filter field states Core's filter: switching the relay used to
+        # empty the draft without clearing Core's filter, so the pane narrowed
+        # rows by text nobody could see or remove.
+        self.assertNotIn('setFilterDraft("")', refresh)
+        self.assertIn("setOnlineUsagePendingLabel(sourceLabel);", refresh)
         self.assertIn('translate("logs.onlineUsageSelectSourceHint")', logs)
         # A remote read reports that it is working: a slow station must not look
         # like a frozen window.
@@ -5269,9 +5298,18 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("onlineUsageRequest.current", refresh)
         self.assertIn("onlineUsagePendingSourceIdRef.current", refresh)
         self.assertIn("if (onlineUsageWaitingForSource || onlineUsageTimePending) return;", logs)
+        # A wait is a read this pane started, not a view that has not reported a
+        # finished one: the mount race above made the latter a loading message
+        # that never ended while the rows behind it were already loaded.
         self.assertIn("const onlineUsageWaitingForSource =", logs)
-        self.assertIn("onlineUsageLoadedSourceRef.current !== onlineUsageSourceId", logs)
-        self.assertIn("onlineUsageLoadedSourceRef.current = returnedSource;", logs)
+        self.assertIn('&& onlineUsagePendingSourceId !== ""', logs)
+        self.assertIn("&& onlineUsagePendingSourceId !== onlineUsageSourceId;", logs)
+        self.assertNotIn("onlineUsageLoadedSourceRef", logs)
+        # A read that failed with nothing to keep says so instead of claiming
+        # rows the reader can page through.
+        self.assertIn("const [onlineUsageReadFailed, setOnlineUsageReadFailed] = useState(false);", logs)
+        self.assertIn("setOnlineUsageReadFailed(true);", refresh)
+        self.assertIn("onlineUsageReadFailed || (loadFailed && !active)", logs)
         self.assertIn("settleOnlineUsageLoading(tab, request, sourceId);", refresh)
         self.assertIn("const onlineUsageTotal =", logs)
         self.assertIn("ONLINE_USAGE_TIME_OPTIONS", logs)
@@ -5287,7 +5325,6 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("request !== onlineUsageTimeRequest.current) return;", time_range)
         self.assertIn("setOnlineUsageTimePending(false);", time_range)
         self.assertIn("if (request === onlineUsageTimeRequest.current) {\n        setOnlineUsageTimeOption(\"all\");", time_range)
-        self.assertIn("onlineUsageLoadedSourceRef.current = result.log.source_id ?? \"\";", logs)
         self.assertIn("const onlineUsagePagerDisabled = onlineUsageLoading || onlineUsageTimePending || onlineUsagePageBusy;", logs)
         self.assertIn("parseLocalDate", logs)
         self.assertIn("textPrompt", logs)
@@ -7971,7 +8008,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'translate("logs.tokenCount")',
             "const columns = useMemo(",
             "const rows = useMemo(",
-            "renderLogRecords(clearing ? [] : (active?.records ?? []), selected, translate)",
+            "renderLogRecords(active?.records ?? [], selected, translate)",
             "const active = activeState?.tab === selected ? activeState.log : undefined;",
             "const nativeTableColumns = useMemo(",
             "const nativeTableRows = useMemo(",
@@ -7983,8 +8020,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "onlineUsageSourcePicker: { width: 176, minWidth: 120",
             "logFilterInput: { flex: 1, minWidth:",
             "logTable: { flex: 1, minHeight: 0",
-            # One permanent bottom status strip: the line count and the pause
-            # state are its idle text, not a second bar under it.
+            # One permanent bottom status strip: the line count is its idle
+            # text, not a second bar under it.
             'translate(active && lineCount >= active.limit ? "logs.latestLinesAtLimit" : "common.lines", { count: lineCount })',
             "useEffect(() => { onStatus?.(statusLine); }, [onStatus, statusLine]);",
             "logsToolbar: { width: \"100%\", minWidth: 0, minHeight: 24, height: Platform.OS === \"web\" ? undefined : 24",

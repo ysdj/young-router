@@ -1863,18 +1863,15 @@ function isReadBackedMutation(type: string): boolean {
 /**
  * Log view actions that state an absolute value rather than a step.
  *
- * Each one names the whole intent (this filter text, this pause state, this
- * line count), so replaying it on a newer revision is the same answer, not a
- * second effect.  Paging actions are deliberately absent: "load more" asks for
- * the next page, and replaying it would skip one.
+ * Each one names the whole intent (this filter text, this line count, this
+ * page), so replaying it on a newer revision is the same answer, not a second
+ * effect.  Paging actions are deliberately absent: "load more" asks for the
+ * next page, and replaying it would skip one.
  */
 const LOGS_VIEW_ACTIONS: ReadonlySet<string> = new Set([
   "logs_set_filter",
   "logs_set_limit",
   "logs_set_time_range",
-  "logs_pause",
-  "logs_resume",
-  "logs_clear",
   "logs_goto_page",
   "logs_first_page",
   "logs_last_page",
@@ -1905,7 +1902,7 @@ function isRevisionRetryableAction(type: string): boolean {
   // later revision could invalidate, so it rebases like the editor actions do.
   if (NON_STAGING_ACTIONS.has(normalized) || PRIORITY_MUTATION_ACTIONS.has(normalized)) return true;
   // A log view action is the same kind of absolute value: which text this tab
-  // filters by, whether it is paused, how many lines it shows.  A keystroke
+  // filters by, how many lines it shows, which page it names.  A keystroke
   // burst can put several of them in flight at once, and the ones that lost the
   // race used to be dropped by the own revision conflict they caused — the pane
   // then showed "fable" while Core filtered by an earlier prefix of it.
@@ -16358,14 +16355,10 @@ function ScheduledTasksWorkspace({ log, loadFailed, native, translate, selectedK
 }
 
 function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, requestedTab, requestedTabKey = 0, onStatus, onStatusBar }: { snapshot?: CoreSnapshot; ipc: IpcClient; native: NativeLeafAdapter; busy: boolean; translate: Translate; dispatch: Dispatch; requestedTab?: typeof LOG_TABS[number]; requestedTabKey?: number; onStatus?: (status?: string) => void; onStatusBar?: (controls: React.ReactNode) => void }): React.JSX.Element {
-  type PauseIntent = { tab: typeof LOG_TABS[number]; paused: boolean; token: number };
-  type ClearIntent = { tab: typeof LOG_TABS[number]; token: number };
   const [selected, setSelected] = useState<typeof LOG_TABS[number]>(() => requestedTab ?? "requests");
   const [activeState, setActiveState] = useState<ActiveLogView>();
   const [filterDraft, setFilterDraft] = useState("");
   const [selectedKeys, setSelectedKeys] = useState<Partial<Record<LogTab, string>>>({});
-  const [pauseIntent, setPauseIntent] = useState<PauseIntent>();
-  const [clearIntent, setClearIntent] = useState<ClearIntent>();
   // Whether the last read of this tab failed.  A first read that fails leaves
   // no rows and no error, and the pane used to say "Loading log summary..."
   // for as long as the window stayed open — a statement that the app was
@@ -16375,10 +16368,7 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
   const [tableWidth, setTableWidth] = useState(0);
   const filterTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const tabsRef = useRef<HostInstance | null>(null);
-  const pauseIntentToken = useRef(0);
-  const clearIntentToken = useRef(0);
   const appliedTabRequestKey = useRef(requestedTabKey);
-  const clearTabRef = useRef<typeof LOG_TABS[number] | undefined>(undefined);
   const viewRevisionRef = useRef<number | undefined>(undefined);
   const [onlineUsagePendingSourceId, setOnlineUsagePendingSourceId] = useState("");
   const onlineUsagePagePending = useRef(false);
@@ -16421,11 +16411,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
       .then(settle, settle);
   };
   const active = activeState?.tab === selected ? activeState.log : undefined;
-  // The tab-entry read happens inside the poll effect, which must not
-  // re-subscribe on every view change, so the selection it continues from is
-  // read through a ref rather than captured in that effect's closure.
-  const onlineUsageSourceIdRef = useRef("");
-  onlineUsageSourceIdRef.current = selected === "online-usage" ? active?.source_id ?? "" : "";
   const onlineUsageSourcesRef = useRef<NonNullable<LogView["sources"]>>([]);
   onlineUsageSourcesRef.current = activeState?.tab === "online-usage" ? activeState.log.sources ?? [] : [];
   const [onlineUsageKnownSources, setOnlineUsageKnownSources] = useState<NonNullable<LogView["sources"]>>([]);
@@ -16468,8 +16453,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
     // The cursor belongs to this Core instance. A restart may reuse a log
     // revision number, so the new instance needs an unconditional first read.
     viewRevisionRef.current = undefined;
-    setPauseIntent(undefined);
-    setClearIntent(undefined);
     setCooldownClearPending(false);
     const poll = async (): Promise<void> => {
       if (polling) return;
@@ -16484,8 +16467,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
           if (selected === "online-usage" && result.log.complete === false) {
             viewRevisionRef.current = undefined;
           }
-          setPauseIntent((current) => current?.tab === selected && current.paused === result.log?.paused ? undefined : current);
-          setClearIntent((current) => current?.tab === selected && result.log?.line_count === 0 ? undefined : current);
         }
       } catch {
         // Keep the last visible rows through a transient Core failure, but say
@@ -16502,12 +16483,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
       : selected === "requests" ? REQUEST_LOG_POLL_MS
       : selected === "online-usage" ? ONLINE_USAGE_POLL_MS : LOG_VIEW_POLL_MS;
     const interval = setInterval(() => { void poll(); }, intervalMs);
-    // Re-entering the tab resumes whatever relay was already chosen, so a
-    // window that comes back to a station keeps showing it. A tab with no
-    // selection reads nothing: the pane asks for one instead.
-    if (selected === "online-usage" && onlineUsageSourceIdRef.current && !onlineUsageTimePendingRef.current) {
-      void refreshOnlineUsageRef.current(onlineUsageSourceIdRef.current);
-    }
     return () => { mounted = false; clearInterval(interval); };
   }, [ipc, selected, snapshot?.core_instance_id]);
   // "Load older" is one page of the store's history, read on demand: the tab
@@ -16535,10 +16510,9 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
       }
     }).finally(() => setOlderPending(false));
   };
-  const clearing = clearIntent?.tab === selected;
   const rows = useMemo(
-    () => selected === "scheduled-tasks" ? [] : renderLogRecords(clearing ? [] : (active?.records ?? []), selected, translate),
-    [active?.records, clearing, selected, translate],
+    () => selected === "scheduled-tasks" ? [] : renderLogRecords(active?.records ?? [], selected, translate),
+    [active?.records, selected, translate],
   );
   const columns = useMemo(
     // The online-usage tab draws its status column only when the relay it read
@@ -16596,69 +16570,13 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
     () => selected === "route-trace" ? groupRouteTraceRequests(rows) : [],
     [rows, selected],
   );
-  const paused = pauseIntent?.tab === selected ? pauseIntent.paused : active?.paused ?? false;
-  const togglePaused = (): void => {
-    const tab = selected;
-    const nextPaused = !paused;
-    const token = pauseIntentToken.current + 1;
-    pauseIntentToken.current = token;
-    setPauseIntent({ tab, paused: nextPaused, token });
-    void dispatch(nextPaused ? "logs.pause" : "logs.resume", { tab }, "logs").then(async () => {
-      try {
-        const result = await ipc.logs(tab);
-        if (selectedTabRef.current !== tab) return;
-        viewRevisionRef.current = result.revision;
-        if (result.log) setActiveState({ tab, log: result.log });
-      } catch {
-        // The regular log poll will reconcile the confirmed Core state.
-      } finally {
-        setPauseIntent((current) => current?.token === token ? undefined : current);
-      }
-    });
-  };
-  const clearLogs = (): void => {
-    const tab = selected;
-    if (clearTabRef.current) return;
-    // This erases Core's own records for the tab, not just the view: the
-    // entries do not come back from the next poll.  The 清除冷却 control beside
-    // it has always asked first, and one press on a trash glyph in the same
-    // toolbar silently threw the same kind of data away.
-    void native.showConfirmation({
-      title: translate("logs.clearConfirmTitle"),
-      message: translate("logs.clearConfirmBody"),
-      confirmLabel: translate("common.clear"),
-      destructive: true,
-    }).then((accepted) => {
-      if (accepted) clearLogsConfirmed(tab);
-    }).catch(() => undefined);
-  };
-  const clearLogsConfirmed = (tab: LogTab): void => {
-    const token = clearIntentToken.current + 1;
-    clearIntentToken.current = token;
-    clearTabRef.current = tab;
-    setClearIntent({ tab, token });
-    setSelectedKeys((current) => ({ ...current, [tab]: undefined }));
-    void dispatch("logs.clear", { tab }, "logs").then(async () => {
-      try {
-        const result = await ipc.logs(tab);
-        if (selectedTabRef.current !== tab) return;
-        viewRevisionRef.current = result.revision;
-        if (result.log) setActiveState({ tab, log: result.log });
-      } catch {
-        // The regular log poll will restore the confirmed Core view.
-      } finally {
-        if (clearTabRef.current === tab) clearTabRef.current = undefined;
-        setClearIntent((current) => current?.token === token ? undefined : current);
-      }
-    });
-  };
   const clearCooldowns = (): void => {
     const tab = selected;
     if (tab !== "recovery") return;
     // The button reports progress instead of going dead, so a second press
     // must not queue a second clear.
     if (cooldownClearPending) return;
-    // This is not the view-only clear beside it: Core writes empty collections
+    // This is not a view-only clear: Core writes empty collections
     // over both persisted routing files, so every parked deployment becomes
     // eligible for the very next request and nothing restores it.  The scope
     // is the whole app, not the rows on screen, and the question says so.
@@ -16689,9 +16607,9 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
     });
   };
   const tabOptions = LOG_TABS.map((tab) => ({ id: tab, title: logTitle(tab, translate) }));
-  const lineCount = clearing ? 0 : active?.line_count ?? rows.length;
-  // The window keeps one permanent bottom status strip: the line count and the
-  // pause state are that strip's idle text, never a second bar of their own.
+  const lineCount = active?.line_count ?? rows.length;
+  // The window keeps one permanent bottom status strip: the line count is that
+  // strip's idle text, never a second bar of its own.
   // Rows the relay reported beyond the page on screen. Reading further is a
   // view over rows already fetched, so it never re-asks the relay.
   const onlineUsageRemaining = selected === "online-usage" ? numberValue(active?.remaining) : 0;
@@ -16713,18 +16631,15 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
   const onlineUsagePrevious = onlineUsageLoadedPage > 1
     ? Math.min(onlineUsagePageRows, onlineUsageTotal - (onlineUsageLoadedPage - 2) * onlineUsagePageRows)
     : 0;
-  // The strip states the row count and the pause state.  It does not repeat the
-  // page: the inline pager below states it once, in its own box, and a second
-  // copy is what made the strip and the pager disagree while a page was loading.
+  // The strip states the row count.  It does not repeat the page: the inline
+  // pager below states it once, in its own box, and a second copy is what made
+  // the strip and the pager disagree while a page was loading.
   // The window strip is the only bar this tab has: the page controls sit at its
   // right end, so the row count they page through belongs on its left, exactly
   // where every other route states its status.
   const statusLine = selected === "scheduled-tasks"
     ? (active ? translate("tasks.count", { count: active.records.length }) : "")
-    : [
-      translate(active && lineCount >= active.limit ? "logs.latestLinesAtLimit" : "common.lines", { count: lineCount }),
-      paused ? translate("logs.paused") : "",
-    ].filter(Boolean).join(" | ");
+    : translate(active && lineCount >= active.limit ? "logs.latestLinesAtLimit" : "common.lines", { count: lineCount });
   useEffect(() => { onStatus?.(statusLine); }, [onStatus, statusLine]);
 
   // The online-usage tab reads through Core's own log-format reader: the
@@ -16792,14 +16707,21 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
   const onlineUsageLoading = onlineUsageLoadingTab === selected;
   const onlineUsageTimePendingRef = useRef(false);
   const [onlineUsagePendingLabel, setOnlineUsagePendingLabel] = useState("");
-  // The view may still carry the previous relay's preference and rows until a
-  // switch is confirmed. Its absence means "nothing loaded", never "the old
-  // relay is the choice": the rows and the spinner then change together.
-  const onlineUsageLoadedSourceRef = useRef("");
+  // A read that ended without an answer.  The view keeps the last good page,
+  // so this only reaches the pane when there is nothing left to show, where it
+  // says the read failed instead of claiming the relay has no rows.
+  const [onlineUsageReadFailed, setOnlineUsageReadFailed] = useState(false);
+  // A wait is a read this pane started and has not settled.  The view can
+  // already carry the relay the reader chose -- a window reopened on this tab
+  // gets that selection from Core after it mounted -- so a view that names a
+  // relay is not a switch in progress.  Reading the wait as "the view has not
+  // reported a finished read yet" is what hid the rows behind a loading
+  // sentence with no read behind it: the entry read had asked while the
+  // selection was still unknown, started nothing, and no later render asked
+  // again.
   const onlineUsageWaitingForSource = selected === "online-usage"
-    && (onlineUsagePendingSourceId
-      ? onlineUsagePendingSourceId !== onlineUsageSourceId
-      : onlineUsageLoadedSourceRef.current !== onlineUsageSourceId);
+    && onlineUsagePendingSourceId !== ""
+    && onlineUsagePendingSourceId !== onlineUsageSourceId;
   const onlineUsagePendingSourceIdRef = useRef("");
   // The table's own scroll target is a request, not a standing state: the poll
   // updates this list every fifteen seconds, and a standing target was
@@ -16812,6 +16734,11 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
   const onlineUsageRequest = useRef(0);
   const onlineUsageLoadingRequest = useRef(0);
   const onlineUsageTimeRequest = useRef(0);
+  // Which relays this visit already read.  The entry read waits for the poll
+  // to name Core's selection, and this set is what keeps that wait from
+  // asking for a relay a press already asked: the picker marks its choice
+  // before the effect that watches the selection runs.
+  const onlineUsageEntryReadSources = useRef<Set<string>>(new Set());
   // An answered read and a failed one both end the wait, and only the read that
   // is still current may clear it: a stale answer must not hide the wait of a
   // newer station the user has since chosen.
@@ -16840,14 +16767,19 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
     const tab = "online-usage" as const;
     const request = ++onlineUsageRequest.current;
     onlineUsageLoadingRequest.current = request;
+    // Reading a relay is this visit's entry read too, so the effect that waits
+    // for the selection to arrive does not ask the same station again.
+    onlineUsageEntryReadSources.current.add(sourceId);
+    setOnlineUsageReadFailed(false);
     // Only the tab that started the read owns the wait, so switching away
     // while a station answers does not leave another tab looking busy.
     onlineUsageLoadingTabRef.current = tab;
     setOnlineUsageLoadingTab(tab);
     setOnlineUsagePendingSourceId(sourceId);
     onlineUsagePendingSourceIdRef.current = sourceId;
-    filterDirty.current = false;
-    setFilterDraft("");
+    // The tab's filter is Core's, and the field states it: clearing the draft
+    // here emptied the visible field while Core still narrowed the rows by the
+    // text it held, so the pane filtered by words nobody could see or remove.
     setOnlineUsagePendingLabel(sourceLabel);
     void ipc.dispatch({
       domain: "logs",
@@ -16872,7 +16804,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
           // row of the one it left.
           setOnlineUsageScrollRequest(undefined);
         }
-        onlineUsageLoadedSourceRef.current = returnedSource;
         setActiveState({ tab, log: result.log });
       }
       if (onlineUsageLoadingRequest.current !== request) return;
@@ -16881,6 +16812,12 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
       viewRevisionRef.current = result.revision;
       settleOnlineUsageLoading(tab, request, sourceId);
     }).catch(() => {
+      // A failure that a newer read replaced is that read's outcome to report:
+      // the pane would otherwise say the relay could not be read while the
+      // relay the reader chose is answering.
+      if (onlineUsageLoadingRequest.current === request && onlineUsagePendingSourceIdRef.current === sourceId) {
+        setOnlineUsageReadFailed(true);
+      }
       settleOnlineUsageLoading(tab, request, sourceId);
     }).finally(() => {
       if (onlineUsageLoadingRequest.current !== onlineUsageRequest.current) return;
@@ -16888,11 +16825,27 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
       settleOnlineUsageLoading(tab, request, sourceId);
     });
   }, [ipc]);
-  // The tab-entry effect runs before this callback exists in source order, so
-  // it reaches the current one through a ref instead of capturing a stale
-  // closure or re-subscribing the poll whenever the callback identity changes.
+  // The entry read below follows the selection rather than the callbacks it
+  // needs, so it reaches the current one through a ref: a Core restart that
+  // recreates `ipc` (and this callback with it) must not re-fire a read.
   const refreshOnlineUsageRef = useRef(refreshOnlineUsage);
   refreshOnlineUsageRef.current = refreshOnlineUsage;
+  // The first poll is what names the relay Core had chosen, and it lands after
+  // this workspace mounted.  Asking at mount read an empty selection and
+  // started nothing, while the pane kept hiding the rows the poll then
+  // delivered behind an entry read that never happened.  The read therefore
+  // follows the selection itself.
+  useEffect(() => {
+    if (selected !== "online-usage") {
+      // Leaving the tab ends this visit, so coming back reads the page it
+      // shows once more instead of trusting a view that is now a poll old.
+      onlineUsageEntryReadSources.current = new Set();
+      return;
+    }
+    if (!onlineUsageSourceId) return;
+    if (onlineUsageEntryReadSources.current.has(onlineUsageSourceId)) return;
+    void refreshOnlineUsageRef.current(onlineUsageSourceId);
+  }, [onlineUsageSourceId, selected]);
   const moveOnlineUsagePage = (
     action:
       | "logs.load_more"
@@ -16950,7 +16903,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
     viewRevisionRef.current = staged.revision;
     if (!result.log) return;
     setActiveState({ tab, log: result.log });
-    onlineUsageLoadedSourceRef.current = result.log.source_id ?? "";
   }, [ipc]);
   const setOnlineUsageTimeRange = (option: OnlineUsageTimeOption, range: OnlineUsageRange): void => {
     const request = ++onlineUsageTimeRequest.current;
@@ -17099,7 +17051,6 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
   }, [onlineUsageSourceId]);
   return <View style={[styles.logsWindow, Platform.OS === "macos" ? styles.logsWindowMacOS : null]}>
     <WindowTabs nativeRef={tabsRef} values={tabOptions} selected={selected} disabled={busy} onSelect={(tab) => {
-      if (clearTabRef.current) return;
       setSelected(tab as LogTab);
     }} style={styles.logsTabs} />
     {selected !== "scheduled-tasks" ? <View style={styles.logsToolbar}>
@@ -17113,7 +17064,7 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
           `onlineUsageLoading`, which is every case this row's narrower
           `onlineUsageLoadingSource` covered.  A wheel here as well spun two for
           one read, the second one floating above the picker. */}
-      <View style={styles.logActionsRow}>{selected === "requests" && active?.has_older ? <NativeButton title={translate("logs.loadOlder")} accessibilityLabel={translate("logs.loadOlder")} compact busy={olderPending} disabled={busy || olderPending} onPress={loadOlder} style={styles.loadOlderButton} /> : null}{selected === "online-usage" ? <NativePicker overlayLayer labels={onlineUsageSourceLabels} disabledIndices={onlineUsageDisabledSources} selectedValue={onlineUsagePendingLabel || (onlineUsageSourceIndex >= 0 ? onlineUsageSourceLabels[onlineUsageSourceIndex] ?? "" : "")} disabled={onlineUsageSourceLabels.length === 0} accessibilityLabel={translate("logs.onlineUsageSourceLabel")} onChange={({ nativeEvent }) => { const source = onlineUsageSourceValues[nativeEvent.index]; if (source !== undefined) refreshOnlineUsage(source, onlineUsageSourceLabels[nativeEvent.index] ?? ""); }} style={styles.onlineUsageSourcePicker} /> : null}{selected === "recovery" ? <NativeButton title={translate("logs.clearRecoveryCooldown")} accessibilityLabel={translate("logs.clearRecoveryCooldown")} compact busy={cooldownClearPending} disabled={busy && !cooldownClearPending} onPress={clearCooldowns} style={styles.clearCooldownButton} /> : null}<IconButton label="" symbol={paused ? "play" : "pause"} title={paused ? translate("common.resume") : translate("common.pause")} disabled={busy} onPress={togglePaused} /><IconButton label={Platform.OS === "web" ? translate("common.clear") : ""} symbol="trash" title={translate("common.clearView")} disabled={busy} onPress={clearLogs} /></View>
+      <View style={styles.logActionsRow}>{selected === "requests" && active?.has_older ? <NativeButton title={translate("logs.loadOlder")} accessibilityLabel={translate("logs.loadOlder")} compact busy={olderPending} disabled={busy || olderPending} onPress={loadOlder} style={styles.loadOlderButton} /> : null}{selected === "online-usage" ? <NativePicker overlayLayer labels={onlineUsageSourceLabels} disabledIndices={onlineUsageDisabledSources} selectedValue={onlineUsagePendingLabel || (onlineUsageSourceIndex >= 0 ? onlineUsageSourceLabels[onlineUsageSourceIndex] ?? "" : "")} disabled={onlineUsageSourceLabels.length === 0} accessibilityLabel={translate("logs.onlineUsageSourceLabel")} onChange={({ nativeEvent }) => { const source = onlineUsageSourceValues[nativeEvent.index]; if (source !== undefined) refreshOnlineUsage(source, onlineUsageSourceLabels[nativeEvent.index] ?? ""); }} style={styles.onlineUsageSourcePicker} /> : null}{selected === "recovery" ? <NativeButton title={translate("logs.clearRecoveryCooldown")} accessibilityLabel={translate("logs.clearRecoveryCooldown")} compact busy={cooldownClearPending} disabled={busy && !cooldownClearPending} onPress={clearCooldowns} style={styles.clearCooldownButton} /> : null}</View>
     </View> : null}
     {/* The range message is the only thing that makes this slot exist: an empty
         row of its own height sat between the toolbar and the table for every
@@ -17159,11 +17110,12 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
                   + (onlineUsagePendingLabel ? ` ${onlineUsagePendingLabel}` : "")
                 : onlineUsageReason
                   ? onlineUsageReason
-                  // A read that failed is not a read in progress, and an
-                  // empty tab with no filter set is not "nothing matches the
+                  // A read that failed is not a read in progress.
+                  : onlineUsageReadFailed || (loadFailed && !active)
+                  ? translate("logs.loadFailed")
+                  // An empty tab with no filter set is not "nothing matches the
                   // current view" — it is simply a log with no entries yet.
-                  : loadFailed && !active ? translate("logs.loadFailed")
-                  : clearing || active ? (filterDraft.trim() ? translate("logs.empty") : translate("logs.emptyNoEntries"))
+                  : active ? (filterDraft.trim() ? translate("logs.empty") : translate("logs.emptyNoEntries"))
                   : translate("logs.loading")}</Text>
           </View>}
       </View>}
