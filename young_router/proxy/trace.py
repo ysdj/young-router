@@ -314,15 +314,34 @@ def _trace_request_preview(
     }
 
 
-def _trace_text_length(value: Any, *, depth: int = 0) -> int:
+def _trace_text_length(value: Any, inline_image_lengths: list[int], *, depth: int = 0) -> int:
     if value is None or depth > 8:
         return 0
     if isinstance(value, str):
         return len(value)
     if isinstance(value, list):
-        return sum(_trace_text_length(item, depth=depth + 1) for item in value)
+        return sum(_trace_text_length(item, inline_image_lengths, depth=depth + 1) for item in value)
     if isinstance(value, dict):
-        return sum(_trace_text_length(item, depth=depth + 1) for item in value.values())
+        media_key = None
+        image_url = _image_inputs_module._image_reference_string(value.get("image_url"))
+        marker = ";base64,"
+        if image_url and image_url.startswith("data:image/"):
+            position = image_url.find(marker)
+            if position >= 0:
+                media_key = "image_url"
+                inline_image_lengths.append(len(image_url) - position - len(marker))
+        elif value.get("type") == "image":
+            source = value.get("source")
+            if isinstance(source, dict) and source.get("type") == "base64":
+                image_data = source.get("data")
+                if isinstance(image_data, str) and image_data:
+                    media_key = "source"
+                    inline_image_lengths.append(len(image_data))
+        return sum(
+            _trace_text_length(item, inline_image_lengths, depth=depth + 1)
+            for key, item in value.items()
+            if key != media_key
+        )
     return 0
 
 
@@ -361,6 +380,7 @@ def _trace_responses_input_shape(request_kwargs: Optional[dict]) -> dict[str, An
     tool_call_count = 0
     status_counts: dict[str, int] = {}
     text_lengths: list[int] = []
+    inline_image_lengths: list[int] = []
     sample_items: list[dict[str, Any]] = []
 
     def add_count(counts: dict[str, int], key: Any) -> None:
@@ -376,9 +396,9 @@ def _trace_responses_input_shape(request_kwargs: Optional[dict]) -> dict[str, An
             content = item.get("content")
             status = item.get("status")
             content_kind = type(content).__name__ if content is not None else None
-            content_text_len = _trace_text_length(content)
+            content_text_len = _trace_text_length(content, inline_image_lengths)
             tool_output_text_len = (
-                _trace_text_length(item.get("output"))
+                _trace_text_length(item.get("output"), inline_image_lengths)
                 if isinstance(item_type, str)
                 and item_type in {
                     "function_call_output",
@@ -389,8 +409,8 @@ def _trace_responses_input_shape(request_kwargs: Optional[dict]) -> dict[str, An
             )
             tool_call = _trace_tool_call_item(item)
             tool_call_input_text_len = (
-                _trace_text_length(item.get("input"))
-                + _trace_text_length(item.get("arguments"))
+                _trace_text_length(item.get("input"), inline_image_lengths)
+                + _trace_text_length(item.get("arguments"), inline_image_lengths)
                 if tool_call is not None
                 else 0
             )
@@ -448,7 +468,7 @@ def _trace_responses_input_shape(request_kwargs: Optional[dict]) -> dict[str, An
                 sample_items.append(sample)
         else:
             add_count(top_type_counts, type(item).__name__)
-            text_len = _trace_text_length(item)
+            text_len = _trace_text_length(item, inline_image_lengths)
             if text_len:
                 text_lengths.append(text_len)
             if index < 8 or index >= max(8, len(source) - 8):
@@ -486,6 +506,8 @@ def _trace_responses_input_shape(request_kwargs: Optional[dict]) -> dict[str, An
         "total_text_len": total_text_len,
         "longest_text_len": longest_text_len,
         "p95_text_len": p95_text_len,
+        "inline_image_count": len(inline_image_lengths),
+        "inline_image_base64_chars": sum(inline_image_lengths),
         "sample_items": sample_items,
         "sample_truncated_middle": len(source) > len(sample_items),
     }

@@ -4918,9 +4918,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("<NativeSecretInputControl", self.ui)
 
     def test_runtime_metadata_has_complete_chinese_projection(self) -> None:
+        from young_router.core.runtime_settings_schema import runtime_settings_metadata
+
         schema = (ROOT / "young_router/core/runtime_settings_schema.py").read_text(encoding="utf-8")
         localized = (ROOT / "rn/packages/shared/src/i18n/runtimeSettingsI18n.ts").read_text(encoding="utf-8")
-        keys = re.findall(r"'key': '([^']+)'", schema)
+        keys = [row["key"] for row in runtime_settings_metadata()]
         self.assertEqual(len(keys), len(set(keys)))
         for key in keys:
             self.assertIn(f"  {key}: {{ label:", localized)

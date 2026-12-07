@@ -241,16 +241,19 @@ def _request_replay_payload_bytes(request_kwargs: Optional[dict]) -> Optional[in
     """Serialized byte weight of the body this request has to upload (best effort).
 
     The weight covers the Responses ``input`` replay prefix plus ``instructions``,
-    or -- for a Chat-shaped body, which has no ``input`` -- ``messages``.  The
-    dispatch budget uses it to allow for the upload time, and a Claude-sized
-    ``messages`` history is exactly as real an upload as a signed Responses
-    prefix; a budget that only counted the latter would cut the former.
+    or -- for a Chat-shaped body, which has no ``input`` -- ``messages``,
+    ``system``, and ``tools``.  The dispatch budget uses it to allow for the
+    upload time, and a Claude-sized ``messages`` history is exactly as real an
+    upload as a signed Responses prefix; a budget that only counted the latter
+    would cut the former.
 
     Callers derive stream-start budgets from it several times per request, and
     serializing a multi-megabyte encrypted prefix on every call would dominate
-    the request path, so the value is cached inside an existing proxy metadata
-    channel when one is present.  The raw request body is never mutated and no
-    new key is ever added to the payload that is forwarded upstream.
+    the request path, so the value is cached inside an existing
+    ``litellm_metadata`` channel when one is present.  User ``metadata`` can be
+    forwarded upstream, so it is never used for this internal cache.  The raw
+    request body is never mutated and no new key is ever added to the payload
+    that is forwarded upstream.
     """
 
     if not isinstance(request_kwargs, dict):
@@ -261,15 +264,12 @@ def _request_replay_payload_bytes(request_kwargs: Optional[dict]) -> Optional[in
         counted_keys = ("messages", "system", "tools")
     else:
         return None
-    metadata: Optional[dict] = None
-    for metadata_key in ("litellm_metadata", "metadata"):
-        candidate = _request_context_module._request_metadata_dict(
-            request_kwargs,
-            metadata_key,
-        )
-        if isinstance(candidate, dict):
-            metadata = candidate
-            break
+    # ``metadata`` is a user-facing field that selected providers may receive
+    # verbatim.  Only LiteLLM's internal channel is safe to mutate for a cache.
+    metadata = _request_context_module._request_metadata_dict(
+        request_kwargs,
+        "litellm_metadata",
+    )
     if metadata is not None:
         cached = metadata.get(_REPLAY_PAYLOAD_BYTES_METADATA_KEY)
         if isinstance(cached, int) and cached >= 0:

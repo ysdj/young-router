@@ -1983,6 +1983,11 @@ class HookStreamingTimeoutTests(HookTestCase):
             "messages": [{"role": "user", "content": "x" * 4096}],
             "stream": True,
         }
+        small_chat_request = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "continue"}],
+            "stream": True,
+        }
 
         self.assertEqual(
             hooks._stream_start_timeout_seconds_for_request(ordinary_request),
@@ -1992,9 +1997,14 @@ class HookStreamingTimeoutTests(HookTestCase):
             hooks._stream_start_timeout_seconds_for_request(heavy_request),
             0.5,
         )
-        # Non-Responses shapes never receive the heavy budget.
+        # A Chat body is weighed by its own ``messages``, not by its wire: the
+        # same 4 KB replay earns the same budget over /v1/chat/completions.
         self.assertEqual(
             hooks._stream_start_timeout_seconds_for_request(chat_request),
+            0.5,
+        )
+        self.assertEqual(
+            hooks._stream_start_timeout_seconds_for_request(small_chat_request),
             0.2,
         )
 
@@ -2138,6 +2148,76 @@ class HookStreamingTimeoutTests(HookTestCase):
             "stream_idle_timeout",
         )
 
+    async def test_a_heavy_chat_replay_keeps_its_idle_cap_too(self) -> None:
+        """The chat wire pays the same prefill, so it earns the same gap.
+
+        Live 2026-12-07 12:48: a local Antigravity turn on /v1/chat/completions
+        replayed 313,000 tokens -- 16 MB of text and 23 inline images, one
+        8.2 MB text block.  Its first chunk arrived at 6 s, the relay then
+        prefilled for two minutes, and the 120 s idle cap cut wawapii
+        mid-prefill; the fallback resent the same 28 MB prefix to sisct2 and
+        was cut at the same cap, so the client gave up at 4m51s.  The weight
+        is read from ``messages`` by the same helper that reads a Responses
+        ``input``, so nothing but the wire shape kept that turn on the
+        ordinary cap.
+        """
+
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._STALL_TIMEOUT_SECONDS_ENV, "0.05")
+        self.set_env(hooks._REQUEST_TIMEOUT_SECONDS_ENV, "0")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS_ENV, "0.6")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES_ENV, "1024")
+
+        heavy_chat = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "x" * 4096}],
+            "stream": True,
+        }
+        ordinary_chat = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "continue"}],
+            "stream": True,
+        }
+
+        self.assertTrue(hooks._request_is_heavy_replay(heavy_chat))
+        self.assertFalse(hooks._request_is_heavy_replay(ordinary_chat))
+        self.assertEqual(
+            hooks._stream_idle_timeout_seconds_for_request(heavy_chat),
+            0.6,
+        )
+        self.assertEqual(
+            hooks._stream_idle_timeout_seconds_for_request(ordinary_chat),
+            0.05,
+        )
+
+        async def announces_then_prefills():
+            yield {"type": "chunk", "choices": [{"delta": {"role": "assistant"}}]}
+            await asyncio.sleep(0.2)
+            yield {"type": "chunk", "choices": [{"delta": {"content": "done"}}]}
+
+        chunks = [
+            chunk
+            async for chunk in hooks._stream_with_idle_timeout(
+                announces_then_prefills(),
+                heavy_chat,
+            )
+        ]
+        self.assertEqual(len(chunks), 2)
+
+        # The same upstream shape still ends the ordinary chat turn.
+        with self.assertRaises(TimeoutError) as captured:
+            [
+                chunk
+                async for chunk in hooks._stream_with_idle_timeout(
+                    announces_then_prefills(),
+                    ordinary_chat,
+                )
+            ]
+        self.assertEqual(
+            getattr(captured.exception, "body", {}).get("reason"),
+            "stream_idle_timeout",
+        )
+
     def test_request_replay_payload_bytes_is_cached_in_existing_metadata(self) -> None:
         hooks, _ = load_hook_module()
         request = {
@@ -2159,6 +2239,25 @@ class HookStreamingTimeoutTests(HookTestCase):
         hooks._request_replay_payload_bytes(bare)
         self.assertNotIn(cached_key, bare)
         self.assertIsNone(hooks._request_replay_payload_bytes({"model": "default-chat"}))
+
+        chat = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "x" * 512}],
+            "system": "y" * 128,
+            "tools": [{"type": "function", "function": {"name": "lookup"}}],
+            "metadata": {"origin": "caller"},
+        }
+        chat_weight = hooks._request_replay_payload_bytes(chat)
+        expected_chat_weight = hooks._request_replay_payload_bytes(
+            {
+                "messages": chat["messages"],
+                "system": chat["system"],
+                "tools": chat["tools"],
+            }
+        )
+        self.assertEqual(chat_weight, expected_chat_weight)
+        self.assertEqual(chat["metadata"], {"origin": "caller"})
+        self.assertNotIn(cached_key, chat["metadata"])
 
     async def test_the_dispatch_budget_ends_an_attempt_no_stream_budget_covers(self) -> None:
         """The phase before the response object is timed by the same silence clock.
@@ -2267,8 +2366,7 @@ class HookStreamingTimeoutTests(HookTestCase):
         however long the queue takes, so that allowance cut a healthy
         gemini-3.8-flash route at 11.52 s on 2026-11-20 while its first byte
         was 13.69 s away.  A streaming dispatch now waits the request's own
-        first-event budget: 120 s ordinary, 300 s for a heavy Responses
-        replay.
+        first-event budget: 120 s ordinary, 300 s for a heavy replay.
         """
 
         hooks, _ = load_hook_module()
@@ -2537,7 +2635,7 @@ class HookStreamingHedgeTests(HookTestCase):
                 iterator, self._request(), start_timeout_seconds=1
             )
             await winner.aclose()
-        self.assertEqual(first["delta"], "primary")
+        self.assertEqual(first[0]["delta"], "primary")
         self.assertTrue(hedge.closed)
 
     async def test_primary_thinking_cancels_a_sibling_still_waiting_for_headers(self) -> None:
@@ -2576,7 +2674,7 @@ class HookStreamingHedgeTests(HookTestCase):
             )
             await reader.aclose()
 
-        self.assertEqual("thinking", first["delta"])
+        self.assertEqual("thinking", first[0]["delta"])
         self.assertTrue(cancelled.is_set())
         rows = [json.loads(line) for line in runtime_store.read_records(requests_log, limit=10)]
         self.assertEqual("slow-sibling", rows[-1]["request_id"])
@@ -2741,6 +2839,76 @@ class HookHeadHedgeTests(HookTestCase):
             "model_info": {"id": "order1-a", "order": 1},
             "litellm_params": {"model": "openai/gpt-x", "litellm_call_id": "call-chat-head-hedge"},
         }
+
+    async def test_chat_role_preamble_does_not_prevent_a_sibling_from_winning(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        primary_closed = asyncio.Event()
+        calls = []
+
+        def chunk(id, delta, finish_reason=None):
+            return {"id": id, "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+
+        hedge = _HedgeStream([
+            chunk("sibling", {"role": "assistant", "content": ""}),
+            chunk("sibling", {"reasoning_content": "I can read the source again."}),
+            chunk("sibling", {"tool_calls": [{"index": 0, "id": "call-src", "type": "function",
+                                            "function": {"name": "read_file", "arguments": "{}"}}]}),
+            chunk("sibling", {}, "tool_calls"),
+        ])
+        hedge._young_router_selected_deployment_marker = {
+            "model_info": {"id": "order1-b", "order": 1},
+        }
+
+        class Router:
+            async def acompletion(self, **payload):
+                calls.append(payload)
+                return hedge
+
+        async def primary():
+            try:
+                yield chunk("primary", {"role": "assistant", "content": ""})
+                await asyncio.Future()
+            finally:
+                primary_closed.set()
+
+        proxy_server.llm_router = Router()
+        request = self._chat_request()
+        request.update(
+            reasoning_effort="high",
+            tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            tool_choice="auto",
+        )
+        async with asyncio.timeout(2):
+            chunks = [jsonable_stream_chunk(frame) async for frame in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                user_api_key_dict=None, response=primary(), request_data=request,
+            )]
+
+        self.assertTrue(primary_closed.is_set())
+        self.assertEqual(chunks, hedge._chunks)
+        self.assertEqual(1, len(calls))
+        self.assertEqual(["order1-a"], calls[0]["_excluded_deployment_ids"])
+        for key in ("messages", "tools", "tool_choice", "reasoning_effort"):
+            self.assertEqual(request[key], calls[0][key], key)
+        self.assertEqual("order1-b", hooks._request_model_info(request).get("id"))
+
+    async def test_chat_reasoning_after_the_role_keeps_the_primary_stream(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.1")
+        frames = [
+            {"choices": [{"delta": {"role": "assistant"}}]},
+            {"choices": [{"delta": {"reasoning_content": "Working on it."}}]},
+        ]
+
+        async def primary():
+            for frame in frames:
+                yield frame
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge") as dispatch:
+            stream = hooks._stream_with_idle_timeout(primary(), self._chat_request())
+            self.assertEqual(frames, [frame async for frame in stream])
+        dispatch.assert_not_called()
 
     async def test_a_chat_head_is_raced_like_a_responses_head(self) -> None:
         """A chat relay buffers its head too, and there is no frame to watch.
@@ -2912,7 +3080,7 @@ class HookHeadHedgeTests(HookTestCase):
             )
             await winner.aclose()
 
-        self.assertEqual("image", first["delta"])
+        self.assertEqual("image", first[0]["delta"])
         self.assertEqual([], calls)
 
     async def test_a_route_that_loses_the_head_race_is_charged_and_parked(self) -> None:
@@ -3282,7 +3450,7 @@ class HookHeadHedgeTests(HookTestCase):
                     if key != "litellm_metadata"
                 }
                 rebuilt["litellm_metadata"] = {}
-                eligible.append(streaming._head_hedge_eligible(rebuilt))
+                eligible.append(streaming._stream_hedge_eligible(rebuilt))
                 with mock.patch.object(streaming, "_head_hedge", head_hedge):
                     return await streaming._await_upstream_dispatch_with_head_hedge(
                         inner_primary(), rebuilt
@@ -3312,7 +3480,7 @@ class HookHeadHedgeTests(HookTestCase):
             hooks._HEAD_HEDGE_METADATA_KEY: True,
         }
 
-        self.assertFalse(streaming._head_hedge_eligible(request))
+        self.assertFalse(streaming._stream_hedge_eligible(request))
 
     async def test_the_hedge_skips_the_route_the_turn_is_already_prefilling(self) -> None:
         """The walk can move on while the hedge timer runs.

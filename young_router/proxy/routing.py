@@ -1063,7 +1063,7 @@ def _upstream_dispatch_budget_seconds(request_data: Optional[dict]) -> float:
     clocks end at the first evidence the route is producing anything.  A
     shorter deadline here is not a connect timeout, it is a prefill timeout,
     and one that cut routes this proxy's own first-event budget says are
-    allowed 120 s (300 s for a heavy Responses replay).  A request that disabled
+    allowed 120 s (300 s for a heavy replay, on either wire).  A request that disabled
     every start budget (both ``YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS`` and
     ``YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS`` are 0) returns 0, which leaves the
     bound to the transport -- exactly what both zeros asked for.
@@ -1141,20 +1141,26 @@ def _heavy_replay_stream_start_threshold_bytes() -> float:
 def _heavy_replay_stream_start_budget_for_request(
     request_data: Optional[dict],
 ) -> Optional[float]:
-    """Larger first-event budget for Responses requests replaying a heavy prefix.
+    """Larger first-event budget for a request replaying a heavy prefix.
 
-    A multi-megabyte encrypted replay prefix (a long Codex task history, image
-    bytes inside signed items) legitimately delays the first upstream stream
-    event well past the ordinary start budget -- on every eligible deployment
-    at once, because the delay comes from processing the same prefix.  Aborting
-    at the ordinary budget only walks the whole route list and fails on each
-    deployment for the same reason.  Scale the local start budget with the
-    serialized replay weight instead; the request-wide timeout still caps the
-    total wait.
+    A multi-megabyte replay prefix -- a long Codex task history, image bytes
+    inside signed items, or a chat history on its own wire -- legitimately
+    delays the first upstream stream event well past the ordinary start
+    budget, on every eligible deployment at once, because the delay comes from
+    processing the same prefix.  Aborting at the ordinary budget only walks the
+    whole route list and fails on each deployment for the same reason.  Scale
+    the local start budget with the serialized replay weight instead; the
+    request-wide timeout still caps the total wait.
+
+    The weight is not wire-specific: ``_request_replay_payload_bytes`` counts a
+    Chat body's ``messages``/``system``/``tools`` exactly as it counts a
+    Responses ``input``.  Live 2026-12-07: a local Antigravity turn replayed
+    313,000 tokens over ``/v1/chat/completions`` (16 MB of text and 23 inline
+    images, one 8.2 MB block) and met the ordinary 120 s cap mid-prefill on
+    wawapii, then again on sisct2, until the client gave up 4m51s in.  Gating
+    this budget on the Responses shape is what kept that turn out of it.
     """
 
-    if not _responses_request_module._request_has_responses_shape(request_data):
-        return None
     threshold = _heavy_replay_stream_start_threshold_bytes()
     if threshold <= 0:
         return None
@@ -1176,11 +1182,13 @@ def _request_is_heavy_replay(request_data: Optional[dict]) -> bool:
 
     The question the cooldown asks is what the *request* weighs, not how much
     of its budget a previous attempt already spent, so this reads the bytes
-    only.
+    only.  Weight is read on either wire -- a Responses ``input`` plus
+    ``instructions`` or a Chat ``messages``/``system``/``tools`` body -- because
+    a chat client replaying a 313k-token history pays the same prefill as a
+    Codex replay.  It therefore earns the same raised start/idle gap, and the
+    same one-strike park for a route that held that whole budget without a byte.
     """
 
-    if not _responses_request_module._request_has_responses_shape(request_data):
-        return False
     threshold = _heavy_replay_stream_start_threshold_bytes()
     if threshold <= 0:
         return False

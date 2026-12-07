@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import aclosing
 from typing import Callable
 
@@ -3792,7 +3793,7 @@ async def _await_upstream_dispatch(
     sent and received nothing.
 
     The budget is ``_upstream_dispatch_budget_seconds``: the request's own
-    first-event budget (120 s ordinary, 300 s for a heavy Responses replay),
+    first-event budget (120 s ordinary, 300 s for a heavy replay),
     because both clocks end at the response head.  A timeout is this proxy's
     own verdict about the route, so it is raised as the start-timeout shape the
     failover, cooldown and recovery machinery already agree on: a sibling may
@@ -4608,17 +4609,8 @@ def _claim_head_hedge_race(request_kwargs: Optional[dict]) -> bool:
         return True
 
 
-def _head_hedge_eligible(request_data: dict) -> bool:
-    """Whether this attempt's *dispatch* may be raced with a sibling's.
-
-    The frame hedge below only sees a route that has already answered with a
-    response head, and that is not where this gateway waits: measured over 25
-    minutes of the live 1.17 MB Codex replay, selection-to-head was p50 10 s /
-    p95 23 s / max 232 s while head-to-first-frame was p50 1 s.  So the silence
-    a turn actually pays happens before the timer the frame hedge starts.  This
-    hedge races the dispatch itself: after ``YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS``
-    of no head a sibling is asked as well, and the first head wins.
-    """
+def _stream_hedge_eligible(request_data: dict) -> bool:
+    """Whether this turn's first attempt may race a sibling on its own wire."""
 
     if not isinstance(request_data, dict):
         return False
@@ -4629,12 +4621,6 @@ def _head_hedge_eligible(request_data: dict) -> bool:
     if _request_is_image_generation(request_data):
         # A lost race would generate a second image, not a second prefill.
         return False
-    # A plain Chat client buffers the same response head for the same reason a
-    # Codex replay does: the relay writes no head until it has prefilled.  The
-    # first-frame hedge stays Responses-only (its iterator shapes differ), but
-    # the head race has the same payload builder for both wires, so a chat
-    # dispatch may race a sibling too -- and must, or a hung relay holds the
-    # turn for the whole 120 s first-event budget.
     if not _responses_request_module._request_is_responses_api(request_data) and (
         _streaming_error_fallback_method_name(request_data) != "acompletion"
     ):
@@ -4725,7 +4711,7 @@ async def _await_upstream_dispatch_with_head_hedge(
     budget_seconds = _routing_module._upstream_dispatch_budget_seconds(request_data)
     if budget_seconds <= 0:
         budget_seconds = fallback_budget_seconds
-    if not _head_hedge_eligible(request_data):
+    if not _stream_hedge_eligible(request_data):
         if per_attempt_budget:
             return await awaitable
         return await _await_upstream_dispatch(
@@ -4874,36 +4860,6 @@ def _charge_lost_head_race(
         _CURRENT_SELECTED_DEPLOYMENT.reset(marker_token)
 
 
-def _stream_hedge_eligible(request_data: dict) -> bool:
-    if not isinstance(request_data, dict):
-        return False
-    if request_data.get("stream") is not True:
-        return False
-    if not _responses_request_module._request_is_responses_api(request_data):
-        return False
-    if _request_is_image_generation(request_data):
-        # The silence while an image is generated is the image working, not a
-        # dead route; racing it would bill a second image.
-        return False
-    if _routing_module._stream_hedge_delay_seconds() <= 0:
-        return False
-    # One hedge belongs to the turn's first attempt.  A fallback or recovery
-    # round is already a second route, and hedging it would pay two more
-    # prefills for the same frame.
-    if _responses_request_module._request_already_attempted_streaming_error_fallback(
-        request_data
-    ):
-        return False
-    metadata = _request_context_module._request_metadata_dict(
-        request_data, "litellm_metadata"
-    ) or {}
-    if metadata.get(_ROUTE_RECOVERY_POLL_METADATA_KEY) is True or _is_head_hedge_attempt(request_data):
-        return False
-    # A group of one has no sibling to hedge with; asking twice would only pay
-    # this route's prefill twice.
-    return _routing_module._request_group_deployment_count(request_data) != 1
-
-
 async def _settle_task(task: Optional["asyncio.Task[Any]"]) -> None:
     if task is None:
         return
@@ -4917,11 +4873,11 @@ async def _hedged_first_chunk(
     request_data: dict,
     *,
     start_timeout_seconds: float,
-) -> tuple[Any, Any, Optional[dict]]:
-    """Read the first frame, hedging onto a sibling once the delay passes.
+) -> tuple[Any, list[Any], Optional[dict]]:
+    """Read the opening frames, hedging onto a sibling once the delay passes.
 
     Returns the iterator the rest of this attempt must read (the first one, or
-    the hedge that won), that first frame, and the hedge's payload when the
+    the hedge that won), its buffered frames, and the hedge's payload when the
     hedge won -- its route identity is applied to the request there.
 
     The hedge is dispatched *concurrently* with this attempt: its own dispatch
@@ -4935,19 +4891,52 @@ async def _hedged_first_chunk(
     if not _stream_hedge_eligible(request_data):
         # One caller checks this before entering, but the helper must not race
         # an image turn if another one ever calls it directly.
-        return iterator, await iterator.__anext__(), None
+        return iterator, [await iterator.__anext__()], None
     delay = _routing_module._stream_hedge_delay_seconds()
     current_deployment_id = _routing_module._deployment_id_from_request(request_data)
     primary_request = request_data.copy()
     primary_marker = _routing_module._selected_deployment_marker_from_box()
     started_at = time.monotonic()
+    chat = _streaming_error_fallback_method_name(request_data) == "acompletion"
+    idle_seconds = _resolved_stream_timeout_seconds(
+        request_data, "stream_idle_timeout_seconds", _routing_module._stream_idle_timeout_seconds_for_request,
+    ) if chat else 0.0
+
+    async def read_opening(source: Any, frames: list[Any]) -> None:
+        idle = asyncio.timeout(None)
+        try:
+            async with idle:
+                while True:
+                    chunk = await source.__anext__()
+                    frames.append(chunk)
+                    if not chat or _stream_chunk_has_meaningful_delta(chunk) or _stream_chunk_is_native_terminal(chunk):
+                        return
+                    # A Chat relay can send just the assistant role as soon as
+                    # it has a head. Keep the idle deadline for that attempt,
+                    # but let output, not the role, decide the sibling race.
+                    for frame in _stream_chunk_dumps(chunk):
+                        error = _stream_chunk_error_exception(frame)
+                        if error is not None:
+                            raise error
+                        if _stream_chunk_is_native_terminal(frame):
+                            return
+                    if len(frames) == 1 and idle_seconds > 0:
+                        idle.reschedule(asyncio.get_running_loop().time() + idle_seconds)
+        except TimeoutError:
+            if source is iterator and idle.expired():
+                raise _stream_idle_timeout_exception(
+                    request_data, idle_seconds=idle_seconds, saw_chunk=True,
+                ) from None
+            raise
 
     def remaining() -> Optional[float]:
         if start_timeout_seconds <= 0:
             return None
         return max(0.0, start_timeout_seconds - (time.monotonic() - started_at))
 
-    primary_task: asyncio.Task[Any] = asyncio.ensure_future(iterator.__anext__())
+    primary_frames: list[Any] = []
+    hedge_frames: list[Any] = []
+    primary_task = asyncio.create_task(read_opening(iterator, primary_frames))
     hedge_dispatch_task: Optional[asyncio.Task[Any]] = None
     hedge_task: Optional[asyncio.Task[Any]] = None
     hedge_iterator = None
@@ -4992,11 +4981,13 @@ async def _hedged_first_chunk(
         if first_wait > 0:
             done, _pending = await asyncio.wait({primary_task}, timeout=first_wait)
             if done:
-                return iterator, primary_task.result(), None
-        hedge_dispatch_task = asyncio.ensure_future(
-            _dispatch_stream_hedge(request_data)
-        )
-        pending: set = {primary_task, hedge_dispatch_task}
+                primary_task.result()
+                return iterator, primary_frames, None
+        pending: set = {primary_task}
+        budget = remaining()
+        if budget is None or budget > 0:
+            hedge_dispatch_task = asyncio.create_task(_dispatch_stream_hedge(request_data))
+            pending.add(hedge_dispatch_task)
         while True:
             budget = remaining()
             if budget is not None and budget <= 0:
@@ -5009,9 +5000,9 @@ async def _hedged_first_chunk(
             if not done:
                 break
             if primary_task in done:
-                chunk = primary_task.result()
+                primary_task.result()
                 hedge_lost_race = True
-                return iterator, chunk, None
+                return iterator, primary_frames, None
             if hedge_dispatch_task in done:
                 pending.discard(hedge_dispatch_task)
                 hedge = None
@@ -5029,7 +5020,7 @@ async def _hedged_first_chunk(
                     continue
                 hedge_response, hedge_payload = hedge
                 hedge_iterator = hedge_response.__aiter__()
-                hedge_task = asyncio.ensure_future(hedge_iterator.__anext__())
+                hedge_task = asyncio.create_task(read_opening(hedge_iterator, hedge_frames))
                 pending.add(hedge_task)
                 continue
             if hedge_task is not None and hedge_task in done:
@@ -5039,7 +5030,6 @@ async def _hedged_first_chunk(
                     continue
                 hedge_error = hedge_task.exception()
                 if hedge_error is None:
-                    chunk = hedge_task.result()
                     marker = _routing_module._selected_deployment_marker_from_response(
                         hedge_response
                     )
@@ -5063,12 +5053,13 @@ async def _hedged_first_chunk(
                     hedge_handed_over = True
                     _trace_module._request_route_trace(
                         "stream_hedge_won", request_data,
+                        stage="first_frame",
                         hedge_deployment_id=_routing_module._deployment_id_from_request(
                             hedge_payload or {}
                         ),
                         primary_deployment_id=current_deployment_id,
                     )
-                    return hedge_iterator, chunk, hedge_payload
+                    return hedge_iterator, hedge_frames, hedge_payload
                 # The hedge's own failure says nothing about this turn.
                 _trace_module._request_route_trace(
                     "stream_hedge_error", request_data,
@@ -5079,8 +5070,8 @@ async def _hedged_first_chunk(
         raise _stream_start_timeout_exception(
             request_data,
             start_seconds=start_timeout_seconds,
-            saw_chunk=False,
-            buffered_chunks=0,
+            saw_chunk=bool(primary_frames),
+            buffered_chunks=len(primary_frames),
         )
     finally:
         if hedge_dispatch_task is not None and hedge_lost_race:
@@ -5195,6 +5186,7 @@ async def _stream_with_idle_timeout_reader(
     saw_chunk = chunk_count > 0
     network_wait = False
     hedge_pending = (not saw_chunk) and _stream_hedge_eligible(request_data)
+    opening_frames: deque[Any] = deque()
     idle_deadline = (
         time.monotonic() + idle_timeout_seconds
         if saw_chunk and idle_timeout_seconds > 0
@@ -5215,9 +5207,9 @@ async def _stream_with_idle_timeout_reader(
         try:
             if hedge_pending:
                 hedge_pending = False
-                # The first frame decides between this attempt and the hedge;
-                # the helper owns the delay, the race and the loser's cleanup.
-                iterator, chunk, hedge_payload = await _hedged_first_chunk(
+                # The helper owns the delay, race and loser's cleanup, and
+                # only returns frames from the selected attempt.
+                iterator, frames, hedge_payload = await _hedged_first_chunk(
                     iterator,
                     request_data,
                     start_timeout_seconds=start_timeout_seconds,
@@ -5227,6 +5219,10 @@ async def _stream_with_idle_timeout_reader(
                     _routing_module._apply_current_selected_deployment_to_request(
                         request_data,
                     )
+                opening_frames.extend(frames)
+                chunk = opening_frames.popleft()
+            elif opening_frames:
+                chunk = opening_frames.popleft()
             elif effective_timeout is not None:
                 read_timeout = asyncio.timeout(effective_timeout)
                 async with read_timeout:
@@ -5662,6 +5658,7 @@ def _build_streaming_error_fallback_payload(
         "max_completion_tokens",
         "parallel_tool_calls",
         "reasoning",
+        "reasoning_effort",
         "user",
         "service_tier",
         "seed",

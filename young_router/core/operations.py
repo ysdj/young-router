@@ -47,7 +47,7 @@ from .persistence import (
     read_json,
     read_text,
 )
-from .runtime_settings_schema import RELAY_NEGATIVE_BALANCE_INTERVAL_KEY
+from .runtime_settings_schema import IMAGE_CONTEXT_SWITCHES, RELAY_NEGATIVE_BALANCE_INTERVAL_KEY
 from .security import REDACT_TEXT
 from .domains.logs import active_cooldown_states, active_recovery_states
 
@@ -109,10 +109,9 @@ _RUNTIME_SETTINGS_PROCESS_AUTHORITATIVE_KEYS = frozenset(
         "YOUNG_ROUTER_DSH_VISION_ROUTER_CONFIG_JSON",
         # The image-context pass is the one request rewrite whose *switch* the
         # operator changes while a task is running; a missing value must read
-        # as the schema default (off) instead of as "the host environment
+        # as the schema default instead of as "the host environment
         # forgot to unset an old one".
-        "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_ENABLED",
-        "YOUNG_ROUTER_CLAUDE_IMAGE_CONTEXT_ENABLED",
+        *IMAGE_CONTEXT_SWITCHES.values(),
         "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MODE",
         "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_INSIDE_TURN",
         "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_KEEP_RECENT",

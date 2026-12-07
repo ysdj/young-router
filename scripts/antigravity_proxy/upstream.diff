@@ -85,7 +85,23 @@
    index: number;
  }
  
-@@ -595,7 +595,6 @@
+@@ -262,13 +262,15 @@
+ export function mapGeminiToOpenAI(
+   geminiBody: GeminiRequestBody,
+   modelName: string,
+   stateKey = modelName,
++  toolMediaIndexes?: number[],
+ ): OpenAIRequestBody {
+   const messages: OpenAIMessage[] = [];
+   const historyCallIds = new Map<string, string[]>();
+   const pendingToolResponseContent: OpenAIContentPart[] = [];
+   const flushToolResponseContent = () => {
+     if (!pendingToolResponseContent.length) return;
++    toolMediaIndexes?.push(messages.length);
+     messages.push({ role: 'user', content: compactContent([...pendingToolResponseContent]) });
+     pendingToolResponseContent.length = 0;
+   };
+@@ -595,7 +597,6 @@
      if (!completed)
        return {
          content: { parts: [{ text: reasoning, thought: true }], role: 'model' },
@@ -93,7 +109,7 @@
          index: 0,
        };
    }
-@@ -692,7 +691,7 @@
+@@ -692,7 +693,7 @@
  
    const text = takeStreamText(context);
    if (text) {
@@ -102,3 +118,185 @@
    }
  
    return null;
+--- a/src/proxy/registry.ts
++++ b/src/proxy/registry.ts
+@@ -22,12 +22,13 @@
+ export function translateRequest(
+   provider: string,
+   body: unknown,
+   modelName: string,
+   apiFormat?: ApiFormat,
+   stateKey?: string,
++  toolMediaIndexes?: number[],
+ ): unknown {
+   const format = resolveApiFormat(provider, apiFormat);
+   if (format === 'google') return google.mapGeminiToGoogle(body as never, modelName);
+   if (format === 'anthropic') return anthropic.mapGeminiToAnthropic(body as never, modelName, stateKey);
+-  return openai.mapGeminiToOpenAI(body as never, modelName, stateKey);
++  return openai.mapGeminiToOpenAI(body as never, modelName, stateKey, toolMediaIndexes);
+ }
+--- a/src/proxy/customRequest.ts
++++ b/src/proxy/customRequest.ts
+@@ -191,4 +191,5 @@
+ export function buildFallbackChain(primary: CustomModel, allModels: CustomModel[]): CustomModel[] {
++  if (primary.youngRouter === true) return [primary];
+   const names = new Set([primary.name]);
+   const chain = [primary];
+   for (const name of primary.fallbackModels || []) {
+@@ -243,7 +244,11 @@
+   res.once('close', onClose);
+   let completed = false;
+   let upstreamOutput = false;
+-  const deadline = Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120_000, 120_000));
++  // Managed models call the local router, which owns upstream deadlines and
++  // recovery. A second budget here can abort a healthy stream or replay its history.
++  const deadline = primary.youngRouter === true
++    ? Infinity
++    : Date.now() + (primary.retryBudgetMs ?? Math.max(primary.timeout ?? 120_000, 120_000));
+   let failure = new UpstreamError('No configured model is currently available.', 503);
+   let effectiveModel = primary;
+   const diagnostic = beginDiagnosticRequest({
+@@ -275,15 +280,18 @@
+         failure = new UpstreamError('Request retry budget exhausted.', 504, false);
+         break;
+       }
++      const routedByYoungRouter = model.youngRouter === true;
++      const circuitOptions = routedByYoungRouter ? { enabled: false } : model.circuitBreaker;
+       // Include transport configuration so editing a broken endpoint does not retain its open circuit.
+       const circuitKey = JSON.stringify([model.name, model.apiUrl, model.apiFormat || model.provider]);
+-      if (!circuits.acquire(circuitKey, model.circuitBreaker)) {
++      if (!circuits.acquire(circuitKey, circuitOptions)) {
+         counts.circuitSkips += 1;
+         continue;
+       }
+       if (modelIndex > 0) counts.fallbacks += 1;
+       let modelFailed = false;
+-      const retries = kind === 'generation-test' ? 0 : Math.min(5, Math.max(0, model.maxRetries ?? 3));
++      const retries =
++        routedByYoungRouter || kind === 'generation-test' ? 0 : Math.min(5, Math.max(0, model.maxRetries ?? 3));
+       const cloudCode = model.provider === 'google-cloudcode';
+       const opencode = !cloudCode && isOpencodeEndpoint(model.apiUrl, model.provider);
+       const accountCount =
+@@ -365,12 +373,15 @@
+                 ? prompted
+                 : omitUnsupportedToolImages(prompted, detectModelCapabilities(model).supportsImages);
+-            const body = trimContext(guardedBody, model.contextWindow, outputBudget);
++            // Let the router retire replayed media and use its model window
++            // before discarding any of the IDE's turns or tool results.
++            const body = routedByYoungRouter ? guardedBody : trimContext(guardedBody, model.contextWindow, outputBudget);
+             const effectiveModel = outputBudget ? { ...model, maxOutputTokens: outputBudget } : model;
++            const toolMediaIndexes: number[] | undefined = routedByYoungRouter && format === 'openai' ? [] : undefined;
+             payload = applyRequestOptions(
+-              registry.translateRequest(model.provider, body, externalName, format, stateKey) as Record<
++              registry.translateRequest(model.provider, body, externalName, format, stateKey, toolMediaIndexes) as Record<
+                 string,
+                 unknown
+               >,
+               effectiveModel,
+               format,
+               isStream,
+@@ -422,8 +433,14 @@
+               http.validateHeaderName(key);
+               http.validateHeaderValue(key, value);
+               headers[key] = value;
+             }
++            if (toolMediaIndexes) {
++              // Carry the origin of lifted tool media to the router, without
++              // changing Chat messages or telling the model about the bridge.
++              headers['x-young-router-client'] = 'antigravity';
++              if (toolMediaIndexes.length) headers['x-young-router-antigravity-tool-media'] = toolMediaIndexes.join(',');
++            }
+           } catch (error) {
+             throw new UpstreamError(`Invalid model configuration: ${(error as Error).message}`, 400, false, 0, false);
+           }
+           counts.upstreamAttempts += 1;
+@@ -435,13 +452,15 @@
+               resolve,
+             );
+             request.once('error', reject);
+-            request.setTimeout(model.idleTimeout ?? 30_000, () =>
+-              request?.destroy(new UpstreamError('Upstream idle timeout.', 504)),
+-            );
+-            totalTimer = setTimeout(
+-              () => request?.destroy(new UpstreamError('Upstream request timeout.', 504)),
+-              Math.min(model.timeout ?? 120_000, remaining),
+-            );
++            if (!routedByYoungRouter) {
++              request.setTimeout(model.idleTimeout ?? 30_000, () =>
++                request?.destroy(new UpstreamError('Upstream idle timeout.', 504)),
++              );
++              totalTimer = setTimeout(
++                () => request?.destroy(new UpstreamError('Upstream request timeout.', 504)),
++                Math.min(model.timeout ?? 120_000, remaining),
++              );
++            }
+             signal.addEventListener('abort', abort, { once: true });
+             request.end(JSON.stringify(payload));
+           });
+@@ -687,7 +706,7 @@
+             break modelLoop;
+           }
+           if (res.headersSent || upstreamOutput) {
+-            circuits.fail(circuitKey, model.circuitBreaker);
++            circuits.fail(circuitKey, circuitOptions);
+             break modelLoop;
+           }
+           if (
+@@ -717,7 +736,7 @@
+           clearRequestState(stateKey);
+         }
+       }
+-      if (modelFailed) circuits.fail(circuitKey, model.circuitBreaker);
++      if (modelFailed) circuits.fail(circuitKey, circuitOptions);
+       else circuits.cancel(circuitKey);
+       if (!failure.mayFallback) break;
+     }
+--- a/src/proxy/modelUtils.ts
++++ b/src/proxy/modelUtils.ts
+@@ -8,6 +8,7 @@
+ export interface CustomModelConfig {
+   name: string;
+   provider: string;
++  youngRouter?: boolean;
+   externalModelName?: string;
+   displayName?: string;
+   contextWindow?: number;
+@@ -70,7 +71,13 @@
+       // and total input against these fields. Leaving the old 50k threshold
+       // would still trigger a checkpoint before a larger configured limit.
+       config.tokenThreshold = tokenThreshold;
+     }
++  } else if (model.youngRouter === true && Number.isSafeInteger(model.contextWindow) &&
++      cap.maxTokens >= nativeCheckpointStartWindow(cap.maxOutputTokens)) {
++    // The desktop leaves auto checkpoints to the total input cap for custom
++    // models with no per-model threshold. Restore the native early trigger
++    // without changing the advertised window or the total input cap.
++    config.tokenThreshold = NATIVE_DEFAULT_CHECKPOINT_THRESHOLD;
+   }
+   return Object.keys(config).length ? config : undefined;
+ }
+@@ -86,7 +93,11 @@
++function nativeCheckpointStartWindow(maxOutputTokens: number): number {
++  return NATIVE_DEFAULT_CHECKPOINT_THRESHOLD + Math.max(40_000, maxOutputTokens);
++}
++
+ /**
+  * IDE 2.5.5 validates its 50k threshold / 40k reserve defaults BEFORE reading
+  * the per-model override. Only its catalog needs this compatibility floor.
+  * The default 50k input budget must still fit the real provider before the
+  * experiment cache warms. Saved limits, provider trimming and the override
+  * itself always use detectModelCapabilities() and the real context window.
+  */
+@@ -93,9 +104,9 @@
+ export function nativeCatalogCapabilities(model: CustomModelConfig): ModelCapabilities {
+   const cap = detectModelCapabilities(model);
+   const checkpoint = nativeCheckpointConfig(model);
+-  if (checkpoint?.tokenThreshold === undefined ||
+-      checkpoint.maxTokenLimit! < NATIVE_DEFAULT_CHECKPOINT_THRESHOLD) return cap;
++  if (checkpoint?.maxTokenLimit === undefined ||
++      checkpoint.maxTokenLimit < NATIVE_DEFAULT_CHECKPOINT_THRESHOLD) return cap;
+   return {
+     ...cap,
+-    maxTokens: Math.max(cap.maxTokens, NATIVE_DEFAULT_CHECKPOINT_THRESHOLD + Math.max(40_000, cap.maxOutputTokens)),
++    maxTokens: Math.max(cap.maxTokens, nativeCheckpointStartWindow(cap.maxOutputTokens)),
+   };

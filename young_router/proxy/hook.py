@@ -85,6 +85,13 @@ class YoungRouterHook(CustomLogger):
         # takes the peer's slot and gives the first route's back, never holding
         # two for one request.
         _routing_module._ensure_attempt_lease_id(data)
+        # The Antigravity bridge marks its lifted tool-media messages with
+        # their Chat positions. Retire their old images before pairing or
+        # window fitting can change those positions or count the full replay.
+        antigravity_images = _image_context_module._with_antigravity_image_context(data)
+        if antigravity_images is not None:
+            data = antigravity_images
+            rewritten = data
         # Both wires validate the same invariant: a tool result belongs to a
         # call that is still in the history, and a call is answered before the
         # next turn starts.  A thread whose turn was cut replays one half of a

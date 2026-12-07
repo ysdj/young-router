@@ -21,6 +21,7 @@ suffix the request path strips cannot drift apart.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
@@ -32,6 +33,48 @@ from ..claude_aliases import public_model_names
 
 _LISTING_PATHS: Final = frozenset({"/v1/models", "/models"})
 _REGISTERED_ATTR: Final = "_young_router_antigravity_catalog_registered"
+_TOOL_MEDIA_HEADER: Final = "x-young-router-antigravity-tool-media"
+
+
+def chat_image_replay(
+    data: dict[str, Any], messages: list[Any]
+) -> tuple[set[int], set[int]] | None:
+    """Return user turn starts and the bridge's Chat tool-media positions.
+
+    The bridge lifts native functionResponse images into a separate Chat user
+    message, right after the tool results. It labels those positions before
+    the router can change message indexes. The Enterprise Gateway identifies
+    itself in its user agent but supplies no positions. Its user messages
+    immediately after a tool are ambiguous, so keep their images with the
+    preceding turn without retiring them as tool screenshots.
+    """
+
+    from . import responses_request as responses
+
+    headers = responses._incoming_request_headers(data)
+    bridge = next(
+        (row for row in headers if (responses._header_value(row, "x-young-router-client") or "").lower() == "antigravity"),
+        None,
+    )
+    if bridge is None and not re.match(r"antigravity/\d", responses._incoming_request_user_agent(data) or "", re.I):
+        return None
+
+    users = {
+        index for index, message in enumerate(messages)
+        if isinstance(message, Mapping) and message.get("role") == "user"
+    }
+    after_tool = {
+        index for index in users if index and isinstance(messages[index - 1], Mapping)
+        and messages[index - 1].get("role") == "tool"
+    }
+    if bridge is None:
+        return users - after_tool, set()
+
+    # Compare strings against real user positions, so even an invalid or
+    # oversized caller value cannot create a turn with an arbitrary index.
+    declared = set((responses._header_value(bridge, _TOOL_MEDIA_HEADER) or "").split(","))
+    tool_media = {index for index in after_tool if str(index) in declared}
+    return users - tool_media, tool_media
 
 
 def _query(scope: dict[str, Any]) -> dict[str, list[str]]:

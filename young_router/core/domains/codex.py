@@ -511,6 +511,7 @@ def image_context_settings(path: Path | None = None) -> dict[str, Any]:
     """
 
     from .. import runtime_settings_io
+    from ..runtime_settings_schema import IMAGE_CONTEXT_ENABLED_DEFAULT, IMAGE_CONTEXT_SWITCHES
 
     values: Mapping[str, Any] = {}
     try:
@@ -520,8 +521,7 @@ def image_context_settings(path: Path | None = None) -> dict[str, Any]:
     except Exception:
         values = {}
     return {
-        "enabled": str(values.get("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_ENABLED") or "").strip()
-        in {"1", "true", "TRUE", "True"},
+        "enabled": values.get(IMAGE_CONTEXT_SWITCHES["codex"], IMAGE_CONTEXT_ENABLED_DEFAULT) == "1",
         "fetch": str(values.get("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_FETCH") or "auto").strip().lower(),
     }
 

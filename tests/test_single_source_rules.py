@@ -77,6 +77,16 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"function nativeCatalogId\(",
         ),
         Producer(
+            "Antigravity's early checkpoint threshold for a managed model",
+            ROOT / "scripts/antigravity_proxy/upstream.diff",
+            r"config\.tokenThreshold = NATIVE_DEFAULT_CHECKPOINT_THRESHOLD",
+        ),
+        Producer(
+            "the Chat positions of Antigravity tool screenshots",
+            ROOT / "scripts/antigravity_proxy/upstream.diff",
+            r"toolMediaIndexes\?\.push\(messages\.length\)",
+        ),
+        Producer(
             "the route's provider reasoning ladder",
             ROOT / "young_router/core/model_contexts.py",
             r"def catalog_reasoning_for\(",

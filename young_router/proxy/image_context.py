@@ -29,8 +29,8 @@ Three boundaries this module keeps:
   Manager's own; this module only reads the keys it understands and falls back
   to automatic selection when the file, the plugin, or the reader is missing.
 
-Input: request kwargs (Responses shape) and a :class:`ImageContextSettings` read
-from the runtime settings.  Output: new kwargs, or ``None`` when nothing needs
+Input: request kwargs in the client's wire shape, and runtime settings.
+Output: new kwargs, or ``None`` when nothing needs
 rewriting -- the contract every ``_with_*`` request step in this package keeps.
 """
 
@@ -44,6 +44,8 @@ import re
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from ..core.runtime_settings_schema import IMAGE_CONTEXT_ENABLED_DEFAULT, IMAGE_CONTEXT_SWITCHES
+
 # Imported lazily, inside the functions that need them: this module is also
 # loaded by the fetch tool's own process, which must start without LiteLLM.
 
@@ -51,17 +53,18 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 # rest of the data plane reads, so a settings change reaches a running worker
 # without a republish of this module.
 #
-# Two clients, two switches, one pass: Codex replays the Responses wire and
-# Claude Code / Claude Desktop replay the Messages wire.  The sub-settings
-# below are shared because the question they answer is the same on both wires
+# Codex replays Responses, Claude replays Messages, and Antigravity replays
+# Chat Completions. The client switches are independent; the sub-settings
+# below are shared because the question they answer is the same on every wire
 # (which turn is being answered, how many recent turns stay inline, how small a
 # picture is worth keeping), and the heading, ids and ask sentence are one set
 # of words the model was tuned against.
 # ``IMAGE_CONTEXT_ENABLED_ENV`` is the Codex switch; the shared sub-settings
 # below kept its historical prefix rather than renaming every stored value in
-# an operator's settings file.  The Claude switch is its own key.
-IMAGE_CONTEXT_ENABLED_ENV = "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_ENABLED"
-CLAUDE_IMAGE_CONTEXT_ENABLED_ENV = "YOUNG_ROUTER_CLAUDE_IMAGE_CONTEXT_ENABLED"
+# an operator's settings file.
+IMAGE_CONTEXT_ENABLED_ENV = IMAGE_CONTEXT_SWITCHES["codex"]
+CLAUDE_IMAGE_CONTEXT_ENABLED_ENV = IMAGE_CONTEXT_SWITCHES["claude"]
+ANTIGRAVITY_IMAGE_CONTEXT_ENABLED_ENV = IMAGE_CONTEXT_SWITCHES["antigravity"]
 IMAGE_CONTEXT_MODE_ENV = "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MODE"
 IMAGE_CONTEXT_KEEP_RECENT_ENV = "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_KEEP_RECENT"
 # How much of the turn being answered this pass may take: ``turn`` (the default)
@@ -346,6 +349,35 @@ _WORDS: Dict[str, Dict[str, Any]] = {
 _ID_PREFIX = "IMG-"
 _ID_DIGITS = 3
 
+_REPLAY_ASK_NOTE = {
+    _LANG_ZH: (
+        "上下文管理说明：带 IMG 编号的占位符省略了之前提供的图片。"
+        "若回答确实需要重看原图，请在回复里单独写一行“需要 IMG-xxx”。"
+        "下一次请求只要仍回放该图，漾路由就会带上原图。不要猜测不可见的细节。"
+    ),
+    _LANG_EN: (
+        "Context management note: IMG placeholders stand for images provided earlier. "
+        'If the original is needed, write "need IMG-xxx" on its own line. '
+        "Young Router will include the original on the next request if it is still in the replay. "
+        "Do not guess details you cannot see."
+    ),
+}
+
+_ANTIGRAVITY_ASK_NOTE = {
+    _LANG_ZH: (
+        "带 IMG 编号的占位符只代表旧图片。继续原任务，先用已有文字和工具结果；"
+        "需要本地源文件时，先用可用的读文件工具。"
+        "只有任务需要图中的具体细节、而已有内容无法提供时，才单独写一行“需要 IMG-xxx”。"
+        "如果客户端仍回放这张图，漾路由会在下一次请求带回原图。"
+    ),
+    _LANG_EN: (
+        "IMG placeholders stand only for earlier images. Continue the original task using the text and tool results "
+        "already provided. Use available file tools when you need to read a source file. "
+        'Write "need IMG-xxx" on its own line only when the task requires a specific visual detail you cannot get '
+        "from the provided context. Young Router can restore that image on the next request if the client still replays it."
+    ),
+}
+
 
 def _as_bool(value: Any, default: bool) -> bool:
     text = str(value or "").strip().lower()
@@ -362,24 +394,23 @@ def _as_int(value: Any, default: int, minimum: int = 0) -> int:
     return parsed if parsed >= minimum else default
 
 
-def enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether the pass runs at all for a Codex replay."""
-
+def _client_enabled(client: str, environ: Optional[Mapping[str, str]] = None) -> bool:
     env = os.environ if environ is None else environ
-    return _as_bool(env.get(IMAGE_CONTEXT_ENABLED_ENV), False)
+    return _as_bool(env.get(IMAGE_CONTEXT_SWITCHES[client]), IMAGE_CONTEXT_ENABLED_DEFAULT == "1")
+
+
+def enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the pass runs for a Codex replay."""
+
+    return _client_enabled("codex", environ)
 
 
 def claude_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
-    """Whether the same pass runs for a Messages replay (Claude Code/Desktop).
+    return _client_enabled("claude", environ)
 
-    A separate switch, not a second meaning for the Codex one: an installation
-    that already turned this on for Codex did not thereby agree to rewrite the
-    history of a Claude conversation, and the two clients keep their own
-    defaults (off).
-    """
 
-    env = os.environ if environ is None else environ
-    return _as_bool(env.get(CLAUDE_IMAGE_CONTEXT_ENABLED_ENV), False)
+def antigravity_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    return _client_enabled("antigravity", environ)
 
 
 def mode(environ: Optional[Mapping[str, str]] = None) -> str:
@@ -1344,11 +1375,13 @@ def _heading_text(
     return str(words["heading"](image_id, label, state, fields))
 
 
-def _placeholder(image: _Found, lang: str, *, state: Optional[str] = None) -> str:
+def _placeholder(
+    image: _Found, lang: str, *, state: Optional[str] = None, fetch: Optional[str] = None
+) -> str:
     words = _WORDS[lang]
     if state is None:
         state = words["omitted"]
-    kind = _PLACEHOLDER_KIND[lang]
+    kind = _PLACEHOLDER_KIND[lang] if fetch is None else fetch
     path = _FILE_PATHS.get(image.image_id)
     if kind == "file" and path:
         body = words["file_plain"](path)
@@ -1730,15 +1763,14 @@ def _declined(
         return
     from . import trace as _trace_module
 
-    claude = client == "claude"
     try:
         _trace_module._route_trace(
-            "claude_image_context_declined" if claude else "codex_image_context_declined",
+            f"{client}_image_context_declined",
             client=client,
             reason=reason,
             images=images,
-            enabled=claude_enabled() if claude else enabled(),
-            mode=mode(),
+            enabled=_client_enabled(client),
+            mode=mode() if client == "codex" else "auto",
             keep_recent=keep_recent(),
             min_bytes=min_bytes(),
         )
@@ -1799,13 +1831,13 @@ def _retire_images(
     # fetch answers it, and the newest picture is delivered as the result of the
     # call that just returned it, which no later request can take away.
     in_turn_tool_pictures = [
-        image.item
+        image
         for image in images
         if image.copy_of is None
         and image.kind != "upload"
         and image.turn >= current_turn
     ]
-    keep_picture_item = min(in_turn_tool_pictures) if in_turn_tool_pictures else None
+    kept_picture = in_turn_tool_pictures[0] if in_turn_tool_pictures else None
     # Pictures of the turn being answered stay visible for a while, not for a
     # single step.  Retiring one as soon as the next request carries it makes
     # the model work from placeholders: a design task that had just looked at a
@@ -1820,36 +1852,28 @@ def _retire_images(
     # newest first, capped by a count so a step that renders fifty tiny icons
     # cannot fill the request either.
     visible_window = set()
-    if in_turn_tool_pictures:
-        by_item = {
-            image.item: image
-            for image in images
-            if image.copy_of is None
-            and image.kind != "upload"
-            and image.turn >= current_turn
-        }
-        budget = _visible_tokens()
+    budget = _visible_tokens()
+    if in_turn_tool_pictures and budget > 0:
+        max_pictures = _visible_pictures()
         spent = 0
-        # A budget of zero is the setting with no window at all: every picture
-        # of the turn but its first is retired, which is what the size repair
-        # wants.
-        candidates = sorted(in_turn_tool_pictures, reverse=True) if budget > 0 else []
-        for item in candidates:
-            picture = by_item.get(item)
+        # A tool message can carry a batch of screenshots. Count each picture
+        # separately; charging one last picture for the entire group can keep
+        # megabytes of old screenshots inline forever.
+        for picture in reversed(in_turn_tool_pictures):
+            if len(visible_window) >= max_pictures:
+                break
             cost = _picture_tokens(picture)
             if visible_window and spent + cost > budget:
                 break
-            visible_window.add(item)
+            visible_window.add(picture.key)
             spent += cost
-            if len(visible_window) >= _visible_pictures():
-                break
-    if not forced and keep_picture_item is not None and len(in_turn_tool_pictures) < 2:
+    if not forced and len(in_turn_tool_pictures) < 2:
         # Leaving the only picture of the turn alone is the setting's rule; size
         # mode has no such choice to make.
-        keep_picture_item = None
+        kept_picture = None
     newest_picture_item = (
         max(image.item for image in images)
-        if forced and images and keep_picture_item is None
+        if forced and images and kept_picture is None
         else None
     )
     # What the model asked for by id in its own newest message.  Honoured here,
@@ -1884,12 +1908,12 @@ def _retire_images(
         if (
             image.copy_of is None
             and image.kind != "upload"
-            and keep_picture_item is not None
-            and image.item != keep_picture_item
+            and kept_picture is not None
+            and image is not kept_picture
             # Size mode is the repair for a route that already refused, so it
             # retires freely; the window belongs to the setting's own pass,
             # whose job is to keep the model looking at what it just worked on.
-            and (forced or image.item not in visible_window)
+            and (forced or image.key not in visible_window)
             and (forced or (inside and in_current_turn))
             and blindable
         ):
@@ -1942,7 +1966,7 @@ def _retire_images(
         anchor = min(copies, key=lambda image: image.item)
         omitted = [image for image in omitted if image is not anchor]
         sent_content[content_id or ""] = anchor
-    return omitted, sent_content, keep_picture_item
+    return omitted, sent_content, kept_picture.item if kept_picture is not None else None
 
 
 def _retirement_decline_reason(
@@ -2219,6 +2243,52 @@ def _promoted_messages(request_kwargs: Mapping[str, Any]) -> Optional[dict]:
         return None
 
 
+def _with_antigravity_image_context(request_kwargs: dict) -> Optional[dict]:
+    """Retire images while Antigravity's Chat message positions are intact."""
+
+    if not antigravity_enabled() or request_kwargs.get("input") is not None:
+        return None
+    messages = request_kwargs.get("messages")
+    if not isinstance(messages, list) or not messages or _request_is_messages_wire(request_kwargs):
+        return None
+    from . import antigravity
+
+    layout = antigravity.chat_image_replay(request_kwargs, messages)
+    if layout is None:
+        return None
+    starts, tool_media = layout
+    if not starts:
+        return None
+
+    last_answer = max(
+        (i for i, message in enumerate(messages) if isinstance(message, Mapping) and message.get("role") == "assistant"),
+        default=-1,
+    )
+    images = []
+    turn = 0
+    for i, message in enumerate(messages):
+        if i in starts:
+            turn += 1
+        if not isinstance(message, Mapping) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for j, part in enumerate(content):
+            if not isinstance(part, Mapping) or part.get("type") != "image_url":
+                continue
+            decoded = _decode_data_url(_part_data_url(part))
+            if decoded is None or not decoded[1]:
+                continue
+            images.append(_found_image(
+                image_id=_numbered(len(images) + 1), key=f"{i}:{j}",
+                item=i, part=j, open_tag=None, close_tag=None,
+                data=decoded, turn=turn, kind="tool" if i in tool_media else "upload",
+                unseen=i > last_answer,
+            ))
+    return _rewrite_ask_messages(request_kwargs, messages, images, starts, client="antigravity")
+
+
 def _with_claude_image_context(request_kwargs: dict) -> Optional[dict]:
     """Leave the current turn's pictures in place and omit the earlier ones.
 
@@ -2274,16 +2344,30 @@ def _rewrite_messages(
         _declined(request_kwargs, "empty_messages", client="claude")
         return None
     images = scan_messages(messages)
+    starts = {i for i, message in enumerate(messages) if _message_starts_turn(message)}
+    return _rewrite_ask_messages(base, messages, images, starts, client="claude", forced=forced, keep=keep)
+
+
+def _rewrite_ask_messages(
+    base: dict,
+    messages: list,
+    images: List[_Found],
+    starts: set[int],
+    *,
+    client: str,
+    forced: bool = False,
+    keep: Optional[int] = None,
+) -> Optional[dict]:
+    """Apply the shared selection to block-based replays that fetch by asking."""
+
     if not images:
-        _declined(request_kwargs, "no_images", 0, client="claude")
+        _declined(base, "no_images", 0, client=client)
         return None
-    current_turn = _messages_turn_count(messages)
+    current_turn = len(starts)
     keep = keep_recent() if keep is None else keep
     minimum = min_bytes()
-    # No attachment-manager selection on this wire: that panel is a Codex
-    # plugin's, and a Claude task has no checkboxes to read.  The pass therefore
-    # always selects automatically; the mode setting is that panel's switch, not
-    # a second meaning for it here.
+    # The attachment-manager panel is a Codex plugin. These clients always
+    # select automatically and fetch from the replay they already send.
     omitted, sent_content, keep_picture_item = _retire_images(
         images,
         messages,
@@ -2298,7 +2382,7 @@ def _rewrite_messages(
     )
     if not omitted:
         _declined(
-            request_kwargs,
+            base,
             _retirement_decline_reason(
                 images,
                 current_turn=current_turn,
@@ -2306,30 +2390,25 @@ def _rewrite_messages(
                 minimum=minimum,
             ),
             len(images),
-            client="claude",
+            client=client,
         )
         return None
 
     lang = _language(base)
-    # This wire has no file path and no tool this app can promise; the proxy
-    # answers the ask itself on the next request.
-    _PLACEHOLDER_KIND[lang] = "ask"
-    _FILE_PATHS.clear()
     omitted_keys = {image.key for image in omitted}
-    replacements: Dict[int, Dict[int, str]] = {}
+    replacements: Dict[int, Dict[int, Dict[str, Any]]] = {}
     labels: Dict[int, Dict[int, str]] = {}
     for image in omitted:
         twin = sent_content.get(image.content_id or "")
-        text = _placeholder(image, lang)
         if twin is not None and twin.key != image.key:
             text = _duplicate_placeholder(image, twin, lang)
-        original = None
-        message = messages[image.item] if image.item < len(messages) else None
-        if isinstance(message, Mapping):
-            content = message.get("content")
-            if isinstance(content, list) and image.part is not None:
-                if image.part < len(content):
-                    original = content[image.part]
+        elif client == "antigravity":
+            # Repeating an imperative beside each screenshot made an agent
+            # ask for a picture even when the tool's text already had the answer.
+            text = _heading(image, _WORDS[lang]["omitted"], lang)
+        else:
+            text = _placeholder(image, lang, fetch="ask")
+        original = messages[image.item]["content"][image.part]
         replacement: Dict[str, Any] = {"type": "text", "text": text}
         if isinstance(original, Mapping) and isinstance(
             original.get("cache_control"), Mapping
@@ -2381,11 +2460,8 @@ def _rewrite_messages(
     # call, so the note never splits a call from its result.
     first_omitted = min(image.item for image in omitted)
     note_at = first_omitted
-    while note_at > 0 and not _message_starts_turn(rewritten[note_at]):
-        note_at -= 1
-    if not _message_starts_turn(rewritten[note_at]):
-        note_at = first_omitted
-    note = _WORDS[lang]["auto_ask_note"]
+    note_at = max((i for i in starts if i <= first_omitted), default=first_omitted)
+    note = (_ANTIGRAVITY_ASK_NOTE if client == "antigravity" else _REPLAY_ASK_NOTE)[lang]
     target = rewritten[note_at]
     if isinstance(target, Mapping) and target.get("role") == "user":
         content = target.get("content")
@@ -2413,7 +2489,7 @@ def _rewrite_messages(
 
     result = dict(base)
     result["messages"] = rewritten
-    _trace(request_kwargs, omitted, True, len(images), client="claude")
+    _trace(base, omitted, True, len(images), client=client)
     return result
 
 
@@ -2464,7 +2540,7 @@ def _trace(
 
     try:
         _trace_module._route_trace(
-            "claude_image_context" if client == "claude" else "codex_image_context",
+            f"{client}_image_context",
             client=client,
             request_id=_routing_module._trace_request_id(dict(request_kwargs)),
             session=_routing_module._trace_session_context(dict(request_kwargs)),

@@ -255,12 +255,16 @@ class ModelCatalogTests(unittest.TestCase):
             str(image_context_module.IMAGE_CONTEXT_MIN_BYTES_DEFAULT),
             defaults_by_key["YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES"],
         )
-        # The two clients are two switches, both off unless the operator asks:
-        # enabling Codex must not rewrite a Claude replay by itself.
-        self.assertEqual(
-            "0", defaults_by_key["YOUNG_ROUTER_CLAUDE_IMAGE_CONTEXT_ENABLED"]
-        )
-        self.assertFalse(image_context_module.claude_enabled({}))
+        switches = {
+            image_context_module.IMAGE_CONTEXT_ENABLED_ENV: image_context_module.enabled,
+            image_context_module.CLAUDE_IMAGE_CONTEXT_ENABLED_ENV: image_context_module.claude_enabled,
+            image_context_module.ANTIGRAVITY_IMAGE_CONTEXT_ENABLED_ENV: image_context_module.antigravity_enabled,
+        }
+        for key, enabled in switches.items():
+            self.assertEqual("1", defaults_by_key[key])
+            self.assertTrue(enabled({}))
+            self.assertFalse(enabled({key: "0"}))
+            self.assertTrue(enabled({other: "0" for other in switches if other != key}))
 
     def test_catalog_names_are_the_exposed_list_following_the_pickers_order(self) -> None:
         # Every picker this app writes is read top-down and picked by number, so

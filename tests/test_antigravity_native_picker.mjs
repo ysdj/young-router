@@ -1,6 +1,7 @@
 // Run after staging, or point ANTIGRAVITY_PROXY_TEST_ROOT at an installed runtime.
 import assert from 'node:assert/strict';
 import { randomUUID, randomBytes } from 'node:crypto';
+import { EventEmitter, once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -16,6 +17,7 @@ const load = createRequire(path.join(runtime, 'package.json'));
 test('all 72 published IDs resolve; catalog IDs and placeholders select the same stream and effort', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yr-agy-picker-'));
   const calls = [];
+  const requestHeaders = [];
   const catalogRequests = [];
   const vendor = { displayName: 'Vendor', model: 'MODEL_PLACEHOLDER_M20' };
   const vendorGroup = { displayName: 'Vendor group', supportedThinkingLevels: [] };
@@ -31,6 +33,7 @@ test('all 72 published IDs resolve; catalog IDs and placeholders select the same
     const bytes = []; for await (const chunk of req) bytes.push(chunk);
     const body = JSON.parse(Buffer.concat(bytes));
     calls.push(body);
+    requestHeaders.push(req.headers);
     res.writeHead(200, { 'Content-Type': 'text/event-stream' });
     const chunk = (delta, finish_reason) => res.write(`data: ${JSON.stringify({ id: 'test', object: 'chat.completion.chunk',
       model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
@@ -54,7 +57,9 @@ test('all 72 published IDs resolve; catalog IDs and placeholders select the same
   const rows = families.flatMap((family, i) => levels.slice(0, i < 8 ? 4 : 5).map(effort => ({
     name: `models/router-${i}-${effort}`, displayName: `${family} (${effort})`, externalModelName: family,
     apiUrl: `${origin}/v1/chat/completions`, apiKey: 'local-test-key', provider: 'custom', apiFormat: 'openai',
-    supportsThinking: true, enabled: true, youngRouter: true, effortGroup: family, reasoningEffort: effort,
+    supportsThinking: true, supportsVision: true, enabled: true, youngRouter: true, effortGroup: family, reasoningEffort: effort,
+    contextWindow: i === 0 ? 65536 : 1000000, maxOutputTokens: 32768,
+    ...(i === 1 ? { compactionThresholdPercent: 20 } : {}),
   })));
   let service;
   try {
@@ -73,6 +78,15 @@ test('all 72 published IDs resolve; catalog IDs and placeholders select the same
     assert.deepEqual(catalog.groupedModels.vendorGroup, vendorGroup);
     assert.equal(Object.keys(catalog.models).length, 73);
     assert.equal(Object.keys(catalog.groupedModels).length, 17);
+    const checkpoint = entry => JSON.parse(entry.modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue);
+    const managed = catalog.models['custom-deepseek-v4-1-flash-max'];
+    assert.equal(managed.maxTokens, 1000000);
+    assert.equal(managed.maxOutputTokens, 32768);
+    assert.deepEqual(checkpoint(managed), { tokenThreshold: 50000 });
+    const narrow = catalog.models['custom-test-0-low'];
+    assert.equal(narrow.maxTokens, 65536);
+    assert.equal(narrow.modelExperiments, undefined);
+    assert.deepEqual(checkpoint(catalog.models['custom-test-1-low']), { maxTokenLimit: 966208, tokenThreshold: 200000 });
     const enums = new Set();
     for (const [family, group] of Object.entries(catalog.groupedModels)) {
       if (family === 'vendorGroup') continue;
@@ -119,6 +133,45 @@ test('all 72 published IDs resolve; catalog IDs and placeholders select the same
     assert.equal(calls.length, before + 1);
     assert.equal(calls[before].model, 'deepseek-v4.1-flash');
     assert.equal(calls[before].reasoning_effort, 'max');
+
+    const media = { inlineData: { mimeType: 'image/png', data: 'AAAA' } };
+    const images = await post('streamGenerateContent?alt=sse', { model: 'custom-deepseek-v4-1-flash-low', request: {
+      contents: [
+        { role: 'user', parts: [{ text: 'Inspect' }, media] },
+        { role: 'model', parts: [{ functionCall: { id: 'shot', name: 'capture', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'shot', name: 'capture', response: { ok: true }, parts: [media, media] } }] },
+        { role: 'user', parts: [{ text: 'New upload' }, media] },
+      ],
+    } });
+    assert.equal(images.status, 200);
+    assert.match(await images.text(), /"finishReason":"STOP"/);
+    assert.equal(requestHeaders.at(-1)['x-young-router-client'], 'antigravity');
+    assert.equal(requestHeaders.at(-1)['x-young-router-antigravity-tool-media'], '3');
+    const translated = calls.at(-1).messages;
+    assert.deepEqual(translated.map(msg => msg.role), ['user', 'assistant', 'tool', 'user', 'user']);
+    assert.equal(translated[2].tool_call_id, 'shot');
+    assert.equal(translated[3].content.filter(part => part.type === 'image_url').length, 2);
+    assert.equal(translated[4].content.find(part => part.type === 'text').text, 'New upload');
+
+    // This exceeds the bridge's rough byte estimate for the narrow model.
+    // The managed router must still get the original task and file result.
+    const source = 'local source marker\n' + ' line from source\n'.repeat(15_000);
+    const resume = await post('streamGenerateContent?alt=sse', { model: 'custom-test-0-low', request: {
+      contents: [
+        { role: 'user', parts: [{ text: 'Use the local source to finish the draft.' }] },
+        { role: 'model', parts: [{ functionCall: { id: 'source', name: 'read_file', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'source', name: 'read_file', response: { text: source } } }] },
+        { role: 'user', parts: [{ text: 'continue' }] },
+      ],
+      tools: [{ functionDeclarations: [{ name: 'read_file', parameters: { type: 'object' } }] }],
+    } });
+    assert.equal(resume.status, 200);
+    assert.match(await resume.text(), /"finishReason":"STOP"/);
+    const replay = calls.at(-1);
+    assert.deepEqual(replay.messages.map(msg => msg.role), ['user', 'assistant', 'tool', 'user']);
+    assert.equal(replay.messages[2].tool_call_id, 'source');
+    assert.equal(JSON.parse(replay.messages[2].content).text, source);
+    assert.equal(replay.tools[0].function.name, 'read_file');
   } finally {
     await service?.stop();
     await new Promise(resolve => fixture.close(resolve));
@@ -138,4 +191,92 @@ test('names differing by case, punctuation, or a level suffix stay distinct', ()
   for (const [i, id] of ids.entries()) assert.equal(resolveConfiguredSubagentModel([...rows].reverse(), id), rows[i]);
   assert.equal(ids[0].slice(0, -4), ids[1].slice(0, -4));
   assert.equal(ids[2].slice(0, -4), ids[3].slice(0, -4));
+});
+
+test('native routes leave timeouts and retries to Young Router', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yr-agy-stream-'));
+  const calls = [];
+  const requestHeaders = [];
+  const upstream = new EventEmitter();
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const fixture = http.createServer(async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    const { model, messages } = JSON.parse(Buffer.concat(bytes));
+    const scenario = messages.at(-1).content;
+    calls.push([model, scenario]);
+    requestHeaders.push(req.headers);
+    if (scenario === 'unavailable') { res.writeHead(503).end(); return; }
+    if (scenario === 'slow') await wait(220);
+    if (res.destroyed) return;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"first"},"finish_reason":null}]}\n\n');
+    if (scenario === 'cancel') { res.once('close', () => upstream.emit('cancelled')); return; }
+    if (scenario === 'slow') await wait(100);
+    res.end('data: {"choices":[{"delta":{"content":"last"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const { startStandaloneService } = load('./dist/standaloneService.js');
+  const { catalogModelSlug } = load('./dist/proxy/modelCatalog.js');
+  const base = {
+    apiUrl: `http://127.0.0.1:${fixture.address().port}/v1/chat/completions`,
+    apiKey: 'local-test-key', provider: 'custom', apiFormat: 'openai',
+  };
+  const managed = { ...base, name: 'models/routed', displayName: 'Routed', externalModelName: 'routed',
+    youngRouter: true, idleTimeout: 50, timeout: 100, retryBudgetMs: 140, fallbackModels: ['models/direct'] };
+  const direct = { ...base, name: 'models/direct', displayName: 'Direct', externalModelName: 'direct',
+    idleTimeout: 50, timeout: 100, retryBudgetMs: 140, maxRetries: 0 };
+  const rows = [managed, direct];
+  let service;
+  try {
+    await fs.writeFile(path.join(dir, 'custom_models.json'), JSON.stringify({ models: rows }), { mode: 0o600 });
+    const reservation = http.createServer();
+    await new Promise(resolve => reservation.listen(0, '127.0.0.1', resolve));
+    const port = reservation.address().port;
+    await new Promise(resolve => reservation.close(resolve));
+    service = await startStandaloneService({ dataDirectory: dir, port, instance: randomUUID(), token: randomBytes(32).toString('hex') });
+    const generate = (row, scenario, signal = AbortSignal.timeout(4000)) => fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ model: catalogModelSlug(row, rows), request: {
+        contents: [{ role: 'user', parts: [{ text: scenario }] }],
+      } }),
+    });
+
+    const slow = await generate(managed, 'slow');
+    assert.equal(slow.status, 200);
+    assert.match(await slow.text(), /"text":"first"[\s\S]*"text":"last".*"finishReason":"STOP"/);
+    assert.deepEqual(calls, [['routed', 'slow']]);
+
+    for (let i = 0; i < 4; i++) {
+      const unavailable = await generate(managed, 'unavailable');
+      assert.equal(unavailable.status, 503);
+      assert.match(await unavailable.text(), /Upstream returned HTTP 503/);
+      assert.equal(calls.length, 2 + i);
+    }
+    const recovered = await generate(managed, 'recovered');
+    assert.equal(recovered.status, 200);
+    assert.match(await recovered.text(), /"finishReason":"STOP"/);
+    assert.deepEqual(calls.slice(1), [
+      ...Array.from({ length: 4 }, () => ['routed', 'unavailable']), ['routed', 'recovered'],
+    ]);
+
+    const directTimeout = await generate(direct, 'slow');
+    assert.equal(directTimeout.status, 504);
+    assert.match(await directTimeout.text(), /idle timeout/);
+    assert.deepEqual(calls.at(-1), ['direct', 'slow']);
+    assert.equal(requestHeaders.at(-1)['x-young-router-client'], undefined);
+
+    const client = new AbortController();
+    const cancelled = await generate(managed, 'cancel', AbortSignal.any([client.signal, AbortSignal.timeout(4000)]));
+    assert.equal(cancelled.status, 200);
+    const closed = once(upstream, 'cancelled', { signal: AbortSignal.timeout(4000) });
+    client.abort();
+    await closed;
+    assert.deepEqual(calls.slice(7), [['routed', 'cancel']]);
+  } finally {
+    await service?.stop();
+    fixture.closeAllConnections();
+    await new Promise(resolve => fixture.close(resolve));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
