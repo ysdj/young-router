@@ -84,29 +84,7 @@ _SOURCE_PRIORITIES = {
 }
 _UPSTREAM_MAX_BYTES = 8 * 1024 * 1024
 _PI_REASONING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-_CODEX_REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-# A published listing -- Pi's ``supported_efforts`` and this app's Codex catalog
-# alike -- tops every reasoning ladder out at ``max`` and states ``ultra`` beside
-# it.  ``ultra`` is the tier Codex's own catalog places above ``max`` (maximum
-# reasoning plus task delegation), and pi.dev's ladder stops at ``max``, so the
-# level never reaches a route's provider-wire capability and would otherwise
-# vanish from any route that can serve the hardest thinking.
-#
-# ``max`` is published the same way, and for the same reason: it is the top of
-# the client's dial, not a claim about one provider's table.  Codex resolves the
-# request effort itself -- ``reasoning_effort_for_request`` in ``codex-rs/core/
-# src/client.rs`` maps ``ultra`` onto the model's ``multi_agent_reasoning_effort``,
-# else its ``max``, else its highest supported non-``ultra`` level (its own
-# ``ultra_reasoning_uses_highest_non_ultra`` test adds ``ultra`` to a model that
-# lists no ``max`` and expects ``xhigh`` on the wire) -- so a route can state the
-# top tier without serving a provider tier by that name.  This proxy clamps a
-# requested ``max``/``ultra`` down to the highest level the route maps
-# (``proxy.reasoning._clamp_reasoning_level``; the Google surface also folds
-# ``max`` onto ``high`` in ``_GOOGLE_THINKING_LEVEL_BY_EFFORT``), so the knob
-# selects the hardest thinking a route actually has instead of sending a value
-# its provider would refuse.
-_ULTRA_REASONING_LEVEL = "ultra"
-_TOP_REASONING_LEVEL = "max"
+REASONING_LEVELS = ("none", *_PI_REASONING_LEVELS[1:], "ultra")
 
 
 def published_reasoning_levels(
@@ -114,30 +92,9 @@ def published_reasoning_levels(
     *,
     pi_spelling: bool = False,
 ) -> list[str]:
-    """Return reasoning levels the way a listing must state them.
+    """Render a declared ladder, spelling the disabled step as Pi expects."""
 
-    ``pi_spelling`` renders this app's Codex-side ``none`` as Pi's ``off``: the
-    array is read by a Pi client, whose ladder names the disabled step ``off``
-    and has no member called ``none``.
-
-    A route that can think at all tops out at ``max`` and ``ultra``: the top of
-    the client's dial is what a person picks for the hardest work, and every
-    route behind this proxy answers that pick with the hardest level it maps.
-    The one exception is a ladder that states nothing but the disabled step (an
-    image route), which keeps it alone -- a slider with two tiers it cannot
-    honour is worse than no slider.
-    """
-
-    published: list[str] = []
-    for level in levels:
-        rendered = "off" if pi_spelling and level == "none" else level
-        if rendered not in published:
-            published.append(rendered)
-    if any(level != "none" for level in levels) and _TOP_REASONING_LEVEL not in published:
-        published.append(_TOP_REASONING_LEVEL)
-    if _TOP_REASONING_LEVEL in published and _ULTRA_REASONING_LEVEL not in published:
-        published.insert(published.index(_TOP_REASONING_LEVEL) + 1, _ULTRA_REASONING_LEVEL)
-    return published
+    return list(dict.fromkeys("off" if pi_spelling and level == "none" else level for level in levels))
 
 
 @dataclass(frozen=True)
@@ -167,6 +124,8 @@ def _pi_reasoning_level(value: object) -> str | None:
 
 
 def _codex_reasoning_level(value: object) -> str | None:
+    if isinstance(value, str) and value.strip().casefold() == "ultra":
+        return "ultra"
     pi_level = _pi_reasoning_level(value)
     if pi_level is None:
         return None
@@ -196,7 +155,7 @@ def _supported_levels_from_payload(value: object) -> tuple[str, ...]:
         level = _codex_reasoning_level(raw_level)
         if level is not None:
             supported.add(level)
-    return tuple(level for level in _CODEX_REASONING_LEVELS if level in supported)
+    return tuple(level for level in REASONING_LEVELS if level in supported)
 
 
 def _reasoning_fields_from_payload(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -212,13 +171,13 @@ def _reasoning_fields_from_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     if thinking_map is not None:
         fields["thinking_level_map"] = thinking_map
 
-    supported = _supported_levels_from_payload(
+    raw_supported = (
         value.get("supported_reasoning_levels")
         if "supported_reasoning_levels" in value
         else value.get("supportedReasoningLevels")
     )
-    if supported:
-        fields["supported_reasoning_levels"] = list(supported)
+    if isinstance(raw_supported, Sequence) and not isinstance(raw_supported, (str, bytes, bytearray)):
+        fields["supported_reasoning_levels"] = list(_supported_levels_from_payload(raw_supported))
 
     default_level = _codex_reasoning_level(
         value.get("default_reasoning_level")
@@ -934,7 +893,7 @@ def _consensus_reasoning(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         )
         levels = [
             level
-            for level in _CODEX_REASONING_LEVELS
+            for level in REASONING_LEVELS
             if counts[level] * 2 > len(declared)
         ]
         if levels:
@@ -946,7 +905,7 @@ def _consensus_reasoning(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
     ladder: dict[str, Any] = {}
     served_any = False
     served_levels: set[str] = set()
-    for level in _CODEX_REASONING_LEVELS:
+    for level in REASONING_LEVELS:
         serving = [capability for capability in mapped if level in capability.supported_levels]
         if len(serving) * 2 <= len(mapped):
             ladder[level] = None
@@ -1039,7 +998,7 @@ def _default_reasoning_level(
     preferred_level = _codex_reasoning_level(preferred)
     if preferred_level in supported:
         return preferred_level
-    for candidate in ("medium", "low", "minimal", "high", "xhigh", "max", "none"):
+    for candidate in ("medium", "low", "minimal", "high", "xhigh", "max", "ultra", "none"):
         if candidate in supported:
             return candidate
     return None
@@ -1062,6 +1021,7 @@ def _reasoning_capability(record: Mapping[str, Any]) -> ReasoningCapability | No
     reasoning = reasoning if isinstance(reasoning, bool) else None
     raw_map = record.get("thinking_level_map")
     thinking_map = _thinking_level_map(raw_map) if isinstance(raw_map, Mapping) else None
+    declared = _supported_levels_from_payload(record.get("supported_reasoning_levels"))
 
     if reasoning is False:
         supported = ("none",)
@@ -1075,14 +1035,15 @@ def _reasoning_capability(record: Mapping[str, Any]) -> ReasoningCapability | No
                 continue
             supported_pi.append(level)
         supported = tuple("none" if level == "off" else level for level in supported_pi)
+        if "supported_reasoning_levels" in record:
+            supported = tuple(level for level in declared if level in supported)
     else:
-        declared = _supported_levels_from_payload(record.get("supported_reasoning_levels"))
-        if declared:
+        if "supported_reasoning_levels" in record:
             supported = declared
         elif reasoning is True:
             # Pi's default contract exposes the standard levels through high;
             # xhigh/max require explicit map entries.
-            supported = _CODEX_REASONING_LEVELS[:5]
+            supported = REASONING_LEVELS[:5]
         else:
             return None
 
@@ -2529,10 +2490,7 @@ class ModelContextRegistry:
                 resolved[str(model_id).strip()] = metadata
         return resolved
 
-    def reasoning_for_model_id(self, model_id: str) -> ReasoningCapability | None:
-        """Return Pi/Codex reasoning policy for one concrete deployment model."""
-
-        self._sync_cache()
+    def _reasoning_record(self, model_id: str) -> Mapping[str, Any] | None:
         normalized_id = model_id.strip().casefold()
         if "@" in normalized_id:
             normalized_id = normalized_id.split("@", 1)[0]
@@ -2546,17 +2504,47 @@ class ModelContextRegistry:
             # catalogue entry ends in the same name is how a relay route was
             # handed another provider's ladder.  A policy this app declares for
             # the model itself is not that kind of guess, so the declared name
-            # answers for its prefixed spellings too.  Without this the listing
-            # published a ladder (through the bare-name fallback in
-            # ``proxy.reasoning._model_listing_efforts``) that the request path
-            # could never apply, because every deployment id in the group was
-            # prefixed.
+            # answers for its prefixed spellings too.
             record = _BUNDLED_RECORDS.get(normalized_id.rsplit("/", 1)[-1])
         if record is None:
             alias = _BUNDLED_ALIASES.get(normalized_id)
             if alias:
                 record = _lookup(self._records, alias)
+        return record
+
+    def reasoning_for_model_id(self, model_id: str) -> ReasoningCapability | None:
+        """Return the reasoning policy stated for this exact model or alias."""
+
+        self._sync_cache()
+        record = self._reasoning_record(model_id)
         return _reasoning_capability(record) if record is not None else None
+
+    def _wire_reasoning_record(self, model_id: str) -> Mapping[str, Any] | None:
+        record = self._reasoning_record(model_id)
+        if record is not None and _reasoning_capability(record) is not None:
+            return record
+        # A relay's OpenAI prefix names its protocol, not the model vendor.
+        # Keep any concrete policy first, then resolve the same unqualified ID.
+        bare = model_id.split("@", 1)[0].rpartition("/")[2]
+        return (self._reasoning_record(bare) or record) if bare != model_id else record
+
+    def reasoning_for_wire_model_id(self, model_id: str) -> ReasoningCapability | None:
+        self._sync_cache()
+        record = self._wire_reasoning_record(model_id)
+        return _reasoning_capability(record) if record is not None else None
+
+    def catalog_reasoning_for(self, public_name: str) -> ReasoningCapability:
+        """Publish known capabilities; offer the full dial for unknown IDs only."""
+
+        self._sync_cache()
+        ids = dict.fromkeys((*self._load_route_model_ids(public_name), public_name))
+        known = [record for model_id in ids if (record := self._wire_reasoning_record(model_id)) is not None]
+        if not known:
+            return ReasoningCapability(True, REASONING_LEVELS, "medium")
+        # A context-only record establishes that the ID is known, but says
+        # nothing about levels a provider's record explicitly declares.
+        declared = [capability for record in known if (capability := _reasoning_capability(record)) is not None]
+        return self._common_reasoning(declared) if declared else ReasoningCapability(None, (), None)
 
     def reasoning_for(self, public_name: str) -> ReasoningCapability | None:
         """Return the common safe reasoning surface for a public route group."""
@@ -2566,14 +2554,15 @@ class ModelContextRegistry:
         capabilities = [self.reasoning_for_model_id(model_id) for model_id in model_ids]
         if not capabilities or any(capability is None for capability in capabilities):
             return None
-        resolved = [capability for capability in capabilities if capability is not None]
+        resolved = self._common_reasoning([capability for capability in capabilities if capability is not None])
+        return resolved if resolved.supported_levels else None
+
+    @staticmethod
+    def _common_reasoning(resolved: Sequence[ReasoningCapability]) -> ReasoningCapability:
         common = set(resolved[0].supported_levels)
         for capability in resolved[1:]:
             common.intersection_update(capability.supported_levels)
-        supported = tuple(level for level in _CODEX_REASONING_LEVELS if level in common)
-        if not supported:
-            return None
-
+        supported = tuple(level for level in REASONING_LEVELS if level in common)
         reasoning_values = {capability.reasoning for capability in resolved}
         reasoning = reasoning_values.pop() if len(reasoning_values) == 1 else None
         maps = [capability.thinking_level_map for capability in resolved]
@@ -2613,6 +2602,7 @@ __all__ = [
     "MODEL_CONTEXT_SOURCES",
     "PREVIOUS_MODEL_CONTEXT_CACHE_FILE_NAMES",
     "ModelContextRegistry",
+    "REASONING_LEVELS",
     "ReasoningCapability",
     "SEARCH_TOOL_CAPABILITY_BRIDGE",
     "SEARCH_TOOL_CAPABILITY_NATIVE",

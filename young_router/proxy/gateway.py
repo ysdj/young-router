@@ -41,10 +41,11 @@ _local_listing_key.register(app)
 # every other client's /v1/models read.
 _claude_desktop_listing.register(app)
 _claude_desktop_listing.install_patch()
-# Antigravity's own catalog read is the same authenticated listing in another
-# envelope.  Registered after the Claude view so it is the outermost rewrite:
-# it sees the answer LiteLLM already authorised, including a keyless localhost
-# discovery that ``local_listing_key`` supplied the master key for.
+# Antigravity's Enterprise Gateway reads its picker catalog as another
+# envelope over the same authenticated listing.  Registered after the Claude
+# view so it is the outermost rewrite: it sees the answer LiteLLM already
+# authorised, including a keyless localhost discovery that
+# ``local_listing_key`` supplied the master key for.
 _antigravity.register(app)
 # The fetch tool of the image-context pass, when this host has to serve it
 # itself: a gateway whose client is elsewhere has no configuration file to edit.

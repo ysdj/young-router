@@ -36,7 +36,7 @@ RELAUNCHED=0
 relaunch() {
   [[ "$ARMED" == "1" ]] || return 0
   ARMED=0
-  open -a "$APP" >/dev/null 2>&1 || true
+  open -g -a "$APP" >/dev/null 2>&1 || true
   RELAUNCHED=1
   echo "Young Router: relaunched"
   # A shell trap cannot catch SIGKILL, which is what an interrupted tool call
@@ -45,7 +45,7 @@ relaunch() {
   # running app or lingers as a daemon.
   (
     sleep 4
-    [[ -n "$("$APP_PROCESSES" hosts "$APP")" ]] || open -a "$APP" >/dev/null 2>&1 || true
+    [[ -n "$("$APP_PROCESSES" hosts "$APP")" ]] || open -g -a "$APP" >/dev/null 2>&1 || true
   ) >/dev/null 2>&1 &
   disown 2>/dev/null || true
 }
@@ -116,7 +116,7 @@ if [[ "${1:-}" == "--stop" ]]; then
   exit 0
 fi
 
-open -a "$APP" >/dev/null 2>&1 || true
+open -g -a "$APP" >/dev/null 2>&1 || true
 ARMED=0
 echo "Young Router: starting"
 

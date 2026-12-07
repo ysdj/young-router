@@ -105,7 +105,7 @@ done
 CORE_SYNC_EXCLUDES=(
   --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo'
   --exclude 'modelprint' --exclude 'llm-fingerprint-detector' --exclude 'connect-workbuddy' --exclude 'connect-qoder'
-  --exclude 'dsh-vision-router' --exclude 'our-free-model' --exclude 'antigravity-add-model'
+  --exclude 'dsh-vision-router' --exclude 'our-free-model' --exclude 'antigravity-proxy'
 )
 
 # --- Metro dev server ---------------------------------------------------------

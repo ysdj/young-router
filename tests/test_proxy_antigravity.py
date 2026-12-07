@@ -15,13 +15,10 @@ class _Registry:
     def record_for(self, name: str) -> ContextRecord:
         return ContextRecord(context_window=131_072, max_context_window=131_072)
 
-    def reasoning_for(self, name: str) -> ReasoningCapability | None:
+    def catalog_reasoning_for(self, name: str) -> ReasoningCapability:
         if name == "chat-model":
             return ReasoningCapability(True, ("low", "medium", "high"), "medium")
-        return None
-
-    def reasoning_for_model_id(self, name: str) -> ReasoningCapability | None:
-        return None
+        return ReasoningCapability(False, ("none",), "none")
 
 
 class AntigravityRequestRewriteTests(unittest.TestCase):
@@ -114,7 +111,7 @@ class AntigravityCatalogMiddlewareTests(unittest.TestCase):
         payload = json.loads(messages[1]["body"])
         self.assertEqual(
             [row["modelId"] for row in payload["list"]],
-            ["chat-model:low", "chat-model:medium", "chat-model:high", "chat-model:max"],
+            ["chat-model:low", "chat-model:medium", "chat-model:high"],
         )
         self.assertTrue(all(row["maxTokens"] == 131_072 for row in payload["list"]))
         headers = {key.lower(): value for key, value in messages[0]["headers"]}
@@ -150,10 +147,10 @@ class AntigravityCatalogMiddlewareTests(unittest.TestCase):
         payload = json.loads(messages[1]["body"])
         self.assertEqual(
             [row["modelId"] for row in payload["list"]],
-            ["alpha:low", "alpha:high", "alpha:max", "beta:low", "beta:medium", "beta:max"],
+            ["alpha:low", "alpha:high", "beta:low", "beta:medium"],
         )
-        self.assertEqual([row["maxTokens"] for row in payload["list"]], [111_111] * 3 + [333_333] * 3)
-        self.assertEqual([row["maxOutputTokens"] for row in payload["list"]], [2_222] * 3 + [4_444] * 3)
+        self.assertEqual([row["maxTokens"] for row in payload["list"]], [111_111] * 2 + [333_333] * 2)
+        self.assertEqual([row["maxOutputTokens"] for row in payload["list"]], [2_222] * 2 + [4_444] * 2)
 
     def test_a_plain_listing_is_untouched(self) -> None:
         messages = asyncio.run(

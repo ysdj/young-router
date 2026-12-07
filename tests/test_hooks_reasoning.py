@@ -184,14 +184,7 @@ class HookReasoningMappingTests(HookTestCase):
         self.assertIsNone(hooks._with_model_reasoning_mapping(unknown))
 
     def test_a_client_ultra_is_clamped_onto_the_hardest_mapped_level(self) -> None:
-        """``ultra`` is the listing's top tier, never a word sent upstream.
-
-        A published listing states ``ultra`` beside every ``max`` because the
-        client's own models do, but the route's capability stops at the levels
-        a provider maps.  A client that then asks for ``ultra`` has to land on
-        ``max`` here -- forwarding the tier name verbatim would hand an
-        upstream a reasoning effort it has never heard of.
-        """
+        """An old client may still send a tier the deployment doesn't declare."""
 
         hooks, _ = load_hook_module()
         root = Path(self.create_temp_dir())
@@ -243,15 +236,14 @@ class HookReasoningMappingTests(HookTestCase):
         assert mapped is not None
         self.assertEqual("high", mapped["reasoning_effort"])
 
-    def test_messages_effort_is_clamped_up_to_the_nearest_level_a_route_serves(self) -> None:
+    def test_messages_effort_uses_the_nearest_level_and_prefers_high_on_a_tie(self) -> None:
         """Claude clients state depth as ``output_config.effort``, not ``reasoning_effort``.
 
         Claude Desktop's Effort control offers its own ladder (``low`` through
         ``max``) for every model it lists, while a route only serves the levels
         its provider maps.  A tier the route does not serve therefore has to be
-        reconciled here, and the rule is Pi's: take the nearest *higher* level,
-        and only fall back downwards when nothing above is served -- asking for
-        more thinking must never silently buy less.
+        reconciled here: choose the closest supported level, using the higher
+        one only when the distances are equal.
         """
 
         hooks, _ = load_hook_module()
@@ -289,12 +281,27 @@ class HookReasoningMappingTests(HookTestCase):
 
         # Upwards to the nearest served level.
         self.assertEqual("high", effort("medium"))
+        self.assertEqual("low", effort("minimal"))
         self.assertEqual("high", effort("xhigh"))
         self.assertEqual("high", effort("max"))
         self.assertEqual("high", effort("ultra"))
         # A level the route serves is left exactly as the client stated it.
         self.assertEqual("low", effort("low"))
         self.assertEqual("none", effort("none"))
+
+    def test_neon_legacy_max_reaches_the_documented_xhigh_on_both_wires(self) -> None:
+        hooks, _ = load_hook_module()
+        root = Path(self.create_temp_dir())
+        self._configure_pi_cache(root, {"google/gemini-4-neon": self._record({
+            "off": None, "minimal": None, "low": "low", "medium": "medium",
+            "high": "high", "xhigh": "xhigh", "max": None,
+        })})
+        request = {"model": "openai/gemini-4-neon", "reasoning_effort": "max"}
+        mapped = hooks._with_model_reasoning_mapping(request)
+        self.assertEqual("xhigh", mapped["reasoning_effort"])
+        translated = hooks._with_google_thinking_level(mapped)
+        self.assertNotIn("reasoning_effort", translated)
+        self.assertEqual("xhigh", translated["extra_body"]["extra_body"]["google"]["thinking_config"]["thinking_level"])
 
     async def test_pre_call_hook_applies_pi_mapping_after_deployment_selection(self) -> None:
         hooks, _ = load_hook_module()

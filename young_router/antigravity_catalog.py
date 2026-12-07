@@ -10,12 +10,13 @@ context.
 
 The App gathers a model's reasoning variants into one picker row when their
 names end ``(Low)``/``(Medium)``/``(High)``/``(XHigh)``/``(Max)`` and sends the
-chosen id verbatim.  The gateway therefore lists a route as
-``<public>:<level>`` as far as the App's 32-entry catalog allows, and the data
-plane strips that suffix into the request's reasoning effort when the client
-did not state one.  This module owns both halves of that spelling, so the
-catalog a Core-driven save starts on and the catalog the proxy serves cannot
-disagree about which ids exist.
+chosen id verbatim.  Both integrations therefore spell a route as
+``<public>:<level>``.  The gateway lists those rows inside its 32-entry limit
+(``gateway_entries``); the native-catalog bridge lists every row without that
+limit (``bridge_entries``).  The data plane strips the suffix into the
+request's reasoning effort when the client did not state one.  This module owns
+both halves of that spelling, so the rows a save starts on and the ids the
+proxy serves cannot disagree about which levels exist.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 
 from .core.model_catalog import route_serves_only_generation
-from .core.model_contexts import ModelContextRegistry, published_reasoning_levels
+from .core.model_contexts import ModelContextRegistry
 
 
 #: The wire value Antigravity's settings state for an OpenAI-compatible
@@ -41,14 +42,14 @@ LEVEL_NAMES = {
     "low": "Low",
     "medium": "Medium",
     "high": "High",
-    "xhigh": "XHigh",
+    "xhigh": "Extra High",
     "max": "Max",
 }
 
-#: Antigravity's language server keeps the first 32 catalog entries and drops
-#: the rest ("exceeded the maximum placeholder limit (32)").  Listing every
-#: route once, then spending the remaining places on variants, is what keeps a
-#: long router's models visible instead of turning them into reasoning rows.
+#: Antigravity's gateway keeps the first 32 catalog entries and drops the
+#: rest.  Listing every route once, then spending the remaining places on
+#: variants, is what keeps a long router's models visible instead of turning
+#: them into reasoning rows.  The native-catalog bridge has no such bound.
 MAX_CATALOG_ENTRIES = 32
 
 #: The app caps output for a model it does not know at 4K tokens; a gateway
@@ -128,9 +129,8 @@ def _declared_levels(
     The authenticated OpenAI listing already carries ``supported_efforts``;
     using it keeps the picker's levels the same ones the data plane states and
     avoids a second, registry-only lookup disagreeing with the row.  A row that
-    does not carry them falls back to the registry.  ``published_reasoning_levels``
-    is the ladder every other listing publishes; it tops a thinking route out at
-    ``max`` (and Codex's ``ultra``), and Antigravity has no ``ultra`` row.
+    does not carry them uses the same registry policy as the listing.
+    Antigravity has no ``ultra`` row.
     One level is no choice -- the App shows such a model once, by its plain
     name -- so only two or more become variants.
     """
@@ -146,16 +146,12 @@ def _declared_levels(
         )
     else:
         try:
-            capability = registry.reasoning_for(name) or registry.reasoning_for_model_id(name)
+            levels = registry.catalog_reasoning_for(name).supported_levels
         except Exception:
             return ()
-        if capability is None or not capability.supported_levels:
-            return ()
-        levels = capability.supported_levels
     if not levels:
         return ()
-    published = published_reasoning_levels(levels)
-    selected = tuple(level for level in REASONING_LEVELS if level in published)
+    selected = tuple(level for level in REASONING_LEVELS if level in levels)
     return selected if len(selected) >= 2 else ()
 
 
@@ -172,7 +168,7 @@ def _thinks(
             for level in raw
         )
     try:
-        capability = registry.reasoning_for(name) or registry.reasoning_for_model_id(name)
+        capability = registry.catalog_reasoning_for(name)
     except Exception:
         return False
     if capability is None:
@@ -276,7 +272,7 @@ def listing_facts(rows: Sequence[object]) -> dict[str, dict[str, object]]:
     return facts
 
 
-def catalog_entries(
+def gateway_entries(
     names: Sequence[str],
     *,
     registry: ModelContextRegistry | None = None,
@@ -381,11 +377,63 @@ def catalog_entries(
     return entries[:limit]
 
 
+def bridge_entries(
+    names: Sequence[str],
+    *,
+    registry: ModelContextRegistry | None = None,
+    facts: Mapping[str, Mapping[str, object]] | None = None,
+) -> list[dict[str, object]]:
+    """Build the entries the native-catalog bridge writes.
+
+    Every conversational route is listed once; a route with at least two
+    levels is listed once per level so the App groups them into one row with
+    an effort menu.  A route with no level is listed by its plain id, and a
+    generator is left out: its model has no conversation for the picker to
+    hold.  The bridge has no 32-entry limit, so this is the full roster.
+    """
+
+    resolved = registry or ModelContextRegistry()
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for value in names:
+        if not isinstance(value, str):
+            continue
+        name = value.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        try:
+            if route_serves_only_generation(name, registry=resolved):
+                continue
+        except Exception:
+            pass
+        ordered.append(name)
+    ordered.sort(key=str.casefold)
+    if not ordered:
+        return []
+
+    entries: list[dict[str, object]] = []
+    for name in ordered:
+        levels = _declared_levels(resolved, name, facts)
+        if len(levels) >= 2:
+            for level in levels:
+                entry = _entry(resolved, name, level, facts)
+                if entry is not None:
+                    entries.append(entry)
+        else:
+            entry = _entry(resolved, name, None, facts)
+            if entry is not None:
+                entries.append(entry)
+    return entries
+
+
 def default_model_id(
     names: Sequence[str],
     *,
     registry: ModelContextRegistry | None = None,
+    facts: Mapping[str, Mapping[str, object]] | None = None,
     limit: int = MAX_CATALOG_ENTRIES,
+    current: str = "",
 ) -> str:
     """The ``models.defaultModelId`` a save writes, or ``""`` when nothing fits.
 
@@ -395,16 +443,23 @@ def default_model_id(
     its first listed level otherwise; both are rows the catalog states.
     """
 
-    entries = catalog_entries(names, registry=registry, limit=limit)
-    if not entries:
+    ids = [str(entry["modelId"]) for entry in gateway_entries(
+        names, registry=registry, facts=facts, start=current, limit=limit,
+    )]
+    if not ids:
         return ""
-    first = str(entries[0].get("modelId") or "")
-    base = first.rsplit(":", 1)[0] if ":" in first else first
-    for entry in entries:
-        model_id = str(entry.get("modelId") or "")
-        if model_id == f"{base}:medium":
-            return model_id
-    return first
+    if current in ids:
+        return current
+
+    def base(model_id: str) -> str:
+        variant = split_model_id(model_id, names)
+        return variant[0] if variant is not None else model_id
+
+    start = base(current) if current else base(ids[0])
+    same_model = [model_id for model_id in ids if base(model_id) == start]
+    choices = same_model or [model_id for model_id in ids if base(model_id) == base(ids[0])]
+    medium = f"{base(choices[0])}:medium"
+    return medium if medium in choices else choices[0]
 
 
 __all__ = [
@@ -416,7 +471,8 @@ __all__ = [
     "LEVEL_NAMES",
     "MAX_CATALOG_ENTRIES",
     "REASONING_LEVELS",
-    "catalog_entries",
+    "bridge_entries",
+    "gateway_entries",
     "listing_facts",
     "catalog_url",
     "default_model_id",

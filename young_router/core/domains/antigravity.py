@@ -10,6 +10,13 @@ Antigravity then calls ``/v1/chat/completions`` for turns and
 reasoning variants come from the same routing document as every other client;
 this domain only starts the client on an id the proxy's catalog publishes,
 preferring the model's middle reasoning level.
+
+The gateway keeps at most 32 catalog entries, so a roster above that uses the
+native-catalog bridge instead.  The bridge starts a standalone loopback proxy
+and points Antigravity's login shell at it with ``CLOUD_CODE_URL``; it does not
+patch or re-sign ``app.asar``, but that native path keeps Google sign-in.  The
+two integrations are mutually exclusive: the bridge replaces the client's
+inference endpoint, and the gateway mode is removed before it is installed.
 """
 
 from __future__ import annotations
@@ -19,10 +26,10 @@ import hashlib
 import json
 from pathlib import Path
 import stat
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
 
-from ... import antigravity_catalog
+from ... import antigravity_addon, antigravity_catalog
 from ..model_contexts import ModelContextRegistry, default_context_cache_path
 from ..persistence import (
     PersistenceError,
@@ -44,12 +51,15 @@ from ._shared_api import local_proxy_endpoint
 DOMAIN_NAME = "antigravity"
 STATE_FILE_NAME = "antigravity-gateway.json"
 PRIMARY_DOCUMENT = "config"
-_DOCUMENTS = (PRIMARY_DOCUMENT,)
+NATIVE_MODELS_DOCUMENT = "custom_models"
+_DOCUMENTS = (PRIMARY_DOCUMENT, NATIVE_MODELS_DOCUMENT)
 _JSON_DOCUMENT_NAMES = {
     PRIMARY_DOCUMENT: ("config", "config.json", "primary"),
+    NATIVE_MODELS_DOCUMENT: (NATIVE_MODELS_DOCUMENT, antigravity_addon.CONFIG_FILE),
 }
 _FILE_LABELS = {
     PRIMARY_DOCUMENT: "Antigravity settings",
+    NATIVE_MODELS_DOCUMENT: antigravity_addon.CONFIG_FILE,
 }
 
 
@@ -118,6 +128,8 @@ class AntigravitySettingsDomain:
             runtime_root, runtime_settings_path, runtime_config_path
         )
         self.state_path = self.app_state_root / STATE_FILE_NAME
+        self.native_data_dir = antigravity_addon.DEFAULT_DATA_DIR
+        self._gateway_catalog_overflow = 0
         self.revision = 0
         self._stash: dict[str, Any] = {}
         self._raw: dict[str, Any] = {}
@@ -128,9 +140,11 @@ class AntigravitySettingsDomain:
     # -- paths and reading -------------------------------------------------
 
     def _path(self, document: str) -> Path:
-        if document != PRIMARY_DOCUMENT:
-            raise DomainError("The requested Antigravity document is unavailable")
-        return self.settings_path
+        if document == PRIMARY_DOCUMENT:
+            return self.settings_path
+        if document == NATIVE_MODELS_DOCUMENT:
+            return self.native_data_dir / antigravity_addon.CONFIG_FILE
+        raise DomainError("The requested Antigravity document is unavailable")
 
     def _document_for_name(self, value: object) -> str:
         if not isinstance(value, str) or not value.strip():
@@ -155,14 +169,20 @@ class AntigravitySettingsDomain:
             raise DomainError("The Antigravity settings must be UTF-8") from None
         return text, data, True
 
-    def _load(self) -> dict[str, Any]:
-        config_text, config_bytes, config_exists = self._read_document(PRIMARY_DOCUMENT)
-        self._baseline_bytes = {PRIMARY_DOCUMENT: config_bytes}
-        self._raw = {
-            "config_text": config_text,
-            "config_exists": config_exists,
-            "config_delete": False,
+    def _load_document(self, document: str) -> dict[str, Any]:
+        text, data, exists = self._read_document(document)
+        self._baseline_bytes[document] = data
+        state = {
+            f"{document}_text": text,
+            f"{document}_exists": exists,
+            f"{document}_delete": False,
         }
+        self._raw.update(state)
+        return state
+
+    def _load(self) -> None:
+        for document in _DOCUMENTS:
+            self._load_document(document)
         try:
             loaded = read_json(self.state_path, default={})
         except PersistenceError:
@@ -173,7 +193,6 @@ class AntigravitySettingsDomain:
             if isinstance(remembered, Mapping)
             else {}
         )
-        return copy.deepcopy(self._raw)
 
     def reload(self) -> dict[str, Any]:
         self._load()
@@ -188,6 +207,8 @@ class AntigravitySettingsDomain:
         include_sensitive: bool = True,
     ) -> str:
         selected = self._document_for_name(document)
+        if selected == NATIVE_MODELS_DOCUMENT and not self._raw.get("custom_models_exists"):
+            raise DomainError("The Antigravity model file does not exist")
         return _text(self._draft.get(f"{selected}_text"))
 
     def baseline_text(self, document: object = PRIMARY_DOCUMENT) -> str:
@@ -214,7 +235,7 @@ class AntigravitySettingsDomain:
             dict(models) if isinstance(models, Mapping) else {},
         )
 
-    def uses_local_api(self) -> bool:
+    def _has_local_gateway(self) -> bool:
         payload = self._draft
         gateway, _models = self._gateway_and_models(payload, PRIMARY_DOCUMENT)
         origin, _key = self._effective_local_endpoint()
@@ -222,31 +243,20 @@ class AntigravitySettingsDomain:
             gateway.get("url"), origin
         )
 
-    def uses_yrapi_api(self) -> bool:
+    def _uses_managed_gateway(self) -> bool:
         """Whether both gateway identity halves are the ones this app writes."""
 
-        payload = self._draft
         origin, key = self._effective_local_endpoint()
         if not origin or not key:
             return False
-        expected_list = antigravity_catalog.catalog_url(origin)
-        for document in _DOCUMENTS:
-            value = _json_document(_text(payload.get(f"{document}_text")))
-            if value is None:
-                return False
-            gateway = value.get("gateway")
-            models = value.get("models")
-            if not isinstance(gateway, Mapping) or not isinstance(models, Mapping):
-                return False
-            if (
-                gateway.get("enabled") is not True
-                or not _same_url(gateway.get("url"), origin)
-                or gateway.get("wireProtocol") != antigravity_catalog.GATEWAY_WIRE_PROTOCOL
-                or gateway.get("apiKey") != key
-                or not _same_url(models.get("listSource"), expected_list)
-            ):
-                return False
-        return True
+        gateway, models = self._gateway_and_models(self._raw, PRIMARY_DOCUMENT)
+        return (
+            gateway.get("enabled") is True
+            and _same_url(gateway.get("url"), origin)
+            and gateway.get("wireProtocol") == antigravity_catalog.GATEWAY_WIRE_PROTOCOL
+            and gateway.get("apiKey") == key
+            and _same_url(models.get("listSource"), antigravity_catalog.catalog_url(origin))
+        )
 
     def _validation_errors(self, payload: Mapping[str, Any] | None = None) -> list[str]:
         source = self._draft if payload is None else payload
@@ -255,6 +265,13 @@ class AntigravitySettingsDomain:
             if source.get(f"{document}_delete") is True:
                 continue
             text = _text(source.get(f"{document}_text"))
+            if document == NATIVE_MODELS_DOCUMENT:
+                if text != self._raw.get(f"{document}_text"):
+                    try:
+                        antigravity_addon.parse_model_document(text)
+                    except antigravity_addon.AddonError as exc:
+                        errors.append(str(exc))
+                continue
             value = _json_document(text)
             if value is None:
                 errors.append(f"{_FILE_LABELS[document]} is not a JSON object")
@@ -283,6 +300,127 @@ class AntigravitySettingsDomain:
                     errors.append(f"{_FILE_LABELS[document]}.models.list must be an array")
         return errors
 
+    # -- native-catalog bridge --------------------------------------------
+
+    def _api_mode(self) -> str:
+        if self._uses_managed_gateway():
+            return "gateway"
+        if antigravity_addon.env_installed(self.native_data_dir):
+            return "native"
+        return "off"
+
+    def _require_clean_draft(self) -> None:
+        if self._draft != self._raw:
+            raise DomainError("Apply or discard the Antigravity settings before switching the API")
+
+    def _install_bridge(self, entries: Sequence[Mapping[str, object]]) -> None:
+        root = antigravity_addon.staged_root()
+        if root is None or not antigravity_addon.available(root):
+            raise DomainError("The Antigravity bridge is not bundled with this build")
+        source = antigravity_addon.official_app()
+        if source is None:
+            raise DomainError("Antigravity is not installed")
+        # The gateway and the environment route replace the same client
+        # setting. A save made by the gateway mode is taken back before the
+        # environment block is written.
+        if self._has_local_gateway():
+            self._commit_gateway()
+        antigravity_addon.install_env(root, source, self.native_data_dir, entries)
+        self._draft.update(self._load_document(NATIVE_MODELS_DOCUMENT))
+
+    def _remove_bridge(self) -> None:
+        data = self.native_data_dir
+        if not antigravity_addon.env_present(data):
+            return
+        root = antigravity_addon.staged_root()
+        if root is None or not antigravity_addon.available(root):
+            raise DomainError("The Antigravity bridge is not bundled with this build")
+        antigravity_addon.remove_env(root, data)
+        self._draft.update(self._load_document(NATIVE_MODELS_DOCUMENT))
+
+    def _commit_gateway(self, *, default_model: str | None = None) -> None:
+        stash = copy.deepcopy(self._stash)
+        try:
+            if default_model is not None:
+                self._stage_local_api(default_model)
+                self._remove_bridge()
+            else:
+                self._stage_leave_local_api()
+            self.apply()
+        except Exception:
+            self._draft = copy.deepcopy(self._raw)
+            self._stash = stash
+            raise
+
+    def _set_api(self, enabled: bool) -> None:
+        self._require_clean_draft()
+        try:
+            if enabled:
+                catalog = antigravity_addon.read_router_catalog(self.runtime_config_path)
+                assert catalog is not None  # Explicit enable also accepts the configured routes.
+                registry = self._registry()
+                entries = catalog.native_models(registry)
+                if not entries:
+                    raise DomainError(
+                        "Young Router exposes no models for Antigravity",
+                        code="antigravity_catalog_unavailable",
+                    )
+                if len(entries) > antigravity_catalog.MAX_CATALOG_ENTRIES:
+                    self._install_bridge(entries)
+                else:
+                    model = antigravity_catalog.default_model_id(catalog.names, registry=registry, facts=catalog.facts)
+                    self._commit_gateway(default_model=model)
+            else:
+                self._remove_bridge()
+                if self._has_local_gateway():
+                    self._commit_gateway()
+            self._gateway_catalog_overflow = 0
+        except antigravity_addon.AddonError as exc:
+            raise DomainError(str(exc), code=exc.code) from None
+
+    def refresh_model_list(self) -> Literal["unchanged", "projected", "written"]:
+        """Reconcile our files with an answered listing without switching modes."""
+
+        mode = self._api_mode()
+        if mode == "off" or self._draft != self._raw:
+            return "unchanged"
+        catalog = antigravity_addon.read_router_catalog(self.runtime_config_path, live_only=True)
+        if catalog is None:
+            # A proxy that hasn't answered is different from an empty catalog.
+            return "unchanged"
+        registry = self._registry()
+        entries = catalog.native_models(registry)
+        if mode == "native":
+            previous = self._baseline_bytes[NATIVE_MODELS_DOCUMENT]
+            antigravity_addon.write_models(self._path(NATIVE_MODELS_DOCUMENT), entries)
+            self._draft.update(self._load_document(NATIVE_MODELS_DOCUMENT))
+            if self._baseline_bytes[NATIVE_MODELS_DOCUMENT] == previous:
+                return "unchanged"
+            self.revision += 1
+            return "written"
+
+        _gateway, models = self._gateway_and_models(self._raw, PRIMARY_DOCUMENT)
+        current = _text(models.get("defaultModelId"))
+        default = antigravity_catalog.default_model_id(
+            catalog.names, registry=registry, facts=catalog.facts, current=current,
+        )
+        if default != current:
+            try:
+                self._stage_default_model(default)
+                self.apply()
+            except Exception:
+                self._draft = copy.deepcopy(self._raw)
+                raise
+        count = len(entries)
+        overflow = count if count > antigravity_catalog.MAX_CATALOG_ENTRIES else 0
+        observation_changed = self._gateway_catalog_overflow != overflow
+        if observation_changed:
+            self._gateway_catalog_overflow = overflow
+            self.revision += 1
+        if default != current:
+            return "written"
+        return "projected" if observation_changed else "unchanged"
+
     def snapshot(self) -> dict[str, Any]:
         payload = self._draft
         gateway, models = self._gateway_and_models(payload, PRIMARY_DOCUMENT)
@@ -291,12 +429,15 @@ class AntigravitySettingsDomain:
         warnings: list[str] = []
         if not errors and gateway.get("enabled") is True and not gateway.get("url"):
             warnings.append("Antigravity gateway is enabled but has no URL")
+        api_mode = self._api_mode()
         return {
             "domain": DOMAIN_NAME,
             "revision": self.revision,
             "config_exists": bool(payload.get("config_exists")),
-            "uses_local_api": self.uses_local_api(),
-            "uses_yrapi_api": self.uses_yrapi_api(),
+            "custom_models_exists": bool(self._raw.get("custom_models_exists")),
+            "api_mode": api_mode,
+            "gateway_catalog_overflow": self._gateway_catalog_overflow if api_mode == "gateway" else 0,
+            "client_available": antigravity_addon.official_app() is not None,
             "gateway_enabled": gateway.get("enabled") is True,
             "gateway_url": origin if _same_url(gateway.get("url"), origin) else "",
             "default_model": models.get("defaultModelId") if isinstance(models.get("defaultModelId"), str) else "",
@@ -308,7 +449,7 @@ class AntigravitySettingsDomain:
 
     def draft_state(self) -> object:
         return {
-            "config_text": _text(self._draft.get("config_text")),
+            **{f"{document}_text": _text(self._draft.get(f"{document}_text")) for document in _DOCUMENTS},
             "config_delete": bool(self._draft.get("config_delete")),
         }
 
@@ -344,21 +485,6 @@ class AntigravitySettingsDomain:
         except Exception:
             return []
 
-    def _catalog_default_model(self, preferred: object = None) -> str:
-        names = self._configured_names()
-        if not names:
-            raise DomainError("Young Router exposes no models for Antigravity")
-        entries = antigravity_catalog.catalog_entries(names, registry=self._registry())
-        if not entries:
-            raise DomainError("Young Router exposes no models for Antigravity")
-        if isinstance(preferred, str) and preferred.strip():
-            wanted = preferred.strip()
-            for entry in entries:
-                if entry.get("modelId") == wanted:
-                    return wanted
-            raise DomainError("The selected model is not in Antigravity's catalog")
-        return antigravity_catalog.default_model_id(names, registry=self._registry())
-
     def _stashed(self, document: str) -> dict[str, Any] | None:
         value = self._stash.get(document)
         return dict(value) if isinstance(value, Mapping) else None
@@ -374,47 +500,37 @@ class AntigravitySettingsDomain:
             "models": copy.deepcopy(models) if isinstance(models, Mapping) else None,
         }
 
-    def _stage_local_api(self, preferred: object = None) -> None:
+    def _draft_config(self) -> dict[str, Any]:
+        value = _json_document(_text(self._draft.get("config_text")))
+        if value is None:
+            raise DomainError("Antigravity settings are not a JSON object")
+        return value
+
+    def _stage_local_api(self, default_model: str) -> None:
         origin, key = self._effective_local_endpoint()
         if not origin or not key:
             raise DomainError("The local proxy's address and key could not be read")
-        default_model = self._catalog_default_model(preferred)
         list_source = antigravity_catalog.catalog_url(origin)
-        for document in _DOCUMENTS:
-            text = _text(self._draft.get(f"{document}_text"))
-            value = _json_document(text)
-            if value is None:
-                raise DomainError(f"{_FILE_LABELS[document]} is not a JSON object")
-            self._remember_block(
-                document,
-                value,
-                existed=bool(self._draft.get(f"{document}_exists")),
-            )
-            previous_gateway = value.get("gateway")
-            previous_models = value.get("models")
-            ours = (
-                isinstance(previous_gateway, Mapping)
-                and _same_url(previous_gateway.get("url"), origin)
-                and previous_gateway.get("apiKey") == key
-            )
-            gateway = copy.deepcopy(previous_gateway) if ours and isinstance(previous_gateway, Mapping) else {}
-            gateway.update(
-                {
-                    "enabled": True,
-                    "url": origin,
-                    "apiKey": key,
-                    "wireProtocol": antigravity_catalog.GATEWAY_WIRE_PROTOCOL,
-                }
-            )
-            models = copy.deepcopy(previous_models) if ours and isinstance(previous_models, Mapping) else {}
-            models.pop("list", None)
-            models["defaultModelId"] = default_model
-            models["listSource"] = list_source
-            value["gateway"] = gateway
-            value["models"] = models
-            self._draft[f"{document}_text"] = _rendered(value)
-            self._draft[f"{document}_exists"] = True
-            self._draft[f"{document}_delete"] = False
+        value = self._draft_config()
+        previous_gateway = value.get("gateway")
+        previous_models = value.get("models")
+        ours = (
+            isinstance(previous_gateway, Mapping)
+            and _same_url(previous_gateway.get("url"), origin)
+            and previous_gateway.get("apiKey") == key
+        )
+        if not ours:
+            self._remember_block(PRIMARY_DOCUMENT, value, existed=bool(self._draft.get("config_exists")))
+        gateway = dict(previous_gateway) if ours else {}
+        gateway.update(
+            enabled=True, url=origin, apiKey=key, wireProtocol=antigravity_catalog.GATEWAY_WIRE_PROTOCOL,
+        )
+        models = dict(previous_models) if ours and isinstance(previous_models, Mapping) else {}
+        models.pop("list", None)
+        models["defaultModelId"] = default_model
+        models["listSource"] = list_source
+        value.update(gateway=gateway, models=models)
+        self._draft.update(config_text=_rendered(value), config_exists=True, config_delete=False)
         self.revision += 1
 
     def _restore_block(self, document: str, value: dict[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -429,30 +545,23 @@ class AntigravitySettingsDomain:
         return value, bool(stashed.get("existed") is False and not value)
 
     def _stage_leave_local_api(self) -> None:
-        for document in _DOCUMENTS:
-            text = _text(self._draft.get(f"{document}_text"))
-            value = _json_document(text)
-            if value is None:
-                raise DomainError(f"{_FILE_LABELS[document]} is not a JSON object")
-            stashed = self._stashed(document)
+        value = self._draft_config()
+        if self._stashed(PRIMARY_DOCUMENT) is not None:
+            value, delete = self._restore_block(PRIMARY_DOCUMENT, value)
+        else:
+            # Only the local gateway can be removed without a saved original.
             delete = False
-            if stashed is not None:
-                value, delete = self._restore_block(document, value)
-            else:
-                # No remembered gateway: this app's block is the only one it
-                # may remove.  A foreign gateway is the user's own and stays.
-                gateway = value.get("gateway")
-                origin, key = self._effective_local_endpoint()
-                if (
-                    isinstance(gateway, Mapping)
-                    and origin
-                    and _same_url(gateway.get("url"), origin)
-                    and gateway.get("apiKey") == key
-                ):
-                    value.pop("gateway", None)
-                    value.pop("models", None)
-            self._draft[f"{document}_text"] = _rendered(value)
-            self._draft[f"{document}_delete"] = delete
+            gateway = value.get("gateway")
+            origin, key = self._effective_local_endpoint()
+            if (
+                isinstance(gateway, Mapping)
+                and origin
+                and _same_url(gateway.get("url"), origin)
+                and gateway.get("apiKey") == key
+            ):
+                value.pop("gateway", None)
+                value.pop("models", None)
+        self._draft.update(config_text=_rendered(value), config_delete=delete)
         self.revision += 1
 
     def _set_default_model(self, value: object) -> None:
@@ -460,20 +569,22 @@ class AntigravitySettingsDomain:
         if not model:
             raise DomainError("A model is required")
         names = self._configured_names()
-        entries = antigravity_catalog.catalog_entries(names, registry=self._registry()) if names else []
+        entries = antigravity_catalog.gateway_entries(names, registry=self._registry()) if names else []
         if entries and model not in {str(entry.get("modelId")) for entry in entries}:
             raise DomainError("The selected model is not in Antigravity's catalog")
-        for document in _DOCUMENTS:
-            text = _text(self._draft.get(f"{document}_text"))
-            value_map = _json_document(text)
-            if value_map is None:
-                raise DomainError(f"{_FILE_LABELS[document]} is not a JSON object")
-            models = value_map.get("models")
-            models = dict(models) if isinstance(models, Mapping) else {}
-            models["defaultModelId"] = model
-            value_map["models"] = models
-            self._draft[f"{document}_text"] = _rendered(value_map)
+        self._stage_default_model(model)
         self.revision += 1
+
+    def _stage_default_model(self, model: str) -> None:
+        value = self._draft_config()
+        existing = value.get("models")
+        models = dict(existing) if isinstance(existing, Mapping) else {}
+        if model:
+            models["defaultModelId"] = model
+        else:
+            models.pop("defaultModelId", None)
+        value["models"] = models
+        self._draft["config_text"] = _rendered(value)
 
     def dispatch(self, action: str, payload: object | None = None) -> dict[str, Any]:
         name = _action_name(action)
@@ -483,10 +594,13 @@ class AntigravitySettingsDomain:
             text = data.get("text", data.get("raw_json", ""))
             self._draft[f"{document}_text"] = _staged_text(text)
             self._draft[f"{document}_delete"] = False
-        elif name in {"use_local_api", "uselocalapi"}:
-            self._stage_local_api(data.get("model"))
-        elif name in {"leave_local_api", "leavelocalapi"}:
-            self._stage_leave_local_api()
+        elif name == "antigravity_api_set":
+            enabled = data.get("enabled")
+            if not isinstance(enabled, bool):
+                raise DomainError("The Antigravity API switch requires an on or off value")
+            self._set_api(enabled)
+            self.revision += 1
+            return {"applied": True, **self.snapshot()}
         elif name in {"set_default_model", "setdefaultmodel"}:
             self._set_default_model(data.get("model"))
         elif name in {"reset", "cancel", "reload", "restore_defaults"}:
@@ -516,16 +630,23 @@ class AntigravitySettingsDomain:
     def apply(self, payload: object | None = None) -> dict[str, Any]:
         if payload is not None:
             data = _mapping(payload)
-            if "config_text" in data:
-                self._draft["config_text"] = _staged_text(data["config_text"])
+            for document in _DOCUMENTS:
+                field = f"{document}_text"
+                if field in data:
+                    self._draft[field] = _staged_text(data[field])
         validation = self.validate()
         if not validation["valid"]:
             raise DomainError(validation["issues"][0]["message"])
-        for document in _DOCUMENTS:
+        changed = [
+            document for document in _DOCUMENTS
+            if self._draft.get(f"{document}_delete") is True
+            or self._draft.get(f"{document}_text") != self._raw.get(f"{document}_text")
+        ]
+        for document in changed:
             if self._disk_bytes(document) != self._baseline_bytes.get(document):
                 raise DomainError("Antigravity settings changed on disk; reload and try again")
         written: list[str] = []
-        for document in _DOCUMENTS:
+        for document in changed:
             path = self._path(document)
             if self._draft.get(f"{document}_delete") is True:
                 try:
@@ -533,38 +654,33 @@ class AntigravitySettingsDomain:
                 except FileNotFoundError:
                     pass
                 except OSError:
-                    raise DomainError(f"{_FILE_LABELS[document]} could not be removed") from None
+                    raise DomainError(
+                        f"{_FILE_LABELS[document]} could not be removed",
+                        code="antigravity_settings_save_failed",
+                    ) from None
                 written.append(document)
                 continue
             text = _text(self._draft.get(f"{document}_text"))
-            # An untouched document is not rewritten.  Without this, editing
-            # one file would create the other one as an empty JSON document
-            # the client then starts reading as its whole settings.
-            if text == _text(self._raw.get(f"{document}_text")):
-                continue
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_text(path, text)
-            except OSError:
-                raise DomainError(f"{_FILE_LABELS[document]} could not be written") from None
+            except (OSError, PersistenceError) as exc:
+                raise DomainError(
+                    str(exc) if isinstance(exc, PersistenceError) else f"{_FILE_LABELS[document]} could not be written",
+                    code="antigravity_settings_save_failed",
+                ) from None
             written.append(document)
-        # A remembered gateway is only discarded when this write no longer
-        # leaves this app's gateway in the document.  Editing an unrelated key
-        # while connected must keep the stash that the switch's off position
-        # returns to.
+        if PRIMARY_DOCUMENT in written:
+            self._persist_gateway_restore_data()
+        self._load()
+        self._draft = copy.deepcopy(self._raw)
+        self.revision += 1
+        return {"applied": True, **self.snapshot(), "written": written}
+
+    def _persist_gateway_restore_data(self) -> None:
         origin, key = self._effective_local_endpoint()
-        still_ours = False
-        for document in _DOCUMENTS:
-            value = _json_document(_text(self._draft.get(f"{document}_text")))
-            gateway = value.get("gateway") if isinstance(value, dict) else None
-            if (
-                isinstance(gateway, Mapping)
-                and origin
-                and _same_url(gateway.get("url"), origin)
-                and gateway.get("apiKey") == key
-            ):
-                still_ours = True
-                break
+        gateway, _models = self._gateway_and_models(self._draft, PRIMARY_DOCUMENT)
+        still_ours = bool(origin) and _same_url(gateway.get("url"), origin) and gateway.get("apiKey") == key
         if still_ours and self._stash:
             try:
                 self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -582,29 +698,27 @@ class AntigravitySettingsDomain:
             except OSError:
                 pass
             self._stash = {}
-        self._load()
-        self._draft = copy.deepcopy(self._raw)
-        self.revision += 1
-        return {"applied": True, **self.snapshot(), "written": written}
 
     # -- external files ----------------------------------------------------
 
     def client_files(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for document, file_name in ((PRIMARY_DOCUMENT, "config.json"),):
+        for document in _DOCUMENTS:
             path = self._path(document)
             try:
                 details = path.lstat()
                 exists = stat.S_ISREG(details.st_mode)
             except OSError:
                 exists = False
+            if document == NATIVE_MODELS_DOCUMENT and not exists:
+                continue
             rows.append(
                 {
                     "id": f"{DOMAIN_NAME}.{document}",
                     "client": DOMAIN_NAME,
                     "domain": DOMAIN_NAME,
                     "document": document,
-                    "name": file_name,
+                    "name": path.name,
                     "path": str(path),
                     "language": "json",
                     "exists": exists,
@@ -613,7 +727,7 @@ class AntigravitySettingsDomain:
         return rows
 
     def persistence_paths(self) -> tuple[Path, ...]:
-        return (self.settings_path, self.state_path)
+        return (*[self._path(document) for document in _DOCUMENTS], self.state_path)
 
     def external_disk_state(self) -> dict[str, bool]:
         changed = False

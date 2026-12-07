@@ -6,6 +6,7 @@ from unittest import mock
 
 from young_router.core.model_catalog import catalog_payload
 from young_router.core import model_catalog as catalog_module
+from young_router.core.model_contexts import ReasoningCapability
 
 
 def _native_profiles() -> list[dict[str, object]]:
@@ -27,8 +28,7 @@ class ModelCatalogEdgeTests(unittest.TestCase):
         registry.search_tool_capability_for.return_value = None
         registry.route_model_ids.side_effect = lambda name: [name]
         registry.states_image_generation.return_value = False
-        registry.reasoning_for.return_value = None
-        registry.reasoning_for_model_id.return_value = None
+        registry.catalog_reasoning_for.return_value = ReasoningCapability(None, (), None)
         original = copy.deepcopy
         copied: list[str] = []
 

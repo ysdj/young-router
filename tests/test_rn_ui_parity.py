@@ -4638,12 +4638,18 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # switch and per file (plus a trailing one) turned the pane into a
         # stack of separators.
         self.assertIn('{ client: "antigravity", titleKey: "clients.antigravity", hintKey: "clients.antigravityFilesHint" },', self.ui)
+        # One switch selects the gateway or the native proxy. Generated model
+        # files use the same host-owned edit confirmation as other clients.
         self.assertIn('{selectedClient === "antigravity" ? <>', self.ui)
-        # The pane explains the catalog; it does not surface a default model
-        # the client owns and the user cannot edit from here.
+        self.assertIn('label={translate("settings.useLocalApi")}', pane)
+        self.assertIn('onAntigravityApiChange={setAntigravityApi}', self.ui)
+        self.assertNotIn('askAntigravityBridge', self.ui)
+        self.assertNotIn('client="antigravity"', self.ui)
+        self.assertNotIn('translate("antigravity.catalogHint")', self.ui)
         self.assertNotIn("antigravity.defaultModel", self.ui)
         self.assertNotIn("antigravityDefaultModel", self.ui)
-        self.assertNotIn("antigravity.restartHint", self.ui)
+        self.assertIn('file.domain === "antigravity" && file.document === "custom_models"', pane)
+        self.assertIn('message: translate("antigravity.catalogEditBody")', pane)
         self.assertIn('const SETTINGS_FIELD: ViewStyle = { minWidth: 0, alignSelf: "stretch", gap: 2 };', self.ui)
         self.assertIn('const SETTINGS_FIELD_LIST: ViewStyle = { gap: 10 };', self.ui)
         # The client files below the fields start on the fields' own label x.
@@ -11019,6 +11025,38 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.assertNotIn(absent, self.ui)
             self.assertNotIn(absent, self.macos_leaf)
         self.assertNotIn("language_menu", self.windows_leaf)
+
+    def test_the_antigravity_switch_is_one_core_action_without_a_patch_modal(self) -> None:
+        """The switch asks Core directly; there is no patch/copy decision left.
+
+        The environment route is started by Core; a local proxy and the login
+        shell handoff are decided there, never by a hand-drawn scrim.  This
+        test keeps the UI free of the old bridge-choice flow and of the
+        in-pane confirmation machinery.
+        """
+
+        setter = self.ui.split("const setAntigravityApi", 1)[1].split("  // One strip per window.", 1)[0]
+        self.assertEqual(setter.count('enqueueDispatch("antigravity.api.set", { enabled }, "antigravity")'), 1)
+        self.assertIn('"antigravity.savedRestart"', setter)
+        self.assertIn("antigravityState={antigravityState}", self.ui)
+        self.assertNotIn("askAntigravityBridge", self.ui)
+        self.assertNotIn("bridge_choice", self.ui)
+        self.assertNotIn("showConfirmation", setter)
+        self.assertNotIn("install_bridge", self.ui)
+        self.assertNotIn('"inplace"', self.ui)
+        self.assertNotIn("antigravity.choicePatch", self.ui)
+        self.assertNotIn("antigravity.choiceKeepOff", self.ui)
+        self.assertNotIn("antigravity.choiceTitle", self.ui)
+        self.assertNotIn("antigravity.choiceMessage", self.ui)
+        self.assertNotIn("antigravity.copyHint", self.ui)
+        self.assertNotIn("<Modal", self.ui)
+        self.assertNotIn("antigravityChoice", self.ui)
+
+        workspace = self.ui.split("function AssistantSettingsWorkspace(", 1)[1].split(
+            "\nfunction GeneralWorkspace(", 1
+        )[0]
+        self.assertIn('onValueChange={toggleAntigravity}', workspace)
+        self.assertNotIn("accessibilityViewIsModal", workspace)
 
     def test_service_lifecycle_stays_in_the_shared_menu_surface(self) -> None:
         """Lifecycle labels and state-specific enablement are shared by AppKit and WinUI."""

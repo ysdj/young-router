@@ -544,7 +544,7 @@ class ModelCatalogTests(unittest.TestCase):
             "young_router.core.model_catalog.load_native_catalog",
             return_value=[native_profile],
         ):
-            model = catalog_payload(["5.6 Sol"])["models"][0]
+            model = catalog_payload(["gpt-5.6-sol"])["models"][0]
         self.assertEqual("low", model["default_reasoning_level"])
         self.assertEqual(["low", "medium", "high", "xhigh", "max", "ultra"], [item["effort"] for item in model["supported_reasoning_levels"]])
 
@@ -1419,9 +1419,9 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertEqual("medium", capability.default_level)
             self.assertEqual({"none": None, "xhigh": "xhigh", "max": "max"}, capability.thinking_level_map)
 
-            model = catalog_payload(["custom-fable"], registry=registry)["models"][0]
+            model = catalog_payload(["custom-fable"], registry=registry, native_models=[])["models"][0]
             self.assertEqual(
-                ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+                ["minimal", "low", "medium", "high", "xhigh", "max"],
                 [item["effort"] for item in model["supported_reasoning_levels"]],
             )
             self.assertEqual("medium", model["default_reasoning_level"])
@@ -1433,20 +1433,7 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertEqual(capability.supported_levels, cached_capability.supported_levels)
             self.assertEqual(capability.thinking_level_map, cached_capability.thinking_level_map)
 
-    def test_every_reasoning_route_publishes_max_and_ultra_even_without_one(self) -> None:
-        """The client's top tiers are published for a route that maps neither.
-
-        Codex's own resolver does not require ``max``: ``reasoning_effort_for_
-        request`` in ``codex-rs/core/src/client.rs`` takes the model's
-        ``multi_agent_reasoning_effort`` when it is supported, else its ``max``,
-        else its highest supported non-``ultra`` level, and the client's
-        ``ultra_reasoning_uses_highest_non_ultra`` test pins that fallback with
-        ``ultra`` listed on a model that has no ``max``.  So the catalog states
-        the top of the dial for every route that can think at all, and the
-        request path folds the pick onto the hardest level the route maps
-        (``proxy.reasoning._clamp_reasoning_level``).
-        """
-
+    def test_codex_without_a_native_profile_lists_only_the_declared_levels(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             runtime = root / "config.yaml"
@@ -1499,27 +1486,20 @@ class ModelCatalogTests(unittest.TestCase):
             registry = ModelContextRegistry(
                 runtime_config_path=runtime, cache_path=cache, refresh_enabled=False
             )
-            with_max = catalog_payload(["route-with-max"], registry=registry)["models"][0]
-            through_high = catalog_payload(["route-through-high"], registry=registry)[
-                "models"
-            ][0]
+            with_max, through_high = catalog_payload(
+                ["route-with-max", "route-through-high"], registry=registry, native_models=[]
+            )["models"]
             # The capability itself stays provider-wire only: the proxy maps a
             # client's ``ultra`` down rather than sending the word upstream.
             capability = registry.reasoning_for("route-with-max")
             through_high_capability = registry.reasoning_for("route-through-high")
 
         self.assertEqual(
-            ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+            ["minimal", "low", "medium", "high", "xhigh", "max"],
             [item["effort"] for item in with_max["supported_reasoning_levels"]],
         )
         self.assertEqual(
-            "Maximum reasoning with automatic task delegation",
-            with_max["supported_reasoning_levels"][-1]["description"],
-        )
-        # ``route-through-high`` maps nothing above ``high``, and still reads
-        # with the client's top tiers: the pick is folded onto ``high``.
-        self.assertEqual(
-            ["minimal", "low", "medium", "high", "max", "ultra"],
+            ["minimal", "low", "medium", "high"],
             [item["effort"] for item in through_high["supported_reasoning_levels"]],
         )
         self.assertIsNotNone(capability)
@@ -1918,23 +1898,14 @@ class SharedContextCacheTests(unittest.TestCase):
 
         # DeepSeek's own ladder, not the first copy's: low is offered, medium is
         # not, and the hardest tier keeps its published step above it.
-        self.assertEqual(["none", "low", "high", "max", "ultra"], ladders[0])
+        self.assertEqual(["none", "low", "high", "max"], ladders[0])
         # The cache's record order is an accident of the last refresh; it may
         # never be what decides a route's ladder.
         self.assertEqual(ladders[0], ladders[1])
         self.assertEqual(["low", "low"], defaults)
 
-    def test_a_route_ladder_is_the_one_the_request_path_maps(self) -> None:
-        """The catalog and the Pi-facing listing must state one ladder.
-
-        ``reasoning_for`` answers ``None`` for a relay alias whose deployments
-        resolve nothing by their provider-qualified id, and the catalog then
-        kept the inherited native profile's ``low``..``ultra``.  The same route
-        reported ``low``/``high``/``max`` on ``/v1/models``, so one route had two
-        ladders and a default it does not have.  Observed live 2026-11-02 with
-        ``deepseek-v4.1-flash``: catalog ``low``..``ultra``, listing
-        ``off,high,max,ultra``.
-        """
+    def test_a_relay_route_honors_its_own_efforts_and_keeps_codex_ultra(self) -> None:
+        """Borrowing a profile for delegation doesn't borrow its provider efforts."""
 
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory) / "config.yaml"
@@ -2002,7 +1973,7 @@ class SharedContextCacheTests(unittest.TestCase):
         )
         self.assertEqual("high", model["default_reasoning_level"])
 
-    def test_a_custom_route_keeps_ultra_at_its_own_top(self) -> None:
+    def test_a_known_custom_route_keeps_ultra_without_inventing_max(self) -> None:
         """A relay route's ``ultra`` must not inherit a weaker native pin.
 
         Codex sends the model's ``multi_agent_reasoning_effort`` when a person
@@ -2030,7 +2001,17 @@ class SharedContextCacheTests(unittest.TestCase):
                 encoding="utf-8",
             )
             cache = root / "model-contexts.json"
-            cache.write_text(json.dumps(self._cache({})), encoding="utf-8")
+            cache.write_text(
+                json.dumps(self._cache({
+                    "openai/agent-x": {
+                        **self._profile(272_000),
+                        "supported_reasoning_levels": ["low", "medium", "high", "xhigh"],
+                        "default_reasoning_level": "high",
+                    },
+                    "openai/plain-chat": {**self._profile(272_000), "reasoning": False},
+                })),
+                encoding="utf-8",
+            )
             registry = ModelContextRegistry(
                 runtime_config_path=runtime, cache_path=cache, refresh_enabled=False
             )
@@ -2051,14 +2032,21 @@ class SharedContextCacheTests(unittest.TestCase):
                 "young_router.core.model_catalog.load_native_catalog",
                 return_value=[own_model, native],
             ), mock.patch("litellm.model_cost", {}):
-                custom = catalog_payload(["relay-agent"], registry=registry)["models"][0]
-                exact = catalog_payload(["gpt-6.1-sol"], registry=registry)["models"][0]
+                custom, exact, plain = catalog_payload(
+                    ["relay-agent", "gpt-6.1-sol", "plain-chat"], registry=registry
+                )["models"]
 
         self.assertNotIn("multi_agent_reasoning_effort", custom)
-        # Delegation itself stays: ``ultra`` still turns on proactive agents.
+        self.assertEqual("high", custom["default_reasoning_level"])
+        self.assertEqual(
+            ["low", "medium", "high", "xhigh", "ultra"],
+            [entry["effort"] for entry in custom["supported_reasoning_levels"]],
+        )
+        self.assertEqual(native["supported_reasoning_levels"][-1], custom["supported_reasoning_levels"][-1])
         self.assertEqual("v2", custom["multi_agent_version"])
         # The client's own model keeps the pin it declares.
         self.assertEqual("xhigh", exact["multi_agent_reasoning_effort"])
+        self.assertEqual(["none"], [entry["effort"] for entry in plain["supported_reasoning_levels"]])
 
     def test_an_image_route_publishes_only_its_disabled_step(self) -> None:
         """A reasoning slider on an image route is a control that does nothing.
@@ -2122,10 +2110,9 @@ class SharedContextCacheTests(unittest.TestCase):
             [item["effort"] for item in image_model["supported_reasoning_levels"]],
         )
         self.assertEqual("none", image_model["default_reasoning_level"])
-        # The same cache, read as a text route: it keeps its own ladder and
-        # gains the client's top tiers, exactly as every reasoning route does.
+        # The text route carries the native delegation option with its own efforts.
         self.assertEqual(
-            ["low", "high", "max", "ultra"],
+            ["low", "high", "ultra"],
             [item["effort"] for item in text_model["supported_reasoning_levels"]],
         )
 

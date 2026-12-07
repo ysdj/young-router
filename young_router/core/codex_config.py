@@ -631,10 +631,10 @@ def _usable_listing_name(item: object) -> str | None:
     return name
 
 
-def local_exposed_models(
+def local_conversational_model_listing(
     api_key: str, config_path: pathlib.Path | None = None
-) -> tuple[list[str], bool]:
-    """Read the model IDs LiteLLM currently exposes on its local API.
+) -> dict[str, Any] | None:
+    """Read the conversational models LiteLLM exposes, keyed by public ID.
 
     The configured ``model_list`` is intentionally not a catalog source.  A
     model becomes selectable in Codex only after the running Young Router
@@ -661,18 +661,21 @@ def local_exposed_models(
 
     data = _local_model_listing(api_key, config_path)
     if data is None:
-        return [], False
+        return None
 
-    names: list[str] = []
-    seen: set[str] = set()
+    models: dict[str, Any] = {}
     for item in data:
         name = _usable_listing_name(item)
-        if name is None or name in seen:
-            continue
-        seen.add(name)
-        names.append(name)
-    names.sort(key=str.casefold)
-    return names, True
+        if name is not None:
+            models.setdefault(name, item)
+    return {name: models[name] for name in sorted(models, key=str.casefold)}
+
+
+def local_exposed_models(
+    api_key: str, config_path: pathlib.Path | None = None
+) -> tuple[list[str], bool]:
+    rows = local_conversational_model_listing(api_key, config_path)
+    return list(rows or ()), rows is not None
 
 
 def configured_exposed_models(config: object) -> list[str]:
@@ -726,22 +729,16 @@ def local_exposed_model_rows(api_key: str) -> tuple[list[dict[str, object]], boo
     a 200k model to the client, which is the wrong number for a 1M route.
     """
 
-    data = _local_model_listing(api_key)
-    if data is None:
+    models = local_conversational_model_listing(api_key)
+    if models is None:
         return [], False
 
     rows: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for item in data:
-        name = _usable_listing_name(item)
-        if name is None or name in seen:
-            continue
-        seen.add(name)
+    for name, item in models.items():
         max_input = item.get("max_input_tokens") if isinstance(item, dict) else None
         if not isinstance(max_input, int) or isinstance(max_input, bool) or max_input <= 0:
             max_input = None
         rows.append({"id": name, "max_input_tokens": max_input})
-    rows.sort(key=lambda row: str(row["id"]).casefold())
     return rows, True
 
 

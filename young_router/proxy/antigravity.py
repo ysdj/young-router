@@ -121,7 +121,7 @@ def catalog_payload(rows: list[object]) -> dict[str, object]:
         registry = _reasoning_module._reasoning_registry()
     except Exception:
         registry = None
-    entries = antigravity_catalog.catalog_entries(
+    entries = antigravity_catalog.gateway_entries(
         names,
         registry=registry,
         facts=antigravity_catalog.listing_facts(rows),

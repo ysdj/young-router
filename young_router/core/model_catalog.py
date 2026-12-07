@@ -95,12 +95,6 @@ FALLBACK_INSTRUCTIONS: Final = "You are Codex, a coding agent."
 #: when it is the same origin as that provider row's inference endpoint.
 RETIRED_SERVED_CATALOG_ROUTES = ("/codex/catalog",)
 CATALOG_DESCRIPTION = "Young Router exposed model"
-_REASONING_LEVELS = (
-    {"effort": "low", "description": "Fast responses with lighter reasoning"},
-    {"effort": "medium", "description": "Balances speed and reasoning depth"},
-    {"effort": "high", "description": "Greater reasoning depth for complex tasks"},
-    {"effort": "xhigh", "description": "Extra reasoning depth for complex tasks"},
-)
 #: The summary the client asks for when a model's catalog entry names one.
 #: A route answers thinking as ``response.reasoning_summary_*`` frames and the
 #: proxy delivers them only to a request that named a visible summary, so a
@@ -191,20 +185,13 @@ def catalog_names_from_editor(payload: object) -> list[str]:
     return names
 
 
-def _fallback_reasoning_profile() -> tuple[str, tuple[dict[str, str], ...]]:
-    return "medium", _REASONING_LEVELS
-
-
 def _fallback_catalog_model(name: str, priority: int) -> dict[str, Any]:
     """Keep the catalog usable when no native Codex executable is installed."""
 
-    default_reasoning_level, supported_reasoning_levels = _fallback_reasoning_profile()
     return {
         "slug": name,
         "display_name": name,
         "description": CATALOG_DESCRIPTION,
-        "default_reasoning_level": default_reasoning_level,
-        "supported_reasoning_levels": [dict(level) for level in supported_reasoning_levels],
         "shell_type": "shell_command",
         "tool_mode": "direct",
         "apply_patch_tool_type": "freeform",
@@ -335,31 +322,6 @@ def _native_profile_for_name(
     if selected is not None:
         return selected, False
     return None, False
-
-
-def _route_reasoning_capability(
-    registry: ModelContextRegistry,
-    name: str,
-) -> ReasoningCapability | None:
-    """The public route's reasoning surface, resolved the way Pi's listing does it.
-
-    ``reasoning_for`` is the route's *common* surface, and it answers ``None``
-    when any one of a group's deployments resolves nothing -- which is every
-    relay alias the provider catalog names differently
-    (``opencode-go/space-bunny`` while the route is called ``space-bunny``).
-    Reading only that answer left the model on the inherited native profile, so
-    the managed catalog published ``low``..``ultra`` for a route the same
-    registry reports as ``low``/``high``/``max`` on ``/v1/models``: one route,
-    two ladders, and a default the route does not have.  The public name's own
-    resolution is where the request path ends up as well, so it is the one
-    fallback and it can only narrow the answer, never contradict one that
-    resolved.
-    """
-
-    capability = registry.reasoning_for(name)
-    if capability is not None and capability.supported_levels:
-        return capability
-    return registry.reasoning_for_model_id(name)
 
 
 #: The LiteLLM listing ``mode`` markers that name a generator rather than a
@@ -600,31 +562,31 @@ def route_serves_only_generation(
         return False
 
 
-def _apply_reasoning_capability(model: dict[str, Any], capability: ReasoningCapability | None) -> None:
-    """Publish one route's provider-wire ladder on a catalog entry.
+def _apply_codex_reasoning_levels(model: dict[str, Any], capability: ReasoningCapability) -> None:
+    """Use the route's efforts and keep the profile's Codex delegation mode."""
 
-    An image model states only its disabled step: the client's slider is a
-    reasoning control, and a level it cannot honour there is a knob that does
-    nothing.  Everything below is a provider-wire level, so it is worded through
-    ``published_reasoning_levels`` and therefore carries ``ultra`` beside every
-    ``max`` exactly as the Pi-facing listing does.
-    """
-
-    if capability is None:
-        return
-    if capability.supported_levels == ("none",):
-        levels = ["none"]
-    else:
-        levels = published_reasoning_levels(capability.supported_levels)
-    model["supported_reasoning_levels"] = [
+    levels = published_reasoning_levels(capability.supported_levels)
+    entries = [
         {
             "effort": level,
             "description": _REASONING_DESCRIPTIONS.get(level, f"{level} reasoning"),
         }
         for level in levels
     ]
+    # Ultra enables delegation in Codex. It uses the highest supported effort
+    # on the wire for a custom route (the inherited effort pin was removed).
+    # Preserve the client's option without adding any provider effort.
+    inherited = model.get("supported_reasoning_levels")
+    if isinstance(inherited, list) and "ultra" not in levels and any(level != "none" for level in levels):
+        for entry in inherited:
+            if isinstance(entry, dict) and entry.get("effort") == "ultra":
+                entries.append(entry)
+                break
+    model["supported_reasoning_levels"] = entries
     if capability.default_level is not None:
         model["default_reasoning_level"] = capability.default_level
+    else:
+        model.pop("default_reasoning_level", None)
 
 
 def _apply_direct_tool_surface(model: dict[str, Any]) -> None:
@@ -645,25 +607,7 @@ def _apply_direct_tool_surface(model: dict[str, Any]) -> None:
 
 
 def _apply_own_reasoning_top(model: dict[str, Any]) -> None:
-    """Let a custom route's ``ultra`` mean its own hardest level.
-
-    ``multi_agent_reasoning_effort`` is the effort Codex uses when a person
-    picks ``ultra``: its resolver takes that field when the model supports it,
-    then the model's ``max``, then its highest supported non-``ultra`` level.
-    Some native profiles pin it lower on purpose -- ``gpt-6.1-sol`` ships
-    ``xhigh``, so selecting Ultra on OpenAI's own model sends ``xhigh``, and
-    measured here on the installed client (0.166.0-alpha.5.1, its own bundled
-    catalog, ``model_reasoning_effort = "ultra"``) the request carried
-    ``reasoning.effort: xhigh``.
-
-    A relay route is not that model: its catalog states ``ultra`` above the
-    hardest level the route maps, so the inherited pin would make the top tier
-    think *less* than the ``max`` directly below it -- ``claude-opus-5-5`` sent
-    ``xhigh`` for Ultra while Max sent ``max``. Dropping the pin leaves the
-    client's documented fallback: its own ``max`` when the ladder states one,
-    else its highest supported non-``ultra`` level, and ``proxy.reasoning``
-    clamps that onto what the route actually maps.
-    """
+    """A borrowed native profile must not pin the route's effort."""
 
     model.pop("multi_agent_reasoning_effort", None)
 
@@ -757,8 +701,8 @@ def _catalog_model(
         model["default_reasoning_summary"] = DEFAULT_REASONING_SUMMARY
     # An exact native profile may contain Codex-only modes such as ``ultra``
     # that activate task delegation rather than map directly to a provider
-    # reasoning effort, so its ladder stays the client's own.  Every other
-    # entry states what its route actually maps -- and an image route states
+    # reasoning effort, so its ladder stays the client's own. A custom route
+    # carries that mode alongside its own efforts. An image route states
     # only its disabled step whether or not it has a native namesake, because
     # the profile it inherited advertises thinking this route cannot do.
     if _route_is_image_model(registry, name):
@@ -770,7 +714,7 @@ def _catalog_model(
         ]
         model["default_reasoning_level"] = "none"
     elif not exact_native_match:
-        _apply_reasoning_capability(model, _route_reasoning_capability(registry, name))
+        _apply_codex_reasoning_levels(model, registry.catalog_reasoning_for(name))
     return model
 
 

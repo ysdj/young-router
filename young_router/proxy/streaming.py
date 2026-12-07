@@ -7771,10 +7771,26 @@ async def _yield_guarded_original_stream(
     # The contract can only ask for a call through ``tool_choice``; a route may
     # accept the field and still answer in text.  Read the contract's own
     # requirement once, so the response side can tell that tool-free answer
-    # apart from an ordinary final reply.
+    # apart from an ordinary final reply.  The requirement is only a demand
+    # when this request carries it: official DeepSeek thinking and a relaxed
+    # protocol fallback leave the lifecycle metadata in place but send
+    # ``auto``, and holding such an answer open looped a completed turn into
+    # ``invalid_prompt`` (live 2026-12-04).
     required_call_choice = _codex_contract_module.required_tool_call_choice(
         request_data
     )
+    if required_call_choice is not None:
+        wire_choice = _codex_contract_module.required_tool_call_choice_on_wire(
+            request_data
+        )
+        if wire_choice is None:
+            _trace_module._request_route_trace(
+                "codex_required_call_unenforced",
+                request_data,
+                choice=required_call_choice,
+                reason="tool_choice_not_on_wire",
+            )
+        required_call_choice = wire_choice
     saw_image_generation_activity = False
     namespace_by_name = _responses_output_module._responses_namespace_tool_map(
         request_data.get("input"),

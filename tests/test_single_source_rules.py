@@ -67,6 +67,31 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
     # derivation no matter what the copy happens to spell.
     PRODUCERS = (
         Producer(
+            "the Antigravity API mode shown by the settings switch",
+            ROOT / "young_router/core/domains/antigravity.py",
+            r"def _api_mode\(",
+        ),
+        Producer(
+            "the Antigravity picker ID used by both catalog and generation",
+            ROOT / "scripts/antigravity_proxy/nativePicker.ts",
+            r"function nativeCatalogId\(",
+        ),
+        Producer(
+            "the route's provider reasoning ladder",
+            ROOT / "young_router/core/model_contexts.py",
+            r"def catalog_reasoning_for\(",
+        ),
+        Producer(
+            "the Codex reasoning menu including the client's delegation mode",
+            ROOT / "young_router/core/model_catalog.py",
+            r"def _apply_codex_reasoning_levels\(",
+        ),
+        Producer(
+            "the closest supported reasoning level on a request",
+            ROOT / "young_router/proxy/reasoning.py",
+            r"def _clamp_reasoning_level\(",
+        ),
+        Producer(
             "a provided key's display name (its group, or its own name when it has none)",
             UI_DIR / "providedKeyName.ts",
             r"resource\.name \|\| resource\.apiName",

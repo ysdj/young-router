@@ -7,6 +7,7 @@ from typing import Any
 
 from ..core.model_contexts import (
     ModelContextRegistry,
+    REASONING_LEVELS,
     ReasoningCapability,
     default_context_cache_path,
     legacy_context_cache_paths,
@@ -15,19 +16,6 @@ from ..core.model_contexts import (
 from . import request_context as _request_context_module
 
 
-# pi.dev's ladder, plus the tier Codex states above ``max``.  ``ultra`` is in this
-# scale so a client that asks for it is clamped onto the hardest level the route
-# actually maps (``max``) instead of being passed up the wire verbatim.
-_REASONING_LEVELS = (
-    "none",
-    "minimal",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-)
 _registry_state: tuple[tuple[str, str, str, int | None], ModelContextRegistry] | None = None
 
 
@@ -100,49 +88,6 @@ def _reasoning_registry() -> ModelContextRegistry:
 _MODEL_LISTING_EFFORTS_KEY = "supported_efforts"
 
 
-def _model_listing_efforts(public_name: str) -> list[str] | None:
-    """Return the public model's provider-wire efforts for ``/v1/models``.
-
-    A route resolves through its configured deployments, so this is the
-    surface the request path clamps against: never a claim about a level the
-    proxy would then refuse to map.  ``None`` means the route has no reasoning
-    metadata at all (an image model, or an unidentified alias), and the caller
-    leaves the listing entry untouched rather than publishing an empty
-    capability.
-
-    ``reasoning_for`` is the common surface every deployment of the route
-    agrees on, and it is the rule the managed Codex catalog already publishes.
-    A relay alias often has no provider-qualified record at all, though -- the
-    registry carries ``opencode-go/space-bunny`` while the public route is
-    called ``space-bunny`` -- so a route that resolves no metadata that way
-    falls back to the public name's own resolution, which is where the request
-    path ends up too.  The fallback can only widen the answer from ``None``,
-    never contradict a common surface that resolved.
-
-    The array is Pi's, so it is worded in Pi's ladder (``off``, never the
-    Codex-side ``none``) and carries ``ultra`` beside every ``max`` -- the same
-    rule the managed Codex catalog publishes through
-    ``published_reasoning_levels``.
-    """
-
-    if not isinstance(public_name, str) or not public_name.strip():
-        return None
-    name = public_name.strip()
-    try:
-        registry = _reasoning_registry()
-        capability = registry.reasoning_for(name)
-        if capability is None or not capability.supported_levels:
-            capability = registry.reasoning_for_model_id(name)
-    except Exception:
-        # Discovery must never fail a listing: an unreadable route
-        # configuration or model-metadata cache leaves the vendor shape
-        # exactly as it was.
-        return None
-    if capability is None or not capability.supported_levels:
-        return None
-    return published_reasoning_levels(capability.supported_levels, pi_spelling=True)
-
-
 #: Distinguishes "this record says nothing about the level" (leave it to the
 #: provider) from "this record states the level as unsupported" (``None``).
 _UNSTATED_LEVEL = object()
@@ -154,7 +99,7 @@ def _canonical_reasoning_level(value: object) -> str | None:
     normalized = value.strip().casefold()
     if normalized == "off":
         normalized = "none"
-    return normalized if normalized in _REASONING_LEVELS else None
+    return normalized if normalized in REASONING_LEVELS else None
 
 
 def _clamp_reasoning_level(
@@ -163,14 +108,14 @@ def _clamp_reasoning_level(
 ) -> str | None:
     if requested in supported_levels:
         return requested
-    requested_index = _REASONING_LEVELS.index(requested)
-    for candidate in _REASONING_LEVELS[requested_index:]:
-        if candidate in supported_levels:
-            return candidate
-    for candidate in reversed(_REASONING_LEVELS[:requested_index]):
-        if candidate in supported_levels:
-            return candidate
-    return supported_levels[0] if supported_levels else None
+    requested_index = REASONING_LEVELS.index(requested)
+    # Prefer the closest supported step. Equal distances go to the higher one.
+    index = min(
+        (index for index, level in enumerate(REASONING_LEVELS) if level in supported_levels),
+        key=lambda index: (abs(index - requested_index), -index),
+        default=None,
+    )
+    return REASONING_LEVELS[index] if index is not None else None
 
 
 def _served_reasoning_levels(capability: ReasoningCapability) -> tuple[str, ...]:
@@ -314,11 +259,14 @@ def _reasoning_capability_for_request(
     request_kwargs: Mapping[str, Any],
     registry: ModelContextRegistry,
 ) -> ReasoningCapability | None:
-    for model_id in _deployment_model_ids(request_kwargs):
-        capability = registry.reasoning_for_model_id(model_id)
-        if capability is not None:
-            return capability
-    return None
+    models = _deployment_model_ids(request_kwargs)
+    for resolve in (registry.reasoning_for_model_id, registry.reasoning_for_wire_model_id):
+        for model_id in models:
+            capability = resolve(model_id)
+            if capability is not None:
+                return capability
+    group = _request_context_module._request_model_group(dict(request_kwargs))
+    return registry.reasoning_for_wire_model_id(group) if group else None
 
 
 def _with_model_reasoning_mapping(request_kwargs: dict) -> dict | None:
@@ -380,20 +328,9 @@ def _request_has_reasoning_parameters(request_kwargs: Any) -> bool:
 # Google's OpenAI-compatible surface takes the native thinking configuration
 # under an ``extra_body.google`` namespace, and Gemini 3 relays that cannot map
 # an aliased model through their own OpenAI reasoning table still honor it.
-# Only levels those relays translate correctly are sent: xhigh/max are clamped
-# down by the gateway itself, so they are mapped here instead.
 _GOOGLE_THINKING_CONFIG_MODE = "google_thinking_level"
 _REASONING_STRIP_MODE = "strip"
-_GOOGLE_THINKING_LEVEL_BY_EFFORT = {
-    "none": "minimal",
-    "minimal": "minimal",
-    "low": "low",
-    "medium": "medium",
-    "high": "high",
-    "xhigh": "high",
-    "max": "high",
-    "ultra": "high",
-}
+_GOOGLE_THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
 
 
 def _request_reasoning_level(request_kwargs: Any) -> str | None:
@@ -452,7 +389,12 @@ def _with_google_thinking_level(request_kwargs: dict) -> dict | None:
     level = _request_reasoning_level(request_kwargs)
     if level is None:
         return None
-    thinking_level = _GOOGLE_THINKING_LEVEL_BY_EFFORT.get(level)
+    capability = _reasoning_capability_for_request(request_kwargs, _reasoning_registry())
+    if capability is None:
+        supported = _GOOGLE_THINKING_LEVELS[:-1]
+    else:
+        supported = tuple(level for level in _served_reasoning_levels(capability) if level in _GOOGLE_THINKING_LEVELS)
+    thinking_level = _clamp_reasoning_level(level, supported)
     if thinking_level is None:
         return None
     stripped = _without_reasoning_parameters(request_kwargs)
@@ -567,7 +509,6 @@ def _reasoning_parameters_compat_retry_candidates(
 
 __all__ = [
     "_MODEL_LISTING_EFFORTS_KEY",
-    "_model_listing_efforts",
     "_with_model_reasoning_mapping",
     "_with_model_reasoning_parameter_support",
     "_reasoning_parameters_compat_retry_candidates",

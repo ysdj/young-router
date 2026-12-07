@@ -918,7 +918,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
 
         # Every staged integration resolves into the cache, and none of them
         # still points at the throwaway per-build tree.
-        for artifact in ("connect-workbuddy", "modelprint", "llm-fingerprint-detector", "dsh-vision-router", "antigravity-add-model"):
+        for artifact in ("connect-workbuddy", "modelprint", "llm-fingerprint-detector", "dsh-vision-router", "antigravity-proxy"):
             self.assertIn(f'"$STAGING_CACHE/{artifact}"', macos)
             self.assertIn(f'Join-Path $StagingCache "{artifact}"', windows)
         self.assertNotIn('CONNECT_WORKBUDDY_WORK="$RUNTIME_WORK/', macos)
@@ -940,7 +940,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
             "update_modelprint.py",
             "update_llm_fingerprint.py",
             "update_dsh_vision_router.py",
-            "update_antigravity_add_model.py",
+            "stage_antigravity_proxy.py",
         ):
             self.assertIn(updater, macos)
             self.assertIn(updater, windows)
@@ -1372,7 +1372,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
         # adapter mid-sync.
         self.assertIn("CORE_SYNC_EXCLUDES=(", script)
         self.assertEqual(script.count("CORE_SYNC_EXCLUDES[@]"), 2)
-        for staged in ("modelprint", "llm-fingerprint-detector", "connect-workbuddy", "dsh-vision-router", "our-free-model", "antigravity-add-model"):
+        for staged in ("modelprint", "llm-fingerprint-detector", "connect-workbuddy", "dsh-vision-router", "our-free-model", "antigravity-proxy"):
             self.assertIn(f"--exclude '{staged}'", script)
 
         # One restart, after both halves, through the shared stop policy.

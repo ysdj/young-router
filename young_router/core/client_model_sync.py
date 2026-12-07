@@ -198,9 +198,8 @@ def attach(
     adopt = getattr(core, "adopt_external_route_change", None)
 
     def refresh() -> tuple[str, list[TaskFacts]]:
-        # Both generated lists follow the routes: Codex's catalog and the Claude
-        # picker Claude Code and the desktop Code tab share.  Claude Desktop's
-        # own model list is not written here -- it discovers /v1/models.
+        # Codex, the shared Claude Code picker, and Antigravity's native list
+        # or gateway default follow the running proxy's routes.
         return core.refresh_client_model_lists(include_claude=True)
 
     def change() -> None:

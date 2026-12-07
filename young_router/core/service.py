@@ -288,7 +288,13 @@ def _default_domain_state(name: str) -> dict[str, Any]:
     if name == "codex":
         return {"config_exists": False, "auth_file_exists": False, "revision": 0}
     if name == "antigravity":
-        return {"config_exists": False, "uses_local_api": False, "uses_yrapi_api": False, "revision": 0}
+        return {
+            "config_exists": False,
+            "raw_editor_available": True,
+            "api_mode": "off",
+            "client_available": False,
+            "revision": 0,
+        }
     return {"revision": 0}
 
 
@@ -3795,9 +3801,9 @@ class CoreStore:
             if document not in {"settings", "desktop", "developer"}:
                 raise CoreError("invalid_editor", "The requested editor is unavailable")
         elif name == "antigravity":
-            # The App and its CLI read one gateway document.  It is the only
-            # file this domain owns, and the UI can name no path of its own.
-            if document != "config":
+            from .domains.antigravity import AntigravitySettingsDomain
+
+            if document not in AntigravitySettingsDomain.documents:
                 raise CoreError("invalid_editor", "The requested editor is unavailable")
         elif name == "clients":
             # Every external-client file is a registered document; the UI can
@@ -6182,6 +6188,8 @@ class CoreStore:
                 refresh("refresh_claude_model_list", getattr(self._domains.get("claude"), "refresh_model_lists", None))
         with self._domain_scope("codex"):
             refresh("refresh_codex_model_catalog", getattr(codex_domain, "refresh_model_catalog", None))
+        if "antigravity" in self._domains:
+            refresh("refresh_antigravity_model_list", self._refresh_antigravity_model_list)
         # The live read belongs to this lane, not to ``snapshot``.  A window
         # polls the projection many times a second while the proxy reloads, and
         # a read taken there both blocks every other request on the store lock
@@ -6204,6 +6212,36 @@ class CoreStore:
         if issues:
             return ("partial" if succeeded else "failed"), issues
         return ("succeeded" if succeeded else "skipped"), issues
+
+    def _adopt_antigravity_write(self, adapter: DomainAdapter, state: object) -> None:
+        self._baselines["antigravity"] = copy.deepcopy(state)
+        self._disk_identities["antigravity"] = self._external_disk_identity(adapter)
+        self._disk["antigravity"] = {
+            "changed": False,
+            "generation": int(self._disk.get("antigravity", {}).get("generation", 0)),
+            "keep_draft": False,
+        }
+
+    def _refresh_antigravity_model_list(self) -> None:
+        name = "antigravity"
+        with self._domain_scope(name):
+            self._refresh_external_disk_state((name,))
+            adapter = self._domains[name]
+            refresh = getattr(adapter, "refresh_model_list", None)
+            if not callable(refresh):
+                return
+            outcome = refresh()
+            if outcome == "unchanged":
+                return
+            if outcome == "written":
+                # Advance before releasing the lane so an editor holding an
+                # older document has to compare its own baseline on save.
+                self._adopt_antigravity_write(adapter, self._adapter_draft_state(name))
+                self._mark_domain(name, dirty=False, base_revision=self._advance_revision())
+            else:
+                self._advance_projection_revision()
+            self._request_emit()
+            self._persist_metadata()
 
     def service_supervisor(self, *, initial_delay: float | None = None) -> Any:
         """The loop that restores the proxy without a person's click.
@@ -7447,12 +7485,15 @@ class CoreStore:
                     # the draft clean so closing the window never asks to
                     # discard a change that altered nothing visible.
                     self._baselines[name] = copy.deepcopy(after)
-                dirty = False if cosmetic_binding else after != before
+                antigravity_applied = name == "antigravity" and isinstance(result, Mapping) and result.get("applied") is True
+                if antigravity_applied:
+                    self._adopt_antigravity_write(adapter, after)
+                dirty = not (cosmetic_binding or antigravity_applied) and after != before
                 # Only a dispatch that left the draft somewhere new is a state
                 # change.  A read whose answer travels as this response's own
                 # ``action_summary`` staged nothing, so it publishes no new
                 # revision for other windows to reconcile against.
-                if after != action_draft_before:
+                if antigravity_applied or after != action_draft_before:
                     self._advance_revision()
                     self._mark_domain(
                         name,

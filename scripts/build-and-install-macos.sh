@@ -496,7 +496,7 @@ DSH_VISION_ROUTER_WORK="$STAGING_CACHE/dsh-vision-router"
 # The native-model addon lets Antigravity list more routes than the Enterprise
 # Gateway's 32-placeholder ring.  Its own default branch is the shipping line;
 # every build asks it for the current commit before the staging job starts.
-ANTIGRAVITY_ADD_MODEL_WORK="$STAGING_CACHE/antigravity-add-model"
+ANTIGRAVITY_PROXY_WORK="$STAGING_CACHE/antigravity-proxy"
 # The image-context pass copies Context Attachment Manager's placeholder wording
 # and reads its selection file, so every build re-checks that release: a release
 # that moved either one fails here instead of shipping a pass the model misreads.
@@ -541,20 +541,8 @@ fi
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_llm_fingerprint.py" \
   --output "$LLM_FINGERPRINT_WORK" &
 STAGING_PIDS+=("$!")
-# The addon is not a gateway catalog: it injects native placeholders, so its
-# upstream commit is what decides whether the build can reach beyond 32.  The
-# check runs before staging and an unreachable upstream is fatal, not current.
-if ! "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_antigravity_add_model.py" \
-  --output "$ANTIGRAVITY_ADD_MODEL_WORK" --check; then
-  ANTIGRAVITY_ADD_MODEL_CHECK=$?
-  if [[ "$ANTIGRAVITY_ADD_MODEL_CHECK" == "4" ]]; then
-    echo "Could not reach the antigravity-add-model upstream; the native catalog support cannot be verified." >&2
-    exit 5
-  fi
-  printf 'antigravity-add-model moved upstream; restaging.\n'
-fi
-"${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_antigravity_add_model.py" \
-  --output "$ANTIGRAVITY_ADD_MODEL_WORK" &
+"${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/stage_antigravity_proxy.py" \
+  --output "$ANTIGRAVITY_PROXY_WORK" &
 STAGING_PIDS+=("$!")
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_dsh_vision_router.py" \
   --output "$DSH_VISION_ROUTER_WORK" &
@@ -894,7 +882,7 @@ start_copy copy_tree "$CONNECT_WORKBUDDY_WORK" "$CORE/young_router/adapters/conn
 start_copy copy_tree "$CONNECT_QODER_WORK" "$CORE/young_router/adapters/connect-qoder"
 start_copy copy_tree "$DSH_VISION_ROUTER_WORK" "$CORE/young_router/adapters/dsh-vision-router"
 start_copy copy_tree "$OUR_FREE_MODEL_WORK" "$CORE/young_router/adapters/our-free-model"
-start_copy copy_tree "$ANTIGRAVITY_ADD_MODEL_WORK" "$CORE/young_router/adapters/antigravity-add-model"
+start_copy copy_tree "$ANTIGRAVITY_PROXY_WORK" "$CORE/young_router/adapters/antigravity-proxy"
 
 if [[ -n "$RUNTIME_SOURCE" ]]; then
   if [[ ! -d "$RUNTIME_SOURCE/python" \

@@ -16,7 +16,9 @@ what this module builds:
   ``tool_choice``; an OpenAI-compatible route may accept that field and still
   answer in text, so the response half keeps such a tool-free answer in the
   commentary phase and, after bounded continuations, states the turn as
-  unanswered instead of recording a final reply.
+  unanswered instead of recording a final reply.  A route that refuses the
+  forced choice (official DeepSeek thinking, a relaxed protocol fallback)
+  never sent that demand, so a text answer there is the final reply.
 * A tool-free progress message is only a turn outcome because the client
   records it as one. Where the replay already proves a turn ended that way,
   ``tool_choice`` holds the next response open; after a repeated progress
@@ -511,6 +513,54 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
     return "required"
 
 
+def required_tool_call_choice_on_wire(request_kwargs: dict) -> Optional[str]:
+    """The call this request actually asks for, or ``None`` when it asks none.
+
+    :func:`required_tool_call_choice` states what the descendant lifecycle
+    still owes; this states whether *this* request carries that demand.  The
+    two are not the same fact: official DeepSeek thinking refuses named and
+    required choices, and a protocol fallback deliberately relaxes one after
+    that refusal, so both leave the lifecycle metadata in place while the
+    request on the wire says ``auto``.  Reading that state as an ignored
+    required call converted a completed answer into ``invalid_prompt`` (live
+    2026-12-04: the root interrupted its last child, answered in text, and the
+    router failed the turn over a call it never asked for).
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    # The Chat bridge and the surface adapter move the choice between the
+    # top-level field and the provider body, so read the same containers the
+    # DeepSeek forced-choice helper reads, in the same precedence order.
+    for container in (
+        request_kwargs,
+        request_kwargs.get("extra_body"),
+        request_kwargs.get("litellm_params"),
+    ):
+        if not isinstance(container, dict) or container.get("tool_choice") is None:
+            continue
+        choice = container.get("tool_choice")
+        if isinstance(choice, str):
+            value = choice.strip()
+            kind = value.casefold()
+            if kind in {"", "auto", "none"}:
+                return None
+            if kind in {"required", "any"}:
+                return "required"
+            return value
+        if isinstance(choice, dict):
+            kind = str(choice.get("type") or "").strip().casefold()
+            if kind in {"auto", "none"}:
+                return None
+            if kind in {"required", "any"}:
+                return "required"
+            name = _responses_request_module._codex_tool_choice_name(choice)
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        return None
+    return None
+
+
 def required_tool_call_trailing_progress(request_kwargs: dict) -> int:
     """How many tool-free assistant responses this turn already replayed.
 
@@ -775,6 +825,7 @@ __all__ = [
     "declared_tool_names",
     "is_undeclared_tool_call",
     "required_tool_call_choice",
+    "required_tool_call_choice_on_wire",
     "required_tool_call_trailing_progress",
     "progress_loop_checkpoint_present",
     "undeclared_tool_response_event",

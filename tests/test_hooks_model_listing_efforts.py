@@ -143,7 +143,7 @@ class ModelListingEffortsTests(HookTestCase):
 
         listed = builder("claude-opus-5-5")
         self.assertEqual(
-            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ["low", "medium", "high", "xhigh", "max"],
             listed["supported_efforts"],
         )
         # The vendor shape is otherwise untouched, so a client that does not
@@ -163,21 +163,8 @@ class ModelListingEffortsTests(HookTestCase):
         self.assertNotIn("supported_efforts", image)
         self.assertIs(image["conversation"], False)
 
-    def test_every_reasoning_route_tops_out_at_max_and_ultra(self) -> None:
-        """A reasoning route states the top of the client's dial, whatever it maps.
-
-        ``ultra`` is Codex's own tier above ``max``, and Codex resolves the
-        request effort itself: ``reasoning_effort_for_request`` in the client
-        prefers the model's ``multi_agent_reasoning_effort``, then its ``max``,
-        then its highest supported non-``ultra`` level.  The client's own
-        ``ultra_reasoning_uses_highest_non_ultra`` test lists ``ultra`` on a
-        model with no ``max`` and expects ``xhigh`` on the wire, so a route may
-        state the top tier without serving a provider tier by that name --
-        this proxy clamps the pick onto the hardest level the route maps.  The
-        array is Pi's, so this also proves the Pi-side spelling rule: the
-        disabled step is ``off``, never this app's Codex-side ``none``; a route
-        that can only be switched off keeps that one step alone.
-        """
+    def test_known_models_get_only_their_catalog_levels(self) -> None:
+        """Only unknown IDs get the full dial; Pi's disabled step is spelled off."""
 
         hooks, _ = load_hook_module()
         self._runtime(
@@ -211,28 +198,35 @@ class ModelListingEffortsTests(HookTestCase):
                     "priority": 40,
                     "reasoning": True,
                 },
+                "anthropic/known-no-declaration": {
+                    "context_window": 1000,
+                    "source": "https://models.dev/models.json",
+                },
             },
             ("with-max", "anthropic/with-max"),
             ("through-high", "anthropic/through-high"),
             ("no-map", "anthropic/no-map"),
+            ("known-no-declaration", "anthropic/known-no-declaration"),
+            ("unknown-model", "anthropic/unknown-model"),
         )
         builder = self._install_listing_patch(hooks, {})
 
         self.assertEqual(
-            ["off", "low", "medium", "high", "xhigh", "max", "ultra"],
+            ["off", "low", "medium", "high", "xhigh", "max"],
             builder("with-max")["supported_efforts"],
         )
-        # A route whose provider states no ``max`` still offers the top tier;
-        # the request path folds it onto the hardest level it does map.
         self.assertEqual(
-            ["off", "low", "medium", "high", "max", "ultra"],
+            ["off", "low", "medium", "high"],
             builder("through-high")["supported_efforts"],
         )
-        # Pi's own default ladder for a route that only declares reasoning,
-        # in Pi's names, topped out the same way.
         self.assertEqual(
-            ["off", "minimal", "low", "medium", "high", "max", "ultra"],
+            ["off", "minimal", "low", "medium", "high"],
             builder("no-map")["supported_efforts"],
+        )
+        self.assertEqual([], builder("known-no-declaration")["supported_efforts"])
+        self.assertEqual(
+            ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+            builder("unknown-model")["supported_efforts"],
         )
 
     def test_only_levels_every_deployment_of_the_route_agrees_on_are_published(self) -> None:
@@ -276,7 +270,7 @@ class ModelListingEffortsTests(HookTestCase):
         builder = self._install_listing_patch(hooks, {})
 
         self.assertEqual(
-            ["low", "medium", "high", "max", "ultra"],
+            ["low", "medium", "high"],
             builder("shared-model")["supported_efforts"],
         )
 
@@ -309,7 +303,7 @@ class ModelListingEffortsTests(HookTestCase):
         builder = self._install_listing_patch(hooks, {})
 
         self.assertEqual(
-            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            ["low", "medium", "high", "xhigh"],
             builder("space-bunny")["supported_efforts"],
         )
 
@@ -376,7 +370,7 @@ class ModelListingEffortsTests(HookTestCase):
         builder = self._install_listing_patch(hooks, {})
 
         self.assertEqual(
-            ["off", "low", "high", "max", "ultra"],
+            ["off", "low", "high", "max"],
             builder("deepseek-v4.1-flash")["supported_efforts"],
         )
 
@@ -405,24 +399,14 @@ class ModelListingEffortsTests(HookTestCase):
         # fields the endpoint relies on are produced exactly once.
         self.assertEqual(["claude-opus-5-5"], seen["model_ids"])
 
-    def test_an_unreadable_route_configuration_leaves_the_listing_shape_alone(self) -> None:
+    def test_a_failed_capability_lookup_leaves_the_listing_shape_alone(self) -> None:
         """Discovery degrades to the vendor response, never to a failed listing."""
 
         hooks, _ = load_hook_module()
-        root = self._temp_dir()
-        # A configuration that cannot be parsed stands in for every failure of
-        # the route index: a half-written file, an unreadable cache, a route
-        # whose metadata source is unreachable.
-        (root / "config.yaml").write_text("model_list: [\n", encoding="utf-8")
-        (root / "model-contexts.json").write_text("{ not json", encoding="utf-8")
-        self.set_env("CODEX_HOME", str(root / "codex"))
-        self.set_env("LITELLM_RUNTIME_ROOT", str(root))
-        self.set_env("LITELLM_CONFIG_FILE", str(root / "config.yaml"))
-        self.set_env("YOUNG_ROUTER_RUNTIME_SETTINGS_FILE", str(root / "runtime-settings.env"))
-
         builder = self._install_listing_patch(hooks, {})
-
-        self.assertNotIn("supported_efforts", builder("claude-opus-5-5"))
+        from unittest.mock import patch
+        with patch("young_router.proxy.reasoning._reasoning_registry", side_effect=OSError("unreadable")):
+            self.assertNotIn("supported_efforts", builder("claude-opus-5-5"))
 
 
 if __name__ == "__main__":

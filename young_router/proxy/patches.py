@@ -11,6 +11,7 @@ from functools import wraps
 from pathlib import Path
 
 from .. import api_base as _api_base_module
+from ..core.model_contexts import published_reasoning_levels
 from . import anthropic_non_stream as _anthropic_non_stream_module
 from . import anthropic_sse as _anthropic_sse_module
 from . import codex_fast_tier as _codex_fast_tier_module
@@ -1437,10 +1438,7 @@ def _install_routing_constraint_patch() -> None:
 
 
 async def _call_deployment_with_reasoning_parameters_compat(
-    original_make_call: Any,
-    router: Any,
-    original_function: Any,
-    args: tuple,
+    dispatch: Any,
     kwargs: dict,
 ) -> Any:
     """Call one deployment, replaying it with a compatible reasoning shape.
@@ -1456,7 +1454,7 @@ async def _call_deployment_with_reasoning_parameters_compat(
     """
 
     try:
-        return await original_make_call(router, original_function, *args, **kwargs)
+        return await dispatch(**kwargs)
     except Exception as exc:
         candidates = (
             _reasoning_module._reasoning_parameters_compat_retry_candidates(
@@ -1490,12 +1488,7 @@ async def _call_deployment_with_reasoning_parameters_compat(
             kwargs.clear()
             kwargs.update(retry_kwargs)
             try:
-                response = await original_make_call(
-                    router,
-                    original_function,
-                    *args,
-                    **kwargs,
-                )
+                response = await dispatch(**kwargs)
             except Exception as retry_exc:
                 last_exc = retry_exc
                 _trace_module._route_trace(
@@ -1748,10 +1741,7 @@ def _install_selected_deployment_marker_patch() -> None:
                 kwargs.clear()
                 kwargs.update(payload)
                 return await _call_deployment_with_reasoning_parameters_compat(
-                    original_make_call,
-                    self,
-                    original_function,
-                    args,
+                    lambda **request: original_make_call(self, original_function, *args, **request),
                     payload,
                 )
 
@@ -2851,15 +2841,18 @@ def _install_rust_dispatch_patch() -> None:
                 provider_call = _thinking_block_replay_module.wrap_deployment_function(provider_call)
 
             _routing_module._apply_current_selected_deployment_to_request(kwargs)
+            async def compatible_call(**payload: Any) -> Any:
+                return await _call_deployment_with_reasoning_parameters_compat(provider_call, payload)
+
             if op == "acompletion":
                 response = await _reasoning_replay_module.call_with_replay_repair(
                     lambda: _codex_contract_module._call_with_deepseek_tool_choice(
-                        provider_call, kwargs, op
+                        compatible_call, kwargs, op
                     ),
                     kwargs,
                 )
             else:
-                response = await provider_call(**kwargs)
+                response = await compatible_call(**kwargs)
             if op == "aresponses":
                 response = _stream_for_a_streaming_client(response, request)
             return response
@@ -4336,9 +4329,6 @@ def _install_model_listing_efforts_patch() -> None:
         response = original(*args, **kwargs)
         if not isinstance(response, dict):
             return response
-        efforts = _reasoning_module._model_listing_efforts(response.get("id"))
-        if efforts is not None:
-            response[_reasoning_module._MODEL_LISTING_EFFORTS_KEY] = efforts
         name = response.get("id")
         if isinstance(name, str) and name.strip():
             try:
@@ -4348,13 +4338,17 @@ def _install_model_listing_efforts_patch() -> None:
                     response["context_window"] = context.context_window
                     response["max_context_window"] = context.max_context_window
                     response["effective_context_window_percent"] = context.effective_context_window_percent
-                capability = registry.reasoning_for(name) or registry.reasoning_for_model_id(name)
-                if capability is not None and capability.default_level:
-                    response["default_reasoning_level"] = capability.default_level
                 from ..core.model_catalog import route_serves_only_generation
 
                 if route_serves_only_generation(name, registry=registry):
                     response["conversation"] = False
+                else:
+                    capability = registry.catalog_reasoning_for(name)
+                    response[_reasoning_module._MODEL_LISTING_EFFORTS_KEY] = published_reasoning_levels(
+                        capability.supported_levels, pi_spelling=True
+                    )
+                    if capability.default_level:
+                        response["default_reasoning_level"] = capability.default_level
             except Exception:
                 pass
         return response
@@ -4606,7 +4600,6 @@ def install_all() -> None:
 
         _claude_desktop_listing.install_patch()
 
-    _install_one("install_patch", _install_claude_desktop_listing)
     # Antigravity's catalog is another envelope over the same authenticated
     # listing.  The POSIX launcher registers it in ``proxy.gateway``; Windows
     # starts LiteLLM's own app, so the startup patch installs the same view
@@ -4623,6 +4616,7 @@ def install_all() -> None:
             return
         _antigravity.register(app)
 
+    _install_one("install_patch", _install_claude_desktop_listing)
     _install_one("install_antigravity_catalog", _install_antigravity_catalog)
     _install_one('_install_chatgpt_account_credential_patch', lambda: _install_chatgpt_account_credential_patch())
     _install_one('_install_pre_call_token_count_patch', lambda: _install_pre_call_token_count_patch())

@@ -1,0 +1,104 @@
+--- a/src/proxy/modelCatalog.ts
++++ b/src/proxy/modelCatalog.ts
+@@ -1,4 +1,5 @@
+ import { createHash } from 'node:crypto';
++import { nativeCatalogId, withNativeGroups, type GroupMember } from './nativePicker';
+ 
+ export interface CatalogIdentity {
+   name: string;
+@@ -19,6 +20,8 @@
+   return `custom-${slugPart(model.name)}-${createHash('sha256').update(model.name).digest('hex').slice(0, 12)}`;
+ }
+ export function catalogModelSlug(model: CatalogIdentity, models: CatalogIdentity[]): string {
++  const native = nativeCatalogId(model, models);
++  if (native) return native;
+   const legacy = legacyModelSlug(model);
+   return models.filter((item) => legacyModelSlug(item) === legacy).length === 1 &&
+     !models.some((item) => item.name !== model.name && localModelSlug(item) === legacy)
+@@ -74,6 +77,7 @@
+ 
+ export interface CatalogEntry {
+   slug: string;
++  nativeGroup?: GroupMember;
+   mapEntry: Record<string, unknown>;
+   listEntry: Record<string, unknown>;
+ }
+@@ -211,5 +215,5 @@
+   });
+   if (!attached)
+     (result.agentModelSorts as unknown[]).push({ displayName: 'Custom models', groups: [{ modelIds: ids }] });
+-  return result;
++  return withNativeGroups(result, entries);
+ }
+--- a/src/proxy.ts
++++ b/src/proxy.ts
+@@ -9,10 +9,12 @@
+ import * as fs from 'fs';
+ import * as path from 'path';
+ import log from 'electron-log';
++import { nativeGroupMember, nativeRequestForMissingTier } from './proxy/nativePicker';
+ 
+ // ─── Types ────────────────────────────────────────────────────────────────
+ 
+ export interface CustomModel {
++  youngRouter?: boolean;
+   name: string;
+   displayName: string;
+   description: string;
+@@ -245,7 +247,10 @@
+           selector === identity.placeholderValue,
+       )
+     );
+-  });
++  }) ?? selectors.reduce<CustomModel | undefined>((match, selector) =>
++    match ?? (typeof selector === 'string'
++      ? nativeRequestForMissingTier(selector, models, (model) => identities.get(model.name)?.catalogId)
++      : undefined), undefined);
+ }
+ 
+ function customCloudCodeCatalog(upstream: unknown = {}): Record<string, unknown> {
+@@ -265,6 +270,7 @@
+         const capabilities = getAdvertisedModelCapabilities(model);
+         return {
+           slug,
++          nativeGroup: nativeGroupMember(model, slug),
+           mapEntry: {
+             displayName: labels.get(model.name),
+             ...capabilities,
+@@ -273,7 +279,7 @@
+             maxOutputTokens: cap.maxOutputTokens,
+             tokenizerType: 'LLAMA_WITH_SPECIAL',
+             model: identity.placeholderId,
+-            apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
++            apiProvider: model.youngRouter ? 'API_PROVIDER_OPENAI_RESPONSES_VERTEX' : 'API_PROVIDER_GOOGLE_GEMINI',
+             modelProvider: 'MODEL_PROVIDER_GOOGLE',
+             // IDE 2.5.5 otherwise summarizes custom chats with its built-in M50.
+             // Use its per-model checkpoint configuration so the selected custom
+--- a/src/proxy/translators/openai.ts
++++ b/src/proxy/translators/openai.ts
+@@ -163,7 +163,7 @@
+     parts: GeminiPart[];
+     role: string;
+   };
+-  finishReason: string;
++  finishReason?: string;
+   index: number;
+ }
+ 
+@@ -595,7 +595,6 @@
+     if (!completed)
+       return {
+         content: { parts: [{ text: reasoning, thought: true }], role: 'model' },
+-        finishReason: 'OTHER',
+         index: 0,
+       };
+   }
+@@ -692,7 +691,7 @@
+ 
+   const text = takeStreamText(context);
+   if (text) {
+-    return { content: { parts: [{ text }], role: 'model' }, finishReason: 'OTHER', index: 0 };
++    return { content: { parts: [{ text }], role: 'model' }, index: 0 };
+   }
+ 
+   return null;

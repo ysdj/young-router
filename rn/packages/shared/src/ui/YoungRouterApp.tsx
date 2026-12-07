@@ -1697,6 +1697,8 @@ function errorMessage(reason: unknown, translate: Translate): string {
     validation_failed: "error.validationFailed",
     invalid_direct_api_url: "settings.directApiInvalidURL",
     invalid_model_catalog_url: "settings.directApiInvalidCatalog",
+    antigravity_catalog_unavailable: "antigravity.catalogUnavailable",
+    antigravity_settings_save_failed: "antigravity.settingsSaveFailed",
     // Both of these are raised by this app, not by Core: a write that named
     // no settings document, and a probe whose recommended surface arrived
     // after the model it belonged to was removed. Each states the way out in
@@ -1950,6 +1952,7 @@ function isRevisionRetryableAction(type: string): boolean {
     // so the automatic base-URL match may safely retry after a snapshot
     // refresh instead of surfacing a transient revision conflict.
     || normalized === "provider_select_relay_station"
+    || normalized === "antigravity_api_set"
     // Launch-at-login is an absolute Core preference written immediately, not
     // a staged draft, and the shared revision also advances for work this
     // window never saw (a clean-draft external settings reload while the pane's
@@ -4721,7 +4724,20 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // catalog, unchecked removes the pointer so Codex keeps its built-in list.
   const claudeState = asRecord(domainState(snapshot, "claude"));
   const claudeClients = asRecord(claudeState.clients);
-  const antigravityState = asRecord(domainState(snapshot, "antigravity"));
+  const antigravityState = domainState(snapshot, "antigravity");
+  const setAntigravityApi = async (enabled: boolean): Promise<string | undefined> => {
+    setResult(translate("common.saving"));
+    const failure = await runOutcome<string>(async () => {
+      const applied = await enqueueDispatch("antigravity.api.set", { enabled }, "antigravity");
+      setSettingsRawReloadToken((current) => current + 1);
+      setSettingsRawBaselineToken((current) => current + 1);
+      // The switch echoes the press before Core publishes its mode. Keep the
+      // row pending through readback if the event hasn't delivered it yet.
+      if ((snapshotProjectionRevision(latestSnapshot.current) ?? -1) < applied.revision) await refresh();
+    }, null, true, false, undefined, (message) => message);
+    setResult(failure ?? translate("antigravity.savedRestart"));
+    return failure;
+  };
   // One strip per window. Backup & sync reports per tab, so the strip shows the
   // active tab's own result; every other route reports its own work here.
   // A wait is never Ready.  A counted run clears its result before it starts,
@@ -4770,9 +4786,8 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       onToggleClaudeAutoMode={(enabled) => dispatch("claude.auto_mode.set", { enabled }, "claude")}
       onToggleClaudeAutoMemory={(enabled) => dispatch("claude.auto_memory.set", { enabled }, "claude")}
       claudeRevision={numberValue(claudeState.revision)}
-      antigravityActive={booleanValue(antigravityState.uses_yrapi_api)}
-      onAntigravityUseLocalApi={() => dispatch("use_local_api", {}, "antigravity")}
-      onAntigravityLeaveLocalApi={() => dispatch("leave_local_api", {}, "antigravity")}
+      antigravityState={antigravityState}
+      onAntigravityApiChange={setAntigravityApi}
       translate={translate} ipc={ipc} filesToken={settingsRawBaselineToken} onOpenFile={openAssistantFile} onStatus={setResult}
     /> : null}
     {route === "logs" ? <LogsWorkspace snapshot={snapshot} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} onStatus={setResult} onStatusBar={setStatusBarControls} requestedTab={nativeAction?.id === "open-recovery" ? "recovery" : logTabRequest} requestedTabKey={nativeAction?.sequence ?? 0} /> : null}
@@ -11619,7 +11634,7 @@ function ModelListPluginFields({ info, busy, pending, translate, onAction }: {
   </View>;
 }
 
-type DirectApiClient = "codex" | "claude" | "antigravity";
+type DirectApiClient = "codex" | "claude";
 
 function ClientBackendFields({ client, native, apiActive, busy, onUseLocalApi, onLeaveLocalApi, translate }: {
   client: DirectApiClient;
@@ -11635,13 +11650,7 @@ function ClientBackendFields({ client, native, apiActive, busy, onUseLocalApi, o
   const [clientActionBusy, setClientActionBusy] = useState(false);
   const [switchGeneration, setSwitchGeneration] = useState(0);
   const label = translate("settings.useLocalApi");
-  // Antigravity has one connection form: its own app's settings.  The Edit API
-  // button belongs to Codex and Claude, whose connections are JSON fields this
-  // pane edits; showing it for Antigravity would open a form that writes a
-  // document this client never reads.
-  const editable = client !== "antigravity";
   const openDirectApi = (): void => {
-    if (!editable) return;
     const route = client === "codex" ? "codex-api-settings" : "claude-api-settings";
     native.window.open(route);
     native.window.focus(route);
@@ -11680,7 +11689,7 @@ function ClientBackendFields({ client, native, apiActive, busy, onUseLocalApi, o
         </View>
       </View>
       <View style={SETTINGS_FIELD_HELP_SLOT}>
-        {editable ? <NativeButton title={translate("settings.directApiEdit")} disabled={busy || clientActionBusy} onPress={openDirectApi} style={SETTINGS_FIELD_SLOT_ACTION} /> : null}
+        <NativeButton title={translate("settings.directApiEdit")} disabled={busy || clientActionBusy} onPress={openDirectApi} style={SETTINGS_FIELD_SLOT_ACTION} />
       </View>
   </View>;
 }
@@ -11972,29 +11981,34 @@ function ProxyScopedToggleField({ label, accessibilityLabel, value, proxyOnly, b
   </View>;
 }
 
-function ClientToggleField({ label, hint, accessibilityLabel, value, busy, onValueChange }: {
+function ClientToggleField({ label, labelLines = 1, hint, error, accessibilityLabel, value, busy, onValueChange }: {
   label: string;
+  labelLines?: number;
   hint: string;
+  error?: string;
   accessibilityLabel: string;
-  value: boolean;
+  value: boolean | undefined;
   busy: boolean;
   /** Answers the write this switch started (see ``ProxyScopedToggleField``). */
   onValueChange: (enabled: boolean) => void | Promise<unknown>;
 }): React.JSX.Element {
   return <View style={SETTINGS_FIELD}>
     <View style={SETTINGS_FIELD_ROW_INDENTED}>
-      <TooltipText numberOfLines={1} tooltip={label} style={SETTINGS_FIELD_LABEL} accessibilityLabel={accessibilityLabel}>{label}</TooltipText>
+      <TooltipText numberOfLines={labelLines} tooltip={label} style={SETTINGS_FIELD_LABEL} accessibilityLabel={accessibilityLabel}>{label}</TooltipText>
       <View style={SETTINGS_FIELD_VALUE_SLOT}>
-        <NativeToggle
+        {value === undefined ? null : <NativeToggle
           accessibilityLabel={accessibilityLabel}
           value={value}
           disabled={busy}
           onValueChange={onValueChange}
           style={SETTINGS_FIELD_SWITCH_SLOT}
-        />
+        />}
       </View>
     </View>
-    <View style={SETTINGS_FIELD_HELP_SLOT}><Text style={SETTINGS_FIELD_HELP_TEXT}>{hint}</Text></View>
+    <View style={SETTINGS_FIELD_HELP_SLOT}>
+      <Text style={SETTINGS_FIELD_HELP_TEXT}>{hint}</Text>
+      {error ? <Text style={styles.fieldError} accessibilityLiveRegion="polite">{error}</Text> : null}
+    </View>
   </View>;
 }
 
@@ -12041,7 +12055,7 @@ function ClientFileRows({ files, revealFileLabel, revealFile, busy, translate, o
   return <>{files.map(row)}</>;
 }
 
-function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSearch, onToggleStandaloneSearch, codexFeatures, localApiActive, yrapiActive, onToggleCodexFeature, onApplyClientSettings, onUseLocalApi, onLeaveLocalApi, claudeClients, claudeDesktopAvailable, onClaudeUseLocalApi, onClaudeLeaveLocalApi, onToggleClaudeNonstreamFallback, onToggleClaudeAutoMode, onToggleClaudeAutoMemory, antigravityActive, onAntigravityUseLocalApi, onAntigravityLeaveLocalApi, translate, ipc, claudeRevision, filesToken, onOpenFile, onStatus }: {
+function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSearch, onToggleStandaloneSearch, codexFeatures, localApiActive, yrapiActive, onToggleCodexFeature, onApplyClientSettings, onUseLocalApi, onLeaveLocalApi, claudeClients, claudeDesktopAvailable, onClaudeUseLocalApi, onClaudeLeaveLocalApi, onToggleClaudeNonstreamFallback, onToggleClaudeAutoMode, onToggleClaudeAutoMemory, antigravityState, onAntigravityApiChange, translate, ipc, claudeRevision, filesToken, onOpenFile, onStatus }: {
   /** The client the route named, when it named one (`claude-settings`). */
   initialClient?: ClientFile["client"];
   busy: boolean;
@@ -12066,10 +12080,8 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
   onToggleClaudeNonstreamFallback: (enabled: boolean) => Promise<unknown>;
   onToggleClaudeAutoMode: (enabled: boolean) => Promise<unknown>;
   onToggleClaudeAutoMemory: (enabled: boolean) => Promise<unknown>;
-  /** The Antigravity switch's on side: the gateway block this app writes. */
-  antigravityActive: boolean;
-  onAntigravityUseLocalApi: () => Promise<unknown>;
-  onAntigravityLeaveLocalApi: () => Promise<unknown>;
+  antigravityState: UnknownRecord;
+  onAntigravityApiChange: (enabled: boolean) => Promise<string | undefined>;
   translate: Translate;
   ipc: IpcClient;
   claudeRevision: number;
@@ -12084,6 +12096,40 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
   const [pluginInfo, setPluginInfo] = useState<ModelListPluginInfo>();
   const [pluginPending, setPluginPending] = useState<ModelListPluginOperation>();
   const pluginActionVersion = useRef(0);
+  const [antigravityWriteState, setAntigravityWriteState] = useState<"saving" | { error: string }>();
+  const antigravitySwitchInFlight = useRef(false);
+  const toggleAntigravity = async (enabled: boolean): Promise<boolean> => {
+    if (antigravitySwitchInFlight.current) return false;
+    antigravitySwitchInFlight.current = true;
+    setAntigravityWriteState("saving");
+    let failure: string | undefined;
+    try {
+      failure = await onAntigravityApiChange(enabled);
+      return failure === undefined;
+    } finally {
+      antigravitySwitchInFlight.current = false;
+      setAntigravityWriteState(failure === undefined ? undefined : { error: failure });
+    }
+  };
+  const antigravitySettingsUnavailable = antigravityState.available === false;
+  const antigravityApiMode = antigravitySettingsUnavailable ? undefined : antigravityState.api_mode;
+  const antigravityClientAvailable = antigravityState.client_available;
+  const antigravityConfigured = antigravityApiMode === "gateway" || antigravityApiMode === "native";
+  const antigravityModeKnown = antigravityConfigured || antigravityApiMode === "off";
+  const antigravityCanToggle = antigravityModeKnown && (antigravityConfigured || antigravityClientAvailable === true);
+  const antigravityHint = (): string => {
+    if (antigravityWriteState === "saving") return translate("common.saving");
+    if (antigravitySettingsUnavailable) return translate("antigravity.settingsUnavailable");
+    if (!antigravityModeKnown) return translate("common.loading");
+    const clientMissing = antigravityClientAvailable === false ? translate("antigravity.clientUnavailable") : undefined;
+    if (antigravityConfigured) {
+      const count = numberValue(antigravityState.gateway_catalog_overflow);
+      const configured = antigravityApiMode === "native" ? translate("antigravity.nativeHint")
+        : count > 0 ? translate("antigravity.gatewayOverLimit", { count }) : translate("antigravity.gatewayHint");
+      return clientMissing ? `${configured} ${clientMissing}` : configured;
+    }
+    return antigravityClientAvailable === true ? translate("antigravity.offHint") : clientMissing ?? translate("common.loading");
+  };
   // A phone draws the client rail as a strip above the detail it opens; the
   // selection it names is this component's state either way.
   const compactWeb = useCompactWebShell();
@@ -12150,7 +12196,7 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
       .then((result) => { if (active) setFiles(result.files); })
       .catch((reason: unknown) => { if (active) setError(errorMessage(reason, translate)); });
     return () => { active = false; };
-  }, [filesToken, ipc, translate]);
+  }, [filesToken, antigravityState.custom_models_exists, ipc, translate]);
 
   const clientFiles = (client: ClientFile["client"]): ClientFile[] => (files ?? []).filter((file) => file.client === client);
   // One Claude client, two applications' files: the settings document the
@@ -12268,6 +12314,14 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
   // wording names the writer, because the two do not rewrite it on the same
   // schedule.
   const openClientFile = (file: ClientFile): void => {
+    if (file.domain === "antigravity" && file.document === "custom_models") {
+      void native.showConfirmation({
+        title: translate("antigravity.catalogEditTitle"),
+        message: translate("antigravity.catalogEditBody"),
+        confirmLabel: translate("settings.keepEditing"),
+      }).then((confirmed) => { if (confirmed) onOpenFile(file); });
+      return;
+    }
     if (file.id !== CLAUDE_CODE_SETTINGS_FILE_ID) { onOpenFile(file); return; }
     const pluginOwns = pluginInfo?.state?.enabled === true;
     if (!pluginOwns && !booleanValue(claudeCode.model_list_enabled)) { onOpenFile(file); return; }
@@ -12412,16 +12466,16 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
           />
         </> : null}
         {selectedClient === "antigravity" ? <>
-          <ClientBackendFields
-            client="antigravity"
-            native={native}
-            apiActive={antigravityActive}
-            busy={busy}
-            onUseLocalApi={() => saveLocalApi(onAntigravityUseLocalApi)}
-            onLeaveLocalApi={() => saveLocalApi(onAntigravityLeaveLocalApi)}
-            translate={translate}
+          <ClientToggleField
+            label={translate("settings.useLocalApi")}
+            labelLines={2}
+            accessibilityLabel={translate("settings.useLocalApi")}
+            hint={antigravityHint()}
+            error={antigravityWriteState === "saving" ? undefined : antigravityWriteState?.error}
+            value={antigravityModeKnown ? antigravityConfigured : undefined}
+            busy={busy || antigravityWriteState === "saving" || !antigravityCanToggle}
+            onValueChange={toggleAntigravity}
           />
-          <Text style={SETTINGS_FIELD_HELP_TEXT}>{translate("antigravity.catalogHint")}</Text>
           {error !== undefined
             ? <Text style={assistantFileSurfaceStyles.filesStatus}>{error}</Text>
             : files === undefined

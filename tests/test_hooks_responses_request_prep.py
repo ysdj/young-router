@@ -1695,6 +1695,61 @@ class HookResponsesRequestPrepTests(HookTestCase):
             modified.get("tool_choice"),
             {"type": "function", "name": "list_agents"},
         )
+        # The relaxed request asks for no call, so the response half must not
+        # hold a text answer open on the lifecycle debt alone.
+        self.assertEqual(
+            "list_agents",
+            contract.required_tool_call_choice(modified),
+        )
+        self.assertIsNone(contract.required_tool_call_choice_on_wire(modified))
+
+    def test_required_call_choice_on_wire_reads_the_requested_call(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+
+        for choice in (None, "auto", "none", {"type": "auto"}, {"type": "none"}):
+            with self.subTest(choice=choice):
+                self.assertIsNone(
+                    contract.required_tool_call_choice_on_wire(
+                        {"tool_choice": choice}
+                    )
+                )
+        for choice in ("required", "any", {"type": "required"}):
+            with self.subTest(choice=choice):
+                self.assertEqual(
+                    "required",
+                    contract.required_tool_call_choice_on_wire(
+                        {"tool_choice": choice}
+                    ),
+                )
+        for choice in (
+            {"type": "function", "name": "list_agents"},
+            {"type": "function", "function": {"name": "list_agents"}},
+            {"type": "tool", "name": "list_agents"},
+        ):
+            with self.subTest(choice=choice):
+                self.assertEqual(
+                    "list_agents",
+                    contract.required_tool_call_choice_on_wire(
+                        {"tool_choice": choice}
+                    ),
+                )
+        # The Chat bridge and surface adapter may carry the choice in the
+        # provider body instead of the top-level field.
+        self.assertEqual(
+            "list_agents",
+            contract.required_tool_call_choice_on_wire(
+                {"extra_body": {"tool_choice": {"type": "function", "name": "list_agents"}}}
+            ),
+        )
+        # The top-level field wins over a provider-body copy, matching the
+        # forced-choice helper that decides what the upstream is told.
+        self.assertEqual(
+            "required",
+            contract.required_tool_call_choice_on_wire(
+                {"tool_choice": "required", "extra_body": {"tool_choice": "none"}}
+            ),
+        )
 
     def test_codex_root_invalidated_snapshot_names_the_recovery_tool(self) -> None:
         hooks, _ = load_hook_module()

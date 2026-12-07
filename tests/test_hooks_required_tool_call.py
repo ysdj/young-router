@@ -303,6 +303,11 @@ class RequiredToolCallResponseTests(HookTestCase):
             "list_agents",
             hooks._codex_contract_module.required_tool_call_choice(request),
         )
+        # The replay says which call the lifecycle owes; the request half is
+        # what puts it on the wire.  Without the metadata marker the state is
+        # still readable from the calls, but the choice must actually be sent
+        # for the response half to hold the answer open.
+        request["tool_choice"] = {"type": "function", "name": "list_agents"}
 
         chunks = [
             chunk
@@ -320,4 +325,89 @@ class RequiredToolCallResponseTests(HookTestCase):
                 item.get("phase") == "commentary"
                 for item in terminal["response"]["output"]
             )
+        )
+
+    async def test_a_barrier_the_wire_could_not_carry_keeps_the_answer(self) -> None:
+        """A route that refused the forced choice never asked for the call.
+
+        Official DeepSeek thinking rejects named and required choices, so the
+        request side deliberately leaves ``tool_choice`` automatic while the
+        lifecycle metadata still says the root owes an account.  The response
+        side used to read that state as an ignored demand, convert the answer
+        to commentary, and fail the turn as ``invalid_prompt`` (live
+        2026-12-04).  The wire never asked for a call, so the text is the
+        answer.
+        """
+
+        from young_router.proxy import codex_edit_replay
+
+        hooks, _ = load_hook_module()
+        request = self._root_request()
+        request["litellm_params"] = {"api_base": "https://api.deepseek.com/v1"}
+        request["reasoning"] = {"effort": "max"}
+        request["tool_choice"] = "auto"
+        request["input"].extend(
+            [
+                {
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "progress one"}],
+                },
+                {
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "progress two"}],
+                },
+            ]
+        )
+
+        modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
+            request,
+            call_type="aresponses",
+        )
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual("auto", modified.get("tool_choice"))
+        self.assertEqual(
+            "snapshot_invalidated",
+            modified["litellm_metadata"][
+                hooks._CODEX_DESCENDANT_CLEANUP_METADATA_KEY
+            ]["state"],
+        )
+        self.assertEqual(
+            "list_agents",
+            hooks._codex_contract_module.required_tool_call_choice(modified),
+        )
+        self.assertIsNone(
+            hooks._codex_contract_module.required_tool_call_choice_on_wire(modified)
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("final answer"),
+                modified,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        response = terminal["response"]
+        self.assertNotIn("end_turn", response)
+        text_items = [
+            item
+            for item in response["output"]
+            if item.get("type") == "message"
+        ]
+        self.assertTrue(text_items)
+        self.assertFalse(
+            any(item.get("phase") == "commentary" for item in text_items)
+        )
+        self.assertIn(
+            "final answer",
+            [item["content"][0]["text"] for item in text_items],
+        )
+        self.assertNotIn(
+            codex_edit_replay.REQUIRED_CALL_CONTINUATION_MESSAGE,
+            [item["content"][0]["text"] for item in text_items],
         )

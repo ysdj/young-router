@@ -21,7 +21,9 @@ Young Router is a native macOS and Windows app that runs a local AI gateway (bui
 - **Qoder accounts (China and international).** The Qoder desktop app's own sign-in *is* the account: add Qoder or Qoder Global in the provider wizard and the account, its model roster and its credits are read from the app — nothing is typed, and no credential of this app's own is stored. The bundled [dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder) worker remains the single owner of the upstream protocol. The two gateways coexist as two regions, each keeping its own account, catalog, and credits.
 - **Our Free Model.** The wizard's **Our Free Model** type reuses the bundled [dsh-our-free-model](https://github.com/Ebony-Vinyl/dsh-our-free-model) package. A small process bridge imports that package's protocol and loopback gateway in place; there is no account or key to enter. Its roster is served by several upstream producers, and the picker groups each model under the producer the upstream's own catalog names. Its model, region visibility, refresh, and probe settings live in **Runtime**.
 - **Codex & Claude in one click.** Codex Settings writes the local endpoint and key without touching your other settings, and adds model catalog, fast tier, compaction, reasoning-effort compatibility, and usage normalization. Claude Settings offers **Use local API**, plus models, permissions, and sandbox.
-- **Antigravity on the same routes.** The Antigravity entry writes the App and CLI Enterprise Gateway in `~/.gemini/config/config.json`, points its catalog at this router, and publishes the routes with their context windows and reasoning levels (up to the App's 32-entry picker limit). The App's own picker then offers the same third-party models Codex and Claude use. For more than 32 rows, the optional native-catalog bridge stages [`vahapogut/antigravity-add-model`](https://github.com/vahapogut/antigravity-add-model), appends the remaining routes to the App's native catalog with its reasoning levels, and is installed with `python3 scripts/antigravity-addon.py install --clone` after turning off **Use local API**; every build checks that upstream's current default-branch commit before staging.
+- **Antigravity on the same routes.** **External settings → Antigravity → Use Young Router API** uses the Enterprise Gateway for catalogs with up to **32 model and reasoning level combinations**. Larger catalogs use the standalone proxy from [`antigravity-add-model`](https://github.com/vahapogut/antigravity-add-model) and a login-shell `CLOUD_CODE_URL` handoff. The native catalog requires Google sign-in and lists eligible chat models with their supported reasoning levels. Selecting a level sends that route and effort to the router. Restart Antigravity after turning the setting on or off. Neither path modifies or re-signs Antigravity. Switching off removes the gateway configuration or the local proxy, shell block and owned model rows. `python3 scripts/antigravity-addon.py install` installs the native route from a terminal.
+
+  Model changes refresh the native catalog's Young Router entries and repair the gateway default if it is no longer available. The integration stays in its saved mode. You can edit `custom_models.json` from External settings; the next sync may replace generated entries and keeps models you add yourself.
 - **Private by default.** Prompts, message bodies, authorization headers, and API keys never enter the request log.
 - **Validated, safe configuration.** Every edit is validated as it is saved, a rejected change leaves the previous configuration untouched, and credentials stay in private storage.
 - **Native and self-contained.** Menu bar / tray app with English and Chinese UI; release builds bundle Python, Node.js, and a pinned LiteLLM, so nothing else needs installing.
@@ -40,7 +42,7 @@ Also included: route-trace HTML reports, online usage, and optional WebDAV confi
 4. Connect your tools:
    - **Codex** → **Codex Settings…** → choose a LiteLLM deployment
    - **Claude** → **Claude Settings…** → **Use local API**
-   - **Antigravity** → **Codex Settings…** → the **Antigravity** row → **Use local API**, then restart Antigravity
+   - **Antigravity** → **External settings → Antigravity → Use Young Router API**, then reopen the app
    - **Anything OpenAI-compatible** → Base URL `http://127.0.0.1:12390/v1` (actual port in **General**), with your local gateway key
 
 ## Installation
@@ -154,7 +156,9 @@ MIT License. See [LICENSE](./LICENSE).
 - **Qoder 账号（国内版与国际版）。** Qoder 桌面应用自己的登录态就是账号：在添加向导中选择 Qoder 或 Qoder Global，账号、模型列表与积分都从应用直接读取，无需填写任何东西，本应用也不另存自己的凭据。上游协议仍由内置的 [dsh-connect-qoder](https://github.com/dingminhua/dsh-connect-qoder) worker 单独负责。两个网关作为两个区域并存，各自使用自己的账号、模型列表与积分。
 - **Our Free Model。** 向导里的 **Our Free Model** 类型使用内置的 [dsh-our-free-model](https://github.com/Ebony-Vinyl/dsh-our-free-model) 包。Young Router 的进程桥直接引用该包的协议与本地网关；无需账号或填写密钥。模型列表由多个上游渠道提供，选择器按上游目录自己标注的渠道分组。输出上限、地区受限模型、刷新间隔和可用性探测等设置位于 **Runtime**。
 - **Codex 与 Claude 一键接入。** Codex 设置会写入本地端点与密钥且不碰你的其他配置，并提供模型目录、Fast 层级、压缩方式、推理强度兼容和用量归一化；Claude 设置提供**使用本机 API**，以及模型、权限和沙箱选项。
-- **Antigravity 共用同一组路由。** **Codex 设置…** 窗口中的 Antigravity 会把应用与命令行的企业网关写入 `~/.gemini/config/config.json`，把模型目录指向本路由，并按路由发布上下文窗口与推理等级（受 Antigravity 选择器 32 条上限约束）；Antigravity 自己的模型选择器随即提供与 Codex、Claude 相同的第三方模型。需要超过 32 条时，可选用原生目录桥：构建会引入 [`vahapogut/antigravity-add-model`](https://github.com/vahapogut/antigravity-add-model)，用它的原生占位 ID 把其余路由及推理等级追加到 App 目录；安装前先关闭 **使用本机 API**，安装命令为 `python3 scripts/antigravity-addon.py install --clone`。每次构建都会先检查该上游默认分支的当前提交，再决定是否重新暂存。
+- **Antigravity 共用同一组路由。** **外部 → Antigravity → 使用漾路由 API** 在模型与推理档位的组合不超过 **32 条**时使用企业网关。超过 32 条时使用随包的 [`antigravity-add-model`](https://github.com/vahapogut/antigravity-add-model) 独立代理，并在登录 shell 写入 `CLOUD_CODE_URL`。原生目录需要保持 Google 登录，列出符合条件的对话模型及其支持的推理档位；选中的模型和档位一起发给路由。开启或关闭后请重启 Antigravity。两种方式都不修改或重签 Antigravity。关闭开关会移除网关配置，或停止代理、移除 shell 块并删除本路由添加的行。终端可用 `python3 scripts/antigravity-addon.py install` 安装原生目录方案。
+
+  模型变更后会刷新漾路由生成的原生目录条目，并在网关默认模型失效时修正它。已保存的模式不会自动切换。「外部」可编辑 `custom_models.json`；后续同步可能重写漾路由生成的条目，自行添加的模型会保留。
 - **默认保护隐私。** 提示词正文、消息内容、授权头和 API 密钥不会进入请求日志。
 - **配置安全可控。** 每次修改都会先校验再保存；校验不通过的修改不会覆盖现有配置，原始凭据保存在私有存储中。
 - **原生、零额外依赖。** 菜单栏 / 托盘应用，中英文界面；发布包内置 Python、Node.js 和锁定版本的 LiteLLM，无需安装其他依赖。
@@ -173,7 +177,7 @@ MIT License. See [LICENSE](./LICENSE).
 4. 接入工具：
    - **Codex** → **Codex 设置…** → 选择一个 LiteLLM 部署
    - **Claude** → **Claude 设置…** → **使用本机 API**
-   - **Antigravity** → **Codex 设置…** → **Antigravity** 栏 → **使用本机 API**，然后重启 Antigravity
+   - **Antigravity** → **外部 → Antigravity → 使用漾路由 API**，然后重新打开应用
    - **其他 OpenAI 兼容工具** → Base URL `http://127.0.0.1:12390/v1`（实际端口见**常规**），密钥使用本地网关密钥
 
 ## 安装
