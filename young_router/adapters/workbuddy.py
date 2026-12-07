@@ -71,6 +71,13 @@ WORKBUDDY_DISPLAY_NAMES = {
     WORKBUDDY_GLOBAL_PROVIDER: "WorkBuddy Global",
 }
 
+#: The effort vocabulary both WorkBuddy gateways accept.  The staged library
+#: states it as the live union of every ``supportedEfforts`` list it has seen
+#: (``minimal`` has never appeared), and a catalog entry that names one effort
+#: is naming its default, not the model's only tier.  The CN gateway answered
+#: every level here on ``hy4flash`` with its own thinking budget.
+THINKING_LEVELS = ("low", "medium", "high", "xhigh", "max")
+
 # The product-neutral spelling of the same fact.  A domain that projects more
 # than one managed account integration reads this name, so a second
 # integration does not have to teach every caller its product prefix.

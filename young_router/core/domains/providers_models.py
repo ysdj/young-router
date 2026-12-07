@@ -5560,12 +5560,39 @@ class ProvidersModelsDomain:
                     continue
                 model_id = str(entry.get("id", "")).strip()
                 fact = self._published_reasoning(entry)
+                if fact is not None and provider_id in workbuddy_module.WORKBUDDY_PROVIDERS:
+                    fact = self._expand_workbuddy_reasoning(fact)
                 if model_id and fact is not None:
                     readings[model_id] = fact
         if not readings:
             return
         self._catalog_reasoning[provider_id] = readings
         self._store_stated_reasoning(readings)
+
+    @staticmethod
+    def _expand_workbuddy_reasoning(fact: Mapping[str, object]) -> dict[str, object]:
+        """Read a WorkBuddy entry's single named effort as its default.
+
+        The staged library states the gateway's effort vocabulary as the live
+        union ``low/medium/high/xhigh/max`` and treats a singular ``effort`` as
+        a default rather than the model's only level.  The Hy4 entries use the
+        plural form with one name (``["high"]``), but the CN gateway answers
+        every level in that vocabulary on ``hy4flash`` with its own thinking
+        budget; publishing only the named level left a thinking model with a
+        one-notch picker.  A list that names two or more levels is a real
+        restriction and is kept as stated.
+        """
+
+        levels = fact.get("supported_reasoning_levels")
+        if not isinstance(levels, Sequence) or isinstance(levels, (str, bytes, bytearray)):
+            return dict(fact)
+        named = [level for level in levels if isinstance(level, str) and level != "none"]
+        if len(named) != 1:
+            return dict(fact)
+        expanded: list[str] = list(workbuddy_module.THINKING_LEVELS)
+        if "none" in levels:
+            expanded.insert(0, "none")
+        return {**fact, "supported_reasoning_levels": expanded}
 
     @staticmethod
     def _published_reasoning(entry: object) -> dict[str, object] | None:

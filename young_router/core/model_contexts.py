@@ -2806,7 +2806,24 @@ class ModelContextRegistry:
         """Publish known capabilities; offer the full dial for unknown IDs only."""
 
         self._sync_cache()
-        ids = dict.fromkeys((*self._load_route_model_ids(public_name), public_name))
+        route_ids = self._load_route_model_ids(public_name)
+        # A route's own upstream catalog is the authority for its ladder.  When
+        # any deployment states one, publish the common surface of those
+        # statements only: a public copy of a sibling's alias is an inference
+        # about a name, and letting it shrink the group is how ``hy4flash`` --
+        # whose WorkBuddy route states the full vocabulary -- was published
+        # with only ``high`` because its free sibling's public record did not.
+        # The request path still resolves each selected deployment's own
+        # surface, so a sibling that really is narrower keeps its clamp.
+        stated: list[ReasoningCapability] = []
+        for model_id in route_ids:
+            record = self._wire_stated_reasoning(model_id)
+            capability = _reasoning_capability(record) if record is not None else None
+            if capability is not None:
+                stated.append(capability)
+        if stated:
+            return self._common_reasoning(stated)
+        ids = dict.fromkeys((*route_ids, public_name))
         known = [record for model_id in ids if (record := self._wire_reasoning_record(model_id)) is not None]
         if not known:
             return ReasoningCapability(True, REASONING_LEVELS, "medium")

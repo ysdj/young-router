@@ -1500,6 +1500,119 @@ class StatedReasoningOutranksPublicCopiesTests(unittest.TestCase):
                 reader.reasoning_for_model_id("openai/step-5").supported_levels,
             )
 
+    def test_a_single_named_effort_is_the_workbuddy_default_not_its_only_tier(self) -> None:
+        """The Hy4 catalog names one level, but the gateway accepts the vocabulary.
+
+        The staged library states the effort vocabulary as the live union
+        ``low/medium/high/xhigh/max`` and treats a singular ``effort`` as a
+        default.  The CN catalog gives ``hy4flash`` the plural ``[\"high\"]``
+        and the gateway answered every level with its own thinking budget, so
+        publishing only ``high`` left the route with a one-notch picker.
+        """
+
+        entry = {
+            "id": "hy4flash",
+            "name": "Hy4 Flash",
+            "contextWindow": 960_000,
+            "maxTokens": 64_000,
+            "reasoning": {
+                "supportedEfforts": ["high"],
+                "defaultEffort": "high",
+                "canDisableThinking": False,
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self._config(root)
+            domain = ProvidersModelsDomain(config)
+            domain._remember_published_reasoning("workbuddy", [entry])
+
+            capability = domain._context_registry().catalog_reasoning_for("hy4flash")
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                capability.supported_levels,
+            )
+            self.assertEqual("high", capability.default_level)
+            self.assertNotIn("none", capability.supported_levels)
+
+    def test_a_stated_route_is_not_shrunk_by_a_siblings_public_copy(self) -> None:
+        """A group's stated ladder is not intersected with a sibling's alias.
+
+        ``hy4flash`` has a WorkBuddy deployment that states the full vocabulary
+        and a free sibling whose public copy states only ``off/high``.  The
+        group's listing is the WorkBuddy statement; the free sibling's own
+        request still clamps to its public surface, so the published choice and
+        the request path stay honest about which deployment is which.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "config.yaml"
+            runtime.write_text(
+                "model_list:\n"
+                "  - model_name: hy4flash\n"
+                "    litellm_params:\n"
+                "      model: openai/hy4flash\n"
+                "  - model_name: hy4flash\n"
+                "    litellm_params:\n"
+                "      model: openai/hy4-flash-free\n",
+                encoding="utf-8",
+            )
+            cache = root / "model-contexts.json"
+            cache.write_text(
+                json.dumps(
+                    {
+                        "records": {
+                            "opencode/hy4-flash-free": {
+                                "context_window": 1_048_576,
+                                "max_context_window": 1_048_576,
+                                "source": "https://pi.dev/api/models",
+                                "priority": 40,
+                                "reasoning": True,
+                                "thinking_level_map": {
+                                    "off": "none",
+                                    "minimal": None,
+                                    "low": None,
+                                    "medium": None,
+                                    "high": "high",
+                                    "xhigh": None,
+                                    "max": None,
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            registry = ModelContextRegistry(
+                runtime_config_path=runtime,
+                cache_path=cache,
+                refresh_enabled=False,
+            )
+            registry.remember_stated_reasoning(
+                {
+                    "hy4flash": {
+                        "reasoning": True,
+                        "supported_reasoning_levels": [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                        ],
+                        "default_reasoning_level": "high",
+                    }
+                }
+            )
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                registry.catalog_reasoning_for("hy4flash").supported_levels,
+            )
+            # The sibling's requests still resolve its own surface.
+            sibling = registry.reasoning_for_wire_model_id("openai/hy4-flash-free")
+            assert sibling is not None
+            self.assertEqual(("none", "high"), sibling.supported_levels)
+
     def test_the_catalogs_off_choice_is_read_where_it_is_stated(self) -> None:
         disabled = ProvidersModelsDomain._published_reasoning(
             {
