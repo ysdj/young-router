@@ -369,6 +369,109 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             self.assertEqual("fetch_models", summary["operation"])
             self.assertEqual(["model-a"], summary["models"])
 
+    def test_a_listing_answer_becomes_the_keys_catalog_for_the_sheet(self) -> None:
+        """获取模型's roster and 分组管理's 模型列表 are one answer.
+
+        The chooser asks the key's own ``/v1/models``; the sheet paints the
+        catalog the last account refresh stored.  When the station moved its
+        roster, the sheet kept listing a model that key no longer served -- the
+        key's own listing did not offer it, and the station answered
+        ``model_not_found`` for a route imported from that list -- because the
+        listing's answer lived only in the chooser.  A listing is the station
+        answering for this key, so the row takes it (and the stamp that lets the
+        next refresh reuse it).
+        """
+
+        class RosterResponse:
+            status = 200
+
+            def __init__(self, names: list[str]) -> None:
+                self._names = names
+
+            def __enter__(self) -> "RosterResponse":
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+            def read(self, _size: int = -1) -> bytes:
+                return json.dumps(
+                    {"object": "list", "data": [{"id": name} for name in self._names]}
+                ).encode("utf-8")
+
+            def getcode(self) -> int:
+                return 200
+
+        class RosterOpener:
+            def __init__(self, names: list[str]) -> None:
+                self.names = names
+                self.requests: list[Any] = []
+
+            def open(self, request: Any, *, timeout: float) -> RosterResponse:
+                self.requests.append(request)
+                return RosterResponse(self.names)
+
+        with tempfile.TemporaryDirectory() as directory:
+            core, relay, _providers, http, account_id, resource_id = self._linked_core(Path(directory))
+            # A provider slot the listing can name, materialized so the key's own
+            # catalog is what the dispatch resolves.
+            core.dispatch(
+                {
+                    "domain": "providers_models",
+                    "type": "provider.add",
+                    "payload": {
+                        "provider": {"name": "provider-a", "enabled": True, "api_base": "", "models": []}
+                    },
+                },
+                expected_revision=core.revision,
+            )
+            core.dispatch(
+                {
+                    "domain": "providers_models",
+                    "type": "provider.import_relay_key",
+                    "payload": {
+                        "provider_id": "provider-a",
+                        "station_id": relay.snapshot()["accounts"][0]["station_id"],
+                        "account_id": account_id,
+                        "resource_id": resource_id,
+                    },
+                },
+                expected_revision=core.revision,
+            )
+            self.assertTrue(core.apply(domain="providers_models", revision=core.revision)["applied"])
+            calls_before_fetch = list(http.calls)
+            revision_before = core.revision
+            opener = RosterOpener(["model-a", "model-b"])
+            with patch(
+                "young_router.core.domains.providers_models.isolated_http_opener",
+                return_value=opener,
+            ):
+                fetched = core.dispatch(
+                    {
+                        "domain": "providers_models",
+                        "type": "provider.fetch_relay_resource_models",
+                        "payload": {
+                            "provider_id": "provider-a",
+                            "station_id": relay.snapshot()["accounts"][0]["station_id"],
+                            "account_id": account_id,
+                            "resource_id": resource_id,
+                        },
+                    },
+                    expected_revision=core.revision,
+                )
+
+            # One listing, no station page behind it.
+            self.assertEqual(1, len(opener.requests))
+            self.assertEqual(calls_before_fetch, http.calls)
+            resource = next(
+                row for row in relay.snapshot()["accounts"][0]["resources"] if row["id"] == resource_id
+            )
+            # The sheet's row is what the chooser just read, stamped as an answer.
+            self.assertEqual(["model-a", "model-b"], resource["models"])
+            self.assertTrue(resource["models_observed_at"])
+            self.assertGreater(fetched["revision"], revision_before)
+            self.assertEqual(["model-a", "model-b"], fetched["action_summary"]["models"])
+
     def test_one_press_is_one_listing_even_when_the_draft_moved_under_it(self) -> None:
         """A roster read carries no revision, so no rebase can list twice.
 

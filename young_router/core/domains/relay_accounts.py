@@ -130,6 +130,18 @@ OPTIONAL_READ_PATHS = frozenset(
 # slow account cannot create an unbounded number of sockets or overwhelm the
 # upstream dashboard while still finishing the common refresh in parallel.
 RESOURCE_REFRESH_MAX_WORKERS = 8
+# How long one key's own catalog answers for before a sub2api refresh asks that
+# key again.  The channel page is the cheap producer of a group's models, but a
+# deployment may answer it with no groups at all -- every sub2api station this
+# app has synced answers `{"code":0,"data":[]}` to `/api/v1/channels/available`
+# for an ordinary account -- and then a stored list was the only thing left and
+# was served forever.  分组管理 listed `kimi-k3.1-pro` for a key whose own
+# `/v1/models` no longer served it while 获取模型 on that key listed the eight it
+# did; the station refused the ninth with `model_not_found`, and an import from
+# the sheet's list wrote a route that could only fail.  A window keeps an
+# ordinary pane refresh at no extra reads while the catalog still ages out;
+# 刷新 (`force`) asks every key at once.
+KEY_CATALOG_REUSE_SECONDS = 30 * 60
 DETECTION_RESPONSE_BYTES = 64 * 1024
 DETECTION_TIMEOUT_SECONDS = 3.0
 # How long one balance observation answers for.  A pane entry probes the session
@@ -742,6 +754,9 @@ def _safe_resource(raw: Mapping[str, Any]) -> dict[str, Any]:
         "key_hint": hint,
         "enabled": raw.get("enabled") is not False,
         "models": models,
+        # When a read last answered for this key's models; an observation, like
+        # the account's own 余额/登录 stamps, not content a person set.
+        "models_observed_at": _updated_at(raw.get("models_observed_at")),
         "group_id": group_id,
         "group_name": group_name,
     }
@@ -1244,6 +1259,44 @@ def _json_data(payload: object) -> object:
             break
         current = current["data"]
     return current
+
+
+def _catalog_confirmed_recently(observed: object) -> bool:
+    """Whether one stored catalog was answered by the station this window."""
+
+    age = _observed_seconds_ago(observed)
+    return age is not None and age < KEY_CATALOG_REUSE_SECONDS
+
+
+def _stored_catalogs(resources: object) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Each stored key's own list, and when the station last answered for it.
+
+    A row carries the models that key serves plus ``models_observed_at``, the
+    moment a read answered for it -- the channel page for its group, or the
+    key's own ``/v1/models``.  A row without a stamp is a memory of unknown age
+    (an older build's file, or a list inherited from the page's catalog); a
+    refresh may still paint it, but it is not the station's current answer and
+    it may not stand in for one.
+    """
+
+    lists: dict[str, list[str]] = {}
+    observed: dict[str, str] = {}
+    if not isinstance(resources, Sequence) or isinstance(resources, (str, bytes, bytearray)):
+        return lists, observed
+    for resource in resources:
+        if not isinstance(resource, Mapping):
+            continue
+        try:
+            resource_id = _resource_id(resource.get("id"))
+        except RelayAccountsError:
+            continue
+        stored = resource.get("models")
+        if isinstance(stored, Sequence) and not isinstance(stored, (str, bytes, bytearray)):
+            lists[resource_id] = _model_names(stored)
+        stamp = _updated_at(resource.get("models_observed_at"))
+        if stamp:
+            observed[resource_id] = stamp
+    return lists, observed
 
 
 def _model_names(payload: object) -> list[str]:
@@ -5820,13 +5873,17 @@ class RelayAccountsDomain:
         for_apply: bool = False,
         keys_only: bool = False,
         only_resources: frozenset[str] | None = None,
+        refresh_catalogs: bool = False,
     ) -> list[dict[str, Any]]:
         """Load the key list and each group's models.
 
         The channel page answers for every group it describes, so the
         ordinary read costs one page per concern.  A group it omits keeps the
         list that key read earlier; an Apply-time read (``for_apply``) still
-        re-reads that key so materialization never uses a stale catalog.
+        re-reads that key so materialization never uses a stale catalog, and an
+        ordinary refresh re-reads it once ``KEY_CATALOG_REUSE_SECONDS`` have
+        passed, or immediately when the caller pressed 刷新
+        (``refresh_catalogs``).
 
         ``keys_only`` reads the key page alone: a reconciliation needs to know
         which keys exist and what they are called, not what each one serves.
@@ -5894,34 +5951,28 @@ class RelayAccountsDomain:
         gateway_models: dict[int, list[str]] = {}
         # Each group's models come from the channel page above.  A key whose
         # group that page omits keeps the list its own catalog returned before
-        # (or the page's catalog while it has none), so opening the group
-        # manager never fans out one gateway read per key.
-        previous_models: dict[str, list[str]] = {}
-        stored_resources = account.get("resources")
-        if isinstance(stored_resources, Sequence) and not isinstance(stored_resources, (str, bytes, bytearray)):
-            for resource in stored_resources:
-                if not isinstance(resource, Mapping):
-                    continue
-                stored = resource.get("models")
-                if not isinstance(stored, Sequence) or isinstance(stored, (str, bytes, bytearray)):
-                    continue
-                names = [str(name) for name in stored if isinstance(name, str) and name]
-                # A list that is only this page's whole catalog is not the
-                # key's own: read the key once to learn what its group serves.
-                if names and names != models:
-                    previous_models[_resource_id(resource.get("id"))] = names
+        # (or the page's catalog while it has none), and that stored list is
+        # re-read once its confirmation ages out: the page is the cheap
+        # producer, but a deployment that answers it with no groups at all
+        # would otherwise leave every key's catalog frozen at the first read.
+        stored_lists, stored_observations = _stored_catalogs(account.get("resources"))
         # Which keys' catalogs this read has to ask the gateway for.  Three
         # different questions share this one read, and the answer is the keys
         # the caller is about:
         #
         # * a caller naming resources (an Apply) reads exactly those, because
         #   it is judging those keys and may not use a stored list; an Apply
-        #   that names none re-reads the keys it would otherwise remember;
-        # * a pane refresh reads only the keys it has no catalog for -- an
-        #   answer that describes no group is still an answer, and re-reading
-        #   every key on every open was one gateway request per key (19 of them
-        #   on a 19-key account);
-        # * a key whose group the page described keeps the page's answer.
+        #   that names none re-reads every key it would otherwise remember;
+        # * a pane refresh lets a recently confirmed catalog stand, so opening
+        #   the group manager is not one gateway request per key (19 of them on
+        #   a 19-key account) -- but only while the confirmation is younger
+        #   than ``KEY_CATALOG_REUSE_SECONDS``.  Without that bound a station
+        #   whose page describes no group (the ordinary sub2api answer) kept the
+        #   first catalog it ever read, and 分组管理 listed models the key's own
+        #   ``/v1/models`` no longer served;
+        # * a key whose group the page described keeps the page's answer;
+        # * 刷新 (``refresh_catalogs``) is the person asking the station again,
+        #   so it asks every key.
         if keys_only:
             gateway_items = []
         else:
@@ -5931,7 +5982,11 @@ class RelayAccountsDomain:
                 if entry[2] and entry[5] not in group_models
                 and (
                     (only_resources is not None and entry[3] in named)
-                    or (only_resources is None and (for_apply or entry[3] not in previous_models))
+                    or (only_resources is None and (
+                        for_apply
+                        or refresh_catalogs
+                        or not _catalog_confirmed_recently(stored_observations.get(entry[3]))
+                    ))
                 )
             ]
         if gateway_items:
@@ -5945,10 +6000,14 @@ class RelayAccountsDomain:
                     gateway_models[index] = resource_models
 
         resources: list[dict[str, Any]] = []
+        # A page that describes no group at all is not this key's catalog; only
+        # a non-empty page list may stand in for one the caller has not read.
+        page_catalog = list(models) if models else None
         for index, key, enabled, resource_id, name, group_id, group_name in key_items:
             group_list = group_models.get(group_id)
             gateway_list = gateway_models.get(index)
-            stored_list = previous_models.get(resource_id, [])
+            stored_list = stored_lists.get(resource_id)
+            observed = stored_observations.get(resource_id, "")
             # Every rung here reads an *answer* before it reads a memory.  A
             # group the page described answers for its own keys, including the
             # answer "nothing"; a key the page omitted was read once, and only
@@ -5956,15 +6015,17 @@ class RelayAccountsDomain:
             # in.  ``or`` collapsed those two, so a group the station serves
             # nothing for reported the deployment's whole catalog — 分组管理
             # listed models that 获取模型 on the same key could not fetch, and a
-            # linked route was offered a model its key refuses.
+            # linked route was offered a model its key refuses.  The same
+            # distinction keeps a key that answered "nothing" from inheriting
+            # the page's catalog on the next refresh.
             catalog_fresh = False
             for candidate in (
                 group_list,
                 gateway_list,
-                (models or stored_list) if for_apply else (stored_list or models),
+                *((page_catalog, stored_list) if for_apply else (stored_list, page_catalog)),
             ):
                 if candidate is not None:
-                    resource_models = candidate
+                    resource_models = list(candidate)
                     # The page's own answer and this key's own gateway read are
                     # both answers from this read; a stored list is not, and a
                     # resolution that sees it must ask the key itself rather
@@ -5981,6 +6042,11 @@ class RelayAccountsDomain:
                     "key_hint": self._key_hint(key),
                     "enabled": enabled,
                     "models": resource_models,
+                    # Only an answer restamps the catalog.  A refresh that had
+                    # to fall back to the stored list leaves the age where it
+                    # was, so the next one asks the key again instead of
+                    # buying this memory another window.
+                    "models_observed_at": _utc_now_iso() if catalog_fresh else observed,
                     "group_id": group_id,
                     "group_name": group_name,
                     "_key": key.strip(),
@@ -6519,7 +6585,8 @@ class RelayAccountsDomain:
                         lambda: self._newapi_resources(account, headers, only_resources=catalog_scope)
                         if account["type"] == "newapi"
                         else self._sub2api_resources(
-                            account, headers, for_apply=_for_apply, only_resources=catalog_scope
+                            account, headers, for_apply=_for_apply, only_resources=catalog_scope,
+                            refresh_catalogs=force,
                         )
                     )
                     try:
@@ -7922,6 +7989,66 @@ class RelayAccountsDomain:
         if resource.get("enabled") is not True:
             raise RelayAccountsError("Enable the relay API key before importing it")
         return self._relay_source(account, resource)
+
+    def record_key_catalog(self, source: object, models: object) -> bool:
+        """Record one key's own model answer as the key's catalog.
+
+        获取模型 asks a relay key's ``/v1/models`` directly, and that answer
+        used to live only in the chooser: 分组管理 paints the catalog the last
+        account refresh stored, so the same key showed one list in the sheet
+        and another in the chooser until a refresh happened to re-read it.  A
+        listing is the station answering for this very key, so it is also the
+        fresher copy of what the sheet shows -- and, with a stamp, the
+        confirmation that lets the next refresh reuse it instead of asking
+        again.
+
+        The source names the key by station, account and id; nothing is
+        written when those no longer resolve to a row this account carries (a
+        key deleted, or another account's source).  Returns whether the row was
+        written at all; a stamp alone is an observation and does not move this
+        domain's revision.
+        """
+
+        if not isinstance(source, Mapping):
+            return False
+        try:
+            account_id = _account_id(source.get("account_id"))
+            resource_id = _resource_id(source.get("resource_id"))
+            station_id = _station_id(source.get("station_id"))
+        except RelayAccountsError:
+            return False
+        names = _model_names(models)
+        with self._io_gate():
+            try:
+                index = self._index(account_id)
+            except RelayAccountsError:
+                return False
+            account = self._accounts[index]
+            if account.get("station_id") != station_id:
+                return False
+            rows = account.get("resources")
+            if not isinstance(rows, list):
+                return False
+            position = next(
+                (
+                    index
+                    for index, item in enumerate(rows)
+                    if isinstance(item, Mapping) and item.get("id") == resource_id
+                ),
+                None,
+            )
+            if position is None:
+                return False
+            changed = _model_names(rows[position].get("models", [])) != names
+            updated = copy.deepcopy(dict(rows[position]))
+            updated["models"] = names
+            updated["models_observed_at"] = _utc_now_iso()
+            rows[position] = updated
+            self._accounts[index] = _private_account(account)
+            self._persist()
+            if changed:
+                self.revision += 1
+            return True
 
     @staticmethod
     def _source_resource_fallback(

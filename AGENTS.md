@@ -16,6 +16,7 @@
 - 每个派生值只有一个产者；显示名、标签、分组、协议、状态和格式化文本都通过共享函数或域输出，消费者不得从原始字段再算一遍。Claude 的 published id 和行为档由 `claude_picker` 产生，settings picker、Desktop discovery 和 canonical `/v1/models` 的 `claude_alias`/`behaves_as` 都读它；插件写出的 picker 只消费这些字段，不再自行推导。
 - Claude Code 的模型表（`~/.claude/settings.json` 的 `modelPicker` 与 `modelSettings`）只有一个写者：客户端 `enabledPlugins` 启用 model-list-plugin 且插件配置打开 `claude` 目标时由插件写；「使用漾路由 API」打开时，插件已安装且 host 启用即视为插件所有权（即使 target 暂时暂停），后台刷新和 Apply 必须让出。否则 `refresh_model_lists` 继续维护已有列表。插件的 `initializedTargets` 不是所有权，停用后不得继续让出。编辑该文件的确认文案按当前写者区分。插件卡按安装状态各说一句：已安装时说明插件把网关 `/v1/models` 的模型与上下文窗口写入 `~/.claude/settings.json`（Claude Code 与 Claude Desktop 的 Code 模式共用）；未安装时说明客户端只认 200K 与 1M 两种上下文，网关的其他窗口值不生效。不得把插件说成可选装饰，也不得声称它改变 Desktop 主 Chat 的窗口——该 profile 只有默认窗口和 1M 标志。
 - 具有耦合语义的字段只能经一个 setter 一起更新，例如 provider 与 relay station、key 名与 key id。不要在别处只改其中一半。
+- 中转站一个 key 的模型目录只有一个产者：该 key 自己的 `/v1/models`。`分组管理`的「模型列表」是 Core 记录的答复加 `models_observed_at`，只在 `KEY_CATALOG_REUSE_SECONDS` 内有效，用户按刷新时每个 key 都重读；`获取模型` 的答复会写回同一个 key。车站的渠道页只是省掉 per-key 读取的来源（sub2api 对普通账号通常答 `data: []`），既不能代替该 key 的答复，也不能让旧目录无限期留在界面上——两边各读一份就会出现一个窗口列出车站已拒绝的模型、另一个窗口列不出来。
 - 新增派生值时同步更新 `tests/test_single_source_rules.py` 的注册表；这项测试用于禁止规则拷贝，不用于替代实现测试。
 
 ## UI、宿主与安全

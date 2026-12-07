@@ -112,6 +112,26 @@ class FakeRelayHTTPClient:
         return dict(self.password_login_result)
 
 
+class AgedCatalogGateway(FakeRelayHTTPClient):
+    """A sub2api station whose own ``/v1/models`` is the only catalog it states.
+
+    Its channel page answers no groups at all -- every deployment this app has
+    synced does -- so each key's own gateway list is the one producer of that
+    key's models.  ``served`` is what the station serves now; a test moves it to
+    stand for a catalog that changed between two reads.
+    """
+
+    # Set by the test that builds the fixture; a tuple keeps the class default
+    # immutable.
+    served: tuple[str, ...] = ()
+
+    def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+        if path == "/v1/models":
+            self.requests.append((origin, path, dict(headers)))
+            return {"object": "list", "data": [{"id": name} for name in self.served]}
+        return super().json(origin, path, headers=headers)
+
+
 class RelayAccountsDomainTests(unittest.TestCase):
     @staticmethod
     def _remembered_relay_package() -> dict[str, object]:
@@ -5373,6 +5393,196 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
             self.assertEqual([["model-own"], ["model-own"]], [resource["models"] for resource in second])
             self.assertEqual(2, len([path for _, path, _ in fake.requests if path == "/v1/models"]))
+
+    def _sub2api_aged_catalog_domain(
+        self, directory: str, served: list[str], *, page: object | None = None
+    ) -> tuple[RelayAccountsDomain, "AgedCatalogGateway", str]:
+        fixture = AgedCatalogGateway(
+            {
+                "/api/v1/keys?page=1&page_size=100": {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {"id": 7, "name": "Fallback", "status": "active", "key": "sk-replace-fallback-key", "group_id": 70}
+                        ]
+                    },
+                },
+                # The deployment's channel page describes no key (the ordinary
+                # sub2api answer) unless a test states another group's catalog.
+                "/api/v1/channels/available": page if page is not None else {"code": 0, "data": []},
+            }
+        )
+        fixture.served = list(served)
+        domain = RelayAccountsDomain(directory, http_client=fixture)
+        account_id = domain.dispatch(
+            "add",
+            {"type": "sub2api", "label": "Sub Relay", "origin": "https://sub.example.test"},
+        )["accounts"][0]["id"]
+        domain.accept_login_result(account_id, username="sample@example.test", cookie="session=replace-cookie")
+        # Commit the account itself, so the rows this test edits below are the
+        # ones Core would reload; a draft stays in memory by design.
+        domain.apply()
+        return domain, fixture, account_id
+
+    def test_sub2api_a_catalog_ages_out_instead_of_standing_forever(self) -> None:
+        """The station's key is re-asked once the stored confirmation ages out.
+
+        Every sub2api deployment this app has synced answers
+        ``/api/v1/channels/available`` with ``{"code":0,"data":[]}``, so the
+        key's own ``/v1/models`` is the only producer of its catalog.  Serving
+        the stored list forever let 分组管理 keep a model the key had stopped
+        serving -- the station answered ``model_not_found`` for it -- while
+        获取模型 on that same key listed the ones it did.  The list now stands
+        for ``KEY_CATALOG_REUSE_SECONDS`` and is then read again.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, fixture, account_id = self._sub2api_aged_catalog_domain(directory, ["model-a"])
+
+            first = domain.refresh_resources(account_id)["resources"]
+            self.assertEqual([["model-a"]], [resource["models"] for resource in first])
+            self.assertEqual(1, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+            # The answer is stamped, so the pane can tell a confirmation from a
+            # memory it inherited.
+            self.assertTrue(first[0]["models_observed_at"])
+
+            # A second open moments later is answered from that window.
+            domain.refresh_resources(account_id)
+            self.assertEqual(1, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+            # The station moved and the confirmation is old: the next open asks
+            # the key instead of serving the memory.
+            fixture.served = ["model-a", "model-b"]
+            storage = Path(directory) / ".litellm-runtime" / "relay-accounts.json"
+            document = json.loads(storage.read_text(encoding="utf-8"))
+            for resource in document["accounts"][0]["resources"]:
+                resource["models_observed_at"] = "2020-01-01T00:00:00Z"
+            storage.write_text(json.dumps(document), encoding="utf-8")
+            reopened = RelayAccountsDomain(directory, http_client=fixture)
+
+            third = reopened.refresh_resources(account_id)["resources"]
+
+            self.assertEqual([["model-a", "model-b"]], [resource["models"] for resource in third])
+            self.assertEqual(2, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+    def test_sub2api_a_row_without_a_confirmation_is_read_again(self) -> None:
+        """A catalog an older build stored is a memory, not an answer.
+
+        Rows written before ``models_observed_at`` existed cannot say when the
+        station last spoke about them, so the first refresh after an upgrade
+        asks the key -- which is also how a station that changed its roster in
+        the meantime stops being reported from that stale file.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, fixture, account_id = self._sub2api_aged_catalog_domain(directory, ["model-a"])
+            domain.refresh_resources(account_id)
+            self.assertEqual(1, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+            storage = Path(directory) / ".litellm-runtime" / "relay-accounts.json"
+            document = json.loads(storage.read_text(encoding="utf-8"))
+            for resource in document["accounts"][0]["resources"]:
+                resource.pop("models_observed_at", None)
+            storage.write_text(json.dumps(document), encoding="utf-8")
+            fixture.served = ["model-own"]
+            reopened = RelayAccountsDomain(directory, http_client=fixture)
+
+            resources = reopened.refresh_resources(account_id)["resources"]
+
+            self.assertEqual([["model-own"]], [resource["models"] for resource in resources])
+            self.assertEqual(2, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+    def test_sub2api_a_forced_refresh_asks_every_key_again(self) -> None:
+        """刷新 is the person asking the station, so no window answers it."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, fixture, account_id = self._sub2api_aged_catalog_domain(directory, ["model-a"])
+            domain.refresh_resources(account_id)
+            self.assertEqual(1, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+            fixture.served = ["model-a", "model-b"]
+            forced = domain.refresh_resources(account_id, force=True)["resources"]
+
+            self.assertEqual([["model-a", "model-b"]], [resource["models"] for resource in forced])
+            self.assertEqual(2, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+    def test_a_listing_restamps_the_row_without_moving_a_revision(self) -> None:
+        """Recording the same roster is a confirmation, not an edit.
+
+        The row the sheet paints takes the moment of the answer either way, so a
+        listing that agrees with what is stored still proves the key is current.
+        Its models did not change, so the relay store's own revision stays put --
+        an observation is not a settings write.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, _fixture, account_id = self._sub2api_aged_catalog_domain(directory, ["model-a"])
+            domain.refresh_resources(account_id)
+            account = domain.snapshot()["accounts"][0]
+            source = {
+                "station_id": account["station_id"],
+                "account_id": account_id,
+                "resource_id": account["resources"][0]["id"],
+            }
+            before = domain.revision
+
+            self.assertTrue(domain.record_key_catalog(source, ["model-a"]))
+            self.assertEqual(before, domain.revision)
+            self.assertTrue(domain.snapshot()["accounts"][0]["resources"][0]["models_observed_at"])
+
+            self.assertTrue(domain.record_key_catalog(source, ["model-a", "model-b"]))
+            self.assertGreater(domain.revision, before)
+            self.assertEqual(
+                ["model-a", "model-b"],
+                domain.snapshot()["accounts"][0]["resources"][0]["models"],
+            )
+            # A source that names no row this account carries writes nothing.
+            self.assertFalse(
+                domain.record_key_catalog({**source, "resource_id": "sub2api-999"}, ["model-c"])
+            )
+
+    def test_sub2api_an_answered_empty_catalog_survives_the_next_refresh(self) -> None:
+        """A key that answered "nothing" keeps that answer on the next open.
+
+        The row is read once and stamped, so the next refresh reuses it.  That
+        reuse used to be a hole: ``stored_list or models`` read the stored empty
+        list as "no information" and substituted the page's whole catalog, so
+        the same key that had just answered ``{"data": []}`` inherited models
+        it does not serve.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, fixture, account_id = self._sub2api_aged_catalog_domain(
+                directory,
+                [],
+                # The page serves one *other* group, so the deployment's catalog
+                # is non-empty and this key is not described by it.
+                page={
+                    "code": 0,
+                    "data": [
+                        {
+                            "name": "other",
+                            "platforms": [
+                                {
+                                    "platform": "openai",
+                                    "groups": [{"id": 43, "name": "Other"}],
+                                    "supported_models": [{"name": "union-model"}],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            first = domain.refresh_resources(account_id)["resources"]
+            self.assertEqual([[]], [resource["models"] for resource in first])
+            self.assertEqual(1, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+            second = domain.refresh_resources(account_id)["resources"]
+
+            # The empty answer stands for the whole window: it is not a page
+            # catalog's turn to fill the row just because the key is not read.
+            self.assertEqual([[]], [resource["models"] for resource in second])
+            self.assertEqual(1, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
 
     def test_binding_materials_reads_only_the_keys_it_resolves(self) -> None:
         """One binding on a 19-key account is one key's catalog, read once.

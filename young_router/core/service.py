@@ -5847,11 +5847,60 @@ class CoreStore:
             with self._domain_scope(name):
                 summary = _safe_public(providers.read_relay_model_list(imported, target))
                 self._last_actions[name] = {"operation_summary": summary}
+                self._record_relay_key_catalog(current, summary)
                 return {"revision": self._revision, "action_summary": summary}
         except CoreError:
             raise
         except Exception as exc:
             raise CoreError("domain_error", safe_exception_message(exc)) from None
+
+    def _record_relay_key_catalog(self, source: Mapping[str, Any], summary: Mapping[str, Any]) -> None:
+        """Store the catalog a relay key's own listing just answered with.
+
+        The chooser asks the key's ``/v1/models``; 分组管理 paints the catalog
+        the last account refresh stored.  Those were two answers about one key
+        -- a sheet listing `kimi-k3.1-pro` beside a chooser that did not offer
+        it -- because the listing's answer lived only in the chooser.  A
+        listing is the station answering for that key, so the sheet's row takes
+        it (and its stamp) here: the two panes then read one fact.
+
+        A listing that could not be made (`available: false`) states nothing
+        about the key and writes nothing.  Nothing here may fail the listing
+        either: the answer the person asked for is already in hand, and the
+        next refresh would carry it if this write could not.
+        """
+
+        if summary.get("available") is False:
+            return
+        should_emit = False
+        with self._domain_scope("relay_accounts"):
+            relay = self._domains.get("relay_accounts")
+            recorder = getattr(relay, "record_key_catalog", None)
+            if not callable(recorder):
+                return
+            was_dirty = bool(self._drafts.get("relay_accounts", {}).get("dirty"))
+            prior_baseline = self._baselines.get("relay_accounts")
+            prior_base_revision = self._drafts.get("relay_accounts", {}).get("base_revision")
+            try:
+                recorded = bool(recorder(source, summary.get("models", [])))
+            except Exception:
+                return
+            if not recorded:
+                return
+            # The row the sheet paints moved (its list, or the moment the
+            # station confirmed it).  That is an observation, not a settings
+            # edit: bump the projection and keep a staged draft exactly where it
+            # was, the same pairing a resource refresh uses.
+            self._advance_projection_revision()
+            self._record_relay_transient_update(
+                was_dirty=was_dirty,
+                prior_baseline=prior_baseline,
+                prior_base_revision=prior_base_revision,
+            )
+            self._persist_metadata()
+            should_emit = True
+        if should_emit:
+            self._request_emit()
 
     def _dispatch_codex_model_catalog_toggle(self, enabled: bool, expected_revision: object | None) -> dict[str, Any]:
         name = "codex"
