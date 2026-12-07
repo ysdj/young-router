@@ -12,10 +12,10 @@ credential:
 
 * A DeepSeek route searches through DeepSeek's own ``/tools/search`` with that
   route's key.
-* Any other route forwards the declaration to the gateway it already talks to,
-  which may implement ``alpha/search`` itself (several relays do).  A route
-  that refuses it is remembered for a short while so the same rejection is not
-  paid on every turn.
+* For live Gemini queries, use Google Search on a route that speaks
+  GenerateContent and returns grounding sources, otherwise use the usual path.
+* Other searches can use the gateway the model already talks to, which may
+  implement ``alpha/search`` itself. A refusal is remembered briefly.
 
 ``open`` and ``find`` are *not* searches: they name a page, so the answer is
 that page's text, read here (with a DeepSeek route's ``/tools/fetch`` as the
@@ -53,6 +53,8 @@ import uuid
 from html.parser import HTMLParser
 from typing import Any, Iterable, Mapping, Optional
 from urllib.parse import quote, urljoin
+
+from . import gemini_search
 
 # ``fastapi`` and ``httpx`` live in the proxy runtime, not in every host that
 # imports this module (the test suite runs without them), so they are imported
@@ -346,6 +348,18 @@ def _commands(body: Mapping[str, Any]) -> Mapping[str, Any]:
     return commands if isinstance(commands, Mapping) else {}
 
 
+def _query_commands(body: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
+    result: list[tuple[str, Mapping[str, Any]]] = []
+    raw = _commands(body).get("search_query")
+    for item in raw if isinstance(raw, list) else []:
+        text = item.get("q") if isinstance(item, Mapping) else None
+        if isinstance(text, str) and (text := text.strip()):
+            result.append((text[:MAX_QUERY_CHARS], item))
+            if len(result) >= MAX_QUERIES:
+                break
+    return result
+
+
 def search_queries(body: Mapping[str, Any]) -> list[str]:
     """The queries Codex asked for, bounded the way the tool documents them.
 
@@ -357,17 +371,7 @@ def search_queries(body: Mapping[str, Any]) -> list[str]:
     query but no search at all.
     """
 
-    raw = _commands(body).get("search_query")
-    queries: list[str] = []
-    if isinstance(raw, list):
-        for item in raw:
-            if not isinstance(item, Mapping):
-                continue
-            text = item.get("q")
-            if isinstance(text, str) and text.strip():
-                queries.append(text.strip()[:MAX_QUERY_CHARS])
-            if len(queries) >= MAX_QUERIES:
-                break
+    queries = [text for text, _ in _query_commands(body)]
     if queries:
         return queries
     commands = _commands(body)
@@ -1812,6 +1816,82 @@ async def read_result_pages(
     return enriched
 
 
+def _gemini_endpoint(params: Mapping[str, Any]) -> str | None:
+    return gemini_search.generate_content_endpoint(
+        deployment_api_base(params),
+        upstream_model_name(params),
+        native_adapter=(
+            str(params.get("model") or "").startswith("gemini/")
+            or params.get("custom_llm_provider") == "gemini"
+        ),
+    )
+
+
+async def _gemini_native_search(
+    body: Mapping[str, Any],
+    model: str,
+    deployments: list[dict[str, Any]],
+    session: dict[str, str],
+    client: Any,
+) -> dict[str, Any] | None:
+    import httpx
+
+    settings = body.get("settings")
+    if not isinstance(settings, Mapping):
+        return None
+    access = settings.get("external_web_access")
+    if access is not True and access != "live":
+        return None
+    queries = _query_commands(body)
+    if not queries:
+        return None
+    # Keep the usual search path for filters this adapter cannot enforce:
+    # native results may be Google redirects with neither domain nor date.
+    filters = settings.get("filters")
+    if isinstance(filters, Mapping) and (filters.get("allowed_domains") or filters.get("blocked_domains")):
+        return None
+    if any(command.get("domains") or command.get("recency") is not None for _, command in queries):
+        return None
+    native = [
+        (endpoint, key)
+        for params in deployments
+        if (endpoint := _gemini_endpoint(params)) and (key := deployment_api_key(params))
+    ]
+    if not native:
+        return None
+
+    limit = result_count(body)
+    request_id = body.get("id")
+
+    async def search(query: str) -> list[dict[str, Any]]:
+        for endpoint, key in native:
+            try:
+                # The standalone request's input can contain the conversation.
+                # Google needs only the explicit tool query.
+                return await gemini_search.google_search(endpoint, key, query, client)
+            except (gemini_search.SearchUnavailable, httpx.RequestError) as exc:
+                reason = str(exc) if isinstance(exc, gemini_search.SearchUnavailable) else type(exc).__name__
+                _trace("alpha_search_native_unavailable", model=model, request_id=request_id, reason=reason)
+        return []
+
+    answers = await asyncio.gather(*(search(query) for query, _ in queries))
+    remaining = MAX_RESULTS
+    groups = []
+    for (query, _), rows in zip(queries, answers):
+        selected = rows[:min(limit, remaining)]
+        if selected:
+            groups.append((query, selected))
+            remaining -= len(selected)
+    if not groups:
+        return None
+    output, results = render_groups(groups, session)
+    _trace("alpha_search_served", model=model, request_id=request_id, backend="gemini-google", queries=len(groups))
+    missing = [query for (query, _), rows in zip(queries, answers) if not rows]
+    if missing:
+        output += "\n\nGemini 没有为以下查询返回来源：" + "；".join(missing)
+    return _payload(output, results)
+
+
 async def _search(body: Mapping[str, Any], model: str) -> dict[str, Any]:
     import httpx
 
@@ -1821,7 +1901,15 @@ async def _search(body: Mapping[str, Any], model: str) -> dict[str, Any]:
     wants_pages = bool(commands.get("open") or commands.get("find"))
     if not queries and not wants_pages:
         return tips_payload(model, body, "这次调用没有可执行的指令")
-    entries = _router_entries(model)
+    deployments = [_deployment_params(entry) for entry in _router_entries(model)]
+    gemini = [
+        params for params in deployments if gemini_search.is_gemini_model(upstream_model_name(params))
+    ]
+    # A public Gemini name or an alias backed entirely by Gemini must never
+    # borrow a different model for search. Other model groups keep their order.
+    gemini_selected = gemini_search.is_gemini_model(model) or (bool(gemini) and len(gemini) == len(deployments))
+    if gemini_selected:
+        deployments = gemini
     tried: list[str] = []
     # The proxy process carries the machine's HTTP(S)_PROXY snapshot for its
     # upstream calls; the search backends are reached directly, so the client
@@ -1830,18 +1918,15 @@ async def _search(body: Mapping[str, Any], model: str) -> dict[str, Any]:
         timeout=REQUEST_TIMEOUT_SECONDS, trust_env=False
     ) as client:
         reader = next(
-            (
-                _deployment_params(entry)
-                for entry in entries
-                if is_deepseek_deployment(_deployment_params(entry))
-            ),
+            (params for params in deployments if not gemini_selected and is_deepseek_deployment(params)),
             None,
         )
-        payload: Optional[dict[str, Any]] = None
-        for entry in entries:
-            params = _deployment_params(entry)
+        payload = await _gemini_native_search(body, model, gemini, session, client) if gemini_selected else None
+        for params in deployments:
+            if payload is not None:
+                break
             base = deployment_api_base(params)
-            if is_deepseek_deployment(params):
+            if not gemini_selected and is_deepseek_deployment(params):
                 try:
                     served, reason = await _deepseek_search(params, body, client)
                 except Exception as exc:
@@ -1906,11 +1991,11 @@ async def _search(body: Mapping[str, Any], model: str) -> dict[str, Any]:
             _trace(
                 "alpha_search_fallback",
                 model=model,
-                deployments=len(entries),
+                deployments=len(deployments),
                 tried=tried,
             )
             reason = "这条路线没有可用的搜索后端"
-            if not entries:
+            if not deployments:
                 reason = "这个公开模型没有任何可路由的部署"
             return tips_payload(model, body, reason)
 
