@@ -307,5 +307,25 @@ class OneFactOneSetterTests(unittest.TestCase):
             self.assertEqual([], _matches(pattern, body), "accept_login_result writes the balance again")
 
 
+class AntigravityOutputLimitTests(unittest.TestCase):
+    """A cut-off model response must not look like a completed one."""
+
+    def test_the_adapter_keeps_a_length_finish_visible(self) -> None:
+        # The OpenAI-compatible route reports ``length`` when the model hits
+        # its output cap.  Antigravity only continues or warns on Gemini's
+        # ``MAX_TOKENS``; collapsing it into ``STOP`` makes a truncated
+        # article look complete and ends the agent turn.
+        patch = (ROOT / "scripts/antigravity_proxy/upstream.diff").read_text(encoding="utf-8")
+        self.assertIn(
+            "const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : choice?.finish_reason === 'length' ? 'MAX_TOKENS' : 'OTHER';",
+            patch,
+        )
+        self.assertIn(
+            "const terminalFinish = finishReason === 'length' ? 'MAX_TOKENS' : 'STOP';",
+            patch,
+        )
+        self.assertIn("if (pendingToolCalls.length > 0 && finishReason !== 'length') {", patch)
+
+
 if __name__ == "__main__":
     unittest.main()

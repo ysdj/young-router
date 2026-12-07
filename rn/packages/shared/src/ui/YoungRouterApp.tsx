@@ -12141,7 +12141,9 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
       const count = numberValue(antigravityState.gateway_catalog_overflow);
       const configured = antigravityApiMode === "native" ? translate("antigravity.nativeHint")
         : count > 0 ? translate("antigravity.gatewayOverLimit", { count }) : translate("antigravity.gatewayHint");
-      return clientMissing ? `${configured} ${clientMissing}` : configured;
+      const serviceMissing = antigravityApiMode === "native" && antigravityState.bridge_service === "stopped"
+        ? translate("antigravity.nativeServiceDown") : undefined;
+      return [configured, serviceMissing, clientMissing].filter((part) => part !== undefined).join(" ");
     }
     return antigravityClientAvailable === true ? translate("antigravity.offHint") : clientMissing ?? translate("common.loading");
   };

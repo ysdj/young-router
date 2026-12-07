@@ -229,7 +229,7 @@ class BridgeTests(_IsolatedAntigravityTestCase):
             }
 
             def runner(_root, _script, args, **_kwargs):
-                status = "running" if args[0] == "start" else "stopped"
+                status = "running" if args[0] in {"start", "status"} else "stopped"
                 return mock.Mock(stdout=json.dumps({"status": status}))
 
             with (
@@ -369,6 +369,7 @@ class CatalogSyncTests(_IsolatedAntigravityTestCase):
             with (
                 mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
                 mock.patch.object(antigravity_addon, "_has_env_block", return_value=True),
+                mock.patch.object(AntigravitySettingsDomain, "_observe_bridge_service", return_value="running"),
                 mock.patch.object(codex_config, "local_conversational_model_listing", return_value=_listing("old")) as live,
             ):
                 domain = _domain(root)
@@ -408,6 +409,83 @@ class CatalogSyncTests(_IsolatedAntigravityTestCase):
                 timestamp = path.stat().st_mtime_ns
                 store.refresh_client_model_lists(refresh_contexts=False)
                 self.assertEqual(timestamp, path.stat().st_mtime_ns)
+
+
+class BridgeSupervisionTests(_IsolatedAntigravityTestCase):
+    def _native(self, root: Path) -> Path:
+        data = root / "native"
+        data.mkdir()
+        (data / "native_catalog.on").touch()
+        (data / antigravity_addon.CONFIG_FILE).write_text('{"models": []}', encoding="utf-8")
+        return data
+
+    def test_a_native_sync_restarts_a_stopped_bridge_and_projects_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self._native(root)
+            with (
+                mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
+                mock.patch.object(antigravity_addon, "_has_env_block", return_value=True),
+                mock.patch.object(antigravity_addon, "official_app", return_value=root / "Antigravity.app"),
+                mock.patch.object(antigravity_addon, "staged_root", return_value=root),
+                mock.patch.object(antigravity_addon, "available", return_value=True),
+                mock.patch.object(
+                    antigravity_addon, "ensure_service", return_value={"status": "running", "started": True},
+                ) as ensure,
+                mock.patch.object(codex_config, "local_conversational_model_listing", return_value=_listing("alpha")),
+            ):
+                domain = _domain(root)
+                store = CoreStore(domains=[domain])
+                self.addCleanup(store.shutdown)
+                store.refresh_client_model_lists(refresh_contexts=False)
+                ensure.assert_called_once_with(root, data)
+                state = store.snapshot()["domains"]["antigravity"]
+                self.assertEqual("native", state["api_mode"])
+                self.assertEqual("running", state["bridge_service"])
+
+                revision = store.snapshot()["revision"]
+                store.refresh_client_model_lists(refresh_contexts=False)
+                self.assertEqual(revision, store.snapshot()["revision"])
+                self.assertEqual(2, ensure.call_count)
+
+    def test_a_failed_restart_is_reported_and_the_rows_are_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self._native(root)
+            with (
+                mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
+                mock.patch.object(antigravity_addon, "_has_env_block", return_value=True),
+                mock.patch.object(antigravity_addon, "official_app", return_value=root / "Antigravity.app"),
+                mock.patch.object(antigravity_addon, "staged_root", return_value=root),
+                mock.patch.object(antigravity_addon, "available", return_value=True),
+                mock.patch.object(
+                    antigravity_addon, "ensure_service", side_effect=antigravity_addon.AddonError("no service"),
+                ),
+                mock.patch.object(codex_config, "local_conversational_model_listing", return_value=_listing("alpha")),
+            ):
+                domain = _domain(root)
+                store = CoreStore(domains=[domain])
+                self.addCleanup(store.shutdown)
+                store.refresh_client_model_lists(refresh_contexts=False)
+                self.assertEqual("stopped", store.snapshot()["domains"]["antigravity"]["bridge_service"])
+                rows = json.loads((data / antigravity_addon.CONFIG_FILE).read_text(encoding="utf-8"))["models"]
+                self.assertEqual(["alpha"], [row["externalModelName"] for row in rows])
+
+    def test_a_missing_client_is_not_reported_as_a_stopped_service(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self._native(root)
+            with (
+                mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
+                mock.patch.object(antigravity_addon, "_has_env_block", return_value=True),
+                mock.patch.object(antigravity_addon, "official_app", return_value=None),
+                mock.patch.object(antigravity_addon, "ensure_service") as ensure,
+                mock.patch.object(codex_config, "local_conversational_model_listing", return_value=_listing("alpha")),
+            ):
+                domain = _domain(root)
+                domain.refresh_model_list()
+                ensure.assert_not_called()
+                self.assertEqual("unknown", domain.snapshot()["bridge_service"])
 
 
 if __name__ == "__main__":

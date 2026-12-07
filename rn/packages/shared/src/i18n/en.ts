@@ -477,6 +477,7 @@ export const en: Record<TranslationKey, string> = {
   "antigravity.gatewayHint": "Enterprise Gateway settings saved. The catalog supports up to 32 model and reasoning level combinations.",
   "antigravity.gatewayOverLimit": "The last catalog had {count} entries. The gateway shows up to 32. Turn the setting off and back on to use the native catalog.",
   "antigravity.nativeHint": "Local proxy settings saved. The native catalog lists eligible chat models and their supported reasoning levels. Stay signed in to Google.",
+  "antigravity.nativeServiceDown": "The local proxy is not answering, so Antigravity only shows Google's models. Young Router retries it on the next model sync; restart Antigravity afterwards to load the list.",
   "antigravity.clientUnavailable": "Antigravity was not detected.",
   "antigravity.settingsUnavailable": "Antigravity settings could not be read.",
   "antigravity.savedRestart": "Saved. Restart Antigravity to apply the change.",

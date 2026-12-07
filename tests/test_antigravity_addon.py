@@ -64,12 +64,15 @@ class ModelEntryTests(unittest.TestCase):
         self.assertEqual(high["apiUrl"], "http://127.0.0.1:12390/v1/chat/completions")
         self.assertTrue(high["supportsThinking"])
         self.assertEqual(high["contextWindow"], 200_000)
+        # The App's 50k default would checkpoint far below this route's window.
+        self.assertEqual(high["compactionThresholdPercent"], 80)
 
     def test_a_plain_route_has_no_effort(self) -> None:
         row = next(row for row in self.make() if row["youngRouterModelId"] == "beta")
         self.assertNotIn("reasoningEffort", row)
         self.assertNotIn("effortGroup", row)
         self.assertTrue(row["supportsVision"])
+        self.assertEqual(row["compactionThresholdPercent"], 80)
 
     def test_the_addon_name_is_stable_for_the_same_route(self) -> None:
         first = {row["name"] for row in self.make()}
@@ -201,6 +204,26 @@ class EnvInstallTests(unittest.TestCase):
                 antigravity_addon.install_env(self.root, self.app, self.data, self.rows, profile=self.profile)
         self.assertEqual(config.read_text(), '{"models":[]}')
 
+    def test_env_install_starts_through_the_login_agent(self) -> None:
+        with (
+            mock.patch.object(antigravity_addon, "_install_launch_agent") as agent,
+            mock.patch.object(antigravity_addon, "service_running", side_effect=[False, True]),
+            mock.patch.object(antigravity_addon, "_profile_path", return_value=self.profile),
+            mock.patch.object(antigravity_addon.time, "sleep"),
+            mock.patch.object(antigravity_addon, "sys") as system,
+            mock.patch.object(
+                antigravity_addon,
+                "_run",
+                return_value=mock.Mock(stdout=json.dumps({"status": "stopped"}), stderr=""),
+            ) as run,
+        ):
+            system.platform = "darwin"
+            report = antigravity_addon.install_env(self.root, self.app, self.data, self.rows, port=50999)
+        agent.assert_called_once_with(self.root, self.data, 50999)
+        self.assertEqual([call.args[2][0] for call in run.call_args_list], ["stop"])
+        self.assertEqual(report["mode"], "env")
+        self.assertIn(antigravity_addon.ENV_BLOCK_START, self.profile.read_text(encoding="utf-8"))
+
     def test_env_remove_stops_the_service_and_clears_the_block(self) -> None:
         self.profile.write_text("before\n", encoding="utf-8")
         self.data.mkdir(parents=True)
@@ -264,6 +287,60 @@ class BridgeStateTests(unittest.TestCase):
         self.directory = Path(tempfile.mkdtemp(prefix="young-router-bridge-state-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.directory, ignore_errors=True))
         self.data = self.directory / "data"
+
+    def test_ensure_service_starts_only_when_status_says_nothing_serves(self) -> None:
+        calls: list[list[str]] = []
+
+        def run(root, script, arguments, **kwargs):
+            calls.append(list(arguments))
+            return mock.Mock(stdout=json.dumps({"status": "running"}), stderr="")
+
+        with mock.patch.object(antigravity_addon, "_run", side_effect=run):
+            running = antigravity_addon.ensure_service(self.directory, self.data, port=50999)
+        self.assertEqual(running, {"status": "running", "started": False})
+        self.assertEqual([arguments[0] for arguments in calls], ["status"])
+
+        with (
+            mock.patch.object(antigravity_addon, "_install_launch_agent") as agent,
+            mock.patch.object(antigravity_addon, "service_running", side_effect=[False, True]) as status,
+            mock.patch.object(antigravity_addon.time, "sleep"),
+            mock.patch.object(antigravity_addon, "sys") as system,
+        ):
+            system.platform = "darwin"
+            started = antigravity_addon.ensure_service(self.directory, self.data, port=50999)
+        self.assertEqual(started, {"status": "running", "started": True})
+        agent.assert_called_once_with(self.directory, self.data, 50999)
+        self.assertEqual(2, status.call_count)
+
+    def test_ensure_service_uses_the_runner_where_launchd_is_absent(self) -> None:
+        calls: list[list[str]] = []
+
+        def stopped_then_started(root, script, arguments, **kwargs):
+            calls.append(list(arguments))
+            status = "stopped" if arguments[0] == "status" else "running"
+            return mock.Mock(stdout=json.dumps({"status": status}), stderr="")
+
+        with (
+            mock.patch.object(antigravity_addon, "_run", side_effect=stopped_then_started),
+            mock.patch.object(antigravity_addon, "sys") as system,
+        ):
+            system.platform = "linux"
+            started = antigravity_addon.ensure_service(self.directory, self.data, port=50999)
+        self.assertEqual(started, {"status": "running", "started": True})
+        self.assertEqual([arguments[0] for arguments in calls], ["status", "start"])
+        self.assertIn("--data-dir", calls[1])
+        self.assertIn(str(self.data), calls[1])
+
+    def test_ensure_service_reports_a_start_that_never_answered(self) -> None:
+        with (
+            mock.patch.object(antigravity_addon, "_install_launch_agent"),
+            mock.patch.object(antigravity_addon, "service_running", return_value=False),
+            mock.patch.object(antigravity_addon, "LAUNCH_AGENT_START_TIMEOUT_SECONDS", 0.0),
+            mock.patch.object(antigravity_addon, "sys") as system,
+        ):
+            system.platform = "darwin"
+            with self.assertRaisesRegex(antigravity_addon.AddonError, "did not start"):
+                antigravity_addon.ensure_service(self.directory, self.data, port=50999)
 
     def test_owned_rows_counts_only_the_rows_the_bridge_wrote(self) -> None:
         (self.data).mkdir(parents=True)

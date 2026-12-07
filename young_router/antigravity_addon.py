@@ -22,6 +22,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any
 
 from . import antigravity_catalog
@@ -120,6 +121,15 @@ def _slug(model_id: str) -> str:
     return value or "model"
 
 
+#: Share of a route's own window the App may fill before it checkpoints.  The
+#: App's native default is 50k tokens for every model, so a 1M-context route was
+#: being summarized away at 5% of its capacity; a long agent conversation then
+#: resumed with only the checkpoint summary and lost the files it had read.
+#: The bridge turns this into the per-model checkpoint experiment it already
+#: understands (10-90 is its validator's range).
+NATIVE_COMPACTION_PERCENT = 80
+
+
 def addon_models(
     names: Sequence[str],
     *,
@@ -186,6 +196,7 @@ def addon_models(
             value["contextWindow"] = window
         if isinstance(output, int) and output > 0:
             value["maxOutputTokens"] = output
+        value["compactionThresholdPercent"] = NATIVE_COMPACTION_PERCENT
         if entry.get("supportsVision") is True or entry.get("supportsImages") is True:
             value["supportsVision"] = True
         if entry.get("supportsThinking") is True:
@@ -495,6 +506,52 @@ def stop_service(root: Path, data_dir: Path | str, port: int = DEFAULT_SERVICE_P
     _run(root, "desktop-service.mjs", ["stop", *_service_args(data_dir, port)], timeout=120)
 
 
+def ensure_service(
+    root: Path, data_dir: Path | str, port: int = DEFAULT_SERVICE_PORT
+) -> dict[str, object]:
+    """Start the standalone service unless its own status says it is answering.
+
+    The caller owns the intent to keep the native catalog published and calls
+    this on its own reconciliation pass; the status answer is the service's,
+    never a stale pid or port guess.  On macOS the start goes through the login
+    agent: a process spawned directly by this process belongs to its app's
+    coalition and would die with the app, while the agent's daemon belongs to
+    launchd and keeps serving Antigravity after Young Router quits.
+    """
+
+    if service_running(root, data_dir, port):
+        return {"status": "running", "started": False}
+    if sys.platform == "darwin":
+        return _start_via_launch_agent(root, data_dir, port)
+    return {**start_service(root, data_dir, port), "started": True}
+
+
+#: How long a launchd start may take to answer as this data directory's owner.
+LAUNCH_AGENT_START_TIMEOUT_SECONDS = 20.0
+
+
+def _start_via_launch_agent(
+    root: Path, data_dir: Path | str, port: int = DEFAULT_SERVICE_PORT
+) -> dict[str, object]:
+    """Start the service as a launchd job instead of as this process's child.
+
+    macOS terminates an app's process coalition when the app quits, and a
+    detached child is still in it.  A bridge started by the installer's
+    terminal or by Core therefore died with that app (live 2026-12-07: quitting
+    Codex took the proxy down while Antigravity was still using it).  The
+    agent's own start runs in launchd's coalition, which is what keeps the
+    bridge up after both apps are gone.
+    """
+
+    _install_launch_agent(root, data_dir, port)
+    deadline = time.monotonic() + LAUNCH_AGENT_START_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        if service_running(root, data_dir, port):
+            return {"status": "running", "started": True}
+        time.sleep(0.5)
+    raise AddonError("The Antigravity model proxy did not start")
+
+
 LAUNCH_AGENT_LABEL = "com.youngrouter.antigravity-proxy"
 
 
@@ -566,10 +623,13 @@ def install_env(
     count = write_models(data_dir / CONFIG_FILE, entries, preserve_credentials=False)
     (Path(data_dir).expanduser() / "native_catalog.on").write_text("1\n", encoding="utf-8")
     try:
-        start_service(root, data_dir, port)
+        # The shell block only exports the endpoint when the service answers, so
+        # the handoff may be written before the start.
         write_env_block(profile, port)
-        if profile is None:
-            _install_launch_agent(root, data_dir, port)
+        if profile is None and sys.platform == "darwin":
+            _start_via_launch_agent(root, data_dir, port)
+        else:
+            start_service(root, data_dir, port)
     except Exception:
         if profile is None:
             _remove_launch_agent()
@@ -625,6 +685,7 @@ __all__ = [
     "LAUNCH_AGENT_LABEL",
     "addon_models",
     "available",
+    "ensure_service",
     "env_installed",
     "env_present",
     "install_env",

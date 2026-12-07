@@ -300,3 +300,65 @@
 -    maxTokens: Math.max(cap.maxTokens, NATIVE_DEFAULT_CHECKPOINT_THRESHOLD + Math.max(40_000, cap.maxOutputTokens)),
 +    maxTokens: Math.max(cap.maxTokens, nativeCheckpointStartWindow(cap.maxOutputTokens)),
    };
+
+--- a/src/proxy/translators/openai.ts
++++ b/src/proxy/translators/openai.ts
+@@ -458,7 +458,7 @@
+   const choice = openAiRes.choices?.[0];
+   const reasoning = choice?.message?.reasoning_content || choice?.message?.reasoning || '';
+ 
+-  if (choice?.message?.tool_calls && choice.message.tool_calls.length > 0) {
++  if (choice?.message?.tool_calls && choice.message.tool_calls.length > 0 && choice?.finish_reason !== 'length') {
+     const parts: GeminiPart[] = choice.message.tool_calls.map((tc) => {
+       let args: ToolCallArgs;
+       try {
+@@ -523,7 +523,9 @@
+   const parts: GeminiPart[] = [];
+   if (reasoning) parts.push({ text: reasoning, thought: true });
+   if (text) parts.push({ text });
+-  const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : 'OTHER';
++  if (choice?.finish_reason === 'length')
++    log.warn('[OpenAI] Output limit reached; forwarding MAX_TOKENS');
++  const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : choice?.finish_reason === 'length' ? 'MAX_TOKENS' : 'OTHER';
+   return {
+     candidates: [{ content: { parts, role: 'model' }, finishReason, index: 0 }],
+     usageMetadata: {
+@@ -602,7 +604,7 @@
+   const completionParts: GeminiPart[] = reasoning ? [{ text: reasoning, thought: true }] : [];
+   // A complete invoke can precede a fragmented parallel invoke. Keep both until
+   // the provider finishes, including providers that finish DSML with tool_calls.
+-  if (completed && Object.keys(context.toolCalls).length === 0) {
++  if (completed && finishReason !== 'length' && Object.keys(context.toolCalls).length === 0) {
+     const remaining = context.accumulatedText.slice(streamedTextPositions.get(context) || 0);
+     const dsml = parseDSMLToolCalls(remaining);
+     if (dsml && dsml.functionCalls.length > 0) {
+@@ -624,9 +626,15 @@
+   }
+ 
+   if (finishReason === 'stop' || finishReason === 'length') {
++    // A truncated stream must stay visible to the client.  Mapping OpenAI's
++    // `length` to Gemini's `MAX_TOKENS` lets the IDE continue or warn instead
++    // of accepting a cut-off article as a completed answer.
++    const terminalFinish = finishReason === 'length' ? 'MAX_TOKENS' : 'STOP';
++    if (finishReason === 'length')
++      log.warn('[OpenAI] Output limit reached; forwarding MAX_TOKENS');
+     // Check for pending native tool_calls before closing stream
+     const pendingToolCalls = Object.values(context.toolCalls).filter((tc) => tc.name && tc.arguments);
+-    if (pendingToolCalls.length > 0) {
++    if (pendingToolCalls.length > 0 && finishReason !== 'length') {
+       const parts: GeminiPart[] = pendingToolCalls.map((tc) => {
+         let args: ToolCallArgs = {};
+         try {
+@@ -652,10 +660,10 @@
+         return { functionCall: { name: translated.name, args: translated.args as Record<string, unknown>, id: tc.id } };
+       });
+       activeStreamContexts.delete(streamId);
+-      return { content: { parts: [...completionParts, ...parts], role: 'model' }, finishReason: 'STOP', index: 0 };
++      return { content: { parts: [...completionParts, ...parts], role: 'model' }, finishReason: terminalFinish, index: 0 };
+     }
+     activeStreamContexts.delete(streamId);
+-    return { content: { parts: completionParts, role: 'model' }, finishReason: 'STOP', index: 0 };
++    return { content: { parts: completionParts, role: 'model' }, finishReason: terminalFinish, index: 0 };
+   }
+ 
+   // Only emit tool calls when finishReason signals completion (args are fully accumulated)

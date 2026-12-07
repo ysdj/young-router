@@ -62,6 +62,14 @@ _FILE_LABELS = {
     NATIVE_MODELS_DOCUMENT: antigravity_addon.CONFIG_FILE,
 }
 
+#: How the native bridge's own loopback service is observed.  Only the native
+#: catalog depends on it: the gateway is the App's own HTTP client.  The value
+#: is an observation from the addon's own status, never derived from a pid or a
+#: port this domain guessed.
+BRIDGE_SERVICE_UNKNOWN = "unknown"
+BRIDGE_SERVICE_RUNNING = "running"
+BRIDGE_SERVICE_STOPPED = "stopped"
+
 
 def _home() -> Path:
     return Path.home()
@@ -130,6 +138,7 @@ class AntigravitySettingsDomain:
         self.state_path = self.app_state_root / STATE_FILE_NAME
         self.native_data_dir = antigravity_addon.DEFAULT_DATA_DIR
         self._gateway_catalog_overflow = 0
+        self._bridge_service = BRIDGE_SERVICE_UNKNOWN
         self.revision = 0
         self._stash: dict[str, Any] = {}
         self._raw: dict[str, Any] = {}
@@ -375,19 +384,33 @@ class AntigravitySettingsDomain:
                 if self._has_local_gateway():
                     self._commit_gateway()
             self._gateway_catalog_overflow = 0
+            self._bridge_service = (
+                BRIDGE_SERVICE_RUNNING if self._api_mode() == "native" else BRIDGE_SERVICE_UNKNOWN
+            )
         except antigravity_addon.AddonError as exc:
             raise DomainError(str(exc), code=exc.code) from None
 
     def refresh_model_list(self) -> Literal["unchanged", "projected", "written"]:
-        """Reconcile our files with an answered listing without switching modes."""
+        """Reconcile our files with an answered listing without switching modes.
+
+        A native bridge whose service went away while the session stayed up is
+        reconciled here too: the login agent that starts it is a one-shot, so
+        nothing else revives it, and the App would silently fall back to
+        Google's own rows on its next launch.  The observation is the service's
+        own status command; a start is attempted only when it reports that
+        nothing answers.
+        """
 
         mode = self._api_mode()
         if mode == "off" or self._draft != self._raw:
             return "unchanged"
+        bridge_changed = False
+        if mode == "native":
+            bridge_changed = self._note_bridge_service(self._observe_bridge_service())
         catalog = antigravity_addon.read_router_catalog(self.runtime_config_path, live_only=True)
         if catalog is None:
             # A proxy that hasn't answered is different from an empty catalog.
-            return "unchanged"
+            return "projected" if bridge_changed else "unchanged"
         registry = self._registry()
         entries = catalog.native_models(registry)
         if mode == "native":
@@ -395,7 +418,7 @@ class AntigravitySettingsDomain:
             antigravity_addon.write_models(self._path(NATIVE_MODELS_DOCUMENT), entries)
             self._draft.update(self._load_document(NATIVE_MODELS_DOCUMENT))
             if self._baseline_bytes[NATIVE_MODELS_DOCUMENT] == previous:
-                return "unchanged"
+                return "projected" if bridge_changed else "unchanged"
             self.revision += 1
             return "written"
 
@@ -419,7 +442,30 @@ class AntigravitySettingsDomain:
             self.revision += 1
         if default != current:
             return "written"
-        return "projected" if observation_changed else "unchanged"
+        return "projected" if observation_changed or bridge_changed else "unchanged"
+
+    def _observe_bridge_service(self) -> str:
+        """Ask the addon whether its service answers, starting it when it does not."""
+
+        if antigravity_addon.official_app() is None:
+            # The App that reads the catalog is gone; the pane already reports
+            # that, and starting a proxy nothing can use would only hide it.
+            return BRIDGE_SERVICE_UNKNOWN
+        root = antigravity_addon.staged_root()
+        if root is None or not antigravity_addon.available(root):
+            return BRIDGE_SERVICE_STOPPED
+        try:
+            antigravity_addon.ensure_service(root, self.native_data_dir)
+        except antigravity_addon.AddonError:
+            return BRIDGE_SERVICE_STOPPED
+        return BRIDGE_SERVICE_RUNNING
+
+    def _note_bridge_service(self, value: str) -> bool:
+        if value == self._bridge_service:
+            return False
+        self._bridge_service = value
+        self.revision += 1
+        return True
 
     def snapshot(self) -> dict[str, Any]:
         payload = self._draft
@@ -436,6 +482,7 @@ class AntigravitySettingsDomain:
             "config_exists": bool(payload.get("config_exists")),
             "custom_models_exists": bool(self._raw.get("custom_models_exists")),
             "api_mode": api_mode,
+            "bridge_service": self._bridge_service if api_mode == "native" else BRIDGE_SERVICE_UNKNOWN,
             "gateway_catalog_overflow": self._gateway_catalog_overflow if api_mode == "gateway" else 0,
             "client_available": antigravity_addon.official_app() is not None,
             "gateway_enabled": gateway.get("enabled") is True,

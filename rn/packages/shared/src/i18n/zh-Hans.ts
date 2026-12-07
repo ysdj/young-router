@@ -484,6 +484,7 @@ export const zhHans: Record<TranslationKey, string> = {
   "antigravity.gatewayHint": "已保存企业网关配置。目录最多支持 32 条模型与推理档位组合。",
   "antigravity.gatewayOverLimit": "上次读取有 {count} 条组合，网关最多显示 32 条。若要使用原生目录，请关闭后重新开启。",
   "antigravity.nativeHint": "已保存本地代理配置。原生目录列出符合条件的对话模型及其支持的推理档位；请保持 Google 登录。",
+  "antigravity.nativeServiceDown": "本地代理未响应，反重力当前只能列出 Google 的模型。漾路由会在下次模型同步时重试启动；之后重启反重力即可重新加载列表。",
   "antigravity.clientUnavailable": "未检测到 Antigravity。",
   "antigravity.settingsUnavailable": "无法读取 Antigravity 设置。",
   "antigravity.savedRestart": "已保存，重启 Antigravity 后生效。",
