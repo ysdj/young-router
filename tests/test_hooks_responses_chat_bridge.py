@@ -941,6 +941,205 @@ class HookResponsesChatBridgeTests(HookTestCase):
         self.assertEqual(calls[0]["input"], original_input)
         self.assertEqual(calls[0]["input"][0]["type"], "additional_tools")
 
+    async def test_compaction_unwraps_namespaces_for_unknown_responses_route(self) -> None:
+        hooks, _ = load_hook_module()
+        calls = []
+
+        async def original_generic_function(**kwargs):
+            calls.append(kwargs)
+            return {"ok": True}
+
+        request_kwargs = {"original_generic_function": original_generic_function}
+        hooks._with_generic_deployment_failover_wrapper(request_kwargs)
+        original_input = [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "functions",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "exec_command",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                            {
+                                "type": "custom",
+                                "name": "apply_patch",
+                                "description": "Apply a patch.",
+                            },
+                        ],
+                    }
+                ],
+            },
+            {"type": "message", "role": "user", "content": "history"},
+            {
+                "type": "custom_tool_call",
+                "call_id": "ctc_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "ctc_1",
+                "output": "done",
+            },
+            {"type": "compaction_trigger", "id": "compact-now"},
+        ]
+
+        response = await request_kwargs["original_generic_function"](
+            call_type="aresponses",
+            model="openai/public-agent",
+            input=original_input,
+            stream=True,
+            tools=[],
+            tool_choice="auto",
+            parallel_tool_calls=False,
+            client_metadata={
+                "x-codex-turn-metadata": '{"request_kind":"compaction"}',
+            },
+            model_info={
+                "id": "third-party-responses",
+                "provider": "third-party",
+                "upstream_url_surface": "openai/responses",
+            },
+        )
+
+        self.assertEqual(response, {"ok": True})
+        self.assertEqual(len(calls), 1)
+        # Only the leading tool-registry item is lifted; the signed history
+        # keeps its custom tool call and its output byte-exact.
+        self.assertEqual(calls[0]["input"], original_input[1:])
+        self.assertEqual(
+            [item["type"] for item in calls[0]["input"]],
+            ["message", "custom_tool_call", "custom_tool_call_output", "compaction_trigger"],
+        )
+        self.assertEqual(
+            [tool["type"] for tool in calls[0]["tools"]],
+            ["function", "custom"],
+        )
+        self.assertTrue(
+            all(
+                tool[hooks._RESPONSES_BRIDGE_NAMESPACE_KEY] == "functions"
+                for tool in calls[0]["tools"]
+            )
+        )
+        self.assertEqual(calls[0]["extra_body"]["tools"], calls[0]["tools"])
+        self.assertEqual(calls[0]["tool_choice"], "auto")
+        self.assertEqual(original_input[0]["type"], "additional_tools")
+        self.assertEqual(original_input[0]["tools"][0]["type"], "namespace")
+        metadata = calls[0]["litellm_metadata"]
+        self.assertEqual(
+            metadata[hooks._RESPONSES_NATIVE_CLIENT_TOOL_PASSTHROUGH_METADATA_KEY][
+                "flattened_tools"
+            ],
+            {
+                "reason": "codex_compaction",
+                "flattened_namespaces": ["functions"],
+                "flattened_tool_count": 2,
+            },
+        )
+
+    async def test_compaction_retries_flat_tools_after_namespaced_custom_rejection(self) -> None:
+        hooks, _ = load_hook_module()
+        calls = []
+
+        class NamespacedCustomRejected(Exception):
+            status_code = 400
+
+        async def original_generic_function(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise NamespacedCustomRejected(
+                    "litellm.badrequesterror: openaiexception - currently custom "
+                    "tools are not allowed inside a namespace. found custom "
+                    "tool 'apply_patch' in tools[0].tools[7]."
+                )
+            return {"ok": True}
+
+        request_kwargs = {"original_generic_function": original_generic_function}
+        hooks._with_generic_deployment_failover_wrapper(request_kwargs)
+        history = [
+            {"type": "message", "role": "user", "content": "history"},
+            {
+                "type": "custom_tool_call",
+                "call_id": "ctc_1",
+                "name": "apply_patch",
+                "input": "*** Begin Patch\n",
+            },
+            {
+                "type": "custom_tool_call_output",
+                "call_id": "ctc_1",
+                "output": "done",
+            },
+            {"type": "compaction_trigger", "id": "compact-now"},
+        ]
+        namespaced_tools = [
+            {
+                "type": "namespace",
+                "name": "functions",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec_command",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a patch.",
+                    },
+                ],
+            }
+        ]
+
+        response = await request_kwargs["original_generic_function"](
+            call_type="aresponses",
+            model="openai/public-agent",
+            input=history,
+            stream=True,
+            tools=namespaced_tools,
+            tool_choice="auto",
+            parallel_tool_calls=False,
+            client_metadata={
+                "x-codex-turn-metadata": '{"request_kind":"compaction"}',
+            },
+            model_info={
+                "id": "compat-native-client-tools",
+                "provider": "openai",
+                "upstream_url_surface": "openai/responses",
+                "supports_responses_client_tools": True,
+            },
+            api_base="https://gateway.example.com/v1",
+        )
+
+        self.assertEqual(response, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([tool["type"] for tool in calls[0]["tools"]], ["namespace"])
+        # The retry changes declarations only: the signed replay, including
+        # its custom call item, is the exact same object content as sent first.
+        self.assertEqual(calls[1]["input"], history)
+        self.assertEqual(calls[1]["input"][1]["type"], "custom_tool_call")
+        self.assertEqual([tool["type"] for tool in calls[1]["tools"]], ["function", "function"])
+        self.assertTrue(
+            all(
+                tool[hooks._RESPONSES_BRIDGE_NAMESPACE_KEY] == "functions"
+                for tool in calls[1]["tools"]
+            )
+        )
+        self.assertTrue(
+            calls[1]["tools"][1][hooks._RESPONSES_BRIDGE_CUSTOM_TOOL_KEY]
+        )
+        self.assertEqual(calls[1]["extra_body"]["tools"], calls[1]["tools"])
+        self.assertEqual(
+            calls[1]["litellm_metadata"][
+                hooks._RESPONSES_TOOL_ADAPTER_FALLBACK_REASON_KEY
+            ],
+            "native_namespaced_custom_tools_unsupported",
+        )
+
     async def test_lifted_native_tools_retry_with_sanitized_function_bridge(self) -> None:
         hooks, _ = load_hook_module()
         calls = []
@@ -1092,6 +1291,53 @@ class HookResponsesChatBridgeTests(HookTestCase):
         self.assertEqual(response, {"ok": True})
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1]["tools"][0]["type"], "function")
+
+    async def test_namespaced_custom_tool_rejection_uses_function_bridge(self) -> None:
+        hooks, _ = load_hook_module()
+        calls = []
+
+        class NamespacedCustomRejected(Exception):
+            status_code = 400
+
+        async def original_generic_function(**kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise NamespacedCustomRejected(
+                    "litellm.badrequesterror: openaiexception - currently custom "
+                    "tools are not allowed inside a namespace. found custom "
+                    "tool 'apply_patch' in tools[0].tools[7]."
+                )
+            return {"ok": True}
+
+        request_kwargs = {"original_generic_function": original_generic_function}
+        hooks._with_generic_deployment_failover_wrapper(request_kwargs)
+
+        response = await request_kwargs["original_generic_function"](
+            call_type="aresponses",
+            model="balanced-chat",
+            input="edit",
+            tools=[
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        {"type": "custom", "name": "apply_patch"},
+                    ],
+                }
+            ],
+            model_info={
+                "id": "third-party-responses",
+                "provider": "third-party",
+                "upstream_url_surface": "openai/responses",
+            },
+        )
+
+        self.assertEqual(response, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([tool["type"] for tool in calls[1]["tools"]], ["function"])
+        self.assertTrue(
+            calls[1]["tools"][0][hooks._RESPONSES_BRIDGE_CUSTOM_TOOL_KEY]
+        )
 
     async def test_client_tool_auth_and_generic_errors_do_not_function_bridge(self) -> None:
         hooks, _ = load_hook_module()

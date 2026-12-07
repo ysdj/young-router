@@ -844,10 +844,43 @@ def _with_responses_native_client_tool_passthrough(
     if not has_client_tool or not merged_tools:
         return None
 
+    is_compaction = _responses_request_module._request_is_codex_compaction(
+        request_kwargs
+    )
+    flattened_tools_stats: Optional[dict] = None
+    has_nested_client_tool = any(
+        isinstance(tool, dict)
+        and tool.get("type") in {"namespace", "custom", "tool_search"}
+        for tool in merged_tools
+    )
+    if is_compaction and support is not True and has_nested_client_tool:
+        # A compaction request replays its signed history byte-exact, so the
+        # full tool adapter is deliberately not used here.  The declarations
+        # themselves are not signed history, though: a route that keeps Codex
+        # namespaces on this one request answers 400 "currently custom tools
+        # are not allowed inside a namespace" before the model sees the
+        # history.  Flatten only the declarations and keep every input item.
+        flat_tools, flat_stats = (
+            _responses_tools_module._responses_flatten_namespace_declarations(
+                merged_tools,
+            )
+        )
+        if flat_tools is not None and flat_stats.get("changed"):
+            merged_tools = flat_tools
+            flattened_tools_stats = flat_stats
+
     modified_kwargs = request_kwargs.copy()
     if lifted_items:
         modified_kwargs["input"] = input_value[lifted_items:]
+    if lifted_items or flattened_tools_stats is not None:
         modified_kwargs["tools"] = merged_tools
+    if flattened_tools_stats is not None and "tool_choice" in modified_kwargs:
+        modified_kwargs["tool_choice"] = (
+            _responses_tools_module._responses_tool_adapter_sanitize_tool_choice(
+                modified_kwargs.get("tool_choice"),
+                set(flattened_tools_stats.get("kept_tool_names") or ()),
+            )
+        )
 
     existing_extra_body = request_kwargs.get("extra_body")
     extra_body = (
@@ -871,6 +904,22 @@ def _with_responses_native_client_tool_passthrough(
         "lifted_additional_tools_items": lifted_items,
         "lifted_tool_count": len(lifted_tools),
     }
+    if flattened_tools_stats is not None:
+        passthrough_metadata["flattened_tools"] = {
+            "reason": "codex_compaction",
+            "flattened_namespaces": flattened_tools_stats.get(
+                "flattened_namespaces"
+            ),
+            "flattened_tool_count": flattened_tools_stats.get(
+                "flattened_tool_count"
+            ),
+        }
+        _trace_module._request_route_trace(
+            "responses_native_client_tools_flattened",
+            request_kwargs,
+            reason="codex_compaction",
+            tool_stats=flattened_tools_stats,
+        )
     if (
         extra_body == existing_extra_body
         and not lifted_items
@@ -1394,8 +1443,126 @@ def _native_responses_client_tools_unsupported_error(
             "allowed values",
             "extra_forbidden",
             "extra inputs are not permitted",
+            # Measured live 2026-12-07 against the official DeepSeek
+            # Responses endpoint.  It accepts custom tools at top level and
+            # refuses the same declaration nested in a Codex namespace, so
+            # the client-tool bridge is the compatible representation.
+            "not allowed inside a namespace",
+            "not allowed in a namespace",
+            "not allowed within a namespace",
+            "not allowed inside namespaces",
+            "not allowed in namespaces",
+            "not supported inside a namespace",
+            "not supported in a namespace",
+            "not supported inside namespaces",
+            "not supported in namespaces",
+            "cannot be used inside a namespace",
+            "cannot be used in a namespace",
         )
     )
+
+
+def _responses_compaction_tool_surface_retry_kwargs(
+    request_kwargs: dict,
+    outer_request_kwargs: Optional[dict] = None,
+) -> Optional[dict]:
+    """Retry a rejected compaction with flat client-tool declarations.
+
+    A compaction rewrites neither its signed replay nor its instructions, so
+    the ordinary tool adapter (which normalizes the whole chat input) cannot
+    serve it.  The declarations are a different container: replacing
+    namespaces/custom declarations with the flat functions the same adapter
+    would emit leaves every history item byte-exact and is the one shape a
+    Responses endpoint that refuses custom tools in a namespace accepts.
+    """
+
+    input_value = request_kwargs.get("input")
+    lifted_items = 0
+    lifted_tools: list[dict] = []
+    if isinstance(input_value, list):
+        for item in input_value:
+            if not isinstance(item, dict) or item.get("type") != "additional_tools":
+                break
+            item_tools = item.get("tools")
+            if not isinstance(item_tools, list):
+                break
+            lifted_items += 1
+            lifted_tools.extend(
+                copy.deepcopy(tool)
+                for tool in item_tools
+                if isinstance(tool, dict)
+            )
+        if lifted_items >= len(input_value):
+            lifted_items = 0
+            lifted_tools = []
+
+    request_tools = request_kwargs.get("tools")
+    merged_tools = (
+        copy.deepcopy(request_tools) if isinstance(request_tools, list) else []
+    )
+    for tool in lifted_tools:
+        if tool not in merged_tools:
+            merged_tools.append(tool)
+    if not merged_tools:
+        return None
+    if not any(
+        isinstance(tool, dict)
+        and tool.get("type") in {"namespace", "custom", "tool_search"}
+        for tool in merged_tools
+    ):
+        return None
+
+    flat_tools, stats = (
+        _responses_tools_module._responses_flat_client_tool_declarations(
+            merged_tools,
+            input_value=input_value,
+        )
+    )
+    if flat_tools is None or not (stats.get("changed") or lifted_items):
+        return None
+
+    retry_kwargs = request_kwargs.copy()
+    if lifted_items:
+        retry_kwargs["input"] = input_value[lifted_items:]
+    retry_kwargs["tools"] = flat_tools
+    existing_extra_body = request_kwargs.get("extra_body")
+    extra_body = (
+        existing_extra_body.copy()
+        if isinstance(existing_extra_body, dict)
+        else {}
+    )
+    extra_body["tools"] = copy.deepcopy(flat_tools)
+    retry_kwargs["extra_body"] = extra_body
+
+    litellm_metadata = (
+        _request_context_module._request_metadata_dict(
+            request_kwargs,
+            "litellm_metadata",
+        )
+        or {}
+    )
+    retry_metadata = litellm_metadata.copy()
+    retry_metadata[_RESPONSES_TOOL_ADAPTER_METADATA_KEY] = True
+    retry_metadata[_RESPONSES_TOOL_ADAPTER_FALLBACK_REASON_KEY] = (
+        "native_namespaced_custom_tools_unsupported"
+    )
+    retry_metadata["responses_tool_adapter_tool_sanitized"] = stats
+    retry_kwargs["litellm_metadata"] = retry_metadata
+
+    if "tool_choice" in retry_kwargs:
+        retry_kwargs["tool_choice"] = (
+            _responses_tools_module._responses_tool_adapter_sanitize_tool_choice(
+                retry_kwargs.get("tool_choice"),
+                set(stats.get("kept_tool_names") or ()),
+            )
+        )
+    _trace_module._request_route_trace(
+        "responses_compaction_tool_surface_retry",
+        request_kwargs,
+        reason="native_namespaced_custom_tools_unsupported",
+        tool_stats=stats,
+    )
+    return retry_kwargs
 
 
 def _responses_tool_adapter_retry_kwargs(
@@ -1407,8 +1574,9 @@ def _responses_tool_adapter_retry_kwargs(
         return None
     if not _responses_request_module._request_is_responses_api(request_kwargs):
         return None
-    if _responses_request_module._request_is_codex_compaction(request_kwargs):
-        return None
+    is_compaction = _responses_request_module._request_is_codex_compaction(
+        request_kwargs
+    )
     if _request_has_responses_tool_adapter_attempt(
         request_kwargs,
         outer_request_kwargs,
@@ -1430,6 +1598,11 @@ def _responses_tool_adapter_retry_kwargs(
         outer_request_kwargs,
     ):
         return None
+    if is_compaction:
+        return _responses_compaction_tool_surface_retry_kwargs(
+            request_kwargs,
+            outer_request_kwargs,
+        )
 
     bridge_kwargs = request_kwargs.copy()
     litellm_metadata = (

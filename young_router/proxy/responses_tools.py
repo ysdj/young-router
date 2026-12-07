@@ -1253,6 +1253,114 @@ def _responses_chat_bridge_sanitize_tools(
     return sanitized, web_search_options, stats
 
 
+def _responses_flatten_namespace_declarations(
+    tools: Any,
+) -> tuple[list[dict], dict[str, Any]]:
+    """Unwrap Codex client-tool namespaces without changing the child types.
+
+    A native Responses route already understands top-level ``function``,
+    ``custom`` and ``tool_search`` declarations; it only refuses some of them
+    when a Codex ``namespace`` wraps them.  Unwrapping keeps each child's wire
+    type intact and records the namespace under the bridge marker so the
+    response path can restore ``function_call.namespace``/``custom_tool_call``
+    for the client.  The caller keeps the replayed input untouched.
+    """
+
+    if not isinstance(tools, list):
+        return [], {"changed": False}
+
+    flattened: list[dict] = []
+    namespaces: list[str] = []
+    seen_names: set[str] = set()
+    flattened_tool_count = 0
+
+    def visit(tool: Any, inherited_namespace: Optional[str] = None) -> None:
+        nonlocal flattened_tool_count
+        if not isinstance(tool, dict):
+            return
+        if tool.get("type") == "namespace":
+            raw_namespace = tool.get("name")
+            namespace = (
+                raw_namespace.strip()
+                if isinstance(raw_namespace, str) and raw_namespace.strip()
+                else inherited_namespace
+            )
+            if namespace and namespace not in namespaces:
+                namespaces.append(namespace)
+            child_tools = tool.get("tools")
+            if isinstance(child_tools, list):
+                for child_tool in child_tools:
+                    visit(child_tool, namespace)
+            return
+
+        updated = copy.deepcopy(tool)
+        explicit_namespace = updated.get(_RESPONSES_BRIDGE_NAMESPACE_KEY)
+        namespace = (
+            explicit_namespace.strip()
+            if isinstance(explicit_namespace, str) and explicit_namespace.strip()
+            else inherited_namespace
+        )
+        name = updated.get("name")
+        if isinstance(name, str) and name in seen_names:
+            # Two namespaces can expose the same bare tool name.  The wire has
+            # no namespace left to disambiguate them, so keep the first
+            # declaration exactly as the chat adapter does.
+            return
+        if namespace:
+            updated[_RESPONSES_BRIDGE_NAMESPACE_KEY] = namespace
+        if isinstance(name, str):
+            seen_names.add(name)
+        if inherited_namespace:
+            flattened_tool_count += 1
+        flattened.append(updated)
+
+    for tool in tools:
+        visit(tool)
+
+    stats = {
+        "changed": flattened != tools,
+        "flattened_namespaces": namespaces,
+        "flattened_tool_count": flattened_tool_count,
+        "kept_tool_names": [
+            tool.get("name")
+            for tool in flattened
+            if isinstance(tool.get("name"), str)
+        ],
+    }
+    return flattened, stats
+
+
+def _responses_flat_client_tool_declarations(
+    tools: Any,
+    *,
+    input_value: Any = None,
+) -> tuple[Optional[list[dict]], dict[str, Any]]:
+    """Flatten Codex client-tool declarations for a native Responses route.
+
+    Codex declares its client tools as namespaces (``functions`` and so on)
+    with custom tools such as ``apply_patch`` inside.  Some Responses
+    implementations accept ordinary functions and upload custom tools but
+    reject a custom tool nested in a namespace with
+    ``currently custom tools are not allowed inside a namespace`` before the
+    model runs.  The same capabilities are valid as top-level declarations,
+    and the bridge markers restore the namespace on the response path.
+
+    This is a tools-only transformation: the caller keeps the replayed history
+    byte-exact, which a Codex compaction requires for its signed items.  It is
+    also what the pre-dispatch tool adapter sends, so a route that already
+    needed that adapter sees no new wire shape.
+    """
+
+    sanitized, _web_search_options, stats = _responses_chat_bridge_sanitize_tools(
+        tools,
+        input_value=input_value,
+        keep_hosted_web_search=True,
+    )
+    if sanitized is None:
+        return None, stats
+    return sanitized, stats
+
+
 def _append_responses_chat_bridge_instruction(
     retry_kwargs: dict,
     stats: dict[str, Any],
