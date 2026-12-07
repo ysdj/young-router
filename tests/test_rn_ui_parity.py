@@ -3735,6 +3735,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertNotIn("symbolWithTitle", sign_out)
         self.assertNotIn("toolTip", sign_out)
         self.assertIn("accessibilityLabel={title}", sign_out)
+        # The page draws the power mark instead of typing U+23FB: a phone's
+        # fallback face need not carry that code point, and the sign-out bezel
+        # was then an empty box on the device that needed it.  The ring and the
+        # stem are the same 13 pt mark the ringed help and info symbols occupy.
+        self.assertIn('if (symbol === "power-off" || symbol === "power-on") return <PowerGlyph ink={ink} />;', self.native_controls)
+        self.assertIn('windowsButtonPowerRing: { width: 13, height: 13, borderRadius: 6.5, borderWidth: 1', self.native_controls)
+        self.assertNotIn('"power-off": "⏻"', self.native_controls)
         # A button states no hover tip on any host: the page's `title` attribute
         # and the Windows leaf's `tooltip` prop are gone with the rest of them.
         self.assertNotIn('setAttribute?.("title"', self.native_controls)

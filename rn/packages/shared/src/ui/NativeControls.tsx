@@ -529,10 +529,12 @@ const WINDOWS_BUTTON_GLYPHS: Record<NonNullable<ButtonProps["symbol"]>, string> 
 
 // Unicode has no font dependency: the browser must not draw Windows' private
 // glyph codes as empty boxes, and an icon-only action must keep its own name.
-const WEB_BUTTON_GLYPHS: Record<NonNullable<ButtonProps["symbol"]>, string> = {
+// The two power marks are absent on purpose: Unicode spells them with U+23FB,
+// which a phone's fallback face need not carry, so ButtonGlyph draws them.
+const WEB_BUTTON_GLYPHS: Record<Exclude<NonNullable<ButtonProps["symbol"]>, "power-off" | "power-on">, string> = {
   check: "✓", close: "×", copy: "⧉", edit: "✎", help: "?",
   import: "↓", info: "i", minus: "−", pause: "Ⅱ", play: "▶",
-  plus: "+", "power-off": "⏻", "power-on": "⏻", refresh: "↻", trash: "⌫",
+  plus: "+", refresh: "↻", trash: "⌫",
   "chevron-up": "⌃", "chevron-down": "⌄", "chevron-up-down": "↕",
 };
 
@@ -544,11 +546,31 @@ const WEB_BUTTON_GLYPHS: Record<NonNullable<ButtonProps["symbol"]>, string> = {
 // and the ones that are spelled in Unicode arrive as colour emoji.
 const WEB_RINGED_GLYPHS: Partial<Record<NonNullable<ButtonProps["symbol"]>, string>> = { help: "?", info: "i" };
 
+/**
+ * The power mark, drawn instead of typed.
+ *
+ * The page used to print U+23FB, and a phone whose faces do not carry that
+ * code point drew the sign-out bezel empty -- there was no fallback glyph to
+ * measure, so nothing said the button was there.  A circle and the stem that
+ * crosses its top edge are the same 13 pt mark the ringed help and info symbols
+ * occupy, and no font has to carry them.
+ */
+function PowerGlyph({ ink }: { ink: string }): React.JSX.Element {
+  return <View style={styles.windowsButtonPower}>
+    <View style={[styles.windowsButtonPowerRing, { borderColor: ink }]} />
+    <View style={[styles.windowsButtonPowerStem, { backgroundColor: ink }]} />
+  </View>;
+}
+
 /** One button symbol, drawn the way this host's face can draw it. */
 function ButtonGlyph({ symbol, ink }: { symbol: NonNullable<ButtonProps["symbol"]>; ink: string }): React.JSX.Element {
-  const mark = Platform.OS === "web" ? WEB_RINGED_GLYPHS[symbol] : undefined;
-  if (mark !== undefined) return <View style={[styles.windowsButtonRing, { borderColor: ink }]}><Text style={[styles.windowsButtonRingMark, { color: ink }]}>{mark}</Text></View>;
-  return <Text style={[styles.windowsButtonGlyph, { color: ink }]}>{(Platform.OS === "web" ? WEB_BUTTON_GLYPHS : WINDOWS_BUTTON_GLYPHS)[symbol]}</Text>;
+  if (Platform.OS === "web") {
+    if (symbol === "power-off" || symbol === "power-on") return <PowerGlyph ink={ink} />;
+    const mark = WEB_RINGED_GLYPHS[symbol];
+    if (mark !== undefined) return <View style={[styles.windowsButtonRing, { borderColor: ink }]}><Text style={[styles.windowsButtonRingMark, { color: ink }]}>{mark}</Text></View>;
+    return <Text style={[styles.windowsButtonGlyph, { color: ink }]}>{WEB_BUTTON_GLYPHS[symbol]}</Text>;
+  }
+  return <Text style={[styles.windowsButtonGlyph, { color: ink }]}>{WINDOWS_BUTTON_GLYPHS[symbol]}</Text>;
 }
 
 function WindowsButton({ title, symbol, symbolWithTitle, symbolTrailing, menuTrigger, menuItems, onMenuChoose, accessibilityLabel, disabled, busy, primary, destructive, compact, link, plainLink, titleWidth: _titleWidth, onPress, style, ref }: ButtonProps & { ref?: React.Ref<any> }): React.JSX.Element {
@@ -2391,6 +2413,11 @@ const styles = StyleSheet.create({
   // than by the 16 pt the plain glyph uses.
   windowsButtonRing: { width: 13, height: 13, borderRadius: 6.5, borderWidth: 1, alignItems: "center", justifyContent: "center" },
   windowsButtonRingMark: { fontSize: 9, lineHeight: 11, fontWeight: "600" },
+  // The drawn power mark: the ring is the mark's circle, and the stem starts
+  // above it and reaches the centre, so the two read as one symbol.
+  windowsButtonPower: { width: 13, height: 13 },
+  windowsButtonPowerRing: { width: 13, height: 13, borderRadius: 6.5, borderWidth: 1 },
+  windowsButtonPowerStem: { position: "absolute", left: 6, top: -2, width: 1, height: 8, borderRadius: 0.5 },
   windowsButtonTitle: { fontSize: UI_FONT_SIZE, flexShrink: 1 },
   // The menu trigger's wheel: it takes the leading slot while the menu's action
   // runs, so the title does not slide.  On the page it rides over the select's
