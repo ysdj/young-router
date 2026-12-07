@@ -1408,5 +1408,125 @@ class RelayGptPublicWindowTests(unittest.TestCase):
         self.assertEqual(500_000, catalog["context_window"])
 
 
+class StatedReasoningOutranksPublicCopiesTests(unittest.TestCase):
+    """The route's own upstream states the ladder its picker must offer.
+
+    Observed live 2026-12-08: ``step-5`` on a WorkBuddy account publishes
+    ``low/medium/high/xhigh/max`` with ``canDisableThinking: false``.  The
+    router published only ``high``, because the ladder was inferred by merging
+    public provider copies of the id (one of them nulls ``low``/``medium``) and
+    the account's own catalog was never read for reasoning.  The catalog's
+    reading travels in the shared model-context cache, which is what the
+    proxy's listing and the Antigravity bridge read without owning a worker.
+    """
+
+    @staticmethod
+    def _config(root: Path) -> Path:
+        config = root / "config.yaml"
+        config.write_text(
+            textwrap.dedent(
+                """
+                model_list:
+                  - model_name: step-5
+                    litellm_params:
+                      model: openai/step-5
+                      api_base: "https://example.test/v1"
+                      api_key: "replace-me-secret"
+                    model_info:
+                      id: "00000001"
+                      provider: wb
+                """
+            ),
+            encoding="utf-8",
+        )
+        return config
+
+    def test_a_catalog_ladder_is_the_routes_own_reasoning_surface(self) -> None:
+        entry = {
+            "id": "step-5",
+            "name": "Step-5",
+            "contextWindow": 1_000_000,
+            "maxTokens": 64_000,
+            "reasoning": {
+                "supportedEfforts": ["low", "medium", "high", "xhigh", "max"],
+                "defaultEffort": "high",
+                "canDisableThinking": False,
+            },
+        }
+        self.assertEqual(
+            {
+                "reasoning": True,
+                "supported_reasoning_levels": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                ],
+                "default_reasoning_level": "high",
+            },
+            ProvidersModelsDomain._published_reasoning(entry),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = self._config(root)
+            domain = ProvidersModelsDomain(config)
+            domain._remember_published_reasoning("workbuddy", [entry])
+
+            capability = domain._context_registry().catalog_reasoning_for("step-5")
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                capability.supported_levels,
+            )
+            # The catalog says this model cannot turn thinking off, so the
+            # "off" step the public copies inferred is not offered.
+            self.assertNotIn("none", capability.supported_levels)
+            self.assertEqual("high", capability.default_level)
+
+            # The proxy owns no worker and only reads the shared cache.  It
+            # must answer the same ladder after a restart, from the route id as
+            # well as from the public name.
+            reader = ModelContextRegistry(
+                runtime_config_path=config,
+                cache_path=root / "model-contexts.json",
+                refresh_enabled=False,
+            )
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                reader.catalog_reasoning_for("step-5").supported_levels,
+            )
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                reader.reasoning_for_model_id("openai/step-5").supported_levels,
+            )
+
+    def test_the_catalogs_off_choice_is_read_where_it_is_stated(self) -> None:
+        disabled = ProvidersModelsDomain._published_reasoning(
+            {
+                "id": "m1",
+                "reasoning": {
+                    "supportedEfforts": ["low", "high"],
+                    "canDisableThinking": False,
+                },
+            }
+        )
+        assert disabled is not None
+        self.assertEqual(["low", "high"], disabled["supported_reasoning_levels"])
+
+        enabled = ProvidersModelsDomain._published_reasoning(
+            {
+                "id": "m1",
+                "reasoning": {
+                    "supportedEfforts": ["low", "high"],
+                    "canDisableThinking": True,
+                },
+            }
+        )
+        assert enabled is not None
+        self.assertEqual(
+            ["none", "low", "high"], enabled["supported_reasoning_levels"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

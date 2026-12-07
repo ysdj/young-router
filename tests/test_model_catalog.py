@@ -1952,8 +1952,9 @@ class SharedContextCacheTests(unittest.TestCase):
             "together/deepseek-ai/deepseek-v4.1-flash": {
                 "minimal": None, "low": None, "medium": None,
             },
-            # A copy that states no level map at all states nothing about the
-            # ladder, so it takes no part in the merge.
+            # A copy that states no level map states the default ladder and
+            # votes with it; it maps no level, so a level it serves is left as
+            # the pass-through the capability reader already gives it.
             "vercel-ai-gateway/deepseek/deepseek-v4.1-flash": None,
             # The vendor's own ladder, under the id its own provider uses.
             "deepseek/deepseek-flash": {
@@ -2026,6 +2027,161 @@ class SharedContextCacheTests(unittest.TestCase):
         # never be what decides a route's ladder.
         self.assertEqual(ladders[0], ladders[1])
         self.assertEqual(["low", "low"], defaults)
+
+    def test_a_map_less_copy_votes_with_the_default_ladder_it_states(self) -> None:
+        """One provider's map may not hide the ladder most copies serve.
+
+        ``step-5`` was published with only ``high``: the two copies that state
+        no level map (pi.dev's default ladder through ``high``) took no part in
+        the merge, and the remaining two copies split every other level one to
+        one, so each of those levels was stated as unsupported.  A copy with no
+        map still states the ladder the capability reader gives it, so it votes
+        with that ladder and leaves the levels it serves unmapped (pass-through)
+        instead of vetoing them.
+        """
+
+        def copy(levels: dict[str, str | None] | None) -> dict[str, object]:
+            record = self._profile(1_000_000)
+            record["reasoning"] = True
+            if levels is not None:
+                record["thinking_level_map"] = levels
+            return record
+
+        records = {
+            "vercel-ai-gateway/stepfun/step-5": copy(None),
+            "together/stepfun-ai/step-5": copy(
+                {"minimal": None, "low": None, "medium": None}
+            ),
+            "opencode-go/step-5": copy(None),
+            "openrouter/stepfun/step-5": copy(
+                {
+                    "off": None,
+                    "minimal": None,
+                    "low": "low",
+                    "medium": "medium",
+                    "high": "high",
+                    "xhigh": "xhigh",
+                    "max": "max",
+                }
+            ),
+        }
+
+        selected = model_contexts_module._lookup(records, "step-5")
+        assert selected is not None
+        capability = model_contexts_module._reasoning_capability(selected)
+        assert capability is not None
+        self.assertEqual(
+            ("none", "low", "medium", "high"), capability.supported_levels
+        )
+        self.assertEqual("medium", capability.default_level)
+        self.assertEqual("low", capability.thinking_level_map["low"])
+        self.assertEqual("medium", capability.thinking_level_map["medium"])
+        self.assertEqual("high", capability.thinking_level_map["high"])
+        self.assertIsNone(capability.thinking_level_map["xhigh"])
+
+    def test_a_route_upstreams_stated_ladder_outranks_public_copies(self) -> None:
+        """The catalog serving the route owns its ladder, not a name's copies.
+
+        ``step-5`` is served by a WorkBuddy account whose own catalog states
+        ``low/medium/high/xhigh/max`` and ``canDisableThinking: false``.  The
+        public copies of the same id disagree (one nulls ``low``/``medium``),
+        and a merge of them published only ``high``.  A reading from the
+        route's own upstream is not another vote: it is what that upstream
+        accepts, so it must override the copies and survive the cache reload the
+        proxy performs.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "config.yaml"
+            runtime.write_text(
+                "model_list:\n"
+                "  - model_name: step-5\n"
+                "    litellm_params:\n"
+                "      model: openai/step-5\n",
+                encoding="utf-8",
+            )
+            cache = root / "model-contexts.json"
+            cache.write_text(
+                json.dumps(
+                    self._cache(
+                        {
+                            "together/stepfun/step-5": {
+                                **self._profile(1_000_000),
+                                "reasoning": True,
+                                "thinking_level_map": {
+                                    "minimal": None,
+                                    "low": None,
+                                    "medium": None,
+                                },
+                            },
+                            "openrouter/stepfun/step-5": {
+                                **self._profile(1_000_000),
+                                "reasoning": True,
+                                "thinking_level_map": {
+                                    "off": None,
+                                    "minimal": None,
+                                    "low": "low",
+                                    "medium": "medium",
+                                    "high": "high",
+                                    "xhigh": "xhigh",
+                                    "max": "max",
+                                },
+                            },
+                        }
+                    )
+                ),
+                encoding="utf-8",
+            )
+            registry = ModelContextRegistry(
+                runtime_config_path=runtime,
+                cache_path=cache,
+                refresh_enabled=False,
+            )
+            # Without the reading, the copies split low/medium and publish high.
+            self.assertEqual(
+                ("high",),
+                registry.catalog_reasoning_for("step-5").supported_levels,
+            )
+
+            registry.remember_stated_reasoning(
+                {
+                    "step-5": {
+                        "reasoning": True,
+                        "supported_reasoning_levels": [
+                            "low",
+                            "medium",
+                            "high",
+                            "xhigh",
+                            "max",
+                        ],
+                        "default_reasoning_level": "high",
+                    }
+                }
+            )
+            capability = registry.catalog_reasoning_for("step-5")
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                capability.supported_levels,
+            )
+            self.assertEqual("high", capability.default_level)
+            self.assertNotIn("none", capability.supported_levels)
+
+            # A new registry is the proxy's situation: it owns no live reading
+            # and answers from the shared cache alone.
+            reader = ModelContextRegistry(
+                runtime_config_path=runtime,
+                cache_path=cache,
+                refresh_enabled=False,
+            )
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                reader.catalog_reasoning_for("step-5").supported_levels,
+            )
+            self.assertEqual(
+                ("low", "medium", "high", "xhigh", "max"),
+                reader.reasoning_for_model_id("openai/step-5").supported_levels,
+            )
 
     def test_a_relay_route_honors_its_own_efforts_and_keeps_codex_ultra(self) -> None:
         """Borrowing a profile for delegation doesn't borrow its provider efforts."""

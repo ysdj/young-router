@@ -195,6 +195,23 @@ def _reasoning_fields_from_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     return fields
 
 
+def _stated_reasoning_fields(value: object) -> dict[str, Any] | None:
+    """The reasoning fields one upstream catalog stated, normalized for the cache.
+
+    A catalog's reading is stored in the same shape a public profile uses, so
+    ``_reasoning_capability`` reads both through one parser.  A reading with no
+    ladder is not a statement about the route's levels and is left out.
+    """
+
+    if not isinstance(value, Mapping):
+        return None
+    fields = _reasoning_fields_from_payload(value)
+    if not fields.get("supported_reasoning_levels"):
+        return None
+    fields["reasoning"] = True
+    return fields
+
+
 def _image_model_metadata_from_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     """Extract the bounded public image-model contract from a catalog record.
 
@@ -859,10 +876,18 @@ def _consensus_reasoning(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
 
     The copies are independent statements about the same model, so a level is
     part of the model's ladder when a strict majority of the copies that state
-    a level map serve it, carrying the value most of them map it to.  A level
-    the majority does not serve is stated as unsupported, so the merged record
-    answers exactly the ladder a listing publishes.  Every value here comes
-    from a record; nothing is inferred from the model's name or family.
+    levels serve it, carrying the value most of them map it to.  A copy that
+    states no level map still states the default ladder
+    ``_reasoning_capability`` reads for it (the standard levels through
+    ``high``), so it votes with that ladder and leaves a level it serves but
+    does not map as passed through.  Counting only mapped copies made the
+    answer depend on which providers spelled a map out: ``step-5`` has two
+    map-less copies serving the default ladder, one copy whose map nulls
+    ``low``/``medium`` and one copy serving the full map; the two mapped copies
+    alone split every level but ``high``, so the picker offered that one tier.
+    A level the majority does not serve is stated as unsupported, so the merged
+    record answers exactly the ladder a listing publishes.  Every value here
+    comes from a record; nothing is inferred from the model's name or family.
     """
 
     capabilities = [
@@ -888,21 +913,21 @@ def _consensus_reasoning(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
             agreed["reasoning"] = reasoning
 
     mapped = [capability for capability in capabilities if capability.thinking_level_map]
-    declared = [
-        capability
-        for capability in capabilities
-        if not capability.thinking_level_map and capability.supported_levels
-    ]
+    # Every copy that states levels is a vote, not only the ones that state a
+    # level map: a map-less ``reasoning: true`` copy states the same default
+    # ladder a lone route publishes, and excluding it turned a provider's
+    # spelled-out restriction into the whole route's ladder.
+    voters = [capability for capability in capabilities if capability.supported_levels]
     if not mapped:
-        # No copy states a level map; the ones that state a level array are the
-        # only statements there are, and they merge the same way.
+        # No copy states a level map; the level statements are the only ones
+        # there are, and they merge the same way.
         counts = Counter(
-            level for capability in declared for level in capability.supported_levels
+            level for capability in voters for level in capability.supported_levels
         )
         levels = [
             level
             for level in REASONING_LEVELS
-            if counts[level] * 2 > len(declared)
+            if counts[level] * 2 > len(voters)
         ]
         if levels:
             agreed["supported_reasoning_levels"] = levels
@@ -914,8 +939,8 @@ def _consensus_reasoning(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
     served_any = False
     served_levels: set[str] = set()
     for level in REASONING_LEVELS:
-        serving = [capability for capability in mapped if level in capability.supported_levels]
-        if len(serving) * 2 <= len(mapped):
+        serving = [capability for capability in voters if level in capability.supported_levels]
+        if len(serving) * 2 <= len(voters):
             ladder[level] = None
             continue
         served_any = True
@@ -1298,6 +1323,7 @@ class ModelContextRegistry:
         fetcher: Callable[[str], object] | None = None,
         clock: Callable[[], float] | None = None,
         stated_windows: Callable[[], Mapping[str, int]] | None = None,
+        stated_reasoning: Callable[[], Mapping[str, Mapping[str, Any]]] | None = None,
     ) -> None:
         self.runtime_config_path = Path(runtime_config_path).expanduser() if runtime_config_path else None
         self.runtime_settings_path = Path(runtime_settings_path).expanduser() if runtime_settings_path else None
@@ -1335,6 +1361,14 @@ class ModelContextRegistry:
         # is what keeps a catalog's generic fallback from overriding a profile
         # the registry does know, which is the defect of 2026-11-04.
         self._stated_windows: Callable[[], Mapping[str, int]] | None = stated_windows
+        # The reasoning ladders the routes' own upstream catalogs stated.  A
+        # catalog entry is the authority for the tiers its route accepts, so
+        # this is consulted before a public copy of the same id.  The live
+        # reader is the pane that just performed the read; the stored map is
+        # the same reading after a restart, and the one the proxy's registry
+        # sees without owning the worker.
+        self._stated_reasoning_reader: Callable[[], Mapping[str, Mapping[str, Any]]] | None = stated_reasoning
+        self._stated_reasoning: dict[str, dict[str, Any]] = {}
         # The readings themselves, as the shared cache holds them.  In-memory
         # sources are not enough: the managed catalog is written by a domain
         # that never performed a catalog read, so the number has to travel
@@ -1490,6 +1524,60 @@ class ModelContextRegistry:
             and window > 0
         }
 
+    def stated_reasoning(self) -> dict[str, dict[str, Any]]:
+        """The reasoning ladders catalog reads reported, keyed by upstream id.
+
+        Written by the side that performed the read and read by every other
+        answer, so the proxy's listing, the managed Codex catalog and the
+        Antigravity bridge publish one ladder instead of inferring different
+        ones from public copies of the same model.
+        """
+
+        self._sync_cache()
+        return {name: dict(value) for name, value in self._stated_reasoning.items()}
+
+    def remember_stated_reasoning(
+        self,
+        readings: Mapping[str, Mapping[str, Any]],
+    ) -> None:
+        """Record the reasoning ladders catalog reads reported.
+
+        Merged into what the cache already holds rather than replacing it: a
+        read answers for one provider's catalog, and the next read is of
+        another's.  Only the ids this read actually stated are rewritten, so an
+        account whose roster dropped a model keeps the other accounts' entries.
+        """
+
+        stated: dict[str, dict[str, Any]] = {}
+        for name, value in readings.items():
+            if not isinstance(name, str) or not name.strip():
+                continue
+            fields = _stated_reasoning_fields(value)
+            if fields is not None:
+                stated[name] = fields
+        if not stated:
+            return
+        self._sync_cache()
+        if all(self._stated_reasoning.get(name) == fields for name, fields in stated.items()):
+            return
+        self._stated_reasoning.update(stated)
+        self._write_cache()
+
+    def _load_stated_reasoning(self, payload: Mapping[str, Any]) -> None:
+        """Restore the reasoning readings another writer stored."""
+
+        section = payload.get("stated_reasoning")
+        if not isinstance(section, Mapping):
+            return
+        stated: dict[str, dict[str, Any]] = {}
+        for name, value in section.items():
+            if not isinstance(name, str):
+                continue
+            fields = _stated_reasoning_fields(value)
+            if fields is not None:
+                stated[name] = fields
+        self._stated_reasoning = stated
+
     def _load_image_generators(self, payload: Mapping[str, Any]) -> None:
         """Restore which model ids a probe measured as image generators."""
 
@@ -1527,6 +1615,13 @@ class ModelContextRegistry:
             # managed catalog is written by the other; without this they answer
             # one model with two numbers.
             "stated_windows": self._merged_stated_windows(stored),
+            # The reasoning ladders those same catalogs stated.  Travels with
+            # the windows because the readers are the same: the pane performed
+            # the read, while the proxy's listing and the managed catalog never
+            # own the worker.  Kept apart from ``records``: a public profile is
+            # an inference about a name, while this is what the route's own
+            # upstream says it will accept.
+            "stated_reasoning": self._merged_stated_reasoning(stored),
             # What a probe measured, merged for the same reason the windows are:
             # the two domains open this file and only one of them ever probes.
             "image_generators": self._merged_image_generators(stored),
@@ -1550,6 +1645,23 @@ class ModelContextRegistry:
         # is authoritative for what it just read: a model whose entry lost its
         # window must not be answered from a copy of the entry before the loss.
         merged.update(self._stated)
+        return merged
+
+    def _merged_stated_reasoning(self, payload: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+        """This registry's readings merged over the ones the file already holds."""
+
+        stored = payload.get("stated_reasoning")
+        merged: dict[str, dict[str, Any]] = {}
+        if isinstance(stored, Mapping):
+            for name, value in stored.items():
+                if not isinstance(name, str):
+                    continue
+                fields = _stated_reasoning_fields(value)
+                if fields is not None:
+                    merged[name] = fields
+        # This instance's own readings are the newer of the two, and its key set
+        # is authoritative for what it just read.
+        merged.update(self._stated_reasoning)
         return merged
 
     def _merged_image_generators(self, payload: Mapping[str, Any]) -> dict[str, bool]:
@@ -1648,6 +1760,7 @@ class ModelContextRegistry:
         # the file no longer states.
         self._stated = {}
         self._image_generators = {}
+        self._stated_reasoning = {}
 
     def _sync_cache(self) -> None:
         """Answer from the cache file as it stands, adopting another's write.
@@ -1674,6 +1787,7 @@ class ModelContextRegistry:
             self._cache_fetched_at = float(fetched_at)
         self._load_provider_lookups(payload)
         self._load_stated_windows(payload)
+        self._load_stated_reasoning(payload)
         self._load_image_generators(payload)
         cached = payload.get("records")
         if not isinstance(cached, Mapping):
@@ -2611,10 +2725,70 @@ class ModelContextRegistry:
         """Return the reasoning policy stated for this exact model or alias."""
 
         self._sync_cache()
-        record = self._reasoning_record(model_id)
+        record = self._wire_stated_reasoning(model_id) or self._reasoning_record(model_id)
         return _reasoning_capability(record) if record is not None else None
 
+    def _wire_stated_reasoning(self, model_id: str) -> Mapping[str, Any] | None:
+        """The reasoning ladder this route's own upstream catalog stated.
+
+        A catalog states the bare id it publishes (``step-5``) while a relay
+        deployment addresses the same model as ``openai/step-5``, so the adapter
+        prefix is removed exactly as it is for a stated window.  The id is
+        matched by identity, not spelling, for the same reason.
+
+        This outranks a public copy of the same name: the catalog belongs to the
+        upstream serving the route, while a public record is an inference about
+        a name that several providers may spell differently.
+        """
+
+        wire = str(model_id or "").strip()
+        if "@" in wire:
+            wire = wire.split("@", 1)[0]
+        if not wire:
+            return None
+        # A route states the wire id, which may be a provider-qualified name of
+        # the same model (``openai/step-5``); a catalog may state either that
+        # name or the bare id it publishes.  The stated spelling is asked for
+        # first, because a public name can itself contain a slash.
+        candidates = [wire]
+        if "/" in wire:
+            candidates.append(wire.split("/", 1)[1].strip())
+        for candidate in candidates:
+            if not candidate:
+                continue
+            key = candidate.casefold()
+            for source in (self._live_stated_reasoning(), self._stated_reasoning):
+                if not isinstance(source, Mapping):
+                    continue
+                value = source.get(candidate)
+                if value is None:
+                    for name, entry in source.items():
+                        if isinstance(name, str) and name.casefold() == key:
+                            value = entry
+                            break
+                if not isinstance(value, Mapping):
+                    continue
+                fields = _stated_reasoning_fields(value)
+                if fields is not None:
+                    return fields
+        return None
+
+    def _live_stated_reasoning(self) -> Mapping[str, Mapping[str, Any]] | None:
+        """The caller's own catalog readings, when it has any to hand over."""
+
+        reader = self._stated_reasoning_reader
+        if reader is None:
+            return None
+        try:
+            live = reader()
+        except Exception:
+            return None
+        return live if isinstance(live, Mapping) else None
+
     def _wire_reasoning_record(self, model_id: str) -> Mapping[str, Any] | None:
+        stated = self._wire_stated_reasoning(model_id)
+        if stated is not None:
+            return stated
         record = self._reasoning_record(model_id)
         if record is not None and _reasoning_capability(record) is not None:
             return record

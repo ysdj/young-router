@@ -64,6 +64,18 @@ class ModelListingEffortsTests(HookTestCase):
         self.set_env("YOUNG_ROUTER_RUNTIME_SETTINGS_FILE", str(root / "runtime-settings.env"))
         return root
 
+    @staticmethod
+    def _default_record() -> dict:
+        """A copy that states reasoning but no level map (Pi's default ladder)."""
+
+        return {
+            "context_window": 1_000_000,
+            "max_context_window": 1_000_000,
+            "source": "https://pi.dev/api/models",
+            "priority": 40,
+            "reasoning": True,
+        }
+
     def _install_listing_patch(self, hooks, responses: dict, seen: dict | None = None):
         """Patch a stand-in ``litellm.proxy.utils`` and return its builder."""
 
@@ -372,6 +384,47 @@ class ModelListingEffortsTests(HookTestCase):
         self.assertEqual(
             ["off", "low", "high", "max"],
             builder("deepseek-v4.1-flash")["supported_efforts"],
+        )
+
+    def test_a_map_less_copy_votes_with_the_default_ladder_it_states(self) -> None:
+        """A one-notch slider meant the mapped copies alone decided the ladder.
+
+        Four providers publish ``step-5`` at the same confidence.  Two state no
+        level map (the default ladder through ``high``), one maps
+        ``low``/``medium``/``minimal`` to ``null`` and one serves the full map.
+        Counting only the mapped copies split every level except ``high``, so
+        the picker offered one tier.  A copy without a map still states the
+        default ladder, so the two map-less copies carry ``low``/``medium`` and
+        the restricted copy's nulls are the minority.
+        """
+
+        hooks, _ = load_hook_module()
+        self._runtime(
+            {
+                "vercel-ai-gateway/stepfun/step-5": self._default_record(),
+                "together/stepfun-ai/step-5": self._record(
+                    {"minimal": None, "low": None, "medium": None}
+                ),
+                "opencode-go/step-5": self._default_record(),
+                "openrouter/stepfun/step-5": self._record(
+                    {
+                        "off": None,
+                        "minimal": None,
+                        "low": "low",
+                        "medium": "medium",
+                        "high": "high",
+                        "xhigh": "xhigh",
+                        "max": "max",
+                    }
+                ),
+            },
+            ("step-5", "openai/step-5"),
+        )
+        builder = self._install_listing_patch(hooks, {})
+
+        self.assertEqual(
+            ["off", "low", "medium", "high"],
+            builder("step-5")["supported_efforts"],
         )
 
     def test_a_second_install_replaces_nothing_and_the_lookup_precedes_the_key(self) -> None:

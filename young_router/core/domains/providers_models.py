@@ -636,6 +636,11 @@ class ProvidersModelsDomain:
         # for, so no projection ever pays for one.
         self._catalog_windows: dict[str, dict[str, int]] = {}
         self._listing_windows: dict[str, dict[str, int]] = {}
+        # The reasoning ladder each managed account last published, per model
+        # id.  Kept beside the windows: the route's own upstream is the
+        # authority for the tiers it accepts, and its catalog states them in
+        # the same read that names the model.
+        self._catalog_reasoning: dict[str, dict[str, dict[str, object]]] = {}
         # Which picker group each lane model belongs to, as the upstream stated
         # it in the same answer that named the model.
         self._lane_routes: dict[str, dict[str, str]] = {}
@@ -1515,6 +1520,7 @@ class ProvidersModelsDomain:
             # performed.  Handed over rather than written down: the numbers are
             # the upstreams', and this domain is the only place that read them.
             stated_windows=self._live_stated_windows,
+            stated_reasoning=self._live_stated_reasoning,
         )
         self._model_context_registry = registry
         return registry
@@ -1543,6 +1549,23 @@ class ProvidersModelsDomain:
                     windows[name] = window
         return windows
 
+    def _live_stated_reasoning(self) -> dict[str, dict[str, object]]:
+        """Every reasoning ladder a catalog read has reported, by upstream id.
+
+        This is the same live source as the windows above, for the same reason:
+        a pane that just refreshed must publish the ladder its own upstream
+        stated before the write reaches the cache the proxy reads.
+        """
+
+        readings: dict[str, dict[str, object]] = {}
+        for catalog in self._catalog_reasoning.values():
+            if not isinstance(catalog, Mapping):
+                continue
+            for model_id, fact in catalog.items():
+                if isinstance(model_id, str) and isinstance(fact, Mapping):
+                    readings[model_id] = dict(fact)
+        return readings
+
     def _public_model_context_registry(self):
         """Registry used by explicit model-list reads for public fallbacks."""
 
@@ -1564,6 +1587,7 @@ class ProvidersModelsDomain:
             # publish the unknown-model default for a route whose own upstream
             # stated its window.
             stated_windows=self._live_stated_windows,
+            stated_reasoning=self._live_stated_reasoning,
         )
         self._public_model_contexts = registry
         return registry
@@ -4891,6 +4915,7 @@ class ProvidersModelsDomain:
         # the account's 国际版 models reported nothing at all right after the
         # one read that had the numbers in hand.
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         entries = [
             entry
             for entry in document.get("models") or []
@@ -4984,6 +5009,7 @@ class ProvidersModelsDomain:
         # known before the provider exists: a route added from this roster
         # reports its upstream's number without paying for a second read.
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         # The picker split this roster came with.  Recorded beside the windows
         # for the same reason: a saved route reports the group its own catalog
         # put it in, and a projection may not guess one.
@@ -5108,6 +5134,7 @@ class ProvidersModelsDomain:
         self._managed_account_remember({"providers": {provider_id: document.get("status")}})
         self._remember_published_rates(provider_id, document.get("models"))
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         self._last_operation = {
             "operation": action,
             "provider": provider_id,
@@ -5233,6 +5260,7 @@ class ProvidersModelsDomain:
         self._managed_account_remember({"providers": {provider_id: document.get("status")}})
         self._remember_published_rates(provider_id, document.get("models"))
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         self._last_operation = {
             "operation": action,
             "provider": provider_id,
@@ -5268,6 +5296,7 @@ class ProvidersModelsDomain:
             self._managed_account_remember({"providers": {provider_id: document.get("status")}})
             self._remember_published_rates(provider_id, document.get("models"))
             self._remember_published_windows(provider_id, document.get("models"))
+            self._remember_published_reasoning(provider_id, document.get("models"))
             self._last_operation = {
                 "operation": module.MODELS_OPERATION,
                 "provider": provider_id,
@@ -5286,6 +5315,7 @@ class ProvidersModelsDomain:
         except Exception:
             raise DomainError("The Our Free Model integration is unavailable") from None
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         self._last_operation = {
             "operation": "our_free_model_models",
             "provider": provider_id,
@@ -5335,6 +5365,7 @@ class ProvidersModelsDomain:
         # the same answer that lists the roster also becomes what a projection
         # reports for a route on it.
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         self._remember_lane_channels(provider_id, document.get("channels"))
         self._last_operation = {
             "operation": action,
@@ -5430,6 +5461,7 @@ class ProvidersModelsDomain:
             return False
         self._remember_published_rates(provider_id, document.get("models"))
         self._remember_published_windows(provider_id, document.get("models"))
+        self._remember_published_reasoning(provider_id, document.get("models"))
         return isinstance(self._published_rates.get(provider_id), Mapping)
 
     def _remember_published_rates(self, provider_id: str, models: object) -> None:
@@ -5510,6 +5542,100 @@ class ProvidersModelsDomain:
         if windows:
             self._catalog_windows[provider_id] = windows
             self._store_stated_windows(windows)
+
+    def _remember_published_reasoning(self, provider_id: str, models: object) -> None:
+        """Remember the reasoning ladder one account's catalog states per model.
+
+        The route's own upstream is the authority for the tiers it accepts, and
+        its catalog states them beside the window and the rate.  Recorded in the
+        shared model-context cache so every reader -- the proxy's listing, the
+        managed Codex catalog and the Antigravity bridge -- publishes that one
+        ladder instead of a consensus inferred from public copies of the name.
+        """
+
+        readings: dict[str, dict[str, object]] = {}
+        if isinstance(models, Sequence) and not isinstance(models, (str, bytes, bytearray)):
+            for entry in models:
+                if not isinstance(entry, Mapping):
+                    continue
+                model_id = str(entry.get("id", "")).strip()
+                fact = self._published_reasoning(entry)
+                if model_id and fact is not None:
+                    readings[model_id] = fact
+        if not readings:
+            return
+        self._catalog_reasoning[provider_id] = readings
+        self._store_stated_reasoning(readings)
+
+    @staticmethod
+    def _published_reasoning(entry: object) -> dict[str, object] | None:
+        """The reasoning ladder one catalog entry states for its route.
+
+        The worker's parsed catalog carries the upstream's ``reasoning`` object:
+        ``supportedEfforts`` (the tiers it accepts), ``defaultEffort`` and
+        ``canDisableThinking``.  The staged library folds the older singular
+        ``effort`` spelling into that shape, so this reads one shape.  An entry
+        that names no tier is not a statement that the route has none, so it is
+        left to the public profiles.
+        """
+
+        if not isinstance(entry, Mapping):
+            return None
+        raw = entry.get("reasoning")
+        if not isinstance(raw, Mapping):
+            return None
+        efforts = raw.get("supportedEfforts")
+        if efforts is None:
+            efforts = raw.get("supported_efforts")
+        if efforts is None:
+            efforts = raw.get("supportedReasoningLevels")
+        if not isinstance(efforts, Sequence) or isinstance(efforts, (str, bytes, bytearray)):
+            return None
+        from ..model_contexts import REASONING_LEVELS
+
+        levels: list[str] = []
+        for value in efforts:
+            if not isinstance(value, str):
+                continue
+            spelling = value.strip().casefold()
+            if spelling == "off":
+                spelling = "none"
+            if spelling in REASONING_LEVELS and spelling not in levels:
+                levels.append(spelling)
+        levels = [level for level in REASONING_LEVELS if level in levels]
+        can_disable = raw.get("canDisableThinking")
+        if can_disable is None:
+            can_disable = raw.get("can_disable_thinking")
+        if can_disable is False:
+            levels = [level for level in levels if level != "none"]
+        elif can_disable is True and "none" not in levels:
+            levels.insert(0, "none")
+        if not levels:
+            return None
+        fact: dict[str, object] = {
+            "reasoning": True,
+            "supported_reasoning_levels": levels,
+        }
+        raw_default = raw.get("defaultEffort")
+        if raw_default is None:
+            raw_default = raw.get("default_effort")
+        if isinstance(raw_default, str):
+            default = raw_default.strip().casefold()
+            if default == "off":
+                default = "none"
+            if default in levels:
+                fact["default_reasoning_level"] = default
+        return fact
+
+    def _store_stated_reasoning(self, readings: Mapping[str, Mapping[str, object]]) -> None:
+        """Write these readings where the proxy and the managed catalog read them."""
+
+        try:
+            self._context_registry().remember_stated_reasoning(readings)
+        except Exception:
+            # A pane read is not the place to fail over a cache write: the row
+            # still reports this read from memory, and the next one retries.
+            pass
 
     def _store_stated_windows(self, windows: Mapping[str, int]) -> None:
         """Write these readings where the managed catalog's writer can read them.
