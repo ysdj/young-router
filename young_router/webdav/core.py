@@ -36,10 +36,12 @@ except Exception:  # pragma: no cover - surfaced by validate_config()
 APP_NAME = "young-router"
 ARCHIVE_VERSION = 1
 DEFAULT_REMOTE_NAME = "young-router-config.json"
-#: Names earlier versions gave the remote bundle.  A stored setting that still
-#: carries one is read as the current default, and the sync moves the file it
-#: pointed at, so the collection keeps one live bundle under this app's name
-#: instead of a copy named after the proxy underneath it.
+#: The remote file is named by the app, not by the account: every machine
+#: syncing one collection reads and writes the same file, and a stored or
+#: imported name from a version that offered a choice is not carried forward.
+#: Names earlier versions gave the bundle are still adopted by a sync so a
+#: collection keeps one live bundle under the app's name instead of a copy
+#: named after the proxy underneath it.
 LEGACY_REMOTE_NAMES = ("litellm-config.json",)
 CONFIG_BUNDLE_FORMAT = "json"
 CONFIG_BUNDLE_MAX_BYTES = 16 * 1024 * 1024
@@ -53,7 +55,6 @@ SETTINGS_ENV = "LITELLM_WEBDAV_SYNC_SETTINGS"
 URL_ENV = "LITELLM_WEBDAV_URL"
 USERNAME_ENV = "LITELLM_WEBDAV_USERNAME"
 PASSWORD_ENV = "LITELLM_WEBDAV_PASSWORD"
-REMOTE_NAME_ENV = "LITELLM_WEBDAV_REMOTE_NAME"
 SYNC_INTERVAL_MINUTES_ENV = "LITELLM_WEBDAV_SYNC_INTERVAL_MINUTES"
 REMOTE_FILE_SUFFIXES = (".json",)
 #: "The remote file is not there", as servers actually answer it: 404 for a
@@ -538,19 +539,15 @@ def _settings_from_raw(raw: dict[str, Any]) -> Settings:
     url = str(raw.get("url", "") or "").strip()
     username = str(raw.get("username", "") or "").strip()
     password = str(raw.get("password", "") or "")
-    remote_name = str(raw.get("remote_name", "") or DEFAULT_REMOTE_NAME).strip() or DEFAULT_REMOTE_NAME
-    if remote_name in LEGACY_REMOTE_NAMES:
-        remote_name = DEFAULT_REMOTE_NAME
+    # Not read from ``raw``: the remote file is this app's, and a settings
+    # document that still names another one is read as the current name.
+    remote_name = DEFAULT_REMOTE_NAME
     sync_interval_minutes = _normalize_sync_interval_minutes(
         raw.get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES)
     )
     timeout_seconds = _normalize_timeout_seconds(
         raw.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
     )
-    if "/" in remote_name or remote_name in {".", ".."}:
-        raise SyncError("remote_name must be a file name, not a path")
-    if not remote_name.lower().endswith(".json"):
-        raise SyncError("remote_name must end with .json")
     if url:
         url = _normalize_url_query(url)
         url, username, password = _strip_url_userinfo(url, username, password)
@@ -579,7 +576,6 @@ def load_settings(path: pathlib.Path) -> Settings:
         "url": os.environ.get(URL_ENV),
         "username": os.environ.get(USERNAME_ENV),
         "password": os.environ.get(PASSWORD_ENV),
-        "remote_name": os.environ.get(REMOTE_NAME_ENV),
         "sync_interval_minutes": os.environ.get(SYNC_INTERVAL_MINUTES_ENV),
     }
     for key, value in env_overrides.items():

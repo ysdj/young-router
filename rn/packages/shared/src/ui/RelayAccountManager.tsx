@@ -26,7 +26,10 @@ const LOGIN_FAILURE_MESSAGES = {
   unavailable: "relay.autoSignInUnavailable",
 } as const;
 const RELAY_AUTO_LOGIN_JOB_PREFIX = "relay-auto-login:";
-const RETRYABLE_AUTOMATIC_LOGIN_FAILURES = new Set<keyof typeof LOGIN_FAILURE_MESSAGES>([
+// These failures describe an unanswered recovery attempt, not a station
+// verdict. Showing 未登录 here invites a second login while the existing
+// session may still be valid; manual 去登录 remains available from 未确认.
+const UNVERIFIED_AUTOMATIC_LOGIN_FAILURES = new Set<keyof typeof LOGIN_FAILURE_MESSAGES>([
   "sync_waiting",
   "sync_unavailable",
   "unavailable",
@@ -814,6 +817,7 @@ export function StationAccountsPanel({
     if (loading[account.id]?.session) return "signing_in";
     if (automaticLoginStatus[account.id] === "signing_in") return "signing_in";
     if (automaticLoginStatus[account.id] === "signed_in") return "signed_in";
+    if (account.loginFailure && UNVERIFIED_AUTOMATIC_LOGIN_FAILURES.has(account.loginFailure)) return "unknown";
     if (automaticLoginStatus[account.id] === "signed_out") return "signed_out";
     // A newly arrived snapshot can render one frame before the mount effect
     // installs its checking lane. Reserve that first frame for 检测中 so a
@@ -1010,7 +1014,7 @@ export function StationAccountsPanel({
       // Sync/network coordination failures are temporary answers.  Let Core's
       // own backoff and lease rules decide when to retry; treating them like a
       // permanent rejection left a saved password stranded after one outage.
-      if (checked !== undefined && account.loginFailure && !RETRYABLE_AUTOMATIC_LOGIN_FAILURES.has(account.loginFailure)) continue;
+      if (checked !== undefined && account.loginFailure && !UNVERIFIED_AUTOMATIC_LOGIN_FAILURES.has(account.loginFailure)) continue;
       // A recent 未登录 with a password still has work for Core to do. Core
       // probes any saved session and decides whether another POST is needed.
       const fresh = loginObservationIsFresh(account);

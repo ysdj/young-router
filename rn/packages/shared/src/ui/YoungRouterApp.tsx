@@ -13713,7 +13713,6 @@ type WebDavDetailDraft = {
   enabled: boolean;
   url: string;
   username: string;
-  remote_name: string;
   sync_interval: string;
   timeout: string;
 };
@@ -13723,7 +13722,6 @@ function webDavDetailDraft(state: UnknownRecord): WebDavDetailDraft {
     enabled: booleanValue(state.enabled),
     url: stringValue(state.url),
     username: stringValue(state.username),
-    remote_name: stringValue(state.remote_name),
     sync_interval: stringValue(state.sync_interval),
     timeout: stringValue(state.timeout),
   };
@@ -13735,7 +13733,6 @@ function webDavDetailPatch(draft: WebDavDetailDraft, saved: WebDavDetailDraft): 
   if (draft.enabled !== saved.enabled) patch.enabled = draft.enabled;
   if (draft.url.trim() !== saved.url) patch.url = draft.url.trim();
   if (draft.username.trim() !== saved.username) patch.username = draft.username.trim();
-  if (draft.remote_name.trim() !== saved.remote_name) patch.remote_name = draft.remote_name.trim();
   if (draft.sync_interval.trim() !== saved.sync_interval) patch.sync_interval = draft.sync_interval.trim();
   if (draft.timeout.trim() !== saved.timeout) patch.timeout = draft.timeout.trim();
   return patch;
@@ -13746,7 +13743,6 @@ function webDavDetailProbe(draft: WebDavDetailDraft): UnknownRecord {
   return {
     url: draft.url.trim(),
     username: draft.username.trim(),
-    remote_name: draft.remote_name.trim(),
     sync_interval: draft.sync_interval.trim(),
     timeout: draft.timeout.trim(),
   };
@@ -14099,9 +14095,12 @@ function WebDavSettingsPanel({ snapshot, busy, status, translate, onSecretState,
             <WebDavPasswordField busy={waiting} placeholder={configured ? translate("webdav.passwordHintConfigured") : translate("webdav.passwordHintOptional")} translate={translate} onSecretState={stageSecret} />
           </View>
         </WebDavField>
-        <WebDavField label={translate("webdav.remoteFile")} hint={translate("webdav.remoteFileHint")}>
+        {/* The remote file is named by Core, not by this form: a second Mac has
+            to find the same bundle, so the row states the name and offers the
+            one action that belongs to it. */}
+        <WebDavField label={translate("webdav.remoteFile")}>
           <View style={styles.webdavFieldText}>
-            <NativeTextField style={styles.input} value={values.remote_name} editable={!waiting} onChangeText={(remote_name) => update({ remote_name })} autoCapitalize="none" autoCorrect={false} accessibilityLabel={translate("webdav.remoteFile")} />
+            <Text numberOfLines={1} style={SETTINGS_FIELD_VALUE_TEXT}>{stringValue(state.remote_name)}</Text>
           </View>
           <NativeButton title={translate("dataManagement.testConnection")} busy={testing} disabled={saving} onPress={() => { void test(); }} />
         </WebDavField>

@@ -111,10 +111,12 @@ class WebDAVRemoteRenameTests(unittest.TestCase):
         self.assertEqual({"name": "litellm-config.json", "removed": False}, moved)
         self.assertEqual(b'{"app": "young-router"}', copied)
 
-    def test_a_settings_name_that_is_not_the_old_default_stays_put(self) -> None:
+    def test_a_stored_name_that_is_not_the_default_is_read_as_the_fixed_name(self) -> None:
+        """The remote file is named by the app: a stored choice is not carried."""
+
         with tempfile.TemporaryDirectory() as directory:
             settings = self._settings(Path(directory), "my-own-config.json")
-        self.assertEqual("my-own-config.json", settings.remote_name)
+        self.assertEqual(webdav_core.DEFAULT_REMOTE_NAME, settings.remote_name)
 
     def test_migration_to_an_explicit_url_names_the_manifest_for_that_bundle(self) -> None:
         class Client:
@@ -555,7 +557,7 @@ class WebDAVArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = Path(directory) / "webdav.json"
             settings_path.write_text(
-                json.dumps({"url": "https://webdav.example.test/config/", "username": "person", "password": "secret", "remote_name": "menu-config.json"}),
+                json.dumps({"url": "https://webdav.example.test/config/", "username": "person", "password": "secret"}),
                 encoding="utf-8",
             )
             settings = webdav_core.load_settings(settings_path)
@@ -578,15 +580,15 @@ class WebDAVArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = Path(directory) / "webdav.json"
             settings_path.write_text(
-                json.dumps({"url": "https://webdav.example.test/config/", "username": "person", "password": "secret", "remote_name": "menu-config.json"}),
+                json.dumps({"url": "https://webdav.example.test/config/", "username": "person", "password": "secret"}),
                 encoding="utf-8",
             )
             settings = webdav_core.load_settings(settings_path)
             name = webdav_operations.archive_remote_bundle(Client(), settings)
-        self.assertTrue(name.startswith("menu-config.bak-"))
+        self.assertTrue(name.startswith("young-router-config.bak-"))
         self.assertTrue(name.endswith(".json"))
         self.assertEqual("get", calls[0][0])
-        self.assertEqual("https://webdav.example.test/config/menu-config.json", calls[0][1])
+        self.assertEqual(f"https://webdav.example.test/config/{webdav_core.DEFAULT_REMOTE_NAME}", calls[0][1])
         self.assertEqual("put", calls[1][0])
         self.assertEqual(f"https://webdav.example.test/config/{name}", calls[1][1])
         self.assertEqual(b'{"app": "litellm-menu"}', calls[1][2])
@@ -2570,14 +2572,16 @@ class WebDAVSyncBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(webdav_core.SyncError, "supports_vision"):
                 webdav_core.read_config_bundle(json.dumps(payload).encode("utf-8"))
 
-    def test_legacy_remote_name_is_rejected(self) -> None:
-        with self.assertRaisesRegex(webdav_core.SyncError, "must end with .json"):
-            webdav_core._settings_from_raw(
-                {
-                    "url": "https://example.com/webdav/",
-                    "remote_name": "young-router-config.tar.gz",
-                }
-            )
+    def test_a_stored_remote_name_is_ignored_rather_than_refused(self) -> None:
+        """A file from an earlier version must still open, under this name."""
+
+        settings = webdav_core._settings_from_raw(
+            {
+                "url": "https://example.com/webdav/",
+                "remote_name": "young-router-config.tar.gz",
+            }
+        )
+        self.assertEqual(webdav_core.DEFAULT_REMOTE_NAME, settings.remote_name)
 
     def test_legacy_tar_url_is_rejected(self) -> None:
         settings = webdav_core.Settings(

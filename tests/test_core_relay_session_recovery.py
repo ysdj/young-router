@@ -220,7 +220,7 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
 
         def do_GET(self):
             with guard:
-                if bundle_readable and self.path.endswith("/fixture.json") and not bundle_readable():
+                if bundle_readable and self.path.endswith("/" + webdav_core.DEFAULT_REMOTE_NAME) and not bundle_readable():
                     self.answer(403)
                 elif self.path in files:
                     headers = {"ETag": etags[self.path]} if self.path in etags else {}
@@ -282,9 +282,11 @@ def dav_core(root, origin, *, direct_bundle=False):
         root / "webdav.json", enabled_path=root / "webdav.enabled", status_path=root / "webdav-status.json",
         state_path=root / "webdav-state.json", conflict_path=root / "webdav-conflict.json", config_path=config,
     )
+    # The remote file is named by the app.  ``direct_bundle`` names that same
+    # file by URL instead of by its collection, so both spellings are tested.
     webdav.dispatch("patch", {
-        "url": origin + ("fixture.json" if direct_bundle else ""),
-        "remote_name": "ignored.json" if direct_bundle else "fixture.json", "enabled": True,
+        "url": origin + (webdav_core.DEFAULT_REMOTE_NAME if direct_bundle else ""),
+        "enabled": True,
     })
     webdav.apply()
     return CoreStore(domains=[relay, webdav, ProvidersModelsDomain(config)]), relay
@@ -318,6 +320,79 @@ def test_confirmed_logout_after_an_unknown_check_posts_once_and_saves(tmp_path):
         assert json.loads(relay.storage_path.read_bytes())["accounts"][0]["session"]["access_token"] == "fixture-live"
         assert [call for call in calls if call[0] == "POST"] == [("POST", "/api/user/login")]
         assert sum(method == "LOCK" for method, _, _ in dav_calls) == 2
+
+
+def test_unconfigured_webdav_marker_does_not_block_local_password_recovery(tmp_path):
+    """An empty WebDAV form leaves relay recovery local-only.
+
+    A stale enable marker is not proof that this installation participates in
+    shared recovery. The saved password may still restore the account without
+    contacting a sync service.
+    """
+    with station() as (origin, calls):
+        config = tmp_path / "config.yaml"
+        config.write_text("providers: {}\nmodel_list: []\n", encoding="utf-8")
+        relay = RelayAccountsDomain(
+            storage_path=webdav_core.relay_accounts_path(config),
+        )
+        webdav = WebDAVSettingsDomain(
+            tmp_path / "webdav.json",
+            enabled_path=tmp_path / "webdav.enabled",
+            config_path=config,
+            state_path=tmp_path / "webdav-state.json",
+            status_path=tmp_path / "webdav-status.json",
+            conflict_path=tmp_path / "webdav-conflict.json",
+        )
+        core = CoreStore(domains=[relay, webdav, ProvidersModelsDomain(config)])
+        # Model a stale marker left behind after WebDAV was cleared.
+        (tmp_path / "webdav.enabled").write_text("1\n", encoding="utf-8")
+        account = dict(account_id="fixture-account", account_type="newapi", label="Relay", origin=origin)
+        core.accept_relay_login(
+            **account,
+            pending_account=True,
+            username="fixture",
+            cookie="session=fixture-old",
+            password="fixture-password",
+            remember_password=True,
+            user_id="7",
+        )
+        relay._session_recheck_seconds = lambda: 0
+
+        restored = core.restore_relay_session(**account, login_status="unknown")
+
+        assert restored["login_status"] == "signed_in"
+        assert calls.count(("POST", "/api/user/login")) == 1
+
+
+def test_manual_relay_login_does_not_require_webdav_coordination(tmp_path):
+    """A user supplied session is accepted locally even when WebDAV is on."""
+    with station() as (origin, _calls):
+        config = tmp_path / "config.yaml"
+        config.write_text("providers: {}\nmodel_list: []\n", encoding="utf-8")
+        relay = RelayAccountsDomain(storage_path=webdav_core.relay_accounts_path(config))
+        webdav = WebDAVSettingsDomain(
+            tmp_path / "webdav.json",
+            enabled_path=tmp_path / "webdav.enabled",
+            config_path=config,
+            state_path=tmp_path / "webdav-state.json",
+            status_path=tmp_path / "webdav-status.json",
+            conflict_path=tmp_path / "webdav-conflict.json",
+        )
+        webdav.dispatch("patch", {"url": "http://127.0.0.1:1/dav/", "enabled": True})
+        webdav.apply()
+        core = CoreStore(domains=[relay, webdav, ProvidersModelsDomain(config)])
+
+        result = core.accept_relay_login(
+            account_id="fixture-account",
+            account_type="newapi",
+            label="Relay",
+            origin=origin,
+            username="fixture",
+            access_token="fixture-live",
+            pending_account=True,
+        )
+
+        assert result["login_status"] == "signed_in"
 
 
 def test_automatic_password_login_publishes_signing_in_before_signed_in(tmp_path):
@@ -919,7 +994,7 @@ def _shared_login_identity(origin):
 def _write_shared_attempt(dav, origin, at, *, retry_at=0):
     """Write a peer's recovery declaration without a live station call."""
 
-    client = webdav_core.WebDAVClient(webdav_core.Settings(url=dav, remote_name="fixture.json"))
+    client = webdav_core.WebDAVClient(webdav_core.Settings(url=dav))
     lease = client.acquire_login_lease(_shared_login_identity(origin))
     try:
         lease.write_attempt(at, "pending", retry_at=retry_at)
@@ -1031,12 +1106,12 @@ def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files(tmp_path, monkey
         # A file another machine's probe just created has no stale stamp and
         # must survive the sweep.
         files["/dav/.young-router-login-probe-fresh.json"] = b"{}"
-        files["/dav/fixture.json"] = b'{"accounts": []}'
+        files[f"/dav/{webdav_core.DEFAULT_REMOTE_NAME}"] = b'{"accounts": []}'
         # The sweep is throttled per process and collection; a port this test
         # reused from another one must not carry its timestamp here.
         webdav_core._LOGIN_ARTIFACT_SWEEPS.clear()
         client = webdav_core.WebDAVClient(
-            webdav_core.Settings(url=dav, remote_name="fixture.json", username="sweep-fixture"),
+            webdav_core.Settings(url=dav, username="sweep-fixture"),
         )
 
         lease = client.acquire_login_lease("sweep-account")
@@ -1046,7 +1121,7 @@ def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files(tmp_path, monkey
         assert any(method == "PROPFIND" for method, _, _ in calls), calls
         assert not names.intersection(stale), (names, calls)
         assert ".young-router-login-probe-fresh.json" in names
-        assert "fixture.json" in names
+        assert webdav_core.DEFAULT_REMOTE_NAME in names
 
 
 def test_a_blocked_sync_server_carries_its_wait_through_the_sync_failure(tmp_path, monkeypatch):
@@ -1090,7 +1165,7 @@ def test_a_blocked_sync_host_is_not_rechecked_every_minute(tmp_path, monkeypatch
 
 def test_a_login_claim_is_discarded_only_after_its_lease_is_released(tmp_path):
     with dav_server(lock_status=405) as (dav, files, _):
-        settings = webdav_core.Settings(url=dav, remote_name="fixture.json")
+        settings = webdav_core.Settings(url=dav)
         client = webdav_core.WebDAVClient(settings)
         claim_path = urlsplit(webdav_core.login_lease_claim_url(settings, "claim-cleanup")).path
         lease = client.acquire_login_lease("claim-cleanup")

@@ -28,7 +28,6 @@ _SETTINGS_FIELDS = (
     "url",
     "username",
     "password",
-    "remote_name",
     "sync_interval_minutes",
     "timeout_seconds",
 )
@@ -36,10 +35,12 @@ _SETTINGS_ALIASES = {
     "sync_interval": "sync_interval_minutes",
     "timeout": "timeout_seconds",
 }
-#: A direction an earlier version stored, or a package it exported.  Smart sync
-#: is the only behaviour now, so the key is dropped instead of refused: an
-#: imported package from that version must not fail over a field nothing reads.
-_SETTINGS_RETIRED = ("sync_direction", "direction")
+#: Fields a form or a package from an earlier version names but this version
+#: does not store.  They are dropped instead of refused: an imported package
+#: from that version must not fail over a field nothing reads.  ``remote_name``
+#: is one of them: the remote file has one name, produced by the WebDAV core,
+#: so a stored or staged choice is read as that name rather than written back.
+_SETTINGS_RETIRED = ("sync_direction", "direction", "remote_name")
 _RETAINED_PASSWORD = "__YOUNG_ROUTER_RETAIN_EXISTING__"
 
 #: The documents a stopped sync can offer for comparison, one per synced file.
@@ -124,7 +125,6 @@ class WebDAVSettingsDomain:
             "url": str(getattr(settings, "url", "")),
             "username": str(getattr(settings, "username", "")),
             "password": str(getattr(settings, "password", "")),
-            "remote_name": str(getattr(settings, "remote_name", "")),
             "sync_interval_minutes": getattr(settings, "sync_interval_minutes", 30),
             "timeout_seconds": getattr(settings, "timeout_seconds", 30),
         }
@@ -171,8 +171,20 @@ class WebDAVSettingsDomain:
         return settings
 
     def login_coordination_settings(self) -> Any:
-        """Draft settings never authorize an automatic login on a different server."""
-        return self.sync_settings(committed=True) if self._enabled() else None
+        """Return the committed connection used for shared relay recovery.
+
+        The enable marker can outlive a cleared WebDAV form (for example after
+        an older install or a partial settings cleanup). An empty URL means
+        WebDAV is not in use, so local relay recovery must remain independent of
+        it. A configured connection still goes through the normal error path so
+        an enabled but unreachable sync service cannot authorize a competing
+        automatic password login.
+        """
+        raw, enabled, _baseline = self._load()
+        if not enabled:
+            return None
+        settings = self._settings(raw)
+        return settings if settings.configured else None
 
     def snapshot(self) -> dict[str, Any]:
         settings = self._settings()
@@ -416,7 +428,6 @@ class WebDAVSettingsDomain:
                 "url": "",
                 "username": "",
                 "password": "",
-                "remote_name": "young-router-config.json",
                 "sync_interval_minutes": 30,
                 "timeout_seconds": 30,
             }

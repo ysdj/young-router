@@ -8295,6 +8295,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('const RELAY_AUTO_LOGIN_JOB_PREFIX = "relay-auto-login:";', relay)
         self.assertIn('event.result?.login_status === "signed_in"', relay)
         self.assertIn('if (automaticLoginStatus[account.id] === "signing_in") return "signing_in";', relay)
+        self.assertIn('const UNVERIFIED_AUTOMATIC_LOGIN_FAILURES = new Set<keyof typeof LOGIN_FAILURE_MESSAGES>([', relay)
+        self.assertIn('if (account.loginFailure && UNVERIFIED_AUTOMATIC_LOGIN_FAILURES.has(account.loginFailure)) return "unknown";', relay)
         self.assertIn('if (loading[account.id]?.checking) return "checking_login";', relay)
         self.assertIn('ipc={ipc}', self.ui)
         self.assertIn('return "signed_out";', relay)
@@ -8373,6 +8375,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # and 登录中 only while a sign-in this pane started is settling.
         self.assertIn('"relay.status.checking_login": "检测中"', self.zh)
         self.assertIn('"relay.status.checking_login": "Checking"', self.en)
+        self.assertIn('"relay.sharedSignInUnavailable": "暂时无法自动恢复登录；不影响手动登录。"', self.zh)
+        self.assertIn('"relay.sharedSignInUnavailable": "Couldn\'t restore sign-in automatically; manual sign-in is still available."', self.en)
         # The relay family has no manual select: it comes from the station
         # type or auto-detection, and grouping lives in the manager dialog.
         self.assertNotIn('translate("relay.type")', relay)
@@ -10126,7 +10130,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             # The form it opens is fields of the shared settings grid.
             '<View style={styles.webdavFieldList}>',
             '<WebDavField label={translate("webdav.url")}>',
-            'label={translate("webdav.remoteFile")} hint={translate("webdav.remoteFileHint")}',
+            'label={translate("webdav.remoteFile")}',
             'label={translate("webdav.syncEvery")} hint={translate("webdav.syncEveryHint")}',
             'label={translate("webdav.httpTimeout")}',
             'label={translate("webdav.conflict.title")} hint={translate("webdav.conflict.hint")}',
@@ -10136,6 +10140,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "dataManagementToolbarButtons:",
         ):
             self.assert_ui_has(marker)
+        # The remote file name is Core's, so this form states it instead of
+        # staging a field: one name is what another Mac has to find.
+        self.assertIn("{stringValue(state.remote_name)}", form)
+        self.assertNotIn("values.remote_name", form)
         self.assertNotIn(
             '<NativeSecretField label={translate("webdav.password")}',
             self.ui,

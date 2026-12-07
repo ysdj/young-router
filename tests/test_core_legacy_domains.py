@@ -4890,6 +4890,23 @@ class RuntimeSettingsDomainTests(unittest.TestCase):
 
 
 class WebDAVSettingsDomainTests(unittest.TestCase):
+    def test_webdav_remote_file_name_is_fixed_and_a_patch_cannot_change_it(self) -> None:
+        """The remote file is the app's name, not a field a form stages."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / "webdav.json"
+            domain = WebDAVSettingsDomain(settings, enabled_path=root / "webdav.enabled")
+            domain.dispatch(
+                "patch",
+                {"url": "https://example.test/webdav/", "remote_name": "my-own-config.json"},
+            )
+
+            self.assertEqual(webdav_core.DEFAULT_REMOTE_NAME, domain.snapshot()["remote_name"])
+            domain.apply()
+            saved = json.loads(settings.read_text(encoding="utf-8"))
+            self.assertEqual(webdav_core.DEFAULT_REMOTE_NAME, saved["remote_name"])
+
     def test_webdav_patch_apply_and_password_presence_are_safe(self) -> None:
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {}, clear=False):
             root = Path(directory)

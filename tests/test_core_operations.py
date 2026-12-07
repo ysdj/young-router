@@ -237,7 +237,6 @@ class CoreOperationsTests(unittest.TestCase):
             {
                 "url": "https://webdav.example.test/config/",
                 "username": "person",
-                "remote_name": "menu-config.json",
             },
         )
         domain.apply()
@@ -2866,7 +2865,7 @@ class CoreOperationsTests(unittest.TestCase):
                 {
                     "domain": "webdav",
                     "type": "patch",
-                    "payload": {"remote_name": "other-config.json"},
+                    "payload": {"sync_interval": "20"},
                 },
                 expected_revision=core.revision,
             )

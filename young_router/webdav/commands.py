@@ -56,7 +56,6 @@ def _settings_from_payload(payload: dict[str, Any], existing: Settings) -> Setti
     raw = {
         "url": payload.get("url", existing.url),
         "username": payload.get("username", existing.username),
-        "remote_name": payload.get("remote_name", existing.remote_name),
         "sync_interval_minutes": payload.get("sync_interval_minutes", existing.sync_interval_minutes),
         "timeout_seconds": payload.get("timeout_seconds", existing.timeout_seconds),
     }

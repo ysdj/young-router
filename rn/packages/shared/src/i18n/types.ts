@@ -565,7 +565,6 @@ export type TranslationKey =
   | "webdav.probeOk"
   | "webdav.probeReadOnly"
   | "webdav.probeFailed"
-  | "webdav.remoteFileHint"
   | "webdav.conflict.title"
   | "webdav.conflict.hint"
   | "webdav.conflict.compare"
