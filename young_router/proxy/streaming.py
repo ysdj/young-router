@@ -21,12 +21,14 @@ from . import responses_request as _responses_request_module
 from . import request_context as _request_context_module
 from . import responses_execution as _responses_execution_module
 from . import responses_output as _responses_output_module
+from . import responses_transcript as _responses_transcript_module
 from . import historical_reasoning_note as _historical_note_module
 from . import responses_tools as _responses_tools_module
 from . import web_search_native as _web_search_native_module
 from . import routing as _routing_module
 from . import state as _state_module
 from . import stream_continuation as _stream_continuation_module
+from . import tool_history as _tool_history_module
 from . import tools as _tools_module
 from . import trace as _trace_module
 
@@ -5111,8 +5113,9 @@ async def _stream_with_idle_timeout(
     )
     try:
         if _request_is_responses_stream(request_data) and not _responses_request_module._request_has_structured_codex_compaction(request_data):
-            async for chunk in _without_historical_note_frames(reader):
-                yield chunk
+            async with aclosing(_without_upstream_placeholder_frames(reader, request_data)) as filtered:
+                async for chunk in filtered:
+                    yield chunk
         else:
             async for chunk in reader:
                 yield chunk
@@ -5121,10 +5124,21 @@ async def _stream_with_idle_timeout(
         await _close_async_iterator_safely(iterator_box[0])
 
 
-async def _without_historical_note_frames(source: AsyncIterator[Any]) -> AsyncIterator[Any]:
+async def _without_upstream_placeholder_frames(
+    source: AsyncIterator[Any], request_data: dict,
+) -> AsyncIterator[Any]:
     # Filter the upstream attempt before any start buffer, recovery, or output
     # limit compatibility path can count a placeholder as a delivered answer.
     notes = _historical_note_module.StreamNotes()
+    replay = request_data.get("input")
+    transcript = (
+        _responses_transcript_module.StreamTranscript()
+        if _codex_contract_module._is_codex_responses_request(request_data)
+        and isinstance(replay, list) and any(
+            isinstance(item, dict) and item.get("type") in _tool_history_module._OUTPUT_TYPES
+            for item in replay
+        ) else None
+    )
     try:
         async for chunk in source:
             frames = _stream_chunk_dumps(chunk)
@@ -5133,34 +5147,43 @@ async def _without_historical_note_frames(source: AsyncIterator[Any]) -> AsyncIt
                 continue
             for event in frames:
                 frame = chunk if len(frames) == 1 else _json_stream_event(event)
-                response = event.get("response")
-                if isinstance(response, dict) and (
-                    _responses_stream_chunk_is_completed(event) or _responses_stream_chunk_is_incomplete_terminal(event)
-                ):
-                    output = response.get("output")
-                    for released in notes.finish(output if isinstance(output, list) else ()):
+                candidates = transcript.feed(frame, event) if transcript is not None else ((frame, event),)
+                for frame, event in candidates:
+                    response = event.get("response")
+                    if isinstance(response, dict) and (
+                        _responses_stream_chunk_is_completed(event) or _responses_stream_chunk_is_incomplete_terminal(event)
+                    ):
+                        output = response.get("output")
+                        for released in notes.finish(output if isinstance(output, list) else ()):
+                            yield released
+                        clean = _historical_note_module.clean_response(response)
+                        if clean is not response or notes.saw_note:
+                            if _responses_stream_chunk_is_completed(event) and not notes.has_answer():
+                                # An explicit commentary item is progress, not the
+                                # final answer. Its text mirror is not a second answer.
+                                remaining = clean.get("output") or []
+                                has_result = any(
+                                    isinstance(item, dict) and item.get("phase") != "commentary"
+                                    and (_response_item_has_assistant_text(item) or _stream_output_item_is_tool_call(item.get("type")))
+                                    for item in remaining
+                                ) or (not remaining and bool((clean.get("output_text") or "").strip()))
+                                if not has_result:
+                                    raise _historical_note_module.MissingAnswer()
+                        if clean is not response:
+                            frame = _json_stream_event({**event, "response": clean})
+                    for released in notes.feed(frame, event):
                         yield released
-                    clean = _historical_note_module.clean_response(response)
-                    if clean is not response or notes.saw_note:
-                        if _responses_stream_chunk_is_completed(event) and not notes.has_answer():
-                            # An explicit commentary item is progress, not the
-                            # final answer. Its text mirror is not a second answer.
-                            remaining = clean.get("output") or []
-                            has_result = any(
-                                isinstance(item, dict) and item.get("phase") != "commentary"
-                                and (_response_item_has_assistant_text(item) or _stream_output_item_is_tool_call(item.get("type")))
-                                for item in remaining
-                            ) or (not remaining and bool((clean.get("output_text") or "").strip()))
-                            if not has_result:
-                                raise _historical_note_module.MissingAnswer()
-                    if clean is not response:
-                        frame = _json_stream_event({**event, "response": clean})
-                for released in notes.feed(frame, event):
-                    yield released
     except Exception:
         for released in notes.finish():
             yield released
         raise
+    finally:
+        if transcript is not None and transcript.scanner.results:
+            _trace_module._request_route_trace(
+                "codex_responses_tool_transcript_removed", request_data,
+                result_blocks=transcript.scanner.results,
+                empty_messages=len(transcript.removed_indices),
+            )
     for released in notes.finish():
         yield released
 

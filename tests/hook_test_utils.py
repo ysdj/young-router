@@ -40,6 +40,7 @@ HOOK_MODULE_NAMES = (
     "proxy.web_search_native",
     "proxy.responses_fragments",
     "proxy.responses_output",
+    "proxy.responses_transcript",
     "proxy.image_inputs",
     "proxy.image_context",
     "proxy.image_context_store",

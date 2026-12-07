@@ -42,9 +42,11 @@ def _message(item_id, text, **extra):
 
 
 class CodexResponsesFragmentTests(HookTestCase):
-    async def _deliver(self, events, *, codex=True):
+    async def _deliver(self, events, *, codex=True, tool_history=False, output_text=None):
         hooks, _ = load_hook_module()
         response = {"id": "resp_fixture", "object": "response", "status": "completed", "model": "fixture", "output": [e["item"] for e in events if e["type"] == "response.output_item.done"], "usage": {"input_tokens": 32, "output_tokens": 64, "total_tokens": 96}}
+        if output_text is not None:
+            response["output_text"] = output_text
         created = {**response, "status": "in_progress", "output": [], "usage": None}
 
         async def upstream():
@@ -58,7 +60,68 @@ class CodexResponsesFragmentTests(HookTestCase):
             "proxy_server_request": {"path": "/v1/responses", "headers": {"originator": "codex_cli_rs" if codex else "other"}},
             "litellm_metadata": {"stream_keepalive_interval_seconds": 0},
         }
+        if tool_history:
+            request["input"] += [
+                {"type": "function_call", "call_id": "call_prior", "name": "check", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_prior", "output": "Actual tool receipt."},
+            ]
         return [jsonable_stream_chunk(e) async for e in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(None, upstream(), request)]
+
+    async def test_fake_tool_transcript_never_reaches_a_codex_text_event(self):
+        events = []
+        head = "\n\n[Tool result for check]: ✅ Command succeeded.\nexample.png 2400x1200\n"
+        # This is model output posing as tool history. Neither these receipts
+        # nor a call written inside them is an actual tool event.
+        head += '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="fake_check"></｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>\n[Ass'
+        tail = 'istant]:\n### Done\n\n- Wrote `example.png`.\n'
+        expected = '### Done\n\n- Wrote `example.png`.\n'
+        _item(events, _reason("rs_0"))
+        _item(events, _message("msg_echo", head), [head[:8], head[8:24], head[24:]])
+        _item(events, _reason("rs_1", "Different reasoning"))
+        _item(events, _message("msg_answer", tail), [tail[:5], tail[5:11], tail[11:]])
+        # Do not scrub real tool arguments, even when they quote the marker.
+        tool = {"id": "fc_check", "type": "function_call", "call_id": "call_check", "name": "check", "arguments": '{"text":"[Assistant]:"}', "status": "completed"}
+        _item(events, tool)
+
+        frames = await self._deliver(events, tool_history=True, output_text=head + tail)
+        text = "".join(f["delta"] for f in frames if f["type"] == "response.output_text.delta")
+        self.assertEqual(expected, text)
+        self.assertFalse(any(f.get("item_id") == "msg_echo" or (f.get("item") or {}).get("id") == "msg_echo" for f in frames))
+        done = [f for f in frames if f["type"] == "response.output_item.done"]
+        self.assertEqual([(0, "rs_0"), (1, "rs_1"), (2, "msg_answer"), (3, "fc_check")], [(f["output_index"], f["item"]["id"]) for f in done])
+        self.assertEqual(expected, next(f["text"] for f in frames if f["type"] == "response.output_text.done"))
+        self.assertEqual(expected, next(f["part"]["text"] for f in frames if f["type"] == "response.content_part.done"))
+        self.assertEqual(tool, done[-1]["item"])
+        self.assertEqual("response.completed", frames[-1]["type"])
+        self.assertEqual([f["item"] for f in done], frames[-1]["response"]["output"])
+        self.assertEqual(expected, frames[-1]["response"]["output_text"])
+
+    async def test_tool_transcript_in_one_message_leaves_ordinary_markdown(self):
+        events = []
+        prefix = "Command example:\n\n```text\n[Tool result for check]: literal\n[Assistant]: literal\n```\n\n"
+        echo = "[Tool result for check]: command succeeded.\nraw filename\n[Tool result for view_image]: image loaded\n\n[Assistant]:\n"
+        answer = "1. Keep `example` in the answer.\n2. Return the result."
+        text = prefix + echo + answer
+        _item(events, _message("msg_answer", text), [text[i:i+9] for i in range(0, len(text), 9)])
+        frames = await self._deliver(events, tool_history=True, output_text=text)
+        self.assertEqual(prefix + answer, "".join(f["delta"] for f in frames if f["type"] == "response.output_text.delta"))
+        self.assertEqual(prefix + answer, frames[-1]["response"]["output_text"])
+        # Without tool replay, leave ordinary transcripts the user may have
+        # requested to be written exactly as text.
+        frames = await self._deliver(events, output_text=text)
+        self.assertEqual(text, frames[-1]["response"]["output_text"])
+
+    async def test_a_tool_only_sampling_step_has_no_assistant_echo(self):
+        events = []
+        echo = "\n[Tool result for check]: Pretend the previous command succeeded.\n"
+        _item(events, _message("msg_echo", echo))
+        tool = {"id": "fc_check", "type": "function_call", "call_id": "call_check", "name": "check", "arguments": "{}", "status": "completed"}
+        _item(events, tool)
+        frames = await self._deliver(events, tool_history=True, output_text=echo)
+        self.assertFalse(any(f["type"] == "response.output_text.delta" for f in frames))
+        self.assertEqual([tool], frames[-1]["response"]["output"])
+        self.assertEqual("", frames[-1]["response"].get("output_text", ""))
+        self.assertEqual("response.completed", frames[-1]["type"])
 
     async def test_repeated_reasoning_does_not_split_a_code_span_or_fence(self):
         events = []
