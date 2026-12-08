@@ -47,10 +47,14 @@ COPY --from=web /src/rn/apps/web/dist web
 COPY --from=workers /stage/adapters young_router/adapters
 COPY --from=workers /stage/runtime/bin runtime/bin
 
+# The entrypoint, not the proxy, owns the published listener: a full proxy
+# replacement then queues connections instead of refusing them while the new
+# master imports LiteLLM (see young_router/container.py).
 ENV HOME=/data \
     YOUNG_ROUTER_HOME=/data \
     YOUNG_ROUTER_HOST_PROFILE=gateway \
     YOUNG_ROUTER_PROXY_BIND=0.0.0.0 \
+    YOUNG_ROUTER_CONTAINER_LISTEN_SOCKET=1 \
     LITELLM_CONFIG_FILE=/data/config.yaml \
     LITELLM_RUNTIME_CONFIG=/data/.litellm-runtime/served.yaml \
     LITELLM_PORT=12390 \
