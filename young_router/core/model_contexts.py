@@ -2533,6 +2533,20 @@ class ModelContextRegistry:
             effective_context_window_percent=DEFAULT_EFFECTIVE_CONTEXT_WINDOW_PERCENT,
         )
 
+    def declared_window_for(self, public_name: str) -> int | None:
+        """The window the user declared on this group's routes, if any.
+
+        ``record_for`` answers what the app publishes -- the declaration when
+        there is one, else the registry's fallback.  A probe may only test the
+        first: the fallback is this app's own policy, not a claim by the route,
+        and asking a route to honour a number it never stated would spend a
+        large request on a question nobody asked.  The group takes the smallest
+        declaration, the same safe direction ``record_for`` takes.
+        """
+
+        contexts = self._custom_contexts(public_name)
+        return min(contexts) if contexts else None
+
     def _resolve_context_record(self, model_id: str) -> dict[str, Any] | None:
         record = _lookup(self._records, model_id)
         if record is None:

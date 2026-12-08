@@ -959,7 +959,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'const probeTitle = degradationIncluded',
             '? translate("providers.deepTest")',
             ': translate("providers.probe");',
-            '<ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={servesImages ? { reachability: translate("providers.probeImagesHint") } : degradationIncluded ? { identity: translate("providers.deepTestHint") } : undefined} disabled={busy && !probing} activeKind={probePresentation.kind} onProbe={probeKind} translate={translate} />',
+            '<ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={probeNotes} disabled={busy && !probing} onProbe={probeKind} translate={translate} />',
+            '...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),',
+            '...(degradationIncluded ? { identity: translate("providers.deepTestHint") } : {}),',
+            'const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;',
+            'context: contextProbeTokens > 0',
             'function probeDegradationLine(degradation: UnknownRecord, translate: Translate, detailed = false): string {',
             'function probeDegradationDetails(degradation: UnknownRecord, translate: Translate): string {',
             'const degradation = asRecord(result?.degradation ?? probe.degradation);',
@@ -970,7 +974,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'titleWidth="tight"',
             'accessibilityRole="link" accessibilityLabel={probePresentation.compactSentence}',
             'const degradationSentence = degradationMeasured ? probeDegradationLine(degradation, translate, true) : "";',
-            'const tips = joinProbeSummary([compactSentence, availabilitySentence, degradationSentence, preciseSentence, speedReading.detail]);',
+            'const tips = joinProbeSummary([compactSentence, contextOnly ? "" : availabilitySentence, degradationSentence, preciseSentence, speedReading.detail, contextDetail]);',
             '? translate("providers.probeInlineReady")',
             '? translate("providers.probeInlinePartial")',
             '? translate("providers.probeInlineRefused")',
@@ -1070,7 +1074,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.assertIn(marker, self.en)
 
     def test_unprobed_models_do_not_render_a_status_placeholder(self) -> None:
-        self.assert_ui_has('return { compact: "", compactSentence: "", tooltip: "", full: "", speedRate: "", kind: undefined };')
+        self.assert_ui_has('return { compact: "", compactSentence: "", tooltip: "", full: "", speedRate: "" };')
         self.assertIn('export function nativeControlTextWidth(label: string): number {', self.native_controls)
         self.assertIn('if (plainLink) return Math.ceil(nativeControlTextWidth(title)) + 2;', self.native_controls)
         self.assert_ui_has('{probePresentation.compactSentence ? <Pressable style={styles.inspectorProbeFinding}')
@@ -1078,12 +1082,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('inspectorProbeFindingText: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE, textDecorationLine: "underline" }')
         # A link also owns its cursor: the pointing hand, on both platforms.
         self.assert_ui_has('inspectorProbeFinding: { flexShrink: 1, minWidth: 0, cursor: "pointer" }')
-        self.assert_ui_has('const compactSentence = `${translate("providers.probeResultPrefix")} ${compact}`;')
+        self.assert_ui_has('const compactSentence = contextOnly')
+        self.assert_ui_has(': `${translate("providers.probeResultPrefix")} ${compact}`;')
         self.assert_ui_has('ellipsizeMode="tail" tooltip={probePresentation.tooltip}')
         # The hover hint is the whole finding in words, and the click-through
         # opens on that same sentence: a reader who clicked the row asked what
         # it says, so the tips come first and the records that state them follow.
-        self.assert_ui_has('const tips = joinProbeSummary([compactSentence, availabilitySentence, degradationSentence, preciseSentence, speedReading.detail]);')
+        self.assert_ui_has('const tips = joinProbeSummary([compactSentence, contextOnly ? "" : availabilitySentence, degradationSentence, preciseSentence, speedReading.detail, contextDetail]);')
         self.assert_ui_has('tooltip: tips,')
         self.assert_ui_has('const full = [tips, raw].filter(Boolean).join("\\n\\n");')
         self.assert_ui_has('const raw = [')
@@ -1317,11 +1322,14 @@ class ReactNativeUiParityTests(unittest.TestCase):
         bill they could not refuse.
         """
 
-        self.assert_ui_has('notes={servesImages ? { reachability: translate("providers.probeImagesHint") } : degradationIncluded ? { identity: translate("providers.deepTestHint") } : undefined}')
+        self.assert_ui_has('notes={probeNotes}')
+        self.assert_ui_has('...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),')
+        self.assert_ui_has('...(degradationIncluded ? { identity: translate("providers.deepTestHint") } : {}),')
+        self.assert_ui_has('const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;')
         # The note rides the row it is about: `连通性` is the press that
         # generates the picture, and `真伪` is the one that scans after it.
         self.assert_ui_has('const note = notes?.[kind];')
-        self.assert_ui_has('const stated = note ? `${label} \\u00b7 ${note}` : label;')
+        self.assert_ui_has('return note ? `${label} \\u00b7 ${note}` : label;')
         self.assert_ui_has('const degradationMeasured = deepTestIncluded\n    && (availableCount > 0 || Boolean(stringValue(degradation.verdict)));')
         for locale in (self.zh, self.en):
             self.assertIn('"providers.probeImagesHint":', locale)
@@ -1330,11 +1338,53 @@ class ReactNativeUiParityTests(unittest.TestCase):
             (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
         )
 
+    def test_the_context_probe_states_its_cost_and_reports_a_bucket(self) -> None:
+        """The press is its own question, and it states what it spends.
+
+        It is not folded into `全部`: that press already costs the fingerprint
+        table, and a reader who chose it did not agree to the ladder too.  The
+        row states the window the press asks first (one request when the route
+        honours it), and the reading is a bucket (`> accepted ≤ rejected`) or
+        a proven floor (`>= accepted`) rather than an invented exact ceiling.
+        """
+
+        self.assert_ui_has(
+            'const PROBE_KIND_ORDER: ProbeKind[] = ["reachability", "speed", "identity", "precision", "context", "full"];'
+        )
+        self.assert_ui_has('const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;')
+        self.assert_ui_has('? translate("providers.contextCeilingHint", {')
+        self.assert_ui_has(': translate("providers.contextCeilingHintUnknown"),')
+        self.assert_ui_has('function probeContextLine(context: UnknownRecord, translate: Translate, detailed = false): string {')
+        self.assert_ui_has('const rejected = numberValue(context.rejected, 0);')
+        self.assert_ui_has('translate("providers.contextCeilingUnavailableReason", { reason })')
+        self.assert_ui_has('accepted: tokens,')
+        self.assert_ui_has('rejected: publicModelTokensText(rejected, translate),')
+        self.assert_ui_has('translate("providers.contextCeilingAtLeast", { tokens })')
+        self.assert_ui_has('    contextReading,')
+        self.assert_ui_has('speedReading.detail, contextDetail]);')
+        # Both locales name the reading the same way: it measures what the
+        # route takes, not what a catalog advertises.
+        self.assertIn('"providers.probeKind.context": "上下文上限"', self.zh)
+        self.assertIn('"providers.probeKind.context": "Context ceiling"', self.en)
+        self.assertIn('"providers.contextCeilingHint":', self.zh)
+        self.assertIn('"providers.contextCeilingHint":', self.en)
+        self.assertIn(
+            '| "providers.contextCeilingHint"',
+            (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
+        )
+        # A failed press states the cause instead of a bare "not measured".
+        self.assertIn('"providers.contextCeilingUnavailableReason": "上下文: 未测（{reason}）"', self.zh)
+        self.assertIn('"providers.contextCeilingUnavailableReason": "Context: not measured ({reason})"', self.en)
+        self.assertIn(
+            '| "providers.contextCeilingUnavailableReason"',
+            (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
+        )
+
     def test_provider_probe_button_reports_progress_without_graying_out(self) -> None:
         # The probe button is this app's own menu trigger: the title with the
         # trailing chevron, one control, one hit target.
         self.assert_ui_has(
-            '<ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={servesImages ? { reachability: translate("providers.probeImagesHint") } : degradationIncluded ? { identity: translate("providers.deepTestHint") } : undefined} disabled={busy && !probing} activeKind={probePresentation.kind} onProbe={probeKind} translate={translate} />'
+            '<ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={probeNotes} disabled={busy && !probing} onProbe={probeKind} translate={translate} />'
         )
         # The probe keeps its own name while it runs: the button carries the
         # progress as a leading spinner instead of a swapped title.
@@ -1392,10 +1442,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has("    menuTrigger\n    menuItems={items}\n    onMenuChoose={chosen}")
         self.assert_ui_has('symbol="chevron-down"')
         self.assert_ui_has("onPress={openMenu}")
-        # The check mark rides the row's own label, because the row a select
-        # marks is the one it holds -- and that one is the trigger's name.
+        # Every row is an action, not a selection: no row is marked as the
+        # current value, because the press is over once it runs.
         self.assert_ui_has('const note = notes?.[kind];')
-        self.assert_ui_has('return kind === activeKind ? `\\u2713 ${stated}` : stated;')
+        self.assert_ui_not_has("activeKind")
+        self.assert_ui_has('return note ? `${label} \\u00b7 ${note}` : label;')
         # `ActionButton` is the only path to the leaf, so the rows ride it.
         self.assert_ui_has("menuItems={menuItems} onMenuChoose={onMenuChoose}")
         # The page draws a real select, in the pickers' own frame.

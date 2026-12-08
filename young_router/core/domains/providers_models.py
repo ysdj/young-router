@@ -511,13 +511,20 @@ class ProvidersModelsDomain:
     # availability probe's budget so a slow scan never reads as silence.
     _DEGRADATION_PROBE_TIMEOUT_SECONDS = 300.0
     _DEGRADATION_PROBE_TIMEOUT_ENV = "YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS"
+    # The 上下文 press asks the route's claimed window first, then falls back
+    # to the rungs below it (8k ... 1M, ~2.2M filler tokens if the whole
+    # ladder runs).  It is its own press, so it gets its own budget instead of
+    # the fingerprint scan's -- one 1M request on a slow route outlives the
+    # scan's whole window.
+    _CONTEXT_PROBE_TIMEOUT_SECONDS = 600.0
+    _CONTEXT_PROBE_TIMEOUT_ENV = "YOUNG_ROUTER_CONTEXT_PROBE_TIMEOUT_SECONDS"
     # What one press of the probe button asks for.  They are separate because
     # they cost wildly different amounts: reachability is a handful of requests
     # and a few seconds, identity is the fingerprint table, and precision is a
     # distribution battery.  A user who wants to know whether a route is alive
     # should not pay for a fingerprint, and a pane that offers one button for
     # all three makes the cheap question cost as much as the expensive one.
-    _PROBE_KINDS = ("reachability", "identity", "precision", "speed", "full")
+    _PROBE_KINDS = ("reachability", "identity", "precision", "speed", "context", "full")
     #: The kinds that each run on top of the one before it.  Asking for
     #: ``identity`` includes reachability because a fingerprint of an endpoint
     #: that never answered says nothing.
@@ -526,6 +533,7 @@ class ProvidersModelsDomain:
         "identity": ("reachability", "identity"),
         "precision": ("reachability", "precision"),
         "speed": ("reachability", "speed"),
+        "context": ("context",),
         "full": ("reachability", "identity", "precision", "speed"),
     }
     _API_KEY_TARGET_SEPARATOR = "\x1f"
@@ -3547,6 +3555,168 @@ class ProvidersModelsDomain:
                 pass
         return cls._DEGRADATION_PROBE_TIMEOUT_SECONDS
 
+    @classmethod
+    def _context_probe_timeout_seconds(cls) -> float:
+        raw = os.environ.get(cls._CONTEXT_PROBE_TIMEOUT_ENV, "").strip()
+        if raw:
+            try:
+                return max(1.0, float(raw))
+            except ValueError:
+                pass
+        return cls._CONTEXT_PROBE_TIMEOUT_SECONDS
+
+    def _context_probe_window(
+        self,
+        provider: Mapping[str, Any],
+        model: Mapping[str, Any],
+    ) -> int | None:
+        """The input size one press should ask first: the window it claims.
+
+        Two numbers are claims about this route: the public model's declared
+        window (the group's smallest declaration, the number the pane shows)
+        and the window this route's own upstream catalog published.  Asking the
+        claim first turns "does the route really take what it says?" into a
+        single request; only a refusal falls back to the rungs below it.  The
+        registry's fallback is deliberately not used here -- it is this app's
+        own policy, not a claim by the route -- so a route that claims nothing
+        is walked bottom-up.  The declaration is read from the group, not from
+        this route's ``max_input_tokens``: the group writes it on one route and
+        the pane still promises it for every route.
+        """
+
+        public_name = str(model.get("model_name", "")).strip()
+        if public_name:
+            try:
+                declared = self._context_registry().declared_window_for(public_name)
+            except Exception:
+                declared = None
+            if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0:
+                return declared
+        return _positive_int(self._published_window(provider, model))
+
+    def _context_probe_run(
+        self,
+        *,
+        provider: Mapping[str, Any],
+        model: Mapping[str, Any],
+        api_base: str,
+        credential: str,
+        model_name: str,
+        account_backed: bool = False,
+    ) -> dict[str, Any]:
+        """Measure the largest input this route accepts, in ladder rungs.
+
+        The press is its own question: one ladder on one wire, not the
+        availability matrix plus a ladder.  It reports the number the endpoint
+        actually took rather than the window a catalog advertises, and a wire
+        that refused the request keeps its own cause on the reading.  A route
+        that only generates images holds no conversation to size, and a
+        signed-in account speaks the Responses wire, which this ladder cannot.
+        """
+
+        checked_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        wire_name = self._wire_model_name(model)
+        public_name = str(model.get("model_name", "")).strip()
+        protocol = modelprint_adapter.protocol_for(wire_name or public_name, public_name)
+        surface = self._degradation_requirements(protocol) if protocol else ""
+        result: dict[str, Any] = {
+            "status": "unavailable",
+            "protocol": protocol,
+            "surface": surface,
+            "target": model_name or None,
+            "accepted": None,
+            "rejected": None,
+            "ladder_top": None,
+            "top": False,
+            "value": "",
+            "calls": 0,
+            "cause": "",
+            "detail": "",
+            "checked_at": checked_at,
+        }
+        if self._serves_images(model):
+            result["status"] = "skipped"
+            result["detail"] = "An image route holds no conversation to size"
+            return result
+        if not wire_name:
+            result["status"] = "invalid_config"
+            result["detail"] = "This route names no upstream model to measure"
+            return result
+        if protocol not in modelprint_adapter.PROTOCOLS:
+            result["status"] = "skipped"
+            result["detail"] = "This route's protocol has no context ladder"
+            return result
+        if account_backed:
+            # The account door speaks the Responses wire only; there is no
+            # chat/Messages address behind it for this ladder to ask.
+            result["status"] = "skipped"
+            result["detail"] = (
+                "A signed-in account speaks the Responses wire, which has no context ladder"
+            )
+            return result
+        root = service_root(api_base)
+        if not isinstance(root, str) or not root:
+            result["status"] = "invalid_config"
+            result["detail"] = "The route address cannot be resolved for a context probe"
+            return result
+        if not credential or not model_name:
+            result["status"] = "invalid_config"
+            result["detail"] = "The route has no credential or upstream name to ask"
+            return result
+        # The ladder speaks the wire its protocol names: the chat endpoint for
+        # an OpenAI-shaped route, the Messages endpoint (with the documented
+        # sibling path for services like DeepSeek) for an Anthropic one.  The
+        # resolver is the same one the request adapter and the matrix use, so
+        # the press and the traffic it measures agree on the address.
+        endpoint = (
+            api_base_for_surface(api_base, "anthropic")
+            if surface == "anthropic"
+            else f"{root}/v1/chat/completions"
+        )
+        if not endpoint:
+            result["status"] = "invalid_config"
+            result["detail"] = "The route's ladder wire has no address to ask"
+            return result
+        try:
+            reading = modelprint_adapter.context_ceiling(
+                api_base=root,
+                api_key=credential,
+                model=model_name,
+                protocol=protocol,
+                endpoint=endpoint,
+                declared=self._context_probe_window(provider, model),
+                timeout_seconds=self._context_probe_timeout_seconds(),
+            )
+        except (RuntimeError, ValueError) as exc:
+            result["status"] = "error"
+            result["detail"] = safe_exception_message(exc)
+            return result
+        for field in (
+            "value",
+            "accepted",
+            "rejected",
+            "ladder_top",
+            "top",
+            "cause",
+            "detail",
+            "calls",
+        ):
+            if field in reading:
+                result[field] = reading[field]
+        result["protocol"] = str(reading.get("protocol") or protocol)
+        result["surface"] = surface
+        cause = str(reading.get("cause") or "")
+        if str(reading.get("status")) == "measured":
+            result["status"] = "measured"
+        elif cause in {"rate_limited", "network_error", "http_error"}:
+            # The ladder stopped because the provider could not answer, not
+            # because the input crossed a limit: saying "measured" with the
+            # last rung would turn its load into a property of the model.
+            result["status"] = cause
+        else:
+            result["status"] = "unavailable"
+        return result
+
     def _reference_fingerprint(self, model: Mapping[str, Any]) -> Mapping[str, Any] | None:
         """The fingerprint one route recorded from an endpoint it trusts.
 
@@ -3691,7 +3861,9 @@ class ProvidersModelsDomain:
             "score": None,
             "cause": "",
             "detail": "",
-            "engine": {},
+            # No engine was consulted, so no engine is named.  The IPC contract
+            # types ``engine`` as an object that carries its name, and an empty
+            # object is not one: the key is omitted instead of sent blank.
             "detectors": [],
             "brands": [],
             "candidates": [],
@@ -4321,7 +4493,12 @@ class ProvidersModelsDomain:
                 }
                 return {surface: future.result() for surface, future in futures.items()}
 
-        surface_results = run_surfaces(surfaces)
+        # The matrix answers a question its own row asks; a context press is
+        # one ladder, not three wire probes plus a ladder.  Running it here and
+        # printing "2/3 可用" beside the reading spends the user's requests on
+        # a question nobody pressed.
+        matrix_requested = "reachability" in layers
+        surface_results = run_surfaces(surfaces) if matrix_requested else {}
         if self._probe_superseded(stop_check):
             # Another press owns this route now.  Stop before the layers that
             # cost the most, and say so rather than reporting the half of the
@@ -4373,7 +4550,8 @@ class ProvidersModelsDomain:
         # this endpoint" silence is what sends it there.
         answered_images: bool | None = None
         if (
-            self._IMAGE_PROBE_SURFACE not in surface_results
+            matrix_requested
+            and self._IMAGE_PROBE_SURFACE not in surface_results
             and surfaces
             and all(
                 str(result.get("status", "")) != "ok"
@@ -4454,9 +4632,12 @@ class ProvidersModelsDomain:
             for surface in priority
             if surface_results.get(surface, {}).get("available") is True
         ]
+        # Only the surfaces this press actually asked carry a status.  A
+        # context press asks none, and inventing "unavailable" rows for three
+        # wires would report a scan that never ran.
         statuses = {
-            surface: str(surface_results.get(surface, {}).get("status", "unavailable"))
-            for surface in priority
+            surface: str(value.get("status", "unavailable"))
+            for surface, value in surface_results.items()
         }
         # A transport failure on the route's own preferred surface is not a
         # verdict about that surface: relay edges reset diagnostic connections
@@ -4540,6 +4721,22 @@ class ProvidersModelsDomain:
                 "model_id": model_id,
                 "kind": kind,
             }
+        # The 上下文 press walks the ladder after the availability matrix, on
+        # the same chat/Messages surface the matrix just asked: a route whose
+        # ladder wire did not answer keeps that cause instead of paying for a
+        # scan that could not run.  The reading is stored beside the surfaces it
+        # was measured with so a reopened window reads the number the last press
+        # took rather than a blank.
+        context_probe: dict[str, Any] | None = None
+        if "context" in layers:
+            context_probe = self._context_probe_run(
+                provider=provider,
+                model=model,
+                api_base=api_base,
+                credential=credential,
+                model_name=model_name,
+                account_backed=bool(account_id),
+            )
         degradation = (
             self._degradation_probe(
                 plan=deep_probe,
@@ -4554,10 +4751,19 @@ class ProvidersModelsDomain:
             else self._probe_not_run(deep_probe, "identity" if "identity" not in layers else "precision")
         )
 
+        context_measured = (
+            isinstance(context_probe, Mapping)
+            and str(context_probe.get("status", "")) == "measured"
+        )
+        answered = (
+            (bool(available_surfaces) if image_only_route else recommended is not None)
+            if matrix_requested
+            else context_measured
+        )
         probe_overlay = {
             # An image route has no protocol to recommend and is still serving:
             # the verdict is that the endpoint it really uses answered.
-            "available": bool(available_surfaces) if image_only_route else recommended is not None,
+            "available": answered,
             "unreachable": bool(unreachable_surfaces) and len(unreachable_surfaces) == len(priority),
             "recommended_surface": recommended,
             "summary": summary,
@@ -4580,6 +4786,8 @@ class ProvidersModelsDomain:
             # window that reopens reads the number the last press measured
             # instead of a blank where the row states it.
             probe_overlay["speed_test"] = copy.deepcopy(speed_test)
+        if context_probe is not None:
+            probe_overlay["context"] = copy.deepcopy(context_probe)
         # A 429 is the upstream answering on the surface it was asked about: it
         # read the request and refused the pace, not the protocol.  Naming it
         # here keeps the pane from reporting a rate limit as "no usable surface"
@@ -4587,28 +4795,54 @@ class ProvidersModelsDomain:
         rate_limited_surfaces = [
             surface for surface in priority if statuses.get(surface) == "rate_limited"
         ]
-        answered = bool(available_surfaces) if image_only_route else recommended is not None
         return {
             "ok": answered,
             "available": answered,
             # Every surface failed at the transport layer: the probe has no
             # verdict, which the UI reports separately from "unavailable".
-            "unreachable": bool(unreachable_surfaces) and len(unreachable_surfaces) == len(priority),
+            "unreachable": matrix_requested
+            and bool(unreachable_surfaces)
+            and len(unreachable_surfaces) == len(priority),
             "protocols": [
                 surface
                 for surface in surfaces
                 if surface_results.get(surface, {}).get("available") is True
             ],
-            "recommended_surface": recommended,
+            "recommended_surface": recommended if matrix_requested else None,
             "summary": summary,
             "degradation": copy.deepcopy(degradation),
-            "precise": copy.deepcopy((degradation or {}).get("precision")),
             "kind": kind,
+            # Each reading is omitted, not nulled, when this press did not ask
+            # for it: the contract types one as an object, and an absent key is
+            # already how a window reads "this press did not run that layer".
+            **(
+                {"precise": copy.deepcopy(degradation["precision"])}
+                if isinstance(degradation.get("precision"), Mapping)
+                else {}
+            ),
             # The reading this press produced.  It is also stored beside the
             # surfaces for the next window; a press that showed nothing until
             # the pane re-read the route answered a question and then hid it.
-            "speed_test": copy.deepcopy(speed_test),
-            "detail": "Model probe completed"
+            **(
+                {"speed_test": copy.deepcopy(speed_test)}
+                if speed_test is not None
+                else {}
+            ),
+            # Omitted rather than null when this press did not walk the ladder:
+            # the contract types a reading as an object, and an absent key
+            # already reads as "this press did not ask".
+            **(
+                {"context": copy.deepcopy(context_probe)}
+                if context_probe is not None
+                else {}
+            ),
+            "detail": (
+                "Context probe completed"
+                if context_measured
+                else "The context probe did not produce a reading"
+            )
+            if not matrix_requested
+            else "Model probe completed"
             if answered
             else "The configured surface could not be reached; no protocol change is recommended"
             if recommendation_blocked

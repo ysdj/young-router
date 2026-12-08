@@ -2817,6 +2817,10 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         self.assertIsNone(record["score"])
         self.assertEqual([], record["detectors"])
         self.assertEqual("gpt-5.5", record["target"])
+        # No engine was consulted.  The IPC contract types an engine as one
+        # that names itself, so the record omits the key rather than sending
+        # an empty object the validator refuses.
+        self.assertNotIn("engine", record)
 
     def test_a_reachable_route_without_a_probe_surface_is_still_scanned(self) -> None:
         """A protocol with no surface precondition is gated by what answered.

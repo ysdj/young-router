@@ -532,6 +532,53 @@ class ModelPrintPlanTests(unittest.TestCase):
         candidates = [stem for stem, _ in modelprint._comparable_baselines("gpt-5.6-sol")]
         self.assertEqual(["openai-gpt-5.6-sol__openai"], candidates)
 
+class ModelPrintEndpointTests(unittest.TestCase):
+    """A caller that resolved the URL must not have a second path appended."""
+
+    class Response:
+        status = 200
+        headers: dict[str, str] = {}
+
+        def read(self, _limit: int) -> bytes:
+            return b'{"id": "probe"}'
+
+        def __enter__(self) -> "ModelPrintEndpointTests.Response":
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    def post(self, **client_kwargs: object) -> str:
+        captured: dict[str, str] = {}
+
+        def fake(request: object, **_kwargs: object) -> "ModelPrintEndpointTests.Response":
+            captured["url"] = str(getattr(request, "full_url", ""))
+            return self.Response()
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake):
+            client = modelprint._Client(
+                api_base="https://example.test",
+                api_key="replace-me-secret",
+                protocol="openai",
+                model="glm-5.3-flash",
+                timeout_seconds=30,
+                **client_kwargs,
+            )
+            client.chat({"messages": []})
+        return captured["url"]
+
+    def test_an_explicit_endpoint_is_used_as_is(self) -> None:
+        self.assertEqual(
+            "https://example.test/v1/chat/completions",
+            self.post(endpoint="https://example.test/v1/chat/completions"),
+        )
+
+    def test_the_root_convention_still_appends_its_path(self) -> None:
+        self.assertEqual(
+            "https://example.test/chat/completions",
+            self.post(),
+        )
+
 
 class ModelPrintAttributionTests(unittest.TestCase):
     def setUp(self) -> None:

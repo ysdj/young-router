@@ -53,6 +53,8 @@ import urllib.error
 import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
+from ..browser_identity import browser_request_headers
+
 _DIR_ENV = "YOUNG_ROUTER_MODELPRINT_DIR"
 _CAPTURED_ENV = "YOUNG_ROUTER_MODELPRINT_CAPTURED_DIR"
 _TIMEOUT_ENV = "YOUNG_ROUTER_MODELPRINT_TIMEOUT_SECONDS"
@@ -542,6 +544,99 @@ def plan(
     }
 
 
+def context_ceiling(
+    *,
+    api_base: str,
+    api_key: str,
+    model: str,
+    protocol: str,
+    timeout_seconds: float | None = None,
+    endpoint: str | None = None,
+    declared: int | None = None,
+) -> dict[str, Any]:
+    """Measure the largest input one route accepts, without paying twice.
+
+    This is the 上下文 probe.  The full ladder (8k ... 1M) costs ~2.2M tokens,
+    but a route already states the window this app promises for it.  Asking
+    that number first answers the question in one request when the route
+    honours it; only a refusal falls back to walking the rungs below it.  A
+    1M route therefore costs 1M tokens, not the sum of every rung.
+
+    Returns ``{"status", "value", "accepted", "rejected", "ladder_top",
+    "top", "cause", "detail", "calls", "protocol"}``.  ``accepted`` is the
+    largest size the route took; ``rejected`` is the first size it refused
+    (absent when nothing was refused), so the ceiling is stated as a bucket,
+    never as an invented exact number.
+    """
+
+    normalized_protocol = str(protocol or "").strip().lower()
+    if normalized_protocol not in PROTOCOLS:
+        raise ValueError(f"modelprint cannot probe the {protocol!r} protocol")
+    if not isinstance(api_base, str) or not api_base.strip():
+        raise ValueError("modelprint needs the endpoint address")
+    if not isinstance(api_key, str) or not api_key.strip():
+        raise ValueError("modelprint needs the route credential")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("modelprint needs the upstream model name")
+    client = _Client(
+        api_base=api_base.strip(),
+        api_key=api_key.strip(),
+        protocol=normalized_protocol,
+        model=model.strip(),
+        timeout_seconds=_timeout_seconds(timeout_seconds),
+        endpoint=endpoint,
+    )
+    row = _context_ceiling_probe(client, declared=declared)
+    raw = row.get("raw") if isinstance(row.get("raw"), Mapping) else {}
+    ladder = [int(size) for size in raw.get("ladder") or () if isinstance(size, int)]
+    accepted = raw.get("accepted")
+    accepted = accepted if isinstance(accepted, int) and not isinstance(accepted, bool) else 0
+    rejected = raw.get("rejected")
+    rejected = rejected if isinstance(rejected, int) and not isinstance(rejected, bool) and rejected > 0 else None
+    ladder_top = max([ladder[-1] if ladder else 0, accepted, rejected or 0])
+    cause = str(raw.get("cause") or "").strip()
+    http_status = raw.get("http_status")
+    # A refusal that is not about size answers the *next* rung, not the ones
+    # already accepted: a route that took 256k and then timed out on 512k has
+    # proved a floor of 256k, and saying "not measured" would throw that away.
+    measured = accepted > 0
+    if cause:
+        detail = (
+            f"The route accepted {accepted} tokens before the ladder stopped on {cause}"
+            if accepted
+            else f"The route did not answer the first size it was asked ({cause})"
+        )
+    elif measured and rejected is None:
+        detail = (
+            f"The route accepted {accepted} tokens of input; its ceiling is at or above that"
+        )
+    elif measured:
+        detail = (
+            f"The route accepted {accepted} tokens of input and refused more"
+            + (f" (HTTP {http_status})" if isinstance(http_status, int) and http_status else "")
+        )
+    else:
+        detail = "The route refused the smallest size it was asked"
+    value = str(row.get("value", ""))
+    if measured and cause:
+        # The floor is the reading; the failure that stopped the walk is the
+        # cause.  The cause row's own ``value`` is the failure sentence, which
+        # belongs in ``cause``/``detail`` and not in the number's place.
+        value = _context_row_value(accepted, rejected, ladder)
+    return {
+        "status": "measured" if measured else "unavailable",
+        "value": value,
+        "accepted": accepted,
+        "rejected": rejected,
+        "ladder_top": ladder_top,
+        "top": bool(measured and rejected is None and accepted >= (ladder[-1] if ladder else accepted)),
+        "cause": cause,
+        "detail": detail,
+        "calls": client.calls,
+        "protocol": normalized_protocol,
+    }
+
+
 def _comparable_baselines(model: str) -> list[tuple[str, dict[str, Any]]]:
     """Staged entries that could describe this model, best candidates first.
 
@@ -584,13 +679,23 @@ class _Client:
         protocol: str,
         model: str,
         timeout_seconds: float,
+        endpoint: str | None = None,
     ) -> None:
         self.api_base = api_base.rstrip("/")
+        # A caller that already resolved the final URL (the context probe does,
+        # from the same resolver the request adapter uses) keeps this client
+        # from appending a second path to it.  The fingerprint runs leave it
+        # unset and keep speaking the staged table's root-based address.
+        self.endpoint = endpoint.strip() if isinstance(endpoint, str) else ""
         self.api_key = api_key
         self.protocol = protocol
         self.model = model
         self.deadline = time.monotonic() + max(1.0, timeout_seconds)
-        self.request_timeout = max(5.0, min(60.0, timeout_seconds / 6.0))
+        # One rung may be a megabyte of input; a relay can take minutes to read
+        # it.  Keeping the old 60-second cap made every large rung a "network
+        # error" on a route that was answering, so a rung gets the press's own
+        # budget and the deadline (checked before each call) bounds the walk.
+        self.request_timeout = max(5.0, float(timeout_seconds))
         self.calls = 0
 
     # -- one request ------------------------------------------------------
@@ -601,38 +706,47 @@ class _Client:
         self.calls += 1
         body = dict(payload)
         body["model"] = self.model
+        # The ladder is one of the app's own requests, so it presents the same
+        # browser identity the availability probe does.  A relay that binds its
+        # edges to that fingerprint answers the matrix and refuses a bare
+        # ``Python-urllib`` request with 502, which used to make every press
+        # read "not measured" on a route that was working.
+        headers = browser_request_headers(accept="application/json")
         if self.protocol == "anthropic":
-            return self._post(
-                "/v1/messages",
-                body,
-                headers={
+            headers.update(
+                {
                     "x-api-key": self.api_key,
                     "anthropic-version": "2023-06-01",
                     "content-type": "application/json",
-                    "accept": "application/json",
-                },
+                }
+            )
+            return self._post(
+                self.endpoint or f"{self.api_base}/v1/messages",
+                body,
+                headers=headers,
                 anthropic=True,
             )
-        return self._post(
-            "/chat/completions",
-            body,
-            headers={
+        headers.update(
+            {
                 "authorization": f"Bearer {self.api_key}",
                 "content-type": "application/json",
-                "accept": "application/json",
-            },
+            }
+        )
+        return self._post(
+            self.endpoint or f"{self.api_base}/chat/completions",
+            body,
+            headers=headers,
             anthropic=False,
         )
 
     def _post(
         self,
-        path: str,
+        url: str,
         body: Mapping[str, Any],
         *,
         headers: Mapping[str, str],
         anthropic: bool,
     ) -> dict[str, Any]:
-        url = self.api_base + path
         request_body = dict(body)
         if anthropic:
             # The Anthropic wire calls the same thing output budget, and an
@@ -763,7 +877,8 @@ def _describe_failure(result: Mapping[str, Any]) -> str:
     if status == 429:
         return "model busy (rate limited)"
     if status in (502, 503, 504):
-        return f"model overloaded ({status})"
+        message = _error_message(body)
+        return f"{message} ({status})" if message else f"model overloaded ({status})"
     if status == 408:
         return "model timed out"
     if status in (0, None):
@@ -776,6 +891,21 @@ def _describe_failure(result: Mapping[str, Any]) -> str:
         return "model overloaded"
     return f"probe-failed: {status}"
 
+
+def _error_message(body: str) -> str:
+    """The upstream's own sentence from an error body, kept short."""
+
+    try:
+        parsed = json.loads(body)
+    except (TypeError, ValueError):
+        return ""
+    error = parsed.get("error") if isinstance(parsed, Mapping) else None
+    message = error.get("message") if isinstance(error, Mapping) else None
+    text = str(message or "").strip()
+    # The first clause is the fact ("Upstream access forbidden"); the rest is
+    # usually an instruction to the account holder that does not fit a row.
+    text = re.split(r"[,;]", text, maxsplit=1)[0].strip()
+    return text[:48]
 
 def _usage_missing(*results: Mapping[str, Any]) -> bool:
     for result in results:
@@ -1036,7 +1166,11 @@ _GEOMETRY_PROMPTS = (
     "One two three four five",
 )
 
-_CONTEXT_LADDER = (8_000, 32_000, 64_000, 128_000, 200_000, 256_000)
+#: The rungs one press walks, cheapest first.  The sum is the press's budget
+#: (~2.2M input tokens): each rung is a fresh request, so the cost is the whole
+#: ladder, not the accepted rung.  The top rung reaches a 1M window; a route
+#: that accepts it is reported as ">= 1M" rather than as an exact ceiling.
+_CONTEXT_LADDER = (8_000, 32_000, 64_000, 128_000, 200_000, 256_000, 512_000, 1_000_000)
 
 
 def _top_logprobs(client: _Client, prompt: str) -> list[float] | None:
@@ -1080,27 +1214,152 @@ def _top_logprobs(client: _Client, prompt: str) -> list[float] | None:
 _FLOORED_LOGPROB = -9998.0
 
 
-def _context_ceiling_probe(client: _Client) -> dict[str, Any]:
-    """The largest context bucket the endpoint accepts (expensive, opt-in)."""
+#: Wording a route uses when the input, not the request, is what it refused.
+#: A 400 that names an invalid parameter or an unknown model is not a ceiling:
+#: treating every 4xx as "input crossed the limit" would report a misconfigured
+#: press as a tiny context window.  Only these markers (or 413) count.
+_CONTEXT_REFUSAL_MARKERS = (
+    "context length",
+    "context_length",
+    "maximum context",
+    "max context",
+    "too many tokens",
+    "token limit",
+    "prompt is too long",
+    "input is too long",
+    "input length",
+    "reduce the length",
+    "exceeds the maximum",
+    "too large for the model",
+)
 
+
+def _context_refusal(result: Mapping[str, Any]) -> bool:
+    """Whether one failed rung is the route refusing that much input."""
+
+    if result.get("status") == 413:
+        return True
+    body = str(result.get("error") or "").lower()
+    return any(marker in body for marker in _CONTEXT_REFUSAL_MARKERS)
+
+
+def _context_ceiling_probe(client: _Client, *, declared: int | None = None) -> dict[str, Any]:
+    """The largest context bucket the endpoint accepts (expensive, opt-in).
+
+    Each step is a real chat request whose input is that many tokens of filler.
+    The route's declared window is asked first: that is the number this app
+    promises its clients, and accepting it is the cheapest possible proof (one
+    request at that size instead of the sum of every rung below it).  Only a
+    size refusal falls back to the rungs below the declaration.  Without a
+    declaration the ladder is walked bottom-up, which is cheap for a small
+    route and expensive only for one that really takes the largest rung.
+
+    An outage or a rate limit is not a ceiling: it ends the run with its own
+    cause, because reporting the last accepted size as the maximum would turn
+    the provider's load into a property of the model.
+
+    The structured reading travels beside the table value: the value is what a
+    fingerprint run would record, while ``accepted``/``rejected`` are the
+    numbers a pane can state as "the maximum input this route took".
+    """
+
+    ladder = list(_CONTEXT_LADDER)
+    first = declared if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0 else None
+    # The declaration is asked once; the rungs below it are the fallback that
+    # finds the bucket when the route refuses what it claimed.  Rungs above a
+    # refused declaration cannot succeed, so they are never sent.
+    order = ([first] if first is not None else []) + [
+        size for size in ladder if first is None or size < first
+    ]
     accepted = 0
-    for size in _CONTEXT_LADDER:
+    rejected: int | None = None
+    # The declaration was asked and refused: that refusal is the bucket's
+    # upper bound, but only after the cheaper rungs below it had their chance
+    # to bracket the real limit.
+    declaration_refused = False
+    refusal_status: int | None = None
+    for size in order:
         filler = ("the quick brown fox jumps over the lazy dog. " * (size // 9 + 1))[: size * 4]
         result = client.chat(
             {"messages": [{"role": "user", "content": filler}], "max_tokens": 1}
         )
         if result.get("ok"):
             accepted = size
+            if first is not None and size == first:
+                # The route took the number this app promises: that is the
+                # answer, and the rungs below it are no longer worth sending.
+                break
             continue
-        if result.get("status") in (429, 0, 500, 502, 503, 504):
-            return _row(_describe_failure(result))
+        status = result.get("status")
+        if status in (429, 0, None, 500, 502, 503, 504):
+            return _row(
+                _describe_failure(result),
+                {
+                    "accepted": accepted,
+                    "ladder": ladder,
+                    "stop": size,
+                    "http_status": status,
+                    "cause": "rate_limited"
+                    if status == 429
+                    else "network_error"
+                    if status in (0, None)
+                    else "http_error",
+                },
+            )
+        if not _context_refusal(result):
+            # The step failed for a reason other than its size (a rejected
+            # parameter, an unknown model, a bad key).  The run must say that
+            # instead of reading the last accepted size as the model's ceiling
+            # -- a misconfigured press is not a small context window.
+            return _row(
+                _describe_failure(result),
+                {
+                    "accepted": accepted,
+                    "ladder": ladder,
+                    "stop": size,
+                    "http_status": status,
+                    "cause": "auth_error"
+                    if status in (401, 403)
+                    else "model_unavailable"
+                    if status == 404
+                    else "http_error",
+                },
+            )
+        if first is not None and size == first:
+            declaration_refused = True
+            refusal_status = status
+            continue
+        # A length refusal means the input crossed the route's own limit.  The
+        # size that was refused is the bucket's upper bound; what was accepted
+        # before it is the lower bound.
+        rejected = size
+        refusal_status = status
         break
+    if rejected is None and declaration_refused:
+        rejected = first
+    return _row(
+        _context_row_value(accepted, rejected, ladder),
+        {"accepted": accepted, "rejected": rejected, "ladder": ladder, "http_status": refusal_status},
+    )
+
+
+def _context_row_value(accepted: int, rejected: int | None, ladder: Sequence[int]) -> str:
+    """The context ladder's table value for one measured bucket."""
+
     if not accepted:
-        return _row("probe-failed: 0")
-    if accepted >= _CONTEXT_LADDER[-1]:
-        return _row("≥256k (ladder-top)")
-    lower = [size for size in _CONTEXT_LADDER if size < accepted]
-    return _row(f">{lower[-1] // 1000}k ≤{accepted // 1000}k" if lower else f"≤{accepted // 1000}k")
+        return f"≤{_context_rung_label(rejected)} (refused)" if rejected else "probe-failed: 0"
+    label = _context_rung_label(accepted)
+    if rejected is None:
+        # Nothing was refused: the reading is a lower bound, and saying "at
+        # most accepted" would contradict the request that just succeeded.
+        return f"≥{label} (ladder-top)" if accepted >= ladder[-1] else f"≥{label}"
+    return f">{label} ≤{_context_rung_label(rejected)}"
+
+
+def _context_rung_label(size: int) -> str:
+    """One ladder rung in the unit a reader states it in (1M, 256k)."""
+
+    return f"{size // 1_000_000}M" if size >= 1_000_000 else f"{size // 1000}k"
 
 
 def _row(value: str, raw: Any = None) -> dict[str, Any]:

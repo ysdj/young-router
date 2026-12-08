@@ -9683,6 +9683,25 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   const probeTitle = degradationIncluded
     ? translate("providers.deepTest")
     : translate("providers.probe");
+  // What one row costs, stated on the row that spends it.  The 上下文 press
+  // asks the route's own claim first -- the group's declared window, else the
+  // window its catalog published -- one request at that size when the route
+  // honours it, rather than the sum of every rung it only walks after a
+  // refusal.  A route that claims neither is walked bottom-up, and the row
+  // states that cap instead of inventing a number.  An image route has no
+  // conversation to size and carries no such row.
+  const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;
+  const probeNotes: Partial<Record<ProbeKind, string>> = {
+    ...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),
+    ...(degradationIncluded ? { identity: translate("providers.deepTestHint") } : {}),
+    ...(servesImages ? {} : {
+      context: contextProbeTokens > 0
+        ? translate("providers.contextCeilingHint", {
+          tokens: publicModelTokensText(contextProbeTokens, translate),
+        })
+        : translate("providers.contextCeilingHintUnknown"),
+    }),
+  };
   // Probing a route is how its credential gets verified, so the pane never
   // refuses the press on its own belief about the route.  A press on a route
   // with nothing to try answers with `providers.probeInlineInvalidConfig`, the
@@ -9783,7 +9802,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
     <View style={styles.modelBreadcrumb}><NativeButton title={providerLabel} link disabled={busy} onPress={onProviderClick} style={styles.breadcrumbProvider} /><Text style={styles.breadcrumbSeparator}>&gt;</Text><Text numberOfLines={1} style={styles.inspectorHeading}>{displayLabel(upstreamName, translate("common.notAvailable"))}</Text></View>
     <View style={styles.inspectorDivider} />
     <View style={styles.inspectorBody}>
-      <View style={styles.inspectorEnabledRow}><View style={styles.inspectorEnableControl}><NativeCheckbox label={translate("common.enable")} value={booleanValue(model.model_enabled, booleanValue(model.enabled, true))} disabled={busy || !providerEnabled} onValueChange={(model_enabled) => dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { model_enabled } })} /></View><ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={servesImages ? { reachability: translate("providers.probeImagesHint") } : degradationIncluded ? { identity: translate("providers.deepTestHint") } : undefined} disabled={busy && !probing} activeKind={probePresentation.kind} onProbe={probeKind} translate={translate} />{probePresentation.compactSentence ? <Pressable style={styles.inspectorProbeFinding} onPress={openProbeDetails} accessibilityRole="link" accessibilityLabel={probePresentation.compactSentence}><TooltipText numberOfLines={1} ellipsizeMode="tail" tooltip={probePresentation.tooltip} style={styles.inspectorProbeFindingText}>{probePresentation.compactSentence}</TooltipText></Pressable> : null}</View>
+      <View style={styles.inspectorEnabledRow}><View style={styles.inspectorEnableControl}><NativeCheckbox label={translate("common.enable")} value={booleanValue(model.model_enabled, booleanValue(model.enabled, true))} disabled={busy || !providerEnabled} onValueChange={(model_enabled) => dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { model_enabled } })} /></View><ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={probeNotes} disabled={busy && !probing} onProbe={probeKind} translate={translate} />{probePresentation.compactSentence ? <Pressable style={styles.inspectorProbeFinding} onPress={openProbeDetails} accessibilityRole="link" accessibilityLabel={probePresentation.compactSentence}><TooltipText numberOfLines={1} ellipsizeMode="tail" tooltip={probePresentation.tooltip} style={styles.inspectorProbeFindingText}>{probePresentation.compactSentence}</TooltipText></Pressable> : null}</View>
       {/* The row's switch is disabled when its provider is off, so the reason
           has to be stated in words: a greyed 启用 box under a stopped provider
           otherwise reads as the app refusing the setting for no stated cause.
@@ -10196,16 +10215,15 @@ function validationIssueMatchesModel(issue: UnknownRecord, provider: UnknownReco
  * They are separate because they cost wildly different amounts.  Reachability
  * is one round trip per wire; identity is the fingerprint table's 23 requests;
  * precision is a 40-request distribution battery; speed is one streaming
- * request that must actually generate.  A pane that offered one button for all
- * of them made the cheapest question cost as much as the most expensive one.
+ * request that must actually generate; context asks the route's claimed
+ * window first and only falls back to smaller rungs when it is refused.  A
+ * pane that offered one button for all of them made the cheapest question
+ * cost as much as the most expensive one.
  */
-type ProbeKind = "reachability" | "identity" | "precision" | "speed" | "full";
+type ProbeKind = "reachability" | "identity" | "precision" | "speed" | "context" | "full";
 
-const PROBE_KIND_ORDER: ProbeKind[] = ["reachability", "speed", "identity", "precision", "full"];
+const PROBE_KIND_ORDER: ProbeKind[] = ["reachability", "speed", "identity", "precision", "context", "full"];
 
-function isProbeKind(value: string): value is ProbeKind {
-  return (PROBE_KIND_ORDER as string[]).includes(value);
-}
 
 function isProbeSurface(value: string): value is "openai/responses" | "openai/chat" | "anthropic" {
   return value === "openai/responses" || value === "openai/chat" || value === "anthropic";
@@ -17153,7 +17171,7 @@ function EmptyState({ message }: { message: string }): React.JSX.Element { retur
  * returned before it asked anybody and 探测 became a button that accepted the
  * click and did nothing.
  */
-function ProbeMenuButton({ native, title, busy, disabled, activeKind, notes, onProbe, translate }: {
+function ProbeMenuButton({ native, title, busy, disabled, notes, onProbe, translate }: {
   native: NativeLeafAdapter;
   title: string;
   /**
@@ -17168,21 +17186,16 @@ function ProbeMenuButton({ native, title, busy, disabled, activeKind, notes, onP
   notes?: Partial<Record<ProbeKind, string>>;
   busy: boolean;
   disabled: boolean;
-  /** The kind whose finding the pane is currently showing, if any. */
-  activeKind?: ProbeKind;
   onProbe: (kind: ProbeKind) => void;
   translate: Translate;
 }): React.JSX.Element {
   const buttonRef = React.useRef<View>(null);
-  // A check mark names the check that produced what the pane is showing now,
-  // so a press that already ran is not offered as if it had not.  It rides the
-  // row's own label because the page's list is the browser's: the row a
-  // `<select>` marks is the one it holds, which is the trigger's own name.
+  // Every row is an action, not a selection: nothing is "chosen" once the
+  // press is over, so no row carries a check mark.
   const items = PROBE_KIND_ORDER.map((kind) => {
     const label = translate(`providers.probeKind.${kind}` as TranslationKey);
     const note = notes?.[kind];
-    const stated = note ? `${label} \u00b7 ${note}` : label;
-    return kind === activeKind ? `\u2713 ${stated}` : stated;
+    return note ? `${label} \u00b7 ${note}` : label;
   });
   const chosen = (index: number | undefined): void => {
     const kind = index === undefined ? undefined : PROBE_KIND_ORDER[index];
@@ -17683,7 +17696,7 @@ function RawEditor({ label, domain, document, language, ipc, translate, showLabe
   </View>;
 }
 
-function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"] | null | undefined, translate: Translate): { compact: string; compactSentence: string; tooltip: string; full: string; speedRate: string; kind?: ProbeKind } {
+function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"] | null | undefined, translate: Translate): { compact: string; compactSentence: string; tooltip: string; full: string; speedRate: string } {
   // `null` is the pane saying it has no finding for this route — it was just
   // asked again, or edited since — so Core's own copy of it is not shown
   // either.  `undefined` is a pane that has not measured the route: it paints
@@ -17691,7 +17704,7 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   const resultRecord = result === null ? undefined : result as UnknownRecord | undefined;
   const probe = result === null ? ({} as UnknownRecord) : resultRecord ?? asRecord(model.probe);
   if (Object.keys(probe).length === 0) {
-    return { compact: "", compactSentence: "", tooltip: "", full: "", speedRate: "", kind: undefined };
+    return { compact: "", compactSentence: "", tooltip: "", full: "", speedRate: "" };
   }
   // A speed press is measured for its rate, and that reading is the answer the
   // button was pressed for - not a footnote under the availability count.  It
@@ -17700,6 +17713,12 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   // reads the number the last press produced.
   const speedTest = asRecord(result?.speed_test ?? probe.speed_test);
   const speedReading = probeSpeedTestPresentation(speedTest, translate);
+  // A context press asked one question; the matrix's count is not its answer
+  // and the reading stands alone.  The stored overlay keeps its kind, so a
+  // reopened window reads the same line.
+  const contextOnly = stringValue(result?.kind ?? probe.kind) === "context";
+  const contextReading = probeContextLine(asRecord(result?.context ?? probe.context), translate);
+  const contextDetail = probeContextLine(asRecord(result?.context ?? probe.context), translate, true);
   const surfaces: Array<{ surface: string; available?: boolean; status?: string; original_request?: unknown }> = result?.surfaces
     ?? Object.entries(asRecord(probe.surfaces)).map(([surface, value]) => ({
       surface,
@@ -17718,7 +17737,9 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   // a rejected key, not an unusable protocol.
   const surfaceStatuses = new Set(surfaces.map((surface) => stringValue(surface.status)));
   const uniformStatus = surfaceStatuses.size === 1 ? [...surfaceStatuses][0] : "";
-  const availabilityInline = surfaces.length > 0
+  const availabilityInline = contextOnly
+    ? ""
+    : surfaces.length > 0
     ? availableCount === surfaces.length
       ? translate("providers.probeInlineReady")
       : availableCount > 0
@@ -17749,14 +17770,16 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
     : booleanValue(probe.unreachable)
       ? translate("providers.probeSummaryUnreachable")
       : translate("providers.probeSummaryUnavailable");
-  const availabilitySentence = surfaces.length > 0
+  const availabilitySentence = contextOnly
+    ? ""
+    : surfaces.length > 0
     ? translate("providers.probeAvailabilityCount", { available: availableCount, total: surfaces.length })
     : availabilityInline;
   const summaryRecord = asRecord(probe.summary);
   const statuses = Object.entries(asRecord(summaryRecord.statuses))
     .map(([surface, status]) => `${probeSurfaceLabel(surface, translate)}: ${stringValue(status, "unavailable")}`)
     .join("; ");
-  const summary = [availabilityInline, statuses].filter(Boolean).join("; ");
+  const summary = contextOnly ? "" : [availabilityInline, statuses].filter(Boolean).join("; ");
   const requests = surfaces.map((surface) => ({
     surface: surface.surface,
     status: surface.status ?? "unavailable",
@@ -17788,7 +17811,9 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   // The row reads "3/3 可用 · 未注水": a plain count first, then the one finding
   // worth knowing. Routes the staged engine cannot fingerprint carry no
   // degradation wording at all - not "no degradation", nothing.
-  const availabilityCount = surfaces.length > 0
+  const availabilityCount = contextOnly
+    ? ""
+    : surfaces.length > 0
     ? translate("providers.probeAvailabilityCount", { available: availableCount, total: surfaces.length })
     : availabilityInline;
   // The count first, then whichever findings this press actually produced.  A
@@ -17797,18 +17822,21 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
     deepTestIncluded ? degradationLine : "",
     preciseLine,
     speedReading.rate,
+    contextReading,
   ].filter(Boolean).join("; ")
-    || (surfaces.length > 0 && availableCount === surfaces.length ? "" : availabilityInline);
+    || (contextOnly || (surfaces.length > 0 && availableCount === surfaces.length) ? "" : availabilityInline);
   const compact = [availabilityCount, compactFinding].filter(Boolean).join("; ");
   // One line: "结果: 3/3 可用 · 未注水". The row owns the width, the text
   // ellipsizes instead of wrapping, and the hover hint repeats that line in full
   // before it spells the same finding out.
-  const compactSentence = `${translate("providers.probeResultPrefix")} ${compact}`;
+  const compactSentence = contextOnly
+    ? compact
+    : `${translate("providers.probeResultPrefix")} ${compact}`;
   // The whole finding in words: the result row's sentence, then every sentence
   // this press produced.  This is the hover hint, and it is also the first line
   // of the details view - a reader who clicked the row asked what the finding
   // says, so the words come before the records that state it.
-  const tips = joinProbeSummary([compactSentence, availabilitySentence, degradationSentence, preciseSentence, speedReading.detail]);
+  const tips = joinProbeSummary([compactSentence, contextOnly ? "" : availabilitySentence, degradationSentence, preciseSentence, speedReading.detail, contextDetail]);
   // What the words were read from: the measured protocol and its window, the
   // answer sample, the per-surface matrix, the degradation battery's own
   // fields, and the request itself.  It follows the tips in the details view,
@@ -17828,9 +17856,6 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
     tooltip: tips,
     full,
     speedRate: speedReading.rate,
-    // Which check produced what the pane is showing, so the menu can mark it
-    // and a press that already ran is not offered as if it had not.
-    kind: isProbeKind(stringValue(result?.kind)) ? stringValue(result?.kind) as ProbeKind : undefined,
   };
 }
 
@@ -17952,6 +17977,47 @@ function probeSpeedTestPresentation(speed: UnknownRecord, translate: Translate):
     protocolLine,
     sampleLine: sample ? translate("providers.speedTestSample", { sample }) : "",
   };
+}
+
+/**
+ * One line for the 上下文 reading, and the sentence that states its evidence.
+ *
+ * The press reports a bucket, never an exact ceiling: `accepted` is the
+ * largest input the route took and `rejected` the first size it refused.  A
+ * route that accepted the number it claims is a lower bound (`>= accepted`),
+ * not an interval ending at the number it just took.  A press whose walk
+ * stopped on the provider's load is not a ceiling at all; it keeps its own
+ * word rather than printing a lower number that the route did accept.
+ */
+function probeContextLine(context: UnknownRecord, translate: Translate, detailed = false): string {
+  if (Object.keys(context).length === 0) return "";
+  if (stringValue(context.status) !== "measured") {
+    // The press ran: saying only "not measured" hides which request failed and
+    // reads as if nothing was sent.  The cause row already carries the
+    // upstream's own sentence, so state it here.
+    const reason = stringValue(context.value).trim();
+    return reason
+      ? translate("providers.contextCeilingUnavailableReason", { reason })
+      : translate("providers.contextCeilingUnavailable");
+  }
+  const accepted = numberValue(context.accepted, 0);
+  const rejected = numberValue(context.rejected, 0);
+  const tokens = publicModelTokensText(accepted, translate);
+  const value = rejected > 0
+    ? translate("providers.contextCeilingBetween", {
+      accepted: tokens,
+      rejected: publicModelTokensText(rejected, translate),
+    })
+    : translate("providers.contextCeilingAtLeast", { tokens });
+  if (!detailed) return `${translate("providers.contextCeilingPrefix")} ${value}`;
+  const protocol = stringValue(context.protocol, "?");
+  const calls = numberValue(context.calls, 0);
+  return translate("providers.contextCeilingDetail", {
+    value,
+    protocol,
+    calls: String(calls),
+    detail: stringValue(context.detail),
+  });
 }
 
 /** One line for the precision check, and nothing when it did not run.

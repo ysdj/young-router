@@ -419,6 +419,8 @@ export interface ProviderModelSummary {
     degradation?: ProbeDegradationResult;
     /** The last token-rate measurement a speed press produced. */
     speed_test?: ProbeSpeedTest | null;
+    /** The largest input rung a 上下文 press accepted. */
+    context?: ProbeContextResult | null;
     surfaces?: Record<string, Omit<ProbeSurfaceResult, "surface">>;
   };
 }
@@ -584,7 +586,7 @@ export interface IpcParams {
   validate: { domain: ConfigDomain; revision?: number };
   apply: ({ domain: ConfigDomain; domains?: never } | { domains: ConfigDomain[]; domain?: never }) & { revision: number; confirmation?: string | string[] };
   reload: { domain?: ConfigDomain; revision?: number };
-  probe: { domain?: "providers_models" | "webdav"; provider_id?: string; model_id?: string; values?: Record<string, unknown>; kind?: "reachability" | "identity" | "precision" | "speed" | "full" };
+  probe: { domain?: "providers_models" | "webdav"; provider_id?: string; model_id?: string; values?: Record<string, unknown>; kind?: "reachability" | "identity" | "precision" | "speed" | "context" | "full" };
   export: { sections: ConfigDomain[]; destination_token: string };
   import_preview: { source_token: string; revision: number };
   import: { import_plan_token: string; sections: ConfigDomain[]; revision: number };
@@ -649,13 +651,15 @@ export interface IpcResults {
     summary?: { available_surfaces: string[]; unavailable_surfaces: string[]; unreachable_surfaces?: string[]; transport?: string; statuses: Record<string, string> };
     degradation?: ProbeDegradationResult;
     /** Which question this press asked; absent from older Core replies. */
-    kind?: "reachability" | "identity" | "precision" | "speed" | "full";
+    kind?: "reachability" | "identity" | "precision" | "speed" | "context" | "full";
     /** The speed measurement, present only when that layer ran. */
     speed?: ProbeSpeedResult;
     /** The precision (quantization) check, present only when that layer ran. */
     precise?: ProbePreciseResult;
     /** The speed reading this press produced, present only when it ran. */
     speed_test?: ProbeSpeedTest;
+    /** The context ceiling this press measured, present only when that layer ran. */
+    context?: ProbeContextResult;
     surfaces?: { surface: string; available: boolean; status?: string; original_request?: { method: string; url: string; headers: Record<string, string>; body: Record<string, unknown> } }[];
   };
   export: { revision: number; section_count: number; sections?: ConfigDomain[] };
@@ -1337,6 +1341,32 @@ export interface ProbeSpeedTest {
   detail?: string;
   checked_at?: string;
   original_request?: { method: string; url: string; headers: Record<string, string>; body: Record<string, unknown> };
+}
+
+/**
+ * The 上下文 reading: the largest input rung the route accepted.
+ *
+ * `accepted` is a bucket the ladder took, never an exact invented number:
+ * `floor` is the rung below it, so the ceiling reads "above floor, up to
+ * accepted".  `top` says the last rung was accepted, which means the ceiling
+ * is at least that large and the ladder could not go higher.
+ */
+export interface ProbeContextResult {
+  status: string;
+  target?: string | null;
+  protocol?: string;
+  surface?: string;
+  /** The largest input the route accepted: a proven lower bound. */
+  accepted?: number | null;
+  /** The first size it refused on size: the bucket's upper bound, absent at the top. */
+  rejected?: number | null;
+  ladder_top?: number | null;
+  top?: boolean;
+  value?: string;
+  calls?: number;
+  cause?: string;
+  detail?: string;
+  checked_at?: string;
 }
 
 export interface ProbeSpeedResult {

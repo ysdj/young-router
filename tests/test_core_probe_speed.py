@@ -810,7 +810,10 @@ class NonFlashRouteTests(unittest.TestCase):
                 )
 
             self.assertNotIn("speed", asked)
-            self.assertIsNone(result["speed_test"])
+            # The reading was not asked for, so it is absent rather than null:
+            # the IPC contract types a reading as an object, and a sync probe
+            # result carrying null fails Core's own validator.
+            self.assertNotIn("speed_test", result)
             self.assertEqual({"openai/responses", "openai/chat", "anthropic"}, set(asked))
 
 
