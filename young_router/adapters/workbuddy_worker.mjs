@@ -312,7 +312,18 @@ class RegionRuntime {
     this.id = library.WORKBUDDY_PROVIDERS[region]
     this.region = region
     this.library = library
-    this.client = new library.WorkBuddyUpstreamClient()
+    // The plugin's own default, stated here because this worker builds the
+    // client itself: without it the library's bare constructor leaves
+    // `stableConversationId` undefined and every request carries a fresh
+    // `X-Conversation-ID`.  The CN gateway then partitions prompt cache per
+    // conversation, so an identical 40k prefix was billed again on the next
+    // turn (`cached_tokens: 0` twice in a row); with the prefix-derived
+    // affinity key the same pair answered 40000 cached tokens.  Only that key
+    // is pinned -- request, message and root ids stay fresh per request.
+    this.client = new library.WorkBuddyUpstreamClient(
+      message => console.error('[warn]', this.id, message),
+      { stableConversationId: true },
+    )
     // The store scopes itself to `region`: only credentials whose login domain
     // maps to it are discovered, selected or refreshed, so the two regions'
     // accounts never see each other.  It resolves the at-rest key through the

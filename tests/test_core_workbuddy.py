@@ -1248,8 +1248,16 @@ class WorkBuddyDesktopCredentialTests(unittest.TestCase):
     # and only the internal sibling chunk carries the key factory -- exactly the
     # arrangement that made the worker's own wiring invisible.
     _ENTRY = """\
+import { appendFileSync } from 'node:fs'
 export { WorkBuddyCredentialStore } from './chunk.js'
 export class WorkBuddyUpstreamClient {
+  constructor(onFallback, identity = {}) {
+    // What the worker built the client with is the whole question: the bare
+    // library constructor carries no stable conversation id, so the upstream
+    // sees a new affinity key on every request and its prompt cache misses.
+    const file = process.env.STUB_CLIENT_IDENTITY_FILE
+    if (file) appendFileSync(file, JSON.stringify(identity) + '\\n')
+  }
   async refreshToken() { return { accessToken: 'a', refreshToken: 'r', expiresAtMs: Date.now() + 3600000 } }
   async fetchModels() {
     // The shape the staged library publishes from 5.31.0 on (#288): a partial
@@ -1343,6 +1351,9 @@ export class WorkBuddyCredentialStore {
         worker = ROOT / "young_router" / "adapters" / "workbuddy_worker.mjs"
         environment = dict(os.environ)
         environment["STUB_APP_ROOT"] = str(root / "apps")
+        identity_file = getattr(self, "client_identity_file", None)
+        if identity_file is not None:
+            environment["STUB_CLIENT_IDENTITY_FILE"] = str(identity_file)
         process = subprocess.Popen(
             [
                 self.node,
@@ -1402,6 +1413,31 @@ export class WorkBuddyCredentialStore {
             # The store keeps its own copy under a per-region name, so a
             # refresh for one gateway can never overwrite the other's.
             self.assertIn(f"/{provider_id}.auth.json", entry["ownPath"])
+
+    def test_each_region_pins_the_prefix_affinity_key(self) -> None:
+        """A fresh conversation id per request billed the same prefix again.
+
+        The library's plugin default is ``stableConversationId: true``; its
+        bare constructor leaves the field undefined, which is the off shape.
+        The worker builds the client itself, so the default has to be stated
+        there.  Measured on the real CN gateway, same 40k body twice: the bare
+        client answered ``cached_tokens: 0`` both times, the pinned one 40000
+        on the second turn.  Both regions build their own client, so both are
+        checked -- the international gateway is where a one-sided header goes
+        unnoticed.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self._fake_apps(root)
+            self.client_identity_file = root / "client-identities.jsonl"
+            self._start(root)
+            lines = self.client_identity_file.read_text(encoding="utf-8").splitlines()
+
+        identities = [json.loads(line) for line in lines]
+        self.assertEqual(len(identities), 2, identities)
+        for identity in identities:
+            self.assertIs(identity.get("stableConversationId"), True, identity)
 
     def test_a_catalog_read_keeps_the_live_roster_and_its_rates(self) -> None:
         """5.31.0's `{ models, degraded }` answer is unwrapped, not handed to the catalog.
