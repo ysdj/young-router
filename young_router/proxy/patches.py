@@ -2821,8 +2821,14 @@ def _install_rust_dispatch_patch() -> None:
                     function_name=op,
                 )(**kwargs)
             _routing_module._apply_current_selected_deployment_to_request(request)
+            if op == "aresponses":
+                # A routed replay has no original HTTP path. Use the Rust
+                # endpoint's operation for the tool and history adapters too.
+                kwargs["call_type"] = op
 
             async def dispatch(**payload: Any) -> Any:
+                if op == "aresponses":
+                    payload.pop("call_type", None)  # Internal routing context, not a provider argument.
                 pending = endpoint(**payload)
                 if payload.get("stream") is True:
                     return await _streaming_module._await_upstream_dispatch(pending, request)

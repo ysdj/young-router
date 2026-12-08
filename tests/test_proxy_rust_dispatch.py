@@ -22,6 +22,63 @@ class RustDispatchTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_responses_replay_keeps_codex_local_tools_after_losing_the_http_path(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.proxy import patches, streaming
+
+            patches.install_all()
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_base": "https://relay.example/v1", "api_key": "sk-fake"},
+                "model_info": {"id": "peer", "upstream_protocol_mode": "fallback", "upstream_url_surface": "openai/chat"},
+            }], num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+
+            permissions = {"type": "message", "role": "developer", "content": [
+                {"type": "input_text", "text": "<permissions instructions>Use the local tools under the client policy.</permissions instructions>"},
+            ]}
+            declarations = {"type": "additional_tools", "tools": [{
+                "type": "namespace", "name": "functions", "description": "Local tools", "tools": [
+                    {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+                    {"type": "custom", "name": "apply_patch", "format": {"type": "text"}},
+                ],
+            }]}
+            original = {
+                "model": "probe", "input": [declarations, permissions, {"role": "user", "content": "Edit a fixture."}],
+                "stream": True, "tool_choice": "auto",
+                "proxy_server_request": {"path": "/v1/responses", "headers": {"originator": "Codex Desktop"}},
+            }
+            payload = streaming._build_streaming_error_fallback_payload(original, method_name="aresponses")
+            dispatched = streaming._streaming_error_fallback_dispatch_kwargs(payload)
+            assert "proxy_server_request" not in dispatched and "call_type" not in dispatched
+
+            async def main():
+                seen = []
+
+                async def provider(**kwargs):
+                    seen.append(kwargs)
+                    return {"status": "completed", "output": []}
+
+                with patch.object(litellm, "aresponses", provider):
+                    await router.aresponses(**dispatched)
+
+                (sent,) = seen
+                assert {t["name"] for t in sent.get("tools", []) if t["type"] == "function"} == {"exec_command", "apply_patch"}, sent.get("tools")
+                edit = next(t for t in sent["tools"] if t["name"] == "apply_patch")
+                assert "input" in edit["parameters"]["properties"], edit
+                assert permissions in sent["input"], sent["input"]
+                assert all(i.get("type") != "additional_tools" for i in sent["input"]), sent["input"]
+                assert sent["tool_choice"] == "auto" and "call_type" not in sent, sent
+
+            asyncio.run(main())
+        ''')
+
     def test_deepseek_forced_choice_keeps_thinking_at_rust_dispatch(self) -> None:
         self.run_router_probe('''
             import asyncio
