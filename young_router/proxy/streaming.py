@@ -5130,15 +5130,17 @@ async def _without_upstream_placeholder_frames(
     # Filter the upstream attempt before any start buffer, recovery, or output
     # limit compatibility path can count a placeholder as a delivered answer.
     notes = _historical_note_module.StreamNotes()
-    replay = request_data.get("input")
     transcript = (
-        _responses_transcript_module.StreamTranscript()
-        if _codex_contract_module._is_codex_responses_request(request_data)
-        and isinstance(replay, list) and any(
-            isinstance(item, dict) and item.get("type") in _tool_history_module._OUTPUT_TYPES
-            for item in replay
-        ) else None
+        _responses_transcript_module.StreamTranscript.for_replay(request_data.get("input"))
+        if _codex_contract_module._is_codex_responses_request(request_data) else None
     )
+
+    def finish():
+        if transcript is not None:
+            for frame, event in transcript.finish():
+                yield from notes.feed(frame, event)
+        yield from notes.finish()
+
     try:
         async for chunk in source:
             frames = _stream_chunk_dumps(chunk)
@@ -5174,17 +5176,18 @@ async def _without_upstream_placeholder_frames(
                     for released in notes.feed(frame, event):
                         yield released
     except Exception:
-        for released in notes.finish():
+        for released in finish():
             yield released
         raise
     finally:
-        if transcript is not None and transcript.scanner.results:
+        if transcript is not None and (transcript.scanner.results or transcript.control_messages):
             _trace_module._request_route_trace(
                 "codex_responses_tool_transcript_removed", request_data,
                 result_blocks=transcript.scanner.results,
-                empty_messages=len(transcript.removed_indices),
+                empty_messages=len(transcript.removed_indices) - transcript.control_messages,
+                control_messages=transcript.control_messages,
             )
-    for released in notes.finish():
+    for released in finish():
         yield released
 
 

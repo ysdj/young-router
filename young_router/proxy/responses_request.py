@@ -10,6 +10,7 @@ from . import streaming as _streaming_module
 from . import trace as _trace_module
 from . import context_window as _context_window_module
 from . import historical_reasoning_note as _historical_note_module
+from . import responses_transcript as _responses_transcript_module
 
 
 from .base import (
@@ -3105,6 +3106,23 @@ def _with_historical_reasoning_notes_removed(
     )
     return modified_kwargs
 
+
+def _with_replayed_tool_control_transcripts_removed(request_kwargs: dict) -> Optional[dict]:
+    from . import codex_contract as _codex_contract_module
+
+    if not _codex_contract_module._is_codex_responses_request(request_kwargs):
+        return None
+    items = request_kwargs.get("input")
+    kept = _responses_transcript_module.without_replayed_control_transcripts(items)
+    if kept is None:
+        return None
+    _trace_module._request_route_trace(
+        "codex_replayed_tool_control_transcript_removed", request_kwargs,
+        removed_items=len(items) - len(kept),
+    )
+    return {**request_kwargs, "input": kept}
+
+
 # The surface-level request adaptations shared by every Codex-shaped request.
 # The web-search bridge instructions are added ahead of these by the surfaces
 # that need them, and ``young_router.proxy.codex_contract`` prepends the Codex
@@ -3112,6 +3130,7 @@ def _with_historical_reasoning_notes_removed(
 _CODEX_REQUEST_INSTRUCTION_STEPS = (
     _with_session_replay_reasoning_elided,
     _with_historical_reasoning_notes_removed,
+    _with_replayed_tool_control_transcripts_removed,
     _with_empty_tool_controls_removed,
     _with_codex_compaction_controls,
     _with_responses_native_extra_body,

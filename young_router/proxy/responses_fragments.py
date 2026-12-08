@@ -49,6 +49,18 @@ def _one_part_text(parts: Any, kind: str) -> str | None:
     return _part_text(parts[0], kind) if isinstance(parts, list) and len(parts) == 1 else None
 
 
+def _fold_whitespace(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _summary_is_echo(text: str, summary: str, *, partial: bool = False) -> bool:
+    # The relay can put the same summary into one item more than once. A
+    # delta may stop inside a copy, but a finished echo contains whole copies.
+    unit = summary + " "
+    copies, tail = divmod(len(text), len(unit))
+    return (partial or tail == len(summary)) and text == unit * copies + unit[:tail]
+
+
 def _reasoning_text(item: Any) -> tuple[str, str | None] | None:
     if (
         not isinstance(item, dict) or item.get("type") != "reasoning"
@@ -63,31 +75,59 @@ def _reasoning_text(item: Any) -> tuple[str, str | None] | None:
     return None
 
 
-def _reasoning_frame_matches(frame: dict, expected: tuple[str, str | None], lengths: list[int]) -> bool:
+def _reasoning_frame_matches(frame: dict, expected: tuple[str, str | None], deltas: list[str]) -> bool:
     kind = frame.get("type")
+    summary, raw = expected
+    words = _fold_whitespace(summary)
     if kind == _ITEM_DONE:
-        return _reasoning_text(frame.get("item")) == expected and all(
-            not length or (text is not None and length == len(text))
-            for length, text in zip(lengths, expected)
+        candidate = _reasoning_text(frame.get("item"))
+        if candidate is None:
+            return False
+        candidate_summary, candidate_raw = candidate
+        streamed_summary = _fold_whitespace(deltas[0])
+        # Delivery copies a summary-only item into content for replay. That
+        # mirror can move with its summary; distinct raw thinking must match.
+        return (
+            _summary_is_echo(_fold_whitespace(candidate_summary), words)
+            and (candidate_raw == raw or (raw == summary and candidate_raw == candidate_summary))
+            and (not streamed_summary or _summary_is_echo(streamed_summary, words))
+            and deltas[1] in ("", candidate_raw)
         )
     if not isinstance(kind, str):
         return False
     is_summary = kind.startswith("response.reasoning_summary_")
     channel = 0 if is_summary else 1
-    text = expected[channel]
+    text = words if is_summary else raw
+    # The copied summary may arrive as raw content_part frames too. Distinct
+    # raw thoughts remain byte-exact, even when only their indentation differs.
+    summary_channel = is_summary or raw == summary
     if frame.get("summary_index" if is_summary else "content_index", 0) != 0:
         return False
     if kind in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
         delta = frame.get("delta")
-        if not isinstance(delta, str) or text is None or not text.startswith(delta, lengths[channel]):
+        if not isinstance(delta, str) or text is None:
             return False
-        lengths[channel] += len(delta)
-        return True
+        deltas[channel] += delta
+        if summary_channel:
+            return _summary_is_echo(_fold_whitespace(deltas[channel]), words, partial=True)
+        return text.startswith(deltas[channel])
     if kind in {"response.reasoning_summary_text.done", "response.reasoning_text.done"}:
-        return frame.get("text") == text
+        mirror = frame.get("text")
+        # The relay closed a streamed summary with text="", then supplied
+        # its actual text in output_item.done. The empty mirror cannot veto
+        # the completed item, but any nonempty streamed text still must agree.
+        if not isinstance(mirror, str):
+            return False
+        if summary_channel:
+            return (is_summary and mirror == "") or _summary_is_echo(_fold_whitespace(mirror), words)
+        return mirror == raw
     if kind in {_PART_ADDED, _PART_DONE, "response.reasoning_summary_part.added", "response.reasoning_summary_part.done"}:
         part = _part_text(frame.get("part"), "summary_text" if is_summary else "reasoning_text")
-        return part is not None and part == ("" if kind.endswith(".added") else text)
+        if part is None:
+            return False
+        if kind.endswith(".added"):
+            return not (_fold_whitespace(part) if is_summary else part)
+        return _summary_is_echo(_fold_whitespace(part), words) if summary_channel else part == raw
     return False
 
 
@@ -111,7 +151,7 @@ def _closed_text(frames: list[dict]) -> str | None:
 
 
 class _Rejoiner:
-    """Recognize `reasoning, text, exact reasoning echo, more text` on the wire.
+    """Recognize `reasoning, text, same reasoning words, more text` on the wire.
 
     A relay closed one assistant item and repeated the same thinking summary
     before nearly every short text delta in a single Codex response. Keep the
@@ -126,7 +166,7 @@ class _Rejoiner:
         self.tail: list[dict] = []
         self.parts: list[str] = []
         self.echo: list[dict] = []
-        self.echo_lengths = [0, 0]
+        self.echo_deltas = ["", ""]
         self.fragment: list[dict] = []
         self.removed_indices: list[int] = []
         self.aliases: dict[str, str | None] = {}
@@ -189,7 +229,7 @@ class _Rejoiner:
         self.tail = []
         self.parts = []
         self.echo = []
-        self.echo_lengths = [0, 0]
+        self.echo_deltas = ["", ""]
         self.fragment = []
         return frames
 
@@ -202,9 +242,16 @@ class _Rejoiner:
             not text or fragment[1]["type"] != _PART_ADDED
             or _part_text(fragment[1].get("part"), "output_text") != ""
             or not all(f["type"] == _TEXT_DELTA and isinstance(f.get("delta"), str) for f in deltas)
-            or "".join(f["delta"] for f in deltas) != text
+            or (deltas and "".join(f["delta"] for f in deltas) != text)
         ):
             return self.flush()
+        if not deltas:
+            # A standalone period was held as a possible raw-tool prefix and
+            # never streamed. Its text, part and item closes all still agree.
+            # Send that proven suffix once under the anchor; Codex otherwise
+            # saves the period alone as the turn's last assistant message.
+            opening = fragment[1]
+            deltas = [{**{k: v for k, v in opening.items() if k != "part"}, "type": _TEXT_DELTA, "delta": text}]
         index, item_id = self.anchor
         echo_index, echo_id = _identity(self.echo[0])
         fragment_index, fragment_id = _identity(fragment[0])
@@ -214,7 +261,7 @@ class _Rejoiner:
         self.parts.append(text)
         self.tail = tail
         self.echo = []
-        self.echo_lengths = [0, 0]
+        self.echo_deltas = ["", ""]
         self.fragment = []
         return [
             self._deliver(_JSONStreamEvent({**frame, "item_id": item_id, "output_index": index}))
@@ -251,7 +298,7 @@ class _Rejoiner:
                     return []
             elif identity == _identity(self.echo[0]) and len(self.echo) < _LOOKAHEAD_FRAMES:
                 self.echo.append(frame)
-                if _reasoning_frame_matches(frame, self.reason[1], self.echo_lengths):
+                if _reasoning_frame_matches(frame, self.reason[1], self.echo_deltas):
                     return []
                 return self.flush()
         elif self.tail:
