@@ -48,6 +48,7 @@ HOOK_MODULE_NAMES = (
     "proxy.responses_request",
     "proxy.responses_execution",
     "proxy.codex_contract",
+    "proxy.codex_workspace",
     "proxy.patches",
     "proxy.tools",
     "proxy.image_generation",

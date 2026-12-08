@@ -9,6 +9,7 @@ from . import image_inputs as _image_inputs_module
 from . import images_wire_bridge as _images_wire_bridge_module
 from . import messages_web_search as _messages_web_search_module
 from . import codex_contract as _codex_contract_module
+from . import codex_workspace as _codex_workspace_module
 from . import context_window as _context_window_module
 from . import responses_fragments as _responses_fragments_module
 from . import responses_output as _responses_output_module
@@ -787,6 +788,9 @@ class YoungRouterHook(CustomLogger):
         )
         if _codex_contract_module._is_codex_responses_request(request_data):
             delivery = _responses_fragments_module.rejoin(delivery, request_data)
+            workspace_retry = _codex_workspace_module.receipt_state(request_data)
+            if workspace_retry is not None:
+                delivery = _codex_workspace_module.recover_handoff(delivery, request_data, workspace_retry)
         try:
             async for chunk in _streaming_module._yield_downstream_keepalive_stream(
                 delivery, request_data,

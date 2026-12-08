@@ -56,6 +56,7 @@ from .base import (
 )
 
 from . import routing as _routing_module
+from . import codex_workspace as _workspace
 
 
 # ``responses_request`` imports this module's step list, so the request-side
@@ -876,6 +877,7 @@ CODEX_CONTRACT_REQUEST_STEPS = (
     with_descendant_cleanup_barrier,
     with_progress_message_contract,
     with_repeated_tool_loop_contract,
+    _workspace.with_tool_receipt,
 )
 
 
