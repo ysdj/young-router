@@ -749,7 +749,7 @@ class HookResponsesToolBridgeTests(HookTestCase):
             {
                 "type": "custom",
                 "name": "apply_patch",
-                "description": "Apply a patch.",
+                "description": "Apply a patch. This is a FREEFORM tool, so do not wrap the patch in JSON.",
             }
         )
         code_exec_tool = hooks._responses_bridge_custom_tool(
@@ -768,9 +768,13 @@ class HookResponsesToolBridgeTests(HookTestCase):
         assert code_exec_tool is not None
         self.assertIn("inspect repository files", exec_tool["description"])
         self.assertIn("run project commands", exec_tool["description"])
+        self.assertIn("file reads in one command", exec_tool["description"])
         self.assertIn("Use this for file edits", patch_tool["description"])
         patch_description = patch_tool["description"].casefold()
         self.assertIn("apply a patch.", patch_description)
+        self.assertNotIn("do not wrap the patch in json", patch_description)
+        self.assertIn("string in the input field", patch_description)
+        self.assertEqual(patch_tool["parameters"]["properties"]["input"]["type"], "string")
         self.assertRegex(patch_description, r"\b(?:one|single)\s+patch\b")
         self.assertIn("multiple files", patch_description)
         self.assertIn("multiple hunks", patch_description)

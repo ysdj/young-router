@@ -265,6 +265,8 @@ def _responses_bridge_tool_description(tool: dict, namespace: Optional[str] = No
             "Use this local shell tool to inspect repository files, list paths, "
             "search text, and run project commands."
         )
+        if tool_name == "exec_command":
+            notes.append("When preparing an edit, collect independent file reads in one command where practical.")
     elif tool_name == "exec" and tool.get("type") == "custom":
         notes.append(
             "The raw input to this tool must be executable JavaScript for the "
@@ -274,13 +276,16 @@ def _responses_bridge_tool_description(tool: dict, namespace: Optional[str] = No
         )
     elif tool_name == "write_stdin":
         notes.append("Use this only to continue a running exec_command session.")
-    elif tool_name == "apply_patch":
+    elif tool_name == "apply_patch" and tool.get("type") == "custom":
+        # Codex takes the patch as freeform input; the model on this wire
+        # calls a JSON function whose `input` field carries that same patch.
+        description = description.replace("This is a FREEFORM tool, so do not wrap the patch in JSON.", "").strip()
         notes.append(
-            "Use this for file edits after inspecting the current files. Combine related "
-            "edits in one patch with multiple files and multiple hunks as needed. If a "
-            "patch fails because its context no longer matches, re-read the affected "
-            "files and rebuild one patch for the remaining edits against their current "
-            "contents. Verify the edited files before reporting completion."
+            "Use this for file edits after inspecting the current files. Pass the entire "
+            "*** Begin Patch through *** End Patch block as one string in the input field. "
+            "Combine related edits known from the current context in one patch with multiple "
+            "files and multiple hunks. If a patch fails because the context no longer matches, re-read the "
+            "affected files and rebuild one patch for the remaining edits. Verify the edited files after applying it."
         )
     elif tool_name in {"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}:
         notes.append("Use this for MCP resources, not normal workspace files.")

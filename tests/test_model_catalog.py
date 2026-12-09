@@ -669,11 +669,18 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(["kept"], model["future_native_field"])
 
     def test_inherited_code_mode_profile_gets_the_direct_tool_surface(self) -> None:
+        template = (
+            "Native prompt\n"
+            "- Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); "
+            "inspect every result. Keep dependencies, edits, approvals, waits, and adaptive follow-ups sequential. "
+            "Avoid unnecessary output.\n"
+            "- When calling `functions.exec`, parallelize independent tool calls by awaiting Promises. "
+            "Dependent operations, approvals, mutations, or operations that may not parallelize cleanly, can be sequential."
+        )
         native_profile = {
             "slug": "gpt-6-astra",
             "display_name": "GPT-6-Astra",
-            "base_instructions": "Native prompt",
-            "model_messages": {"instructions_template": "Native prompt"},
+            "model_messages": {"instructions_template": template},
             "shell_type": "unified_exec",
             "tool_mode": "code_mode_only",
             "apply_patch_tool_type": "freeform",
@@ -684,11 +691,16 @@ class ModelCatalogTests(unittest.TestCase):
             "young_router.core.model_catalog.load_native_catalog",
             return_value=[native_profile],
         ):
-            model = catalog_payload(["kimi-k3"])["models"][0]
+            model, native = catalog_payload(["kimi-k3", "gpt-6-astra"])["models"]
 
         self.assertEqual("shell_command", model["shell_type"])
         self.assertEqual("direct", model["tool_mode"])
         self.assertEqual("freeform", model["apply_patch_tool_type"])
+        instructions = model["model_messages"]["instructions_template"]
+        self.assertNotIn("functions.exec", instructions)
+        self.assertIn("apply_patch call", instructions)
+        self.assertIn("Avoid unnecessary output.", instructions)
+        self.assertEqual(template, native["model_messages"]["instructions_template"])
         self.assertEqual(
             ["send_user_message_async", "clock"],
             model["experimental_supported_tools"],

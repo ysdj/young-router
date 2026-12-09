@@ -604,6 +604,25 @@ def _apply_direct_tool_surface(model: dict[str, Any]) -> None:
 
     model["shell_type"] = "shell_command"
     model["tool_mode"] = "direct"
+    messages = model.get("model_messages")
+    template = messages.get(REQUIRED_MESSAGE_FIELD) if isinstance(messages, Mapping) else None
+    if isinstance(template, str):
+        # The borrowed GPT template also tells the model how to batch work
+        # through the code-mode JS executor. Direct tools have no such entry.
+        direct_template = template.replace(
+            "Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); inspect every result. "
+            "Keep dependencies, edits, approvals, waits, and adaptive follow-ups sequential.",
+            "Gather independent search and read results together before editing. Pass related paths or queries "
+            "to the available tools in batches and inspect every result. Keep dependent operations, approvals, "
+            "waits, and adaptive follow-ups sequential.",
+        ).replace(
+            "When calling `functions.exec`, parallelize independent tool calls by awaiting Promises. "
+            "Dependent operations, approvals, mutations, or operations that may not parallelize cleanly, can be sequential.",
+            "When the necessary results and file contents are available, combine the related edits in one "
+            "apply_patch call with multiple files or hunks. Verify the batch after applying it.",
+        )
+        if direct_template != template:
+            model["model_messages"] = {**messages, REQUIRED_MESSAGE_FIELD: direct_template}
 
 
 def _apply_own_reasoning_top(model: dict[str, Any]) -> None:
