@@ -73,6 +73,11 @@ class HookResponseHeaderTests(unittest.IsolatedAsyncioTestCase):
             ProxyBaseLLMRequestProcessing(
                 {"model": "synthetic-route", "litellm_call_id": "synthetic-call"}
             )._stream_response_headers(
+                # LiteLLM 1.113 splits the streamed cost header: a served image
+                # reports its own cost from the failed attempts. These streams
+                # are text, so the flag stays false and the header keeps the
+                # hidden-params reading it always had.
+                served_image=False,
                 hidden_params={},
                 user_api_key_dict=UserAPIKeyAuth(),
                 logging_obj=_LoggingObject(),
