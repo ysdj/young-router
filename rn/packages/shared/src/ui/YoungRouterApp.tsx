@@ -3233,6 +3233,11 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   const revision = useRef<number | undefined>(snapshot?.revision);
   const latestSnapshot = useRef<CoreSnapshot | undefined>(snapshot);
   const dispatchQueue = useRef<Promise<void>>(Promise.resolve());
+  // How many edits this window has staged its draft with.  A revision is not
+  // an edit: Core advances it for relay refreshes, model fetches and the
+  // partial write it reports back, so the debounced Apply uses this count to
+  // tell a new edit from work it already did (see `autoRefused`).
+  const stagedEditGeneration = useRef(0);
   // One relay read owns each account at a time. The account pane's mount read
   // and 分组管理's aligned draft ask for the same station facts seconds apart,
   // and each read costs the station one round trip of five requests, so a read
@@ -3304,8 +3309,23 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     }
     // The unified provider workspace stages relay account metadata and the
     // provider/model draft as one coordinated Apply.
+    //
+    // A relay draft stays dirty while its journal still holds remote work
+    // (keys a station refused to mint, a key whose response was lost).  That
+    // backlog is not an edit a person just made: including it here re-armed
+    // the debounced Apply on every revision its own partial result advanced,
+    // so one open Providers & Models pane wrote `config.yaml` and restarted
+    // the proxy in a loop and then met its own writes as 磁盘上的设置已变化.
+    // `edited` is Core's answer to "did somebody stage this?": a relay draft
+    // whose only remaining work is its journal is left to the relay's own
+    // surface, while a provider edit that binds relay keys still brings the
+    // relay domain into Core's coordinated transaction.
     if (route === "providers-models") {
-      return (["providers_models", "relay_accounts"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);
+      return (["providers_models", "relay_accounts"] as const).filter((name) => {
+        const draft = currentSnapshot?.drafts[name];
+        if (draft?.dirty !== true) return false;
+        return name !== "relay_accounts" || draft.edited !== false;
+      });
     }
     return domain && currentSnapshot?.drafts[domain]?.dirty ? [domain] : [];
   }, [domain, route, settingsRoute]);
@@ -3401,12 +3421,22 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   const onSecretState = (state: SecretState): void => {
     if (state.status !== "saved" || state.revision < 0) return;
     revision.current = state.revision;
+    // A secret the host staged is one of this window's own edits: it is
+    // written by the same debounce, and it is allowed to ask again for a
+    // draft a previous Apply refused.
+    stagedEditGeneration.current += 1;
     if (isAssistantSettingsRoute(route)) setSettingsRawReloadToken((current) => current + 1);
     void refresh().catch(() => undefined);
   };
   const clearSecret: NativeSecretClear = (options) => run(async () => {
     const staged = await native.clearSecret(options);
-    if (staged) revision.current = staged.revision;
+    if (staged) {
+      revision.current = staged.revision;
+      // Clearing a stored secret stages a draft like typing one does; the
+      // debounce is allowed to write it even if the last Apply refused that
+      // draft.
+      stagedEditGeneration.current += 1;
+    }
     return staged ?? { cancelled: true };
   }, null);
   const runOutcome = async <T,>(
@@ -3417,6 +3447,10 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     dataManagementTab?: DataManagementTab,
     // A child surface reports its own outcome, including the failure.
     reportQuietFailure?: (message: string) => T,
+    // A background write leaves the strip on the last outcome while it runs.
+    // Clearing it first made an instant-apply edit flash 就绪 between the
+    // control it changed and the sentence about that change.
+    keepStatus = false,
   ): Promise<T | undefined> => {
     const publishResult = (next: string | undefined): void => {
       if (reportQuietFailure) return;
@@ -3439,7 +3473,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       busyRuns.current += 1;
       setBusy(true);
     }
-    publishResult(undefined);
+    if (!keepStatus) publishResult(undefined);
     // The revision this pane held before the action.  A moved revision is
     // published as a patch; an unchanged one means no event is owed.
     const revisionBefore = revision.current;
@@ -3544,6 +3578,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     // The action is in flight from here: until a snapshot answers it, the state
     // this window holds is not the state Core holds (see `paneHasNothingToWrite`).
     dispatchGeneration.current += 1;
+    // A read stages nothing, so it is not the edit that may re-arm a refused
+    // draft; everything else is.
+    if (!isNonStagingAction(type)) stagedEditGeneration.current += 1;
     const priorityMutation = isPriorityMutationAction(type);
     const issue = async (): Promise<IpcResults["dispatch"]> => {
       if (revision.current === undefined) await refresh();
@@ -3911,7 +3948,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // moving revision through every retry and reports the save it just made as
   // 更改未生效.  A second caller joins the write already in flight.
   const applyInFlight = useRef<Promise<ApplyOutcome> | undefined>(undefined);
-  const applyOutcome = (options?: { silent?: boolean; quiet?: boolean; message?: string; domain?: "relay_accounts" }): Promise<ApplyOutcome> => {
+  const applyOutcome = (options?: { silent?: boolean; quiet?: boolean; message?: string; domain?: "relay_accounts"; holdStatus?: boolean }): Promise<ApplyOutcome> => {
     // The data-management pane owns no single domain: an import stages several
     // package sections at once, so its Apply writes every dirty one.
     if ((!settingsRoute && !domain && route !== "data-management") || domain === "logs") return Promise.resolve(undefined);
@@ -3922,6 +3959,10 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       ? (plan: { drafts: CoreSnapshot["drafts"] }) => plan.drafts[requestedDomain]?.dirty ? [requestedDomain] : []
       : stagedDomainsForRoute;
     const readPlan = () => readCommitPlan();
+    // The edit this Apply answers.  A refusal is remembered against it, so a
+    // revision that no edit moved cannot arm the debounce again.
+    const applyGeneration = stagedEditGeneration.current;
+    let rearmed = false;
     const started = runOutcome<ApplyOutcome>(async () => {
       await flushPendingFields();
       await dispatchQueue.current;
@@ -4024,11 +4065,21 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
             // debounce can still fix: the draft is staged, Core has merely
             // moved, and the next attempt reads a fresh revision.  Clearing the
             // applied key lets that attempt happen by itself instead of leaving
-            // a staged change the user cannot get written.  A validation
-            // failure keeps the old rule and stays put rather than looping.
-            if (autoRetriedKey.current !== autoApplyKey) {
-              autoRetriedKey.current = autoApplyKey;
+            // a staged change the user cannot get written.  The retry is bound
+            // to the edit, not to the revision: a draft that keeps meeting a
+            // writer that keeps moving it is not a new edit, so it is retried
+            // once and then left to the pane.  A validation failure keeps the
+            // old rule and stays put rather than looping.
+            const retryKey = `${domains.join(",")}@${applyGeneration}`;
+            if (autoRetriedKey.current !== retryKey) {
+              autoRetriedKey.current = retryKey;
               autoAppliedKey.current = "";
+              // The retry is this Apply's own answer to a conflict, not a new
+              // edit: it is armed once here, so the debounce's refusal guard
+              // must not swallow it.  Only the retry itself may run; a second
+              // conflict for the same draft is remembered as a refusal.
+              rearmed = true;
+              autoRefused.current = -1;
             }
             throw reason;
           }
@@ -4050,13 +4101,29 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       // What the commit changed still arrives as its own patch.
       if (result) revision.current = result.revision;
       return result;
-    }, options?.silent ? null : (options?.message ?? "common.saved"), true, true, undefined, options?.quiet ? (failure) => ({ failure }) : undefined).finally(() => {
+    }, options?.silent ? null : (options?.message ?? "common.saved"), true, true, undefined, options?.quiet ? (failure) => ({ failure }) : undefined, options?.holdStatus).then((outcome) => {
+      // A write that did not take leaves its draft staged.  Remember the edit
+      // that asked for it: the revision moves on its own (a live projection,
+      // and Core advances it even to report a partial write), so without this
+      // the next revision would arm the debounce again for the same refused
+      // draft: 正在保存, 部分更改未生效, 就绪, and straight back to 正在保存.
+      // A later edit from this window clears the guard through its generation.
+      if (!rearmed) {
+        if (outcome && "cancelled" in outcome && outcome.empty) {
+          // Nothing was staged, so no draft was refused.
+          autoRefused.current = -1;
+        } else {
+          autoRefused.current = isApplyResult(outcome) && outcome.status === "applied" ? -1 : applyGeneration;
+        }
+      }
+      return outcome;
+    }).finally(() => {
       if (applyInFlight.current === started) applyInFlight.current = undefined;
     });
     applyInFlight.current = started;
     return started;
   };
-  const apply = async (options?: { silent?: boolean; message?: string }): Promise<void> => {
+  const apply = async (options?: { silent?: boolean; message?: string; holdStatus?: boolean }): Promise<void> => {
     await applyOutcome(options);
   };
   const deleteProvider: DeleteProvider = async (action, providerId) => {
@@ -4107,8 +4174,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // The settings shell commits as the user changes controls. Wait for the
   // route's serial dispatch queue, then apply the staged domains; the debounce
   // coalesces a burst of toggles into one Core apply. A failed apply keeps its
-  // draft dirty but is not retried until the next edit changes the revision,
-  // so a validation error cannot turn into an apply loop.
+  // draft dirty but is not retried until the user stages another edit, so a
+  // validation error — or a partial write that leaves the relay's backlog
+  // staged — cannot turn into an apply loop.
   // A revision is not an edit.  The debounced Apply below therefore keys on
   // what Core reports as *staged* — a draft that differs from its applied
   // baseline — and never on the shared revision alone.  Core also advances
@@ -4117,13 +4185,19 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // collected a second, empty Apply a fraction of a second after the user's
   // own commit; that Apply raced whatever had just written and reported the
   // user's work back as "settings changed outside this window".  The revision
-  // still namespaces the key, so one draft cannot apply twice and a failed
-  // apply stays failed until the revision moves.
+  // still namespaces the key so one draft cannot apply twice; `autoRefused`
+  // is what keeps a revision no edit moved from applying it again.
   const autoAppliedKey = useRef("");
   // The newest draft key an Apply has already retried by itself.  A conflict is
   // the one failure a retry can fix, and it must fix it at most once: a draft
   // that keeps conflicting would otherwise turn the debounce into a loop.
   const autoRetriedKey = useRef("");
+  // The edit generation an Apply refused.  A refusal leaves its draft staged,
+  // and Core advances the revision to report even a partial write, so keying
+  // the retry on the revision alone applied the same refused draft forever:
+  // 正在保存, 部分更改未生效, 就绪, 正在保存, with no edit in between.  Only the
+  // next edit this window stages (a dispatch or a secret) asks Core again.
+  const autoRefused = useRef(-1);
   const immediateApplyBlocked = useImmediateApplyBlocked();
   const autoApplyKey = shell && actionSnapshot && !immediateApplyBlocked && modelPickerSaves === 0
     ? stagedApplyKey(stagedDomainsForRoute(actionSnapshot), actionSnapshot.revision)
@@ -4137,33 +4211,24 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     }
     if (busy || hasPendingFieldEdits()) return;
     if (autoAppliedKey.current === autoApplyKey) return;
-    // Instant-apply settings show their lifecycle in the status bar: saving
-    // while the debounce runs, then a brief confirmation once Core accepted
-    // the staged value.
-    const savingMessage = translate("common.saving");
-    setResult(savingMessage);
-    let started = false;
-    const clearSaving = (): void => setResult((current) => current === savingMessage ? undefined : current);
+    // The same edit was refused already: a revision that no edit moved is not
+    // a reason to ask Core the same question again.
+    if (autoRefused.current === stagedEditGeneration.current) return;
     const timer = setTimeout(() => {
-      if (autoAppliedKey.current === autoApplyKey) {
-        clearSaving();
-        return;
-      }
-      started = true;
+      if (autoAppliedKey.current === autoApplyKey) return;
+      // The revision this timer was armed for may have arrived before the
+      // answer that refused the same edit did; leave the refused draft alone.
+      if (autoRefused.current === stagedEditGeneration.current) return;
       autoAppliedKey.current = autoApplyKey;
       // Keep the pane interactive while the background apply runs; the
-      // dispatch queue serializes any edit made in the meantime.
-      void apply({ message: "common.saved" });
+      // dispatch queue serializes any edit made in the meantime.  The strip
+      // keeps the last outcome while this write runs and states the result it
+      // answers with: a 正在保存 that exists only for the debounce flickered
+      // for a fraction of a second and said nothing the outcome does not.
+      void apply({ message: "common.saved", holdStatus: true });
     }, IMMEDIATE_APPLY_DEBOUNCE_MS);
-    return () => {
-      clearTimeout(timer);
-      // A newer draft, a busy pane, or an unmount can cancel the debounce
-      // before it ever calls Apply.  Leaving 正在保存 up in that case is the
-      // one state that looks like a frozen window while Core is idle: the
-      // argument that set it is gone, and nothing else will clear it.
-      if (!started) clearSaving();
-    };
-  }, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, providerDeletionPending, shell, translate]);
+    return () => clearTimeout(timer);
+  }, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, providerDeletionPending, shell]);
   // The shell owns the window-close path; expose one flush so it can commit a
   // focused text/secret field and apply it before the native window closes.
   // It reports false when a field still holds an invalid draft, so the shell
@@ -4418,6 +4483,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
           provider_id: providerId, model_id: modelId, changes: { upstream_url_surface: nextSurface },
         } }, current.revision);
         revision.current = Math.max(revision.current ?? staged.revision, staged.revision);
+        // This patch is an edit this window made, so the debounce is allowed
+        // to write the draft even if the last Apply refused it.
+        stagedEditGeneration.current += 1;
       } catch (reason: unknown) {
         if (isRevisionConflict(reason)) return false;
         throw reason;

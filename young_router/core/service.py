@@ -2583,6 +2583,7 @@ class CoreStore:
             self._baselines[name] = copy.deepcopy(current)
             self._drafts[name] = {
                 "dirty": False,
+                "edited": False,
                 "base_revision": self._revision,
                 "validation": {"valid": True, "issues": []},
             }
@@ -4286,6 +4287,7 @@ class CoreStore:
             self._mark_domain(
                 name,
                 dirty=dirty,
+                edited=dirty,
                 base_revision=(
                     self._revision
                     if not dirty
@@ -4337,6 +4339,7 @@ class CoreStore:
             self._mark_domain(
                 "providers_models",
                 dirty=provider_dirty,
+                edited=provider_dirty,
                 base_revision=(
                     self._drafts.get("providers_models", {}).get("base_revision", self._revision)
                     if provider_dirty
@@ -5716,10 +5719,22 @@ class CoreStore:
         if expected_revision != current:
             raise RevisionConflict(expected_revision, current)
 
-    def _mark_domain(self, name: str, *, dirty: bool | None = None, validation: Mapping[str, Any] | None = None, base_revision: int | None = None) -> None:
-        record = self._drafts.setdefault(name, {"dirty": False, "base_revision": self._revision, "validation": {"valid": True, "issues": []}})
+    def _mark_domain(self, name: str, *, dirty: bool | None = None, edited: bool | None = None, validation: Mapping[str, Any] | None = None, base_revision: int | None = None) -> None:
+        record = self._drafts.setdefault(name, {"dirty": False, "edited": False, "base_revision": self._revision, "validation": {"valid": True, "issues": []}})
         if dirty is not None:
             record["dirty"] = bool(dirty)
+            # ``edited`` names a change a person staged in this draft; a draft
+            # that is dirty only because its journal still holds remote work
+            # (the relay account backlog) is staged for the relay's own
+            # surface, not for the debounced background Apply of the pane the
+            # person is looking at.  A clean mark always ends the edit; a
+            # dirty mark keeps the previous answer unless the caller states
+            # one, so an adoption that preserves a staged draft does not turn
+            # the person's edit into a fresh one.
+            if not dirty:
+                record["edited"] = False
+            elif edited is not None:
+                record["edited"] = bool(edited)
         if validation is not None:
             record["validation"] = _validation_summary(validation)
         if base_revision is not None:
@@ -5850,7 +5865,7 @@ class CoreStore:
                     "source": {**current, "api_key": material["api_key"]}})
                 if imported["imported"]:
                     self._advance_revision()
-                    self._mark_domain(name, dirty=True)
+                    self._mark_domain(name, dirty=True, edited=True)
                     self._persist_metadata()
             if imported["imported"]:
                 self._request_emit()
@@ -5962,6 +5977,7 @@ class CoreStore:
                 self._mark_domain(
                     name,
                     dirty=dirty,
+                    edited=dirty,
                     validation={"valid": True, "issues": []},
                     base_revision=self._revision,
                 )
@@ -7028,8 +7044,8 @@ class CoreStore:
                     relay_checkpoint = _checkpoint_adapter(relay, error_code="apply_failed")
                     for station_id in sorted(released):
                         relay.stage_provider_station_release(station_id)
-                    self._mark_domain(relay_name, dirty=True)
-                self._mark_domain(name, dirty=True)
+                    self._mark_domain(relay_name, dirty=True, edited=True)
+                self._mark_domain(name, dirty=True, edited=True)
                 # Apply owns file rollback, including a provider file written
                 # before a relay write fails. This checkpoint only undoes the
                 # unpublished staging, so it cannot restore over an external edit.
@@ -7583,6 +7599,7 @@ class CoreStore:
                     self._mark_domain(
                         name,
                         dirty=dirty,
+                        edited=dirty,
                         base_revision=(
                             self._drafts.get(name, {}).get("base_revision", self._revision)
                             if dirty
@@ -7595,6 +7612,7 @@ class CoreStore:
                         self._mark_domain(
                             "providers_models",
                             dirty=provider_dirty,
+                            edited=provider_dirty,
                             base_revision=(
                                 self._drafts.get("providers_models", {}).get("base_revision", self._revision)
                                 if provider_dirty
@@ -9093,6 +9111,12 @@ class CoreStore:
                 # backlog.
                 if not relay_dependency_only:
                     self._drafts["relay_accounts"]["dirty"] = True
+                    # The work that is left is the journal's, not a person's
+                    # edit: this Apply already wrote the draft it was given.
+                    # Keeping that distinction is what stops the pane's
+                    # debounced Apply from reading the backlog as a new edit
+                    # and retrying it forever.
+                    self._drafts["relay_accounts"]["edited"] = False
                     self._drafts["relay_accounts"]["validation"] = {"valid": True, "issues": []}
                     self._advance_revision()
                     self._persist_metadata()
@@ -9135,6 +9159,7 @@ class CoreStore:
             # state instead.
             if not relay_locally_applied:
                 self._drafts["relay_accounts"]["dirty"] = True
+                self._drafts["relay_accounts"]["edited"] = False
                 self._drafts["relay_accounts"]["validation"] = {"valid": True, "issues": []}
             pending = self._relay_operation_count(relay)
             self._advance_revision()
@@ -9707,6 +9732,7 @@ class CoreStore:
                 self._mark_domain(
                     name,
                     dirty=dirty,
+                    edited=dirty,
                     base_revision=(
                         self._drafts.get(name, {}).get("base_revision", self._revision)
                         if dirty
@@ -10045,6 +10071,7 @@ class CoreStore:
                     self._mark_domain(
                         name,
                         dirty=dirty,
+                        edited=dirty,
                         base_revision=(
                             self._drafts.get(name, {}).get("base_revision", self._revision)
                             if dirty

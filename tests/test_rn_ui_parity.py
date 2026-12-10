@@ -636,7 +636,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'const stagedDomainsForRoute = useCallback((currentSnapshot: { drafts: CoreSnapshot["drafts"] } | undefined): ConfigDomain[] => {',
             'const actionSnapshot = latestSnapshot.current && latestSnapshot.current.revision >= (snapshot?.revision ?? -1)',
             'const routeHasStagedChanges = useCallback((currentSnapshot: CoreSnapshot | undefined): boolean => (',
-            'return (["providers_models", "relay_accounts"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);',
+            'return (["providers_models", "relay_accounts"] as const).filter((name) => {',
+            'return name !== "relay_accounts" || draft.edited !== false;',
             '|| hasPendingFieldEdits()',
             'const needsDiscardConfirmation = routeHasStagedChanges(current);',
             # Immediate apply: the shell watches the staged domains and applies
@@ -647,15 +648,26 @@ class ReactNativeUiParityTests(unittest.TestCase):
             # the revision cannot collect a second commit of the user's own.
             'stagedApplyKey(stagedDomainsForRoute(actionSnapshot), actionSnapshot.revision)',
             'if (busy || hasPendingFieldEdits()) return;',
-            'const savingMessage = translate("common.saving");',
-            'setResult(savingMessage);',
-            'void apply({ message: "common.saved" });',
+            # The strip is not a progress bar: an instant-apply write leaves the
+            # last outcome up while it runs and states the result it answers
+            # with.  A 正在保存 that existed only for the debounce flickered for
+            # a fraction of a second and said nothing the outcome does not.
+            'void apply({ message: "common.saved", holdStatus: true });',
             '}, IMMEDIATE_APPLY_DEBOUNCE_MS);',
+            # A refusal is remembered against the edit that asked for it, and
+            # the revision moving (a live projection, or Core publishing the
+            # partial write it refused) is not an edit: without this guard the
+            # same refused draft was applied again on every revision --
+            # 正在保存, 部分更改未生效, 就绪, 正在保存, forever.
+            'const autoRefused = useRef(-1);',
+            'if (autoRefused.current === stagedEditGeneration.current) return;',
             # A single text edit must re-run the effect once its dirty flag
             # clears, so the pending-field counter is part of the deps.
-            '}, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, providerDeletionPending, shell, translate]);',
+            '}, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, providerDeletionPending, shell]);',
         ):
             self.assert_ui_has(marker)
+        self.assertNotIn('const savingMessage = translate("common.saving");', self.ui)
+        self.assertNotIn("setResult(savingMessage);", self.ui)
         # The provider wizard is the exempted sub-sheet: its partial steps must
         # not auto-apply until the sheet closes.
         self.assert_ui_has('if (route !== "provider-wizard") return;')
@@ -676,6 +688,43 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertNotIn('disabled={busy || !routeHasStagedChanges(actionSnapshot)}', self.ui)
         self.assertNotIn('disabled={busy || stagedDomainsForRoute(snapshot).length === 0}', self.ui)
         self.assertNotIn('snapshot?.drafts.codex?.dirty || snapshot?.drafts.claude?.dirty || hasClaudeDeploymentChanges(snapshot) || hasPendingFieldEdits()', self.ui)
+
+    def test_a_refused_draft_waits_for_an_edit_not_for_a_revision(self) -> None:
+        """A write that did not take is not re-applied by a revision it did not move.
+
+        A partial Apply leaves the draft it could not write staged and advances
+        Core's revision to report that, and live projections advance it too.  The
+        debounce keyed on the revision read each of those as a new edit, so one
+        refused write became 正在保存 / 部分更改未生效 / 就绪 / 正在保存 with
+        nobody touching the window.  The strip also existed only for the
+        debounce, so the flicker had no meaning of its own.
+        """
+
+        effect = self.ui.split("const autoApplyKey = shell && actionSnapshot", 1)[1].split(
+            "// The shell owns the window-close path",
+            1,
+        )[0]
+        self.assertIn("const autoRefused = useRef(-1);", self.ui)
+        self.assertIn("if (autoRefused.current === stagedEditGeneration.current) return;", effect)
+        # The strip keeps the last outcome while the write runs, and the write
+        # states its own result: no transient 正在保存, no 就绪 in between.
+        self.assertIn('void apply({ message: "common.saved", holdStatus: true });', effect)
+        self.assertNotIn('translate("common.saving")', effect)
+        self.assertNotIn("setResult(", effect)
+        # The guard is released by an edit this window stages, and the generation
+        # that asked for the refused write is what it is remembered against.
+        self.assert_ui_has("const stagedEditGeneration = useRef(0);")
+        self.assert_ui_has("if (!isNonStagingAction(type)) stagedEditGeneration.current += 1;")
+        self.assert_ui_has("stagedEditGeneration.current += 1;")
+        settle = self.ui.split("options?.quiet ? (failure) => ({ failure }) : undefined, options?.holdStatus).then((outcome) => {", 1)[1].split(
+            "}).finally(() => {",
+            1,
+        )[0]
+        self.assertIn("autoRefused.current = isApplyResult(outcome) && outcome.status === \"applied\" ? -1 : applyGeneration;", settle)
+        # The conflict retry is the one Apply that may bypass the guard; it is
+        # still bounded, and the conflict is not mistaken for a new edit.
+        self.assert_ui_has("rearmed = true;")
+        self.assert_ui_has("if (!rearmed) {")
 
     def test_apply_outcome_always_releases_its_busy_state(self) -> None:
         outcome = self.ui.split("const runOutcome = async <T,>(", 1)[1].split(
@@ -773,11 +822,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # A conflict that survives every rebase leaves a staged draft and
         # nothing that would try again — the debounce remembers the key it
         # already applied.  The Apply re-arms it once, so the retry the user
-        # would have to discover happens by itself; a second failure for the
-        # same draft stops there instead of looping.
+        # would have to discover happens by itself; the key names the edit, not
+        # the revision, so a writer that keeps moving Core cannot turn that one
+        # retry into a loop.
         self.assertIn('const autoRetriedKey = useRef("");', self.ui)
-        self.assertIn("if (autoRetriedKey.current !== autoApplyKey) {", apply_body)
-        self.assertIn("autoRetriedKey.current = autoApplyKey;", apply_body)
+        self.assertIn('const retryKey = `${domains.join(",")}@${applyGeneration}`;', apply_body)
+        self.assertIn("if (autoRetriedKey.current !== retryKey) {", apply_body)
+        self.assertIn("autoRetriedKey.current = retryKey;", apply_body)
         self.assertIn('autoAppliedKey.current = "";', apply_body)
         # A different section staying dirty is not evidence this write failed.
         self.assertIn("const currentDomains = stagedDomains(current);", apply_body)
@@ -7213,7 +7264,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
     def test_unified_workspace_stages_relay_and_provider_drafts_together(self) -> None:
         for marker in (
             'if (route === "providers-models") {',
-            'return (["providers_models", "relay_accounts"] as const).filter((name) => currentSnapshot?.drafts[name]?.dirty);',
+            'return (["providers_models", "relay_accounts"] as const).filter((name) => {',
+            'return name !== "relay_accounts" || draft.edited !== false;',
             "const relayBridge = useMemo<RelayWorkspaceBridge>(() => ({",
             "commit: commitRelayMetadata,",
             "detectType: detectRelayType,",

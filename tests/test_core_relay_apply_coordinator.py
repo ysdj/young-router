@@ -1687,6 +1687,61 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             self.assertEqual("partial", result["status"])
             self.assertGreater(result["pending_operations"], 0)
             self.assertTrue((root / "config.yaml").exists())
+            # Dirty still names the owed work, but the draft is no longer a
+            # person's unapplied edit: the pane's debounced Apply must not read
+            # its own partial result as a new edit and retry it forever.
+            draft = core.snapshot()["drafts"]["relay_accounts"]
+            self.assertTrue(draft["dirty"])
+            self.assertFalse(draft["edited"])
+
+    def test_a_pending_backlog_is_not_a_new_edit(self) -> None:
+        """A partial Apply leaves work, not an edit for the debounce to repeat.
+
+        Every partial result advances the revision while the relay draft stays
+        dirty.  The Providers & Models debounce keys its Apply on what is
+        staged, so a dirty-only backlog re-armed it on each pass: the window
+        wrote `config.yaml`, restarted the proxy and then met its own rewrite
+        as 磁盘上的设置已变化.  The draft has to keep saying "dirty" -- the work
+        is still owed -- while saying it is no longer a new edit.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, _relay, _providers, _http, account_id, resource_id = self._linked_core(root)
+            core.dispatch(
+                {
+                    "domain": "relay_accounts",
+                    "type": "api_key.delete",
+                    "payload": {
+                        "account_id": account_id,
+                        "resource_id": resource_id,
+                        "dependency_policy": "delete_models",
+                    },
+                },
+                expected_revision=core.revision,
+            )
+            self.assertTrue(core.commit_plan(["relay_accounts"])["drafts"]["relay_accounts"]["edited"])
+
+            def refuse_destructive(self, prepared=None, *, phase=""):
+                if phase == "destructive":
+                    raise RelayAccountsError("Relay is unavailable")
+
+            with patch.object(RelayAccountsDomain, "execute_pending_operations", refuse_destructive):
+                result = core.apply(domains=["relay_accounts", "providers_models"], revision=core.revision)
+            self.assertEqual("partial", result["status"])
+            backlog = core.snapshot()["drafts"]["relay_accounts"]
+            self.assertTrue(backlog["dirty"])
+            self.assertFalse(backlog["edited"])
+
+            # The next person's edit is still an edit on the same draft.
+            core.dispatch({
+                "domain": "relay_accounts",
+                "type": "account.add",
+                "payload": {"type": "newapi", "label": "Second", "origin": "https://relay-two.example.test"},
+            })
+            edited = core.snapshot()["drafts"]["relay_accounts"]
+            self.assertTrue(edited["dirty"])
+            self.assertTrue(edited["edited"])
 
     def test_response_loss_is_reconciled_without_replaying_the_remote_update(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

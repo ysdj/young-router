@@ -175,6 +175,12 @@ export interface ServiceStatus {
 
 export interface DraftState {
   dirty: boolean;
+  /**
+   * Whether a person staged this draft in the editor, as opposed to a draft
+   * that is staged only because its journal still holds remote work (a relay
+   * account backlog).  A background Apply retries an edit, never a backlog.
+   */
+  edited: boolean;
   base_revision: number;
   validation: ValidationSummary;
 }
