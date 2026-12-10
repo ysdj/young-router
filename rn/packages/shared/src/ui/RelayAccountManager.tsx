@@ -7,7 +7,7 @@ import { pushPresentation, trapWithin } from "../platform/presentationStack";
 import { usePendingAction } from "./pendingAction";
 import { useRowSelection } from "./rowSelection";
 import { setGroupManagerOpen } from "./providerWizardGate";
-import { normalizeRelayOrigin, stationOriginKey, stationSurfaceAddress, stationSurfacePath, type StationSurfaces } from "./relayOrigin";
+import { normalizeRelayOrigin, relayLoginLandedAccount, stationOriginKey, stationSurfaceAddress, stationSurfacePath, type StationSurfaces } from "./relayOrigin";
 import { multiplierSpelling } from "./rateSpelling";
 import { providedKeyName, resourceGroupName } from "./providedKeyName";
 import { UI_FONT_SIZE, UI_TIP_FONT_SIZE } from "./typography";
@@ -122,7 +122,7 @@ export type RelayApiKeyActions = {
 /** Staged relay metadata commits go through this opaque host callback. */
 export type RelayCommit = (type: string, payload?: UnknownRecord) => Promise<void>;
 
-type ResourceRefreshTarget = { id: string; resources?: RelayResource[] };
+type ResourceRefreshTarget = { id: string; autoGrouping?: boolean };
 export type StationDraft = Partial<Pick<RelayStation, "name" | "origin" | "type">>;
 /**
  * How many model names the 分组管理 window lays out for one key, and how much
@@ -884,14 +884,14 @@ export function StationAccountsPanel({
       // same pair runs on the workspace's interval and when 分组管理 opens; this
       // is the read the pane just paid for, so the layout follows it instead of
       // waiting up to half an hour for the next tick.
-      const account = accountsRef.current.find((item) => item.id === target.id);
-      const align = account?.autoGrouping ? apiKeyActions?.alignAutoGrouping : undefined;
+      const autoGrouping = target.autoGrouping ?? accountsRef.current.find((item) => item.id === target.id)?.autoGrouping;
+      const align = autoGrouping ? apiKeyActions?.alignAutoGrouping : undefined;
       if (status === "ready" && align) {
         try {
           await align(target.id);
+          if (force) await applyStagedQuietly();
         } catch {
-          // The layout is best-effort here: the read itself already stands, and
-          // the interval retries the alignment.
+          if (!silent) publish(translate("relay.autoGroupingFailed"));
         }
       }
       try {
@@ -993,7 +993,7 @@ export function StationAccountsPanel({
     .map((account) => `${account.id}:${account.loginStatus}:${account.loginObservedSecondsAgo !== null}:${account.passwordSaved}:${account.loginFailure ?? ""}:${account.loginFailureAt ?? ""}`)
     .join("\u001f");
   useEffect(() => {
-    if (busy) return;
+    if (busy || pendingAction === "add") return;
     for (const account of accountsRef.current) {
       const observed = account.loginObservedSecondsAgo;
       const recoveryNeeded = account.passwordSaved && observed !== null
@@ -1023,7 +1023,7 @@ export function StationAccountsPanel({
         if (signedIn && mounted.current) await refreshAccountResources(account, { silent: true });
       })();
     }
-  }, [busy, loading, sessionRecheckSeconds, mountProbeKey]);
+  }, [busy, loading, pendingAction, sessionRecheckSeconds, mountProbeKey]);
   // The add flow never reserves an account slot. The webview login runs
   // first (its own modal window over the workspace); Core creates the account
   // shell only when sign-in actually succeeds (pending_account), so a
@@ -1033,16 +1033,13 @@ export function StationAccountsPanel({
   const startPendingLogin = async (): Promise<void> => {
     setFormBusy(true);
     const pendingID = `login-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const stationType = station.type ?? await detectType?.(station.origin);
-    if (!stationType) {
-      setFormBusy(false);
-      publish(translate("relay.typeNotDetected"));
-      return;
-    }
-    // A station whose family is already known states its own path; a bare
-    // address resolves to the one every family agrees on (the form).
-    const signInPath = stationSurfacePath(stationSurfaces, stationType, "sign_in");
     try {
+      const stationType = station.type ?? await detectType?.(station.origin);
+      if (!stationType) {
+        publish(translate("relay.typeNotDetected"));
+        return;
+      }
+      const signInPath = stationSurfacePath(stationSurfaces, stationType, "sign_in");
       const result = await native.relayLogin({
         accountId: pendingID,
         type: stationType,
@@ -1057,10 +1054,22 @@ export function StationAccountsPanel({
         stationOrigin: station.origin,
       });
       if (!result) return;
-      setPendingAccountSelection(pendingID);
-      await refreshAccounts();
+      const snapshot = await refreshAccounts();
+      const landed = relayLoginLandedAccount(accountsFromSnapshot(snapshot ?? undefined), pendingID, station.origin, result.username);
+      if (!landed) {
+        publish(translate("relay.loginResourcesUnavailable"));
+        return;
+      }
+      // Core reuses the existing row when the same person signs in again.
+      // The mount probe may already have checked that row, so this action
+      // owns discovery and grouping for the new session.
+      checkedAccounts.current.set(landed.id, false);
+      setPendingAccountSelection(landed.id);
+      if (await refreshAccountResources(landed, { force: true }) !== "ready") {
+        publish(translate("relay.loginResourcesUnavailable"));
+      }
     } catch {
-      // A failed pending login leaves nothing behind and stays silent.
+      publish(translate("relay.operationFailed"));
     } finally {
       setFormBusy(false);
     }
@@ -1216,19 +1225,9 @@ export function StationAccountsPanel({
   // hand, unchecking it puts that preview away, and the layout itself is Core's
   // own alignment — reached by saving the switch.
   //
-  // The station is read whenever the window opens on an account whose 自动分组
-  // is on, even when the pane already holds a key list.  A checked switch is
-  // the user telling Core to keep one key per group, and this window is where
-  // they go to look at that layout — so it must show the layout the station
-  // actually has, not the reading some earlier pane action left behind.  That
-  // is the whole symptom of a rename: the station renames a group, the keys
-  // list it has not been re-read still shows the old shape, and the window says
-  // 自动分组 is on while showing a list that plainly is not aligned.  An account
-  // with the switch off is a different question — there is no layout to be
-  // wrong about — so it keeps the cheap opening that draws what the pane holds.
+  // Every opening refreshes account facts. Core reuses recent key catalogs
+  // and reads unknown or expired ones, including accounts without grouping.
   const alignAutoGroupingAction = apiKeyActions?.alignAutoGrouping;
-  const groupManagerHasUsableFacts = (current: RelayAccount): boolean =>
-    current.resourceStatus === "ready" && current.resources.length > 0;
   // 分组管理's own list is the account's real keys: 自动分组 checked is a
   // *preview* in the window, and unchecking it puts that preview away. So the
   // window never stages an aligned draft of its own — the one place the layout
@@ -1246,8 +1245,6 @@ export function StationAccountsPanel({
     // between two ticks does not wait up to half an hour to show the layout it
     // already claims to be keeping.
     const align = current.autoGrouping ? alignAutoGroupingAction : undefined;
-    const readsStation = !groupManagerHasUsableFacts(current) || Boolean(align);
-    if (!readsStation) return current;
     try {
       if (await refreshResources(current.id) !== "ready") return current;
       // The refresh reported what the station serves; alignment then stages the
@@ -1257,9 +1254,14 @@ export function StationAccountsPanel({
       // never written, and closing the sheet dropped them because the sheet's
       // own 保存并关闭 had no local edit to send.
       if (align) {
-        await align(current.id);
-        await applyStagedQuietly();
+        try {
+          await align(current.id);
+          await applyStagedQuietly();
+        } catch {
+          publish(translate("relay.autoGroupingFailed"));
+        }
       }
+      // A partial Apply still has real keys and catalogs to show.
       const snapshot = await refreshAccounts();
       return (snapshot ? accountsFromSnapshot(snapshot) : []).find((entry) => entry.id === current.id) ?? current;
     } catch {
@@ -1363,20 +1365,16 @@ export function StationAccountsPanel({
     // The window appears first and loads second, so a station round trip never
     // delays the sheet.  The rows open on the facts this pane holds, stay
     // read-only while the read is in flight, and take the account's own keys
-    // through the native update when they land.  The read runs whenever the
-    // account's 自动分组 is on: a checked switch means the layout Core is keeping
-    // is what this window exists to show, so the window asks the station for it
-    // even when the pane already holds a list — that list is what went stale
-    // when the station renamed a group.  A host without that update opens the
+    // through the native update when they land. A host without that update opens the
     // window on the loaded facts instead: the window there can only ever show
     // data that is already loaded.
     const update = native.updateGroupManager;
-    const shouldRead = !groupManagerHasUsableFacts(account) || Boolean(account.autoGrouping && alignAutoGroupingAction);
-    const pending = update && shouldRead ? loadGroupManagerAccount(account) : undefined;
+    const pending = update ? loadGroupManagerAccount(account) : undefined;
     let current = account;
     if (!update) current = await loadGroupManagerAccount(account);
     if (pending) {
       void pending.then((loaded) => {
+        current = loaded;
         const push = native.updateGroupManager;
         if (!push) return;
         void push(groupManagerSnapshot(loaded)).catch(() => {
@@ -1497,7 +1495,7 @@ export function StationAccountsPanel({
       const edits = await ask;
       if (!edits) return;
       setFormBusy(true);
-        let status = translate("common.saved");
+      let status = translate("common.saved");
       let close = true;
       try {
         await stageEdits(edits);
@@ -1746,7 +1744,7 @@ export type RelayWorkspaceBridge = {
    * so the sheet states the outcome and the pane it was opened from stays
    * silent about work it did not start.
    */
-  applyStagedQuietly: () => Promise<void>;
+  applyStagedQuietly: (domain?: "relay_accounts") => Promise<void>;
   apiKeyActions: RelayApiKeyActions;
 };
 

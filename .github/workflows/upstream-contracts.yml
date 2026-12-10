@@ -46,15 +46,3 @@ jobs:
         run: >
           node scripts/verify_connect_workbuddy.mjs
           "$RUNNER_TEMP/connect-workbuddy/lib/index.js"
-
-      # Qoder: the cosy client is found by shape, so a release that moves it
-      # must fail here rather than on the first request.
-      - name: Stage the latest Qoder package
-        run: >
-          uv run --no-project --python 3.12
-          scripts/update_connect_qoder.py
-          --output "$RUNNER_TEMP/connect-qoder"
-      - name: Verify the Qoder contract
-        run: >
-          node scripts/verify_connect_qoder.mjs
-          "$RUNNER_TEMP/connect-qoder/lib/index.js"

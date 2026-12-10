@@ -21,7 +21,7 @@ import re
 import unittest
 
 from young_router import browser_identity
-from young_router.core.domains.relay_accounts import RelayHTTPClient
+from young_router.core.domains.relay_accounts import RelayHTTPClient, RelaySessionRejectedError
 
 ROOT = Path(__file__).resolve().parent.parent
 IDENTITY_MODULE = ROOT / "young_router" / "browser_identity.py"
@@ -292,3 +292,139 @@ class DataPlaneUserAgentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Sub2APIRefreshTests(unittest.TestCase):
+    """A sub2api session renews through its cookie, and rotation must be kept.
+
+    Measured on ai.api-server.cc (2026-12-09): `/api/v1/auth/refresh` takes the
+    whole jar, a `X-CSRF-Token` matching the `sub2_csrf` cookie, and an empty
+    JSON body; the answer *replaces* `sub2_refresh`.  The station keeps one
+    refresh session per cookie, so returning the old jar handed the account a
+    token the station had already spent, and the next renewal answered
+    `401 refresh token has been reused` until the password was typed again.
+    """
+
+    class _Rotating:
+        def __init__(self) -> None:
+            self.requests: list[object] = []
+            self.bodies: list[bytes | None] = []
+            self.set_cookies = [
+                "sub2_refresh=rotated-one; Path=/api/v1/auth; HttpOnly; Secure",
+                "sub2_csrf=csrf-one; Path=/; Secure",
+            ]
+
+        def open(self, request: object, timeout: float | None = None) -> object:
+            import json as _json
+
+            self.requests.append(request)
+            self.bodies.append(getattr(request, "data", None))
+            headers = {str(key): str(value) for key, value in getattr(request, "headers").items()}
+            body = _json.dumps({
+                "success": True,
+                "data": {"access_token": f"token-{len(self.requests)}", "expires_in": 3600},
+            }).encode("utf-8")
+            return _StubResponse(200, _json.loads(body), headers=_SetCookieHeaders(self.set_cookies))
+
+    def test_a_renewal_keeps_the_rotated_refresh_cookie(self) -> None:
+        opener = Sub2APIRefreshTests._Rotating()
+        client = RelayHTTPClient(opener=opener)
+        session = {
+            "access_token": "expired",
+            "refresh_token": "",
+            "cookie": "sub2_refresh=first; sub2_csrf=csrf-zero",
+        }
+        renewed = client.refresh_sub2api_session("https://relay.example.test", session=session)
+
+        assert renewed is not None
+        self.assertEqual("token-1", renewed["access_token"])
+        self.assertIn("sub2_refresh=rotated-one", renewed["cookie"])
+        self.assertIn("sub2_csrf=csrf-one", renewed["cookie"])
+        self.assertNotIn("first", renewed["cookie"], "the spent refresh cookie was kept")
+        headers = {str(key).lower(): str(value) for key, value in getattr(opener.requests[0], "headers").items()}
+        self.assertEqual("csrf-zero", headers["x-csrf-token"])
+        self.assertEqual("https://relay.example.test", headers["origin"])
+        self.assertEqual({}, json.loads(opener.bodies[0] or b"{}"), "the renewal body must be empty JSON")
+
+    def test_a_renewal_the_station_refuses_is_not_asked_again_in_the_body_form(self) -> None:
+        import urllib.error
+
+        class Refusing:
+            def __init__(self) -> None:
+                self.requests: list[object] = []
+
+            def open(self, request: object, timeout: float | None = None) -> object:
+                self.requests.append(request)
+                raise urllib.error.HTTPError(
+                    getattr(request, "full_url"), 401, "Unauthorized", None,
+                    _BytesBody(json.dumps({"code": 401, "message": "refresh session is missing"}).encode("utf-8")),
+                )
+
+        opener = Refusing()
+        client = RelayHTTPClient(opener=opener)
+        with self.assertRaises(RelaySessionRejectedError):
+            client.refresh_sub2api_session(
+                "https://relay.example.test",
+                session={"cookie": "sub2_refresh=first; sub2_csrf=csrf-zero", "refresh_token": "body-token"},
+            )
+        self.assertEqual(1, len(opener.requests), "a refused session was asked twice")
+
+
+class _SetCookieHeaders:
+    def __init__(self, values: list[str]) -> None:
+        self._values = values
+
+    def get_all(self, name: str) -> list[str]:
+        return self._values if name.lower() == "set-cookie" else []
+
+
+class _BytesBody:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def read(self, _limit: int | None = None) -> bytes:
+        return self._payload
+
+    def close(self) -> None:
+        return None
+
+
+class AuthorizationCaptureScriptTests(unittest.TestCase):
+    """The header watcher must read a bearer value, on every host.
+
+    Measured on ai.api-server.cc (2026-12-09): the console keeps its session in
+    memory, so the `Authorization: Bearer <token>` header on its own reads is
+    the only credential the page leaves anywhere.  Each host embeds that watcher
+    in a different string literal -- a Python triple quote, a Swift multiline
+    literal, a C++ raw literal -- and the escaping differs by one level in each.
+    A watcher whose regex was copied between them matches nothing at all, which
+    is indistinguishable from a page that never sent a header.
+    """
+
+    def _python_regex(self) -> str:
+        from young_router.core import relay_browser
+
+        for line in relay_browser._AUTH_CAPTURE_SCRIPT.splitlines():
+            if "Bearer" in line:
+                return line.strip()
+        self.fail("the Core capture script does not read a bearer value")
+
+    def test_the_core_script_matches_a_bearer_value(self) -> None:
+        import re
+
+        line = self._python_regex()
+        self.assertIn("\\s+", line, "the Core regex must reach JavaScript as \\s")
+        pattern = re.compile(r"^Bearer\s+(\S+)$", re.IGNORECASE)
+        self.assertEqual("token-value", pattern.match("Bearer token-value").group(1))
+        self.assertIsNone(pattern.match("Basic token-value"))
+
+    def test_each_native_host_escapes_its_own_literal_once(self) -> None:
+        macos = MACOS_NATIVE.read_text(encoding="utf-8")
+        windows = WINDOWS_NATIVE.read_text(encoding="utf-8")
+        # A Swift multiline literal needs the backslash doubled; a raw C++
+        # literal must state it once.
+        self.assertIn("/^Bearer\\\\s+(\\\\S+)$/i", macos)
+        self.assertIn("/^Bearer\\s+(\\S+)$/i", windows)
+        # And each host offers what it observed to its probe.
+        self.assertIn('let observedToken = sessionAuthorization[originURL.host?.lowercased() ?? ""] ?? ""', macos)
+        self.assertIn("state->observed_authorization ? state->observed_authorization : access_token", windows)

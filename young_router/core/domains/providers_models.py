@@ -15,7 +15,6 @@ from pathlib import Path
 import re
 import socket
 import ssl
-import threading
 import time
 import urllib.error
 import urllib.request
@@ -54,15 +53,16 @@ from ...config.schema import (
 from ...adapters import llm_fingerprint as fingerprint_adapter
 from ...adapters import modelprint as modelprint_adapter
 from ...adapters import our_free_model as our_free_model_module
-from ...adapters import qoder as qoder_module
 from ...adapters import workbuddy as workbuddy_module
 from ... import adapters as managed_adapters
 from ...browser_identity import browser_request_headers
 from ...public_names import display_upstream_model, import_name_case, imported_public_name, public_name_key
 from ...values import explicit_bool
 from ...values import int_or_none as _int_or_none
-from ...api_base import api_base_for_surface, isolated_http_opener, normalize_configured_api_base, service_root
+from ...api_base import api_base_for_surface, infer_api_surface, isolated_http_opener, normalize_configured_api_base, service_root
 from ..entity_ops import EntityOp, entity_key, index_entities
+from .. import account_credits
+from ..oplog import note
 from ..security import (
     REDACT_TEXT,
     redact,
@@ -96,7 +96,7 @@ IMPORTED_MODEL_ORDER = 0
 # auth kinds and the provider id each one serves; everything below that reasons
 # about "an account whose own worker owns the credential" reads this list
 # instead of naming a product.
-_MANAGED_ACCOUNT_MODULES = (workbuddy_module, qoder_module)
+_MANAGED_ACCOUNT_MODULES = (workbuddy_module,)
 
 # The one field a managed lane's observation record carries that is not a fact
 # a pane draws.  Every read restamps it, so comparing it would make each poll
@@ -119,14 +119,9 @@ _ACCOUNT_OBSERVATION_ACTIONS = frozenset({
     "service_provider_auth_cancel",
     "service_provider_auth_logout",
     # The desktop-app lanes: each read answers the account question and, on the
-    # first one after a restart, is the only thing that ever observes it.  A
-    # Qoder PAT sign-in and sign-out are reads of that same account row.
+    # first one after a restart, is the only thing that ever observes it.
     "workbuddy_status",
     "workbuddy_models",
-    "qoder_status",
-    "qoder_models",
-    "qoder_login",
-    "qoder_logout",
 })
 
 def _public_name_for_lane_id(model_id: str, name_case: object = "lower") -> str:
@@ -321,7 +316,7 @@ def _environment_reference(name: str) -> str:
     value = os.environ.get(name, "").strip()
     if value:
         return value
-    for module in (workbuddy_module, qoder_module, our_free_model_module):
+    for module in (workbuddy_module, our_free_model_module):
         published = str(module.published_environment().get(name, "")).strip()
         if published:
             return published
@@ -568,7 +563,6 @@ class ProvidersModelsDomain:
         runtime_settings_path: Path | str | None = None,
         auth_manager: object | None = None,
         workbuddy: object | None = None,
-        qoder: object | None = None,
         our_free_model: object | None = None,
     ):
         self.config_path = Path(config_path).expanduser() if config_path else _default_provider_config_path()
@@ -579,7 +573,6 @@ class ProvidersModelsDomain:
         )
         self.auth_manager = auth_manager
         self.workbuddy = workbuddy
-        self.qoder = qoder
         self.our_free_model = our_free_model
         self._raw: dict[str, Any] = {}
         self._draft: dict[str, Any] = {}
@@ -597,13 +590,6 @@ class ProvidersModelsDomain:
         self._cosmetic_binding = False
         # Key values staged by a wizard for a provider it has not created yet.
         self._pending_provider_keys: dict[str, dict[str, str]] = {}
-        # Qoder PATs staged by the wizard's sign-in field, keyed by region.
-        # The value is moved to the worker's own store on sign-in and dropped
-        # from here on success.  The lock is separate from the store's because
-        # a sign-in runs outside that lock (it waits on a worker) while the
-        # staging and the snapshot read stay under it.
-        self._pending_qoder_pats: dict[str, str] = {}
-        self._qoder_pat_lock = threading.Lock()
         # Why the last relay-bound Apply refused, as secret-free rows the pane
         # can mark: a binding failure is a property of one relay key or one
         # linked route, and the pane must point at it instead of only stating
@@ -692,15 +678,6 @@ class ProvidersModelsDomain:
             self.workbuddy = WorkBuddyRuntime(_runtime_root_for_config(self.config_path))
         return self.workbuddy
 
-    def _qoder(self):
-        """The Qoder worker owner; created on demand for a bare domain."""
-
-        if self.qoder is None:
-            from ...adapters.qoder import QoderRuntime
-
-            self.qoder = QoderRuntime(_runtime_root_for_config(self.config_path))
-        return self.qoder
-
     def _our_free_model_runtime(self):
         """The Our Free Model worker owner; created on demand for a bare domain."""
 
@@ -734,9 +711,6 @@ class ProvidersModelsDomain:
     def _managed_account_runtime(self, module: Any) -> Any:
         """The runtime that owns one adapter module's worker."""
 
-        name = getattr(module, "__name__", "")
-        if name.endswith(".qoder"):
-            return self._qoder()
         return self._workbuddy()
 
     def _managed_account_remember(self, document: Mapping[str, Any]) -> None:
@@ -955,6 +929,16 @@ class ProvidersModelsDomain:
         surface, _mode = ProvidersModelsDomain._account_route_defaults(provider)
         if surface:
             return surface
+        # The address itself can name the wire: an Anthropic-compatible root
+        # (``https://api.minimax.cn/anthropic``) serves Messages for every model
+        # under it, including ones whose names say nothing about a protocol.
+        # The model-name heuristic is only the fallback for a base that names
+        # no surface of its own.
+        base_surface = infer_api_surface(str(model.get("api_base", "")).strip()) or infer_api_surface(
+            ProvidersModelsDomain._provider_api_base(provider)
+        )
+        if base_surface:
+            return base_surface
         return infer_upstream_fallback_surface(model.get("litellm_model"))
 
     @staticmethod
@@ -972,7 +956,7 @@ class ProvidersModelsDomain:
         auth_kind = ProvidersModelsDomain._provider_auth_state(provider)["kind"]
         if auth_kind == "openai_login":
             return "openai/responses", "fixed"
-        if auth_kind in workbuddy_module.WORKBUDDY_AUTH_KINDS or auth_kind in qoder_module.QODER_AUTH_KINDS:
+        if auth_kind in workbuddy_module.WORKBUDDY_AUTH_KINDS:
             # Both workers mount Chat Completions alone, so a route on one of
             # these accounts never probes a Responses endpoint that cannot
             # exist.
@@ -1710,14 +1694,12 @@ class ProvidersModelsDomain:
         """
 
         has_last_operation = hasattr(self, "_last_operation")
-        with self._qoder_pat_lock:
-            pending_qoder_pats = copy.deepcopy(self._pending_qoder_pats)
         return {
             "raw": copy.deepcopy(self._raw),
             "draft": copy.deepcopy(self._draft),
             "pending_provider_keys": copy.deepcopy(self._pending_provider_keys),
-            "pending_qoder_pats": pending_qoder_pats,
             "probe_overlay": copy.deepcopy(self._probe_overlay),
+            "binding_issues": copy.deepcopy(self._binding_issues),
             "disk_revision": copy.deepcopy(self._disk_revision),
             "exists": self._exists,
             "provider_editor_ids": copy.deepcopy(self._provider_editor_ids),
@@ -1738,9 +1720,8 @@ class ProvidersModelsDomain:
         self._validation_cache = None
         self._render_snapshot = None
         self._pending_provider_keys = copy.deepcopy(checkpoint.get("pending_provider_keys", {}))
-        with self._qoder_pat_lock:
-            self._pending_qoder_pats = copy.deepcopy(checkpoint.get("pending_qoder_pats", {}))
         self._probe_overlay = copy.deepcopy(checkpoint["probe_overlay"])
+        self._binding_issues = copy.deepcopy(checkpoint["binding_issues"])
         self._disk_revision = copy.deepcopy(checkpoint["disk_revision"])
         self._exists = bool(checkpoint["exists"])
         self._provider_editor_ids = copy.deepcopy(checkpoint["provider_editor_ids"])
@@ -2085,7 +2066,7 @@ class ProvidersModelsDomain:
         cls,
         payload: object,
     ) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, int]] | None:
-        if not isinstance(payload, Mapping):
+        if not isinstance(payload, Mapping) or payload.get("error") or payload.get("success") is False:
             return None
         data = payload.get("data")
         if not isinstance(data, list):
@@ -2133,6 +2114,8 @@ class ProvidersModelsDomain:
             candidates.append(candidate)
             if len(candidates) >= cls._MAX_MODEL_CANDIDATES:
                 break
+        if data and not candidates:
+            return None
         return candidates, capabilities, windows
 
     @classmethod
@@ -2161,11 +2144,14 @@ class ProvidersModelsDomain:
         provider: Mapping[str, Any],
         provider_id: str,
         api_key_name: str | None = None,
+        *,
+        account_headers: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """Fetch one standard `/v1/models` list without exposing remote details."""
 
         selected_key_name, credential = self._provider_credential(provider, api_key_name)
-        endpoint = self._model_endpoint(self._provider_api_base(provider))
+        api_base = self._provider_api_base(provider)
+        endpoint = self._model_endpoint(api_base)
         summary: dict[str, Any] = {
             "operation": "fetch_models",
             "provider_id": provider_id,
@@ -2182,15 +2168,26 @@ class ProvidersModelsDomain:
                 "model_count": 0,
             }
 
+        headers = browser_request_headers()
+        if account_headers:
+            headers.update(account_headers)
+        if credential:
+            if infer_api_surface(api_base) == "anthropic":
+                # Anthropic-compatible roots authenticate with the Messages
+                # wire's own header.  MiniMax's documented list endpoint under
+                # ``/anthropic`` accepts ``X-Api-Key`` and answered Bearer with
+                # a rejection, so the wizard could not list its models even
+                # though the same key and base served Messages.
+                headers["X-Api-Key"] = credential
+                headers.setdefault("anthropic-version", "2023-06-01")
+            else:
+                headers["Authorization"] = f"Bearer {credential}"
         # The request owns the endpoint and credential selected before lending
         # the lane. Edits during the read cannot redirect this credential.
         with self._io_gate():
-            return self._read_provider_models(endpoint, credential, summary)
+            return self._read_provider_models(endpoint, headers, summary)
 
-    def _read_provider_models(self, endpoint: str, credential: str, summary: dict[str, Any]) -> dict[str, Any]:
-        headers = browser_request_headers()
-        if credential:
-            headers["Authorization"] = f"Bearer {credential}"
+    def _read_provider_models(self, endpoint: str, headers: Mapping[str, str], summary: dict[str, Any]) -> dict[str, Any]:
         request = urllib.request.Request(endpoint, headers=headers, method="GET")
         # An edge that drops a fresh connection answers the retry, so a single
         # reset must not be reported as an unreachable provider: the same
@@ -2535,8 +2532,16 @@ class ProvidersModelsDomain:
             "api_keys": [{"name": slot["name"], "value": credential.strip()}],
         }
 
-    def read_relay_model_list(self, imported: Mapping[str, Any], target: Mapping[str, Any]) -> dict[str, Any]:
-        summary = self._fetch_provider_models(target, imported["provider_id"], imported["api_key_name"])
+    def read_relay_model_list(
+        self,
+        imported: Mapping[str, Any],
+        target: Mapping[str, Any],
+        *,
+        account_headers: Mapping[str, str],
+    ) -> dict[str, Any]:
+        summary = self._fetch_provider_models(
+            target, imported["provider_id"], imported["api_key_name"], account_headers=account_headers,
+        )
         editor_id = target["provider_editor_id"]
         provider = self._draft["providers"][self._provider_index({"provider_id": editor_id})]
         slot = next((key for key in self._provider_api_keys(provider) if key["id"] == imported["slot_id"]), None)
@@ -5189,10 +5194,10 @@ class ProvidersModelsDomain:
             model: dict[str, Any] = {
                 # The catalog's own public name when it states one that differs
                 # from the id it is called by, filed under the import spelling.
-                # Qoder's roster is exactly that shape: `qmodel_38max` is the
-                # wire key, `Qwen3.8-Max` is the label the catalog shows — so the
-                # row is `qwen3.8-max`, the upstream keeps `qmodel_38max`, and a
-                # client types the one spelling every route of the model shares.
+                # A roster can state a wire key apart from the label the
+                # catalog shows, so the row takes the label and the upstream
+                # keeps its own key; a client types the one spelling every
+                # route of the model shares.
                 "name": name,
                 "upstream_model": model_id,
                 "enabled": True,
@@ -5373,132 +5378,6 @@ class ProvidersModelsDomain:
             "operation": action,
             "provider": provider_id,
             "display_name": workbuddy_module.WORKBUDDY_DISPLAY_NAMES[provider_id],
-            **document,
-        }
-
-    def _qoder_operation(self, action: str, data: Mapping[str, Any]) -> None:
-        """Answer the wizard's Qoder account and catalog questions.
-
-        A Qoder region is served by the account the Qoder desktop app is signed
-        into — the worker reads that app's own session, so adding the provider
-        asks for nothing.  A pasted PAT is the *override*: it wins over the
-        app's session, is verified against the region's gateway before it is
-        stored, and a wrong paste is refused here rather than on the first chat
-        turn.  The rest of the actions are reads.
-        """
-
-        try:
-            provider_id = qoder_module.validated_provider(
-                data.get("provider", qoder_module.QODER_PROVIDER)
-            )
-        except ValueError:
-            raise DomainError("The requested Qoder provider is unavailable") from None
-        runtime = self._qoder()
-        if action == "qoder_open_app":
-            # The sign-in happens in the Qoder desktop app; this hand-off is
-            # all this app can do for a region that app is not signed into.
-            try:
-                with self._io_gate():
-                    document = runtime.open_desktop_app(provider_id)
-            except Exception:
-                raise DomainError("The Qoder desktop app could not be opened") from None
-            self._last_operation = {
-                "operation": action,
-                "provider": provider_id,
-                "display_name": qoder_module.QODER_DISPLAY_NAMES[provider_id],
-                "app_name": document.get("app_name", ""),
-                "app_path": document.get("app_path", ""),
-                "installed": document.get("installed") is True,
-                "opened": document.get("opened") is True,
-            }
-            return
-        if action in {"qoder_login", "qoder_logout"}:
-            try:
-                if action == "qoder_login":
-                    secret_target = str(data.get("secret_target", "")).strip()
-                    if secret_target and secret_target != provider_id:
-                        # A PAT staged for one region must never sign in the
-                        # other: the two gateways keep separate accounts.
-                        raise DomainError("The Qoder PAT target does not match the provider")
-                    with self._qoder_pat_lock:
-                        pat = (
-                            self._pending_qoder_pats.get(secret_target, "")
-                            if secret_target
-                            else str(data.get("pat", ""))
-                        )
-                    with self._io_gate():
-                        document = runtime.login(provider_id, pat)
-                    # The worker keeps the PAT; this draft copy has no second
-                    # use after a successful sign-in.  A refused one stays so
-                    # the field's retry still has a value to hand over — the
-                    # native field is not re-staged by a second press.
-                    if secret_target:
-                        with self._qoder_pat_lock:
-                            if self._pending_qoder_pats.get(secret_target) == pat:
-                                self._pending_qoder_pats.pop(secret_target, None)
-                else:
-                    with self._io_gate():
-                        document = runtime.logout(provider_id)
-            except Exception as exc:
-                raise DomainError(
-                    f"The Qoder account could not be changed: {safe_exception_message(exc)}"
-                ) from None
-            status = document.get("status")
-            if isinstance(status, Mapping):
-                self._managed_account_remember({"providers": {provider_id: status}})
-            self._last_operation = {
-                "operation": action,
-                "provider": provider_id,
-                "display_name": qoder_module.QODER_DISPLAY_NAMES[provider_id],
-                "available": document.get("available") is not False,
-                "status": dict(status) if isinstance(status, Mapping) else {},
-            }
-            if action == "qoder_logout":
-                # What is left after forgetting the pasted PAT: the desktop
-                # app's own sign-in, which this app cannot end.
-                self._last_operation["removed"] = document.get("removed") is True
-                self._last_operation["app_session"] = document.get("app_session") is True
-            return
-        try:
-            if action == "qoder_status":
-                # The worker starts, exchanges a jobToken and reads the credit,
-                # so a window that already covers this account answers from the
-                # observation instead; the section's own 刷新 always reads.
-                refresh = bool(data.get("refresh"))
-                if not refresh:
-                    remembered = self._workbuddy_recent_status(provider_id)
-                    if remembered is not None:
-                        self._last_operation = {
-                            "operation": action,
-                            "available": True,
-                            "detail": "",
-                            "providers": dict(remembered["providers"]),
-                            "remembered": True,
-                        }
-                        return
-                with self._io_gate():
-                    document = runtime.status(refresh=refresh)
-                providers = document.get("providers")
-                self._managed_account_remember(document)
-                self._last_operation = {
-                    "operation": action,
-                    "available": document.get("available") is True,
-                    "detail": str(document.get("detail", "")),
-                    "providers": dict(providers) if isinstance(providers, Mapping) else {},
-                }
-                return
-            with self._io_gate():
-                document = runtime.models(provider_id, refresh=bool(data.get("refresh", False)))
-        except Exception:
-            raise DomainError("The Qoder integration is unavailable") from None
-        self._managed_account_remember({"providers": {provider_id: document.get("status")}})
-        self._remember_published_rates(provider_id, document.get("models"))
-        self._remember_published_windows(provider_id, document.get("models"))
-        self._remember_published_reasoning(provider_id, document.get("models"))
-        self._last_operation = {
-            "operation": action,
-            "provider": provider_id,
-            "display_name": qoder_module.QODER_DISPLAY_NAMES[provider_id],
             **document,
         }
 
@@ -5718,6 +5597,22 @@ class ProvidersModelsDomain:
                 rates[model_id] = float(rate)
         if rates:
             self._published_rates[provider_id] = rates
+            self._publish_published_rates(provider_id, rates)
+
+    def _publish_published_rates(self, provider_id: str, rates: Mapping[str, float]) -> None:
+        """Keep the proxy's credit gate on the rates this account last published.
+
+        A zero credit only excludes priced routes, and this map is where the
+        account says which of its models cost nothing.  Publishing it beside
+        the credit keeps the two statements from disagreeing: an unpriced
+        route is not read as free, and a stated zero rate is not read as
+        absent.
+        """
+
+        try:
+            account_credits.observe_rates(self.config_path, provider_id=provider_id, rates=rates)
+        except Exception:
+            note("managed account rate observation could not be published")
 
     def _remember_published_windows(self, provider_id: str, models: object) -> None:
         """Remember the context window one account's catalog states per model.
@@ -6238,6 +6133,33 @@ class ProvidersModelsDomain:
             "credits": credits,
             "observed_at": time.time(),
         }
+        self._publish_account_credits(provider_id, auth, state, stated_credits)
+
+    def _publish_account_credits(
+        self,
+        provider_id: str,
+        auth: Mapping[str, Any],
+        state: str,
+        credits: object,
+    ) -> None:
+        """Keep the proxy's credit gate on the last number a read stated.
+
+        The proxy serves the routes and Core owns the worker that can answer
+        the account's remaining credit, so the observation is published where
+        both processes can read it.  Only the number and its stamp travel; a
+        signed-out account publishes no spendable credit.
+        """
+
+        try:
+            account_credits.observe_credits(
+                self.config_path,
+                provider_id=provider_id,
+                auth_kind=str(auth.get("kind", "")),
+                state=state,
+                credits=credits,
+            )
+        except Exception:
+            note("managed account credit observation could not be published")
 
     def _managed_observed_age_seconds(self, auth: Mapping[str, Any]) -> float | None:
         """How long ago one provider's account was last read, or ``None``.
@@ -6265,7 +6187,7 @@ class ProvidersModelsDomain:
     def _provider_auth_configured(
         self, provider: Mapping[str, Any], auth: Mapping[str, Any], *, allow_live: bool = False
     ) -> bool:
-        if auth.get("kind") in workbuddy_module.WORKBUDDY_AUTH_KINDS or auth.get("kind") in qoder_module.QODER_AUTH_KINDS:
+        if auth.get("kind") in workbuddy_module.WORKBUDDY_AUTH_KINDS:
             return self._managed_projection_status(auth, allow_live=allow_live)[1]
         if auth.get("kind") in our_free_model_module.OUR_FREE_MODEL_AUTH_KINDS:
             # This lane authenticates itself: there is no credential of the
@@ -6553,17 +6475,13 @@ class ProvidersModelsDomain:
                     cls._provider_accounts(provider)
                     or [{"ref": credential_ref, "label": ""}],
                 )
-        elif auth_kind in workbuddy_module.WORKBUDDY_AUTH_KINDS or auth_kind in qoder_module.QODER_AUTH_KINDS:
+        elif auth_kind in workbuddy_module.WORKBUDDY_AUTH_KINDS:
             # The provider points at this Core's own loopback worker, never at
             # the product's upstream: the worker owns the credential, the
             # request fingerprint, and every wire quirk.  Both the base URL and
             # the key stay environment references, so the worker port and its
             # bearer never enter config.yaml.
-            module = (
-                qoder_module
-                if auth_kind in qoder_module.QODER_AUTH_KINDS
-                else workbuddy_module
-            )
+            module = workbuddy_module
             provider_id = module.AUTH_KIND_TO_PROVIDER[auth_kind]
             provider["api_base"] = module.api_base_reference(provider_id)
             cls._sync_primary_api_key(
@@ -6608,12 +6526,12 @@ class ProvidersModelsDomain:
             keys[0]
             if auth_kind in {
                 *workbuddy_module.WORKBUDDY_AUTH_KINDS,
-                *qoder_module.QODER_AUTH_KINDS,
                 *our_free_model_module.OUR_FREE_MODEL_AUTH_KINDS,
             } and keys
             else None
         )
         default_surface, default_mode = cls._account_route_defaults(provider)
+        provider_base_surface = infer_api_surface(cls._provider_api_base(provider))
         for model in models:
             if not isinstance(model, dict):
                 continue
@@ -6626,8 +6544,10 @@ class ProvidersModelsDomain:
             if default_surface and not str(model.get("upstream_url_surface", "")).strip():
                 model["upstream_url_surface"] = default_surface
             if not str(model.get("upstream_url_surface", "")).strip():
-                model["upstream_url_surface"] = infer_upstream_fallback_surface(
-                    model.get("litellm_model")
+                model["upstream_url_surface"] = (
+                    infer_api_surface(str(model.get("api_base", "")).strip())
+                    or provider_base_surface
+                    or infer_upstream_fallback_surface(model.get("litellm_model"))
                 )
             if not str(model.get("upstream_protocol_mode", "")).strip():
                 # A provider that owns its transport states one mode for all of
@@ -7388,7 +7308,6 @@ class ProvidersModelsDomain:
         {
             "openai_login",
             *workbuddy_module.WORKBUDDY_AUTH_KINDS,
-            *qoder_module.QODER_AUTH_KINDS,
             *our_free_model_module.OUR_FREE_MODEL_AUTH_KINDS,
         }
     )
@@ -7409,14 +7328,6 @@ class ProvidersModelsDomain:
         },
         workbuddy_module.WORKBUDDY_GLOBAL_AUTH_KIND: {
             "name": workbuddy_module.WORKBUDDY_DISPLAY_NAMES[workbuddy_module.WORKBUDDY_GLOBAL_PROVIDER],
-        },
-        # Qoder carries no default model either: its account's own catalog is
-        # the roster, and the PAT is what the row's routes bill through.
-        qoder_module.QODER_AUTH_KIND: {
-            "name": qoder_module.QODER_DISPLAY_NAMES[qoder_module.QODER_PROVIDER],
-        },
-        qoder_module.QODER_GLOBAL_AUTH_KIND: {
-            "name": qoder_module.QODER_DISPLAY_NAMES[qoder_module.QODER_GLOBAL_PROVIDER],
         },
         # Our Free Model carries no default model: the staged adapter's own
         # catalog is the roster, so a newly added lane imports exactly what the
@@ -7537,7 +7448,6 @@ class ProvidersModelsDomain:
                 raise DomainError("Service provider models must be objects")
         if catalog_picks is not None and not (
             kind in workbuddy_module.WORKBUDDY_AUTH_KINDS
-            or kind in qoder_module.QODER_AUTH_KINDS
         ):
             raise DomainError("The selected provider publishes no catalog of its own")
         if catalog_picks is not None:
@@ -7551,7 +7461,6 @@ class ProvidersModelsDomain:
             )
         elif raw_models is None and (
             kind in workbuddy_module.WORKBUDDY_AUTH_KINDS
-            or kind in qoder_module.QODER_AUTH_KINDS
         ):
             # A managed account owns no free-text roster: its integration's
             # live catalog is the source of truth.  A create that states its
@@ -7614,9 +7523,15 @@ class ProvidersModelsDomain:
         self._apply_auth_to_models(provider, kind)
         self._register_new_provider(provider)
         self._draft["providers"].append(provider)
+        added = self._safe_provider(provider, len(self._draft["providers"]) - 1)
         self._last_operation = {
             "operation": "service_provider_add",
-            "provider_id": self._safe_provider(provider, len(self._draft["providers"]) - 1)["id"],
+            "provider_id": added["id"],
+            # The row's identity, distinct from the name a user may change:
+            # the wizard selects and focuses the provider it just made by this
+            # id, and the pane's selection compares editor ids.  Without it the
+            # create answered with a display name the selection could not match.
+            "editor_id": added["editor_id"],
             "auth_kind": kind,
             # Creating the entry just read the account live (the catalog import
             # above, or the signed-in check that refuses a signed-out app), so
@@ -7731,26 +7646,37 @@ class ProvidersModelsDomain:
             if isinstance(getattr(self, "_last_operation", None), dict):
                 self._last_operation["operation"] = action
             return
-        if action in {"service_provider_delete", "service_delete_provider"}:
-            index = self._service_provider_index(data)
-            removed = self._draft["providers"][index]
-            removed_id = self._safe_provider(removed, index)["id"]
-            removed_auth = self._provider_auth_state(removed)
-            self._draft["providers"].pop(index)
-            if isinstance(removed, Mapping):
-                self._probe_overlay.pop(str(removed.get("name", "")).strip(), None)
-                for entry in self._provider_accounts(removed):
-                    try:
-                        self._auth_manager().logout(removed_auth["kind"], entry["ref"])
-                    except Exception:
-                        pass
-            self._last_operation = {
-                "operation": "service_provider_delete",
-                "provider_id": removed_id,
-                "auth_kind": removed_auth["kind"],
-            }
-            return
         raise DomainError("The requested service provider action is unavailable")
+
+    def stage_provider_delete(self, payload: object, *, service_provider: bool) -> tuple[dict[str, str], tuple[str, ...]]:
+        """Stage the removal and return its private credential cleanup work."""
+
+        data = _mapping(payload or {})
+        index = self._service_provider_index(data) if service_provider else self._provider_index(data)
+        provider = self._draft["providers"][index]
+        auth = self._provider_auth_state(provider)
+        if not service_provider and auth["kind"] != "api_key":
+            raise DomainError("Login providers are managed in Service Provider Management")
+        provider_id = self._editor_id(provider)
+        self._draft["providers"].pop(index)
+        self._probe_overlay.pop(str(provider.get("name", "")).strip(), None)
+        self._last_operation = {
+            "operation": "service_provider_delete" if service_provider else "provider_delete",
+            "provider_id": provider_id,
+            "auth_kind": auth["kind"],
+        }
+        self.revision += 1
+        refs = tuple(entry["ref"] for entry in self._provider_accounts(provider)) if service_provider else ()
+        return self._last_operation, refs
+
+    def cleanup_deleted_provider_auth(self, kind: str, refs: tuple[str, ...]) -> None:
+        """Forget a deleted provider's credentials after the commit succeeds."""
+
+        for ref in refs:
+            try:
+                self._auth_manager().logout(kind, ref)
+            except Exception:
+                pass
 
     def _dispatch_provider(self, action: str, data: Mapping[str, Any]) -> None:
         providers = self._draft["providers"]
@@ -7973,23 +7899,6 @@ class ProvidersModelsDomain:
             self._sync_primary_api_key(provider, [])
             self._forget_provider_probe_results(provider)
             providers[index] = provider
-            return
-        if action in {"provider_delete", "delete_provider"}:
-            provider_index = self._provider_index(data)
-            if self._provider_auth_state(providers[provider_index])["kind"] != "api_key":
-                raise DomainError(
-                    "Login providers are managed in Service Provider Management"
-                )
-            removed = providers.pop(provider_index)
-            if isinstance(removed, Mapping):
-                name = str(removed.get("name", "")).strip()
-                self._probe_overlay.pop(name, None)
-                auth = self._provider_auth_state(removed)
-                if auth["kind"] != "api_key":
-                    try:
-                        self._auth_manager().logout(auth["kind"], auth["credential_ref"])
-                    except Exception:
-                        pass
             return
         if action in {"provider_move", "move_provider"}:
             source = data.get("from", data.get("source"))
@@ -11045,6 +10954,9 @@ class ProvidersModelsDomain:
     def dispatch(self, action: str, payload: object | None = None) -> dict[str, Any]:
         name = _action_name(action)
         data = _mapping(payload or {})
+        if name in {"provider_delete", "delete_provider", "service_provider_delete", "service_delete_provider"}:
+            summary, _ = self.stage_provider_delete(data, service_provider=name in {"service_provider_delete", "service_delete_provider"})
+            return {**self.snapshot(), "operation_summary": dict(summary)}
         auth_status_draft_before = (
             copy.deepcopy(self._draft)
             if name in {"provider_auth_status", "service_provider_auth_status"}
@@ -11090,8 +11002,6 @@ class ProvidersModelsDomain:
             # A discarded draft takes the wizard keys staged for it: nothing
             # is reserved for a provider that will never be created.
             self._pending_provider_keys.clear()
-            with self._qoder_pat_lock:
-                self._pending_qoder_pats.clear()
             # ...and it takes the relay-binding marks that described it.  Those
             # marks name the key or route a failed write refused, and a
             # discarded draft has no such write left to explain: keeping them
@@ -11106,8 +11016,6 @@ class ProvidersModelsDomain:
             self._delete_public_model(data)
         elif name in {"workbuddy_status", "workbuddy_models", "workbuddy_login"}:
             self._workbuddy_operation(name, data)
-        elif name in {"qoder_status", "qoder_models", "qoder_login", "qoder_logout", "qoder_open_app"}:
-            self._qoder_operation(name, data)
         elif name in {"our_free_model_status", "our_free_model_models"}:
             self._our_free_model_operation(name, data)
         elif name in {"provider_auth_start", "provider_auth_cancel", "provider_auth_logout", "provider_auth_status"}:
@@ -11115,7 +11023,6 @@ class ProvidersModelsDomain:
         elif name.startswith("service_provider_") or name in {
             "service_add_provider",
             "service_patch_provider",
-            "service_delete_provider",
             "service_activate_provider",
         }:
             self._dispatch_service_provider(name, data)
@@ -11127,7 +11034,7 @@ class ProvidersModelsDomain:
             )
             if self._last_operation["issues"]:
                 raise DomainError("Relay dependency policy could not be applied")
-        elif name.startswith("provider_") or name in {"add_provider", "patch_provider", "delete_provider", "move_provider", "clear_provider_key"}:
+        elif name.startswith("provider_") or name in {"add_provider", "patch_provider", "move_provider", "clear_provider_key"}:
             self._dispatch_provider(name, data)
         elif name.startswith("model_") or name in {"add_model", "patch_model", "delete_model", "move_model"}:
             self._dispatch_model(name, data)
@@ -11138,7 +11045,7 @@ class ProvidersModelsDomain:
         if name in _ACCOUNT_OBSERVATION_ACTIONS:
             # Every action that answers the account question can move a row, not
             # only the OpenAI status poll: 重新登录 itself is what turns 登录已过期
-            # into 正在等待登录, and a WorkBuddy/Qoder read is the only thing that
+            # into 正在等待登录, and a WorkBuddy read is the only thing that
             # ever learns whether the desktop app is signed in.  The marker
             # starts from this action's own answer, so a mark left by an earlier
             # one can never make an unchanged read look like news.
@@ -11178,7 +11085,7 @@ class ProvidersModelsDomain:
         change: the baseline recorded by ``snapshot`` keeps just these, and
         comparing a narrow record to a wide one marked every poll as news.
 
-        A managed lane (WorkBuddy, Qoder) belongs here for the same reason
+        A managed lane (WorkBuddy) belongs here for the same reason
         OpenAI's accounts do: its row's ``auth_status`` is the only thing the
         model pane reads before it offers 获取模型, and the read that learns it
         stages no draft.  Leaving it out meant the projection memoized on the
@@ -11249,11 +11156,6 @@ class ProvidersModelsDomain:
     def secret_present(self, field: str, target: str | None = None) -> bool:
         if field == "import_link" and target is None:
             return False
-        if field == "qoder_pat":
-            if not isinstance(target, str):
-                raise DomainError("The requested secret field is unavailable")
-            with self._qoder_pat_lock:
-                return bool(self._pending_qoder_pats.get(target, "").strip())
         if field != "api_key" or not isinstance(target, str):
             raise DomainError("The requested secret field is unavailable")
         pending = self._pending_secret_target(target)
@@ -11304,16 +11206,6 @@ class ProvidersModelsDomain:
             if not value:
                 raise DomainError("The provider import link is unavailable")
             self._import_link(value)
-            self.revision += 1
-            return
-        if field == "qoder_pat":
-            if not isinstance(target, str) or target not in qoder_module.QODER_PROVIDERS:
-                raise DomainError("The requested secret field is unavailable")
-            with self._qoder_pat_lock:
-                if value.strip():
-                    self._pending_qoder_pats[target] = value
-                else:
-                    self._pending_qoder_pats.pop(target, None)
             self.revision += 1
             return
         if field != "api_key" or not isinstance(target, str):

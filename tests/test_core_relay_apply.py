@@ -39,8 +39,8 @@ class StatefulRelayHTTPClient:
             }
         if path == "/api/v1/groups/rates":
             return {"data": {}}
-        if path == "/api/v1/channels/available":
-            return {"data": [{"platforms": [{"supported_models": list(self.models)}]}]}
+        if path == "/v1/models":
+            return {"data": [{"id": name} for name in self.models]}
         raise AssertionError(f"unexpected relay path: {path}")
 
     def post(

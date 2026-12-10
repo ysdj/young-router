@@ -929,9 +929,9 @@ class WorkBuddyProviderTests(unittest.TestCase):
         acts on has to survive it.  ``auth_observed`` did not: the pane's
         account row could only state what its own live read landed, so a read it
         gave up on rendered as "the desktop app is not signed in" while the
-        worker was answering ``signed-in`` -- the shape reported on lv for
-        Qoder, whose sign-in there is a seeded file rather than an app that
-        machine can open.  A provider nothing has read states no observation at
+        worker was answering ``signed-in`` -- the shape reported on lv for a
+        seeded account whose sign-in is a file rather than an app that machine
+        can open.  A provider nothing has read states no observation at
         all, so the row cannot mistake "never read" for a signed-in account.
         """
 
@@ -1015,7 +1015,7 @@ class WorkBuddyProviderTests(unittest.TestCase):
     def test_a_read_that_answers_the_account_republishes_the_row_it_changed(self) -> None:
         """获取模型 is offered by the row a read just signed in, not by a later edit.
 
-        A WorkBuddy/Qoder read stages no draft, so whether it moved a row a
+        A WorkBuddy read stages no draft, so whether it moved a row a
         window draws is answered by ``take_auth_observation_change`` rather than
         by the document.  That answer covered only OpenAI's accounts, so the
         projection memoized on the shared revision kept reporting 未登录 (and no
@@ -1629,11 +1629,9 @@ class WorkBuddyModuleTests(unittest.TestCase):
         # Every bundled worker that serves a model endpoint publishes its own
         # reference, and the registry is their union -- naming one product here
         # would be exactly the coupling this rule exists to prevent.
-        from young_router.adapters import qoder as qoder_module
-
         expected = frozenset(
             f"os.environ/{name}"
-            for module in (workbuddy_module, qoder_module, our_free_model_module)
+            for module in (workbuddy_module, our_free_model_module)
             for name in module.API_BASE_ENV.values()
         )
         self.assertEqual(adapters.managed_base_references(), expected)

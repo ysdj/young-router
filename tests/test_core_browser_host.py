@@ -1713,6 +1713,43 @@ class BrowserRelaySignInTests(unittest.TestCase):
         self.assertEqual("signed_in", outcome["status"])
         self.assertEqual(2, len(asked))
 
+    def test_a_console_that_keeps_its_token_in_memory_still_signs_in(self) -> None:
+        """The page's own `Authorization` header is a session this app can read.
+
+        Measured on ai.api-server.cc (a sub2api fork, 2026-12-09): the sign-in
+        answer carried `access_token` in its body, the console kept it in a
+        variable, and every read travelled as `Authorization: Bearer <token>`.
+        Local storage held nothing at all -- no `auth_token`, no `auth_user` --
+        and the jar held only the HttpOnly refresh cookie, so `/api/v1/auth/me`
+        answered `401 Authorization header is required` however long the window
+        stayed open.  The token the page sent is the missing credential.
+        """
+
+        class Browser:
+            captured_access_token = "in-memory-token-eeeeeeee"
+
+            def cookies(self) -> list[object]:
+                return []
+
+            def storage(self) -> dict[str, str]:
+                return {}
+
+        entry = {"browser": Browser(), "origin": "https://relay.example.test", "type": "sub2api", "last_cookie": ""}
+        offered: list[str] = []
+
+        def verify(**arguments: str) -> object:
+            offered.append(arguments["access_token"])
+            return {"username": "window-user", "cookie": "", "user_id": "336", "access_token": arguments["access_token"]}
+
+        with mock.patch.object(self.relay, "verify_browser_session", verify), mock.patch.object(
+            self.core, "_accept_browser_session", lambda _entry, verified: {"status": "signed_in", **verified}
+        ):
+            outcome = self.core._verify_browser_jar("login", entry)
+
+        assert outcome is not None
+        self.assertEqual("signed_in", outcome["status"])
+        self.assertEqual(["in-memory-token-eeeeeeee"], offered)
+
     def test_a_jar_the_station_refused_is_not_offered_twice(self) -> None:
         from young_router.core.domains.relay_accounts import RelaySessionRejectedError
 

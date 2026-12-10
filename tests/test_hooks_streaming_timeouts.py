@@ -2766,6 +2766,15 @@ class HookStreamingHedgeTests(HookTestCase):
         )
 
     async def test_a_failed_hedge_leaves_the_first_attempt_running(self) -> None:
+        """A sibling that dies is not the turn's failure, and not its end.
+
+        The primary keeps running and its frames are the answer.  The sibling's
+        slot comes back with it (``_release_head_hedge_race``), so the turn
+        asks one replacement instead of waiting out a budget on a route that
+        may never answer -- live 2026-12-09, where the only sibling was refused
+        at +54 s and the client then waited another 66 s for nothing.
+        """
+
         hooks, proxy_server = load_hook_module()
         calls = []
 
@@ -2792,7 +2801,8 @@ class HookStreamingHedgeTests(HookTestCase):
             )
         ]
 
-        self.assertEqual(len(calls), 1)
+        # The race and its one replacement; a dead sibling does not buy more.
+        self.assertEqual(len(calls), hooks._HEAD_HEDGE_MAX_SIBLINGS)
         self.assertIn(
             "primary answer",
             [chunk.get("delta") for chunk in chunks if chunk.get("delta")],
@@ -3138,6 +3148,59 @@ class HookHeadHedgeTests(HookTestCase):
             "a head-race loss must not inherit the heavy-replay 1800 s park",
         )
 
+    async def test_a_client_leaving_after_the_hedge_charges_the_stalled_primary(
+        self,
+    ) -> None:
+        """An abandoned slow primary is evidence even when no sibling wins.
+
+        The reader closed the turn after the hedge trigger had passed and the
+        primary still had no head.  The row keeps its ``client_disconnect``
+        ending, but the route must not keep being selected first forever; the
+        ordinary head-race charge is what lets the configured threshold park
+        it (live 2026-12-10 03:31: the order-0 gemini route held 39 s without a
+        head, then the client left).
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.05")
+        hooks._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        streaming._HEAD_HEDGED_REQUESTS.clear()
+        self.addCleanup(streaming._HEAD_HEDGED_REQUESTS.clear)
+        request = self._request()
+
+        async def stalled_primary():
+            box = hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.get()
+            if isinstance(box, dict):
+                box["marker"] = {
+                    "model_info": {"id": "order1-a", "order": 1},
+                    "litellm_params": {"model": "openai/gpt-x"},
+                }
+            await asyncio.sleep(5)
+            return "primary-response"
+
+        async def dispatch(_request, *, stage="first_frame"):
+            await asyncio.sleep(5)
+            return None
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            task = asyncio.create_task(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    stalled_primary(), request
+                )
+            )
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        state = hooks._DEPLOYMENT_COOLDOWNS.get("id:order1-a")
+        self.assertIsNotNone(state)
+        self.assertEqual(1, state["failures"])
+
     async def test_the_head_race_runs_because_the_dispatch_budget_outlives_the_delay(
         self,
     ) -> None:
@@ -3375,6 +3438,276 @@ class HookHeadHedgeTests(HookTestCase):
 
         self.assertEqual(1, len(dispatched))
         self.assertIn("primary-response", results)
+
+    async def test_a_dead_sibling_does_not_leave_the_turn_waiting_alone(
+        self,
+    ) -> None:
+        """A sibling that dies buys a replacement, not the rest of the budget.
+
+        Live 2026-12-09 07:23 (gemini-4-neon): the head hedge went to the
+        order-1 relay at 07:23:42 and that relay answered "all available
+        accounts exhausted" (502) at 07:24:22.  Nothing was asked after it, so
+        the silent order-0 primary ran its whole 120 s dispatch budget to
+        07:25:28, the walk re-picked the relay that had just refused (another
+        160 s), and the client's first token arrived at 181 s.  The primary
+        keeps running -- it may still answer -- but the turn asks one more
+        sibling instead of spending its budget on a route that has already
+        shown it is silent.
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        streaming._HEAD_HEDGED_REQUESTS.clear()
+        self.addCleanup(streaming._HEAD_HEDGED_REQUESTS.clear)
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        request = self._request()
+        asked: list = []
+
+        async def dispatch(request_data, *, stage="first_frame"):
+            asked.append(stage)
+            # A sibling that was dispatched and then failed before a head.
+            streaming._release_head_hedge_race(request_data)
+            return streaming._SIBLING_DIED
+
+        async def primary():
+            await asyncio.sleep(0.2)
+            return "primary-response"
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    primary(), request
+                ),
+                2,
+            )
+
+        self.assertEqual("primary-response", response)
+        # The race and its one replacement; the primary still answered.
+        self.assertEqual(
+            ["head"] * hooks._HEAD_HEDGE_MAX_HEAD_SIBLINGS, asked
+        )
+
+    async def test_a_sibling_that_dies_never_buys_more_than_the_cap(
+        self,
+    ) -> None:
+        """A group with nothing healthy to race must not be re-asked forever.
+
+        Giving a dead sibling's slot back (``_release_head_hedge_race``) is what
+        keeps one refusal from costing the turn its whole budget, but the claim
+        still carries how many siblings this turn has bought.  A group where
+        every sibling dies has no healthy route left to race, and repeating the
+        same refusal is what the walk's own failover is for.
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        streaming._HEAD_HEDGED_REQUESTS.clear()
+        self.addCleanup(streaming._HEAD_HEDGED_REQUESTS.clear)
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        request = self._request()
+        asked: list = []
+
+        async def dispatch(request_data, *, stage="first_frame"):
+            # The real dispatch takes the turn's claim, then gives it back when
+            # the sibling dies; both sides of the ledger are exercised here.
+            if not streaming._claim_head_hedge_race(request_data):
+                return None
+            asked.append(stage)
+            streaming._release_head_hedge_race(request_data)
+            return streaming._SIBLING_DIED
+
+        async def primary():
+            await asyncio.sleep(0.5)
+            return "primary-response"
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    primary(), request
+                ),
+                3,
+            )
+
+        self.assertEqual("primary-response", response)
+        self.assertEqual(hooks._HEAD_HEDGE_MAX_HEAD_SIBLINGS, len(asked))
+        # The turn keeps the siblings the first-frame stage may still need, and
+        # no more: spending them here would leave a route that does send a head
+        # with nothing to race against.
+        remaining = hooks._HEAD_HEDGE_MAX_SIBLINGS - len(asked)
+        self.assertEqual(
+            [True] * remaining + [False],
+            [streaming._claim_head_hedge_race(request) for _ in range(remaining + 1)],
+        )
+
+    async def test_the_replacement_sibling_is_a_route_the_turn_has_not_asked(
+        self,
+    ) -> None:
+        """The replacement must not be the route that just refused.
+
+        A sibling that failed is recorded as this turn's refused route (that is
+        what the failover marker does with the hop's identity), and the hedge
+        excludes refused routes.  Without that the replacement would be the
+        same prefill to the account that just said it had no capacity -- live
+        2026-12-09: the head hedge was refused by the order-1 relay at
+        07:24:22 and the walk asked that relay again at 07:25:28.
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        routing = sys.modules["young_router.proxy.routing"]
+        streaming._HEAD_HEDGED_REQUESTS.clear()
+        routing._REFUSED_ROUTE_REQUESTS.clear()
+        self.addCleanup(streaming._HEAD_HEDGED_REQUESTS.clear)
+        self.addCleanup(routing._REFUSED_ROUTE_REQUESTS.clear)
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        request = self._chat_request()
+        request.update(model="openai/wire-model", request_id="turn-dead-sibling")
+        request["model_info"]["route_key"] = "model=public-alias / order=0"
+        exclusions: list = []
+
+        async def dispatch(request_data, *, stage="first_frame"):
+            exclusions.append(
+                sorted(
+                    routing._refused_deployments_for_request(request_data)
+                )
+            )
+            if len(exclusions) == 1:
+                # The first sibling reached order1-b and was refused there;
+                # the failure path records that under this turn's names.
+                routing._remember_refused_deployment(request_data, "order1-b")
+                streaming._release_head_hedge_race(request_data)
+                return streaming._SIBLING_DIED
+            return None
+
+        async def primary():
+            await asyncio.sleep(0.3)
+            return "primary-response"
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    primary(), request
+                ),
+                3,
+            )
+
+        self.assertEqual("primary-response", response)
+        self.assertEqual([[], ["order1-b"]], exclusions)
+
+    async def test_a_route_that_keeps_losing_the_head_race_gets_parked(self) -> None:
+        """Being overtaken is charged, and a success in between cannot erase it.
+
+        A lost race on its own is weak evidence -- this group's healthy turns
+        prefill for 15-94 s and the hedge fires at 10-20 s -- so it is charged to
+        the configured threshold rather than parked outright.  But the tally has
+        to survive the next turn that answers, or "keeps losing" is never
+        observable: live 2026-12-09 the order-0 relay was overtaken four times
+        in one session, every success in between erased the count
+        (``deployment_cooldown_cleared failures=1``), and it was never parked,
+        so every slow turn paid it first again.  Two losses inside the window
+        park it.
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        routing = sys.modules["young_router.proxy.routing"]
+        hooks._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, None)
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        request = self._chat_request()
+        request.update(model="openai/wire-model", request_id="turn-slow-route")
+        request["model_info"]["route_key"] = "model=public-alias / order=0"
+
+        def lose_the_race() -> None:
+            streaming._charge_lost_head_race(
+                request,
+                {"marker": {"model_info": {"id": "order1-a", "order": 0}}},
+                delay_seconds=14.0,
+            )
+
+        state = lambda: hooks._DEPLOYMENT_COOLDOWNS.get("id:order1-a") or {}
+
+        lose_the_race()
+        self.assertEqual(1, state().get("failures"))
+        self.assertFalse(state().get("cooldown_until"))
+
+        # The route answers the next turn: that is not evidence it can win a
+        # race, and erasing the strike here is what hid the pattern.
+        routing._record_deployment_success_for_cooldown(request)
+        self.assertEqual(1, state().get("failures"))
+        self.assertFalse(state().get("cooldown_until"))
+
+        lose_the_race()
+        self.assertEqual(2, state().get("failures"))
+        self.assertTrue(state().get("cooldown_until"))
+
+    async def test_an_old_lost_race_does_not_count_against_the_route(self) -> None:
+        """Only losses inside the window are evidence about right now."""
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        routing = sys.modules["young_router.proxy.routing"]
+        hooks._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, None)
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        request = self._chat_request()
+        request.update(model="openai/wire-model", request_id="turn-old-loss")
+        request["model_info"]["route_key"] = "model=public-alias / order=0"
+
+        def lose_the_race() -> None:
+            streaming._charge_lost_head_race(
+                request,
+                {"marker": {"model_info": {"id": "order1-a", "order": 0}}},
+                delay_seconds=14.0,
+            )
+
+        lose_the_race()
+        # Age the strike in the shared document, which is what the next write
+        # reads: the in-process map is only a cache of it.
+        stale = time.time() - routing._HEDGE_LOSS_COOLDOWN_WINDOW_SECONDS - 100
+        routing._deployment_cooldown_update_shared(
+            lambda cooldowns, _now: cooldowns["id:order1-a"].update(
+                hedge_loss_strikes=[stale]
+            )
+        )
+
+        lose_the_race()
+        state = hooks._DEPLOYMENT_COOLDOWNS["id:order1-a"]
+        self.assertEqual(1, len(state.get("hedge_loss_strikes") or []))
+        self.assertFalse(state.get("cooldown_until"))
+
+    async def test_a_sibling_that_won_keeps_its_claim(self) -> None:
+        """A turn that is being answered must not buy another prefill."""
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        streaming._HEAD_HEDGED_REQUESTS.clear()
+        self.addCleanup(streaming._HEAD_HEDGED_REQUESTS.clear)
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        request = self._request()
+        hedge_response, hedge_payload = self._hedge_response("order1-b")
+
+        async def dispatch(request_data, *, stage="first_frame"):
+            # The real dispatch takes the turn's claim before it asks a route.
+            self.assertTrue(streaming._claim_head_hedge_race(request_data))
+            return hedge_response, hedge_payload
+
+        async def primary():
+            await asyncio.sleep(5)
+            return "primary-response"
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    primary(), request
+                ),
+                2,
+            )
+
+        self.assertIs(hedge_response, response)
+        self.assertFalse(streaming._claim_head_hedge_race(request))
 
     async def test_the_winner_marks_the_losing_hedge_before_it_cancels(self) -> None:
         """Only the race's own cancellation may be read as a lost hedge.

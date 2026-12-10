@@ -36,6 +36,46 @@ _REGISTERED_ATTR: Final = "_young_router_antigravity_catalog_registered"
 _TOOL_MEDIA_HEADER: Final = "x-young-router-antigravity-tool-media"
 
 
+def _bridge_headers(data: dict[str, Any]) -> Any:
+    from . import responses_request as responses
+
+    return next(
+        (row for row in responses._incoming_request_headers(data)
+         if (responses._header_value(row, "x-young-router-client") or "").lower() == "antigravity"),
+        None,
+    )
+
+
+def is_bridge_tool_followup(data: dict[str, Any]) -> bool:
+    """Identify a native follow-up whose last input came from a tool."""
+    bridge = _bridge_headers(data)
+    messages = data.get("messages")
+    if bridge is None or not isinstance(messages, list) or not messages:
+        return False
+
+    index = len(messages) - 1
+    last = messages[index]
+    if not isinstance(last, Mapping):
+        return False
+    if last.get("role") == "user":
+        # The bridge lifts tool screenshots into a user-role message. Only
+        # positions it marks are part of the preceding tool result.
+        if not index or str(index) not in _tool_media_positions(bridge):
+            return False
+        last = messages[index - 1]
+    return isinstance(last, Mapping) and last.get("role") == "tool" and bool(last.get("tool_call_id"))
+
+
+def _tool_media_positions(bridge: Any) -> set[str]:
+    from . import responses_request as responses
+
+    return set((responses._header_value(bridge, _TOOL_MEDIA_HEADER) or "").split(","))
+
+
+def requires_bridge_call(data: dict[str, Any]) -> bool:
+    return data.get("tool_choice") == "required" and _bridge_headers(data) is not None
+
+
 def chat_image_replay(
     data: dict[str, Any], messages: list[Any]
 ) -> tuple[set[int], set[int]] | None:
@@ -51,11 +91,7 @@ def chat_image_replay(
 
     from . import responses_request as responses
 
-    headers = responses._incoming_request_headers(data)
-    bridge = next(
-        (row for row in headers if (responses._header_value(row, "x-young-router-client") or "").lower() == "antigravity"),
-        None,
-    )
+    bridge = _bridge_headers(data)
     if bridge is None and not re.match(r"antigravity/\d", responses._incoming_request_user_agent(data) or "", re.I):
         return None
 
@@ -72,7 +108,7 @@ def chat_image_replay(
 
     # Compare strings against real user positions, so even an invalid or
     # oversized caller value cannot create a turn with an arbitrary index.
-    declared = set((responses._header_value(bridge, _TOOL_MEDIA_HEADER) or "").split(","))
+    declared = _tool_media_positions(bridge)
     tool_media = {index for index in after_tool if str(index) in declared}
     return users - tool_media, tool_media
 

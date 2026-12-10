@@ -488,7 +488,6 @@ fi
 NODE_RUNTIME_WORK="$RUNTIME_WORK/node"
 mkdir -p "$STAGING_CACHE"
 CONNECT_WORKBUDDY_WORK="$STAGING_CACHE/connect-workbuddy"
-CONNECT_QODER_WORK="$STAGING_CACHE/connect-qoder"
 MODELPRINT_WORK="$STAGING_CACHE/modelprint"
 LLM_FINGERPRINT_WORK="$STAGING_CACHE/llm-fingerprint-detector"
 OUR_FREE_MODEL_WORK="$STAGING_CACHE/our-free-model"
@@ -506,9 +505,6 @@ CONTEXT_ATTACHMENT_MANAGER_WORK="$STAGING_CACHE/context-attachment-manager"
 # shell that has to wait for it and its output would corrupt the captured pid.
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_connect_workbuddy.py" \
   --output "$CONNECT_WORKBUDDY_WORK" &
-STAGING_PIDS+=("$!")
-"${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_connect_qoder.py" \
-  --output "$CONNECT_QODER_WORK" &
 STAGING_PIDS+=("$!")
 # The deep test's tables are versioned with the values they produced, so a
 # release built from a stale pair reports differences that are not there.  The
@@ -879,7 +875,6 @@ start_copy copy_tree "$PROJECT_ROOT/rn/apps/web/dist" "$CORE/web"
 start_copy copy_tree "$MODELPRINT_WORK" "$CORE/young_router/adapters/modelprint"
 start_copy copy_tree "$LLM_FINGERPRINT_WORK" "$CORE/young_router/adapters/llm-fingerprint-detector"
 start_copy copy_tree "$CONNECT_WORKBUDDY_WORK" "$CORE/young_router/adapters/connect-workbuddy"
-start_copy copy_tree "$CONNECT_QODER_WORK" "$CORE/young_router/adapters/connect-qoder"
 start_copy copy_tree "$DSH_VISION_ROUTER_WORK" "$CORE/young_router/adapters/dsh-vision-router"
 start_copy copy_tree "$OUR_FREE_MODEL_WORK" "$CORE/young_router/adapters/our-free-model"
 start_copy copy_tree "$ANTIGRAVITY_PROXY_WORK" "$CORE/young_router/adapters/antigravity-proxy"
@@ -1062,14 +1057,6 @@ fi
   echo "The bundled dsh-connect-workbuddy package is missing." >&2
   exit 5
 }
-[[ -f "$CORE/young_router/adapters/connect-qoder/lib/index.js" ]] || {
-  echo "The bundled dsh-connect-qoder package is missing." >&2
-  exit 5
-}
-[[ -f "$CORE/young_router/adapters/qoder_worker.mjs" ]] || {
-  echo "The macOS build output does not contain young_router/adapters/qoder_worker.mjs." >&2
-  exit 5
-}
 [[ -f "$CORE/young_router/adapters/dsh-vision-router/lib/core-primitives.js" ]] || {
   echo "The bundled dsh-vision-router package is missing." >&2
   exit 5
@@ -1133,15 +1120,6 @@ fi
 if ! "$CORE/runtime/bin/node" "$PROJECT_ROOT/scripts/verify_connect_workbuddy.mjs" \
   "$CORE/young_router/adapters/connect-workbuddy/lib/index.js"; then
   echo "The bundled dsh-connect-workbuddy package no longer offers the surface the worker uses." >&2
-  exit 5
-fi
-# Qoder ships the cosy protocol and the two gateways' clients inside one shared
-# bundle chunk, so the surface this app depends on is a *shape*, not a stable
-# export name.  The verifier runs the same discovery the worker does; a release
-# that moved the client fails here, not on the first request.
-if ! "$CORE/runtime/bin/node" "$PROJECT_ROOT/scripts/verify_connect_qoder.mjs" \
-  "$CORE/young_router/adapters/connect-qoder/lib/index.js"; then
-  echo "The bundled dsh-connect-qoder package no longer exports the surface the worker uses." >&2
   exit 5
 fi
 # The staged program is imported into the Core's own interpreter, so the bundle

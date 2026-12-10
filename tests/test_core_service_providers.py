@@ -10,7 +10,7 @@ from young_router.core.domains.providers_models import ProvidersModelsDomain
 from young_router.core.domains.relay_accounts import RelayAccountsDomain
 from young_router.core.persistence import atomic_write_json
 from young_router.core.provider_auth import ProviderAuthManager
-from young_router.core.service import CoreStore
+from young_router.core.service import CoreError, CoreStore
 
 
 class ServiceProviderBoundaryTests(unittest.TestCase):
@@ -715,7 +715,24 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
             self.assertTrue(domain.draft_state()["providers"][0]["enabled"])
             self.assertTrue(domain.draft_state()["providers"][1]["enabled"])
 
-            domain.dispatch("service_provider.delete", {"provider_id": ids[1]})
+            core = CoreStore(domains=[domain])
+            core.apply("providers_models")
+            delete = {
+                "domain": "providers_models",
+                "type": "service_provider.delete",
+                "payload": {"provider_id": ids[1]},
+            }
+            before = domain.config_path.read_bytes()
+            with patch("young_router.config.api._commit_rendered", side_effect=PermissionError("read-only config")):
+                with self.assertRaises(CoreError):
+                    core.dispatch(delete)
+            self.assertEqual(before, domain.config_path.read_bytes())
+            self.assertEqual(second_ref, manager.active_openai_ref())
+            self.assertEqual("signed_in", manager.status("openai_login", second_ref)["status"])
+            self.assertEqual(2, len(core.snapshot()["domains"]["providers_models"]["providers"]))
+
+            deleted = core.dispatch(delete)
+            self.assertTrue(deleted["action_summary"]["applied"])
             self.assertEqual("", manager.active_openai_ref())
             self.assertEqual("signed_in", manager.status("openai_login", first_ref)["status"])
             self.assertEqual(1, len(domain.snapshot()["providers"]))

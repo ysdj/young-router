@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+import re
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
@@ -60,6 +61,13 @@ class FakeRelayHTTPClient:
         # under is exactly what these reads are about.
         if path in self.responses:
             return self.responses[path]
+        # Older dashboard fixtures express a station-wide list. Treat that as
+        # the answer every test key receives from its own gateway endpoint;
+        # tests for key-specific behavior state /v1/models explicitly.
+        if path == "/v1/models":
+            if "/api/user/models" in self.responses:
+                return self.responses["/api/user/models"]
+            raise RelayAccountsError("Fixture has no gateway catalog")
         # Group selection is optional metadata on older relay deployments, so a
         # fixture that never mentions it means "this station has none".
         if path == "/api/user/self/groups":
@@ -72,6 +80,10 @@ class FakeRelayHTTPClient:
 
     def post(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
         self.post_requests.append((origin, path, dict(headers)))
+        key_match = re.fullmatch(r"/api/token/(\d+)/key", path)
+        if key_match and path not in self.responses:
+            self.requests.append((origin, path, dict(headers)))
+            return {"data": {"key": f"sk-replace-token-{key_match.group(1)}"}}
         return self.json(origin, path, headers=headers)
 
     def put(
@@ -380,14 +392,7 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual(2.5, refreshed["balance"])
 
     def test_a_newapi_key_reports_its_own_groups_models(self) -> None:
-        """The bare catalog is a union; a key learns its own group's list.
-
-        New API builds ``/api/user/models`` by collecting every usable group's
-        models into one answer, so handing that list to each key made every key
-        report the whole station: opening any row in 分组管理 showed the same
-        models, and a linked route could offer one the key's group never serves.
-        The endpoint takes ``?group=``, which answers that group alone.
-        """
+        """Each New API key's own gateway endpoint defines its models."""
 
         class PerGroupRelay(FakeRelayHTTPClient):
             union = ["claude-opus-5", "gpt-5.5", "gpt-image-2.5"]
@@ -399,11 +404,11 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
             def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
                 self.requests.append((origin, path, dict(headers)))
-                if path.startswith("/api/user/models?group="):
-                    group = path.split("group=", 1)[1]
-                    return {"data": list(self.by_group.get(group, []))}
-                if path == "/api/user/models":
-                    return {"data": list(self.union)}
+                if path == "/v1/models":
+                    key = headers.get("Authorization", "")
+                    key_id = key.rsplit("-", 1)[-1]
+                    token_id = {"1": "claude-kiro", "2": "gpt-plus", "3": "gpt-image-2.5", "4": "claude-kiro"}.get(key_id, "")
+                    return {"data": list(self.by_group.get(token_id, []))}
                 if path == "/api/user/self/groups":
                     return {"data": {group: {"ratio": 1} for group in self.by_group}}
                 if path not in self.responses:
@@ -439,17 +444,15 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual(["claude-opus-5"], by_name["claude"])
             self.assertEqual(["gpt-5.5"], by_name["plus"])
             self.assertEqual(["gpt-image-2.5"], by_name["image"])
-            # One read per distinct group, never one per key.
-            scoped = [path for _origin, path, _headers in fake.requests if "group=" in path]
-            self.assertEqual(3, len(scoped))
+            # The catalog is read once per key, even when several keys share a group.
+            self.assertEqual(4, len([path for _origin, path, _headers in fake.requests if path == "/v1/models"]))
 
-    def test_a_newapi_fork_without_a_group_parameter_keeps_the_union_catalog(self) -> None:
-        """A station that refuses ``?group=`` must not lose its catalog."""
+    def test_newapi_refresh_reuses_the_key_catalog_until_explicitly_refreshed(self) -> None:
 
         with tempfile.TemporaryDirectory() as directory:
             fake = FakeRelayHTTPClient(
                 {
-                    "/api/user/models": {"data": ["model-a", "model-b"]},
+                    "/v1/models": {"data": [{"id": "model-a"}]},
                     "/api/token/?p=1&size=100": {
                         "data": {"items": [{"id": 1, "name": "default", "status": 1, "key": "masked", "group": "default"}]}
                     },
@@ -464,10 +467,16 @@ class RelayAccountsDomainTests(unittest.TestCase):
             )["accounts"][0]
             domain.accept_login_result(account["id"], username="person", access_token="replace-token")
 
-            resources = domain.refresh_resources(account["id"])["resources"]
-            # The fixture raises on the unexpected scoped path, so this proves
-            # the failure was absorbed and the union list survived.
-            self.assertEqual(["model-a", "model-b"], resources[0]["models"])
+            first = domain.refresh_resources(account["id"])["resources"][0]
+            fake.responses["/v1/models"] = {"data": [{"id": "model-b"}]}
+            reused = domain.refresh_resources(account["id"])["resources"][0]
+            fresh = domain.refresh_resources(account["id"], force=True)["resources"][0]
+
+            self.assertEqual(["model-a"], first["models"])
+            self.assertEqual(first["models"], reused["models"])
+            self.assertEqual(first["models_observed_at"], reused["models_observed_at"])
+            self.assertEqual(["model-b"], fresh["models"])
+            self.assertEqual(2, sum(path == "/v1/models" for _, path, _ in fake.requests))
 
     def test_a_newapi_group_that_serves_nothing_stops_inventing_the_union(self) -> None:
         """A group the station answers empty for serves nothing at all.
@@ -484,13 +493,10 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
         class ServedAndEmptyRelay(FakeRelayHTTPClient):
             def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
-                if path == "/api/user/models?group=served":
+                if path == "/v1/models":
                     self.requests.append((origin, path, dict(headers)))
-                    return {"data": ["station-model-a"], "success": True}
-                if path == "/api/user/models?group=empty":
-                    # The station answered, and its answer is "no models".
-                    self.requests.append((origin, path, dict(headers)))
-                    return {"data": [], "success": True}
+                    key_id = headers.get("Authorization", "").rsplit("-", 1)[-1]
+                    return {"data": ["station-model-a"] if key_id == "1" else [], "success": True}
                 return super().json(origin, path, headers=headers)
 
         with tempfile.TemporaryDirectory() as directory:
@@ -509,8 +515,6 @@ class RelayAccountsDomainTests(unittest.TestCase):
                     "/api/status": {"data": {"quota_per_unit": 500_000}},
                 }
             )
-            # The station serves ``served`` and answers the union for it, so
-            # only ``empty`` is proof of the difference.
             domain = RelayAccountsDomain(directory, http_client=fake)
             account = domain.dispatch(
                 "account.add",
@@ -535,23 +539,19 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
         class OneGroupStallsRelay(FakeRelayHTTPClient):
             def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
-                if path == "/api/user/models?group=served":
+                if path == "/v1/models":
                     self.requests.append((origin, path, dict(headers)))
-                    return {"data": ["station-model-a"], "success": True}
-                if path == "/api/user/models?group=stalled":
-                    self.requests.append((origin, path, dict(headers)))
-                    raise RelayAccountsError("Relay is unavailable")
-                if path == "/api/user/models?group=unrecognised":
-                    # A 200 that is not a model list: an error envelope from a
-                    # proxy the station put in front of this endpoint.
-                    self.requests.append((origin, path, dict(headers)))
-                    return {"detail": "group is temporarily unavailable"}
+                    key_id = headers.get("Authorization", "").rsplit("-", 1)[-1]
+                    if key_id == "1":
+                        return {"data": ["station-model-a"], "success": True}
+                    if key_id == "2":
+                        raise RelayAccountsError("Relay is unavailable")
+                    return {"detail": "model catalog is temporarily unavailable"}
                 return super().json(origin, path, headers=headers)
 
         with tempfile.TemporaryDirectory() as directory:
             fake = OneGroupStallsRelay(
                 {
-                    "/api/user/models": {"data": ["station-model-a", "station-model-b"]},
                     "/api/token/?p=1&size=100": {
                         "data": {
                             "items": [
@@ -574,11 +574,11 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
             resources = domain.refresh_resources(account["id"])["resources"]
             by_name = {resource["name"]: resource["models"] for resource in resources}
-            # The group that answered keeps exactly its own list...
+            # A direct key answer is kept...
             self.assertEqual(["station-model-a"], by_name["served"])
-            # ...and neither read that failed is read as "this group is empty".
-            self.assertEqual(["station-model-a", "station-model-b"], by_name["stalled"])
-            self.assertEqual(["station-model-a", "station-model-b"], by_name["unrecognised"])
+            # ...while a dropped or unrecognised reply never becomes a catalog.
+            self.assertEqual([], by_name["stalled"])
+            self.assertEqual([], by_name["unrecognised"])
 
     def test_sub2api_balance_comes_from_the_user_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -4406,8 +4406,12 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual("openai/chat-a", private["models"][0]["litellm_model"])
             self.assertEqual("openai/Chat-B", private["models"][1]["litellm_model"])
             self.assertEqual(["/api/token/7/key"], [path for _, path, _ in fake.post_requests])
-            self.assertTrue(all(headers["Authorization"] == "Bearer replace-dashboard-token" for _, _, headers in fake.requests))
-            self.assertTrue(all(headers["Cookie"] == "session=replace-cookie" for _, _, headers in fake.requests))
+            self.assertTrue(all(headers["Authorization"] == "Bearer replace-dashboard-token" for _, path, headers in fake.requests if path != "/v1/models"))
+            self.assertTrue(all(headers["Cookie"] == "session=replace-cookie" for _, path, headers in fake.requests if path != "/v1/models"))
+            self.assertEqual(
+                [{"Authorization": "Bearer sk-replace-relay-key"}],
+                [headers for _, path, headers in fake.requests if path == "/v1/models"],
+            )
 
     def test_resource_refresh_exposes_actionable_failure_reason(self) -> None:
         cases = (
@@ -4422,7 +4426,7 @@ class RelayAccountsDomainTests(unittest.TestCase):
             (
                 "no_models",
                 {
-                    "/api/user/models": {"success": True, "data": []},
+                    "/v1/models": {"object": "list", "data": []},
                     "/api/token/?p=1&size=100": {"success": True, "data": {"items": [{"id": 7, "status": 1}]}},
                 },
                 {},
@@ -4431,7 +4435,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
                 "login_expired",
                 {},
                 {
-                    "/api/user/models": RelaySessionRejectedError(),
+                    "/api/token/?p=1&size=100": RelaySessionRejectedError(),
+                    "/api/user/self/groups": RelaySessionRejectedError(),
                     "/api/user/self": RelaySessionRejectedError(),
                 },
             ),
@@ -4493,8 +4498,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
             first = domain.refresh_resources(account_id)
             self.assertEqual(["newapi-7"], [item["id"] for item in first["resources"]])
 
-            fake.errors["/api/user/models"] = RelayAccountsError("Relay is unavailable")
-            second = domain.refresh_resources(account_id)
+            fake.errors["/api/token/?p=1&size=100"] = RelayAccountsError("Relay is unavailable")
+            second = domain.refresh_resources(account_id, force=True)
 
             self.assertEqual("unavailable", second["resource_status"])
             self.assertEqual("unavailable", second["resource_error"])
@@ -4663,9 +4668,10 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual("none", account["resource_error"])
             self.assertEqual([], account["resources"])
 
-    def test_sub2api_import_flattens_visible_channel_models(self) -> None:
+    def test_sub2api_import_uses_the_keys_gateway_models(self) -> None:
         fake = FakeRelayHTTPClient(
             {
+                "/v1/models": {"object": "list", "data": [{"id": "model-a"}, {"id": "model-b"}]},
                 "/api/v1/keys?page=1&page_size=100": {
                     "code": 0,
                     "data": {"items": [{"id": 4, "status": "active", "key": "sk-replace-sub-key"}]},
@@ -4816,15 +4822,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
                 [headers for _, path, headers in fake.requests if path == "/v1/models"],
             )
 
-    def test_sub2api_linked_material_joins_the_keys_own_catalog_over_a_narrower_group_page(self) -> None:
-        """A group page must never veto a model the key's own catalog serves.
-
-        The channel page lists what one channel declares for a group, while the
-        key's own ``/v1/models`` list answers for what that key can call.  A
-        linked route is materialized against both: a page naming six Claude
-        models answered a key whose catalog named a seventh, and the route could
-        never apply while the page alone decided it.
-        """
+    def test_sub2api_linked_material_and_group_manager_share_the_keys_catalog(self) -> None:
+        """A key's own answer supplies both the pane and linked materials."""
 
         fake = FakeRelayHTTPClient(
             {
@@ -4867,10 +4866,9 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
             resources = domain.refresh_resources(account_id)["resources"]
 
-            # The group manager keeps the page's list: an ordinary read never
-            # fans out one gateway read per key.
-            self.assertEqual([["model-a"]], [resource["models"] for resource in resources])
-            self.assertEqual([], [path for _, path, _ in fake.requests if path == "/v1/models"])
+            self.assertEqual([["model-a", "model-b"]], [resource["models"] for resource in resources])
+            self.assertEqual(["/v1/models"], [path for _, path, _ in fake.requests if path == "/v1/models"])
+            fake.requests.clear()
 
             account = domain.snapshot()["accounts"][0]
             materials = domain.binding_materials(
@@ -4891,10 +4889,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
                 [{"Authorization": "Bearer sk-replace-plus-key"}],
                 [headers for _, path, headers in fake.requests if path == "/v1/models"],
             )
-            # What the key taught Apply stays inside Apply: the stored catalog
-            # the pane renders is unchanged.
             self.assertEqual(
-                [["model-a"]],
+                [["model-a", "model-b"]],
                 [resource["models"] for resource in domain.snapshot()["accounts"][0]["resources"]],
             )
 
@@ -5136,12 +5132,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
                 {item["code"] for item in materials["issues"]},
             )
 
-    def test_sub2api_linked_material_keeps_the_group_page_when_the_key_catalog_is_unavailable(self) -> None:
-        """A rejected key catalog is not a verdict about the group's models.
-
-        Some deployments protect ``/v1/models``; the page's list then remains
-        the catalog, exactly as it did before the key's own read joined it.
-        """
+    def test_sub2api_linked_material_keeps_a_recent_key_answer_when_a_read_fails(self) -> None:
+        """A failed read preserves the key's recent answer and its timestamp."""
 
         fake = FakeRelayHTTPClient(
             {
@@ -5168,8 +5160,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
                         }
                     ],
                 },
+                "/v1/models": {"data": [{"id": "model-own"}]},
             },
-            errors={"/v1/models": RelayAccountsError("Gateway catalog rejected the key")},
         )
         with tempfile.TemporaryDirectory() as directory:
             domain = RelayAccountsDomain(directory, http_client=fake)
@@ -5180,6 +5172,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
             domain.accept_login_result(account_id, username="sample@example.test", cookie="session=replace-cookie")
             resources = domain.refresh_resources(account_id)["resources"]
             account = domain.snapshot()["accounts"][0]
+            observed = resources[0]["models_observed_at"]
+            fake.errors["/v1/models"] = RelayAccountsError("Gateway catalog rejected the key")
 
             materials = domain.binding_materials(
                 [
@@ -5192,7 +5186,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
             )
 
             self.assertEqual([], materials["issues"])
-            self.assertEqual(["model-a"], materials["resources"][0]["models"])
+            self.assertEqual(["model-own"], materials["resources"][0]["models"])
+            self.assertEqual(observed, domain.snapshot()["accounts"][0]["resources"][0]["models_observed_at"])
 
     def test_a_key_named_after_a_group_is_still_ungrouped(self) -> None:
         """A name is not a membership.
@@ -5239,15 +5234,18 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual("", by_name["Cursor"]["group_name"])
             self.assertEqual("21", by_name["Plus"]["group_id"])
 
-    def test_sub2api_channel_page_supplies_each_groups_models_without_per_key_reads(self) -> None:
-        """One channel read describes every group, so no key is probed.
+    def test_sub2api_channel_page_cannot_replace_each_keys_answer(self) -> None:
+        """Each key is read even when the channel page describes its group."""
 
-        The channel page names each group beside the models it serves; opening
-        the group manager must not fan out one gateway read per key when that
-        page already answered.
-        """
+        class PerKeyGateway(FakeRelayHTTPClient):
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/v1/models":
+                    self.requests.append((origin, path, dict(headers)))
+                    model = "model-plus" if headers["Authorization"].endswith("plus-key") else "model-pro"
+                    return {"data": [{"id": model}]}
+                return super().json(origin, path, headers=headers)
 
-        fake = FakeRelayHTTPClient(
+        fake = PerKeyGateway(
             {
                 "/api/v1/keys?page=1&page_size=100": {
                     "code": 0,
@@ -5295,9 +5293,9 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
             resources = domain.refresh_resources(account_id)["resources"]
 
-            # Each key reports its own group's models, in the page's order.
-            self.assertEqual([["model-a", "model-b"], ["model-b", "model-c"]], [resource["models"] for resource in resources])
-            self.assertEqual([], [path for _, path, _ in fake.requests if path == "/v1/models"])
+            self.assertEqual([["model-plus"], ["model-pro"]], [resource["models"] for resource in resources])
+            self.assertEqual(2, len([path for _, path, _ in fake.requests if path == "/v1/models"]))
+            self.assertEqual([], [path for _, path, _ in fake.requests if path == "/api/v1/channels/available"])
             self.assertEqual(
                 1,
                 len([path for _, path, _ in fake.requests if path == "/api/v1/keys?page=1&page_size=100"]),
@@ -5423,6 +5421,62 @@ class RelayAccountsDomainTests(unittest.TestCase):
         # ones Core would reload; a draft stays in memory by design.
         domain.apply()
         return domain, fixture, account_id
+
+    def test_a_groups_declared_models_cannot_override_an_empty_key_answer(self) -> None:
+        """An empty gateway catalog is authoritative for this key."""
+
+        fake = FakeRelayHTTPClient(
+            {
+                "/api/v1/keys?page=1&page_size=100": {
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {"id": 4, "name": "Gemini", "status": "active", "key": "sk-replace-gemini", "group_id": 19},
+                        ]
+                    },
+                },
+                "/api/v1/channels/available": {"code": 0, "data": []},
+                "/api/v1/groups/available": {
+                    "code": 0,
+                    "data": [
+                        {
+                            "id": 19,
+                            "name": "Gemini",
+                            "rate_multiplier": 0.65,
+                            "models_list_config": {
+                                "enabled": True,
+                                "models": ["gemini-4-argon", "gemini-4-carbon"],
+                            },
+                        },
+                        # A group that switched its list off states no catalog.
+                        {
+                            "id": 20,
+                            "name": "Off",
+                            "rate_multiplier": 1.0,
+                            "models_list_config": {"enabled": False, "models": ["declared-but-off"]},
+                        },
+                    ],
+                },
+                "/api/v1/groups/rates": {"code": 0, "data": {}},
+                # The station's own gateway answered the same key with nothing.
+                "/v1/models": {"object": "list", "data": []},
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=fake)
+            account_id = domain.dispatch(
+                "add",
+                {"type": "sub2api", "label": "Sub Relay", "origin": "https://sub.example.test"},
+            )["accounts"][0]["id"]
+            domain.accept_login_result(account_id, username="sample@example.test", cookie="session=replace-cookie")
+
+            refreshed = domain.refresh_resources(account_id, force=True)
+            self.assertEqual([], refreshed["resources"][0]["models"])
+            self.assertTrue(refreshed["resources"][0]["models_observed_at"])
+            self.assertEqual("no_models", refreshed["resource_error"])
+            groups = {group["id"]: group for group in refreshed["groups"]}  # noqa: E501
+            self.assertNotIn("models", groups["19"])
+            self.assertNotIn("models", groups["20"])
 
     def test_sub2api_a_catalog_ages_out_instead_of_standing_forever(self) -> None:
         """The station's key is re-asked once the stored confirmation ages out.
@@ -5770,13 +5824,8 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual([], materials["resources"])
             self.assertIn("resource_removed", {item["code"] for item in materials["issues"]})
 
-    def test_newapi_a_single_binding_reads_only_its_own_group(self) -> None:
-        """One key's group is the catalog an Apply needs, not every group's.
-
-        New API answers each group's models separately; reading the whole
-        account's groups to judge one newly bound key is the same fan-out the
-        sub2api page used to cause.
-        """
+    def test_newapi_a_single_binding_reads_only_its_own_key_catalog(self) -> None:
+        """Resolving one binding reads that key's gateway exactly once."""
 
         fake = FakeRelayHTTPClient(
             {
@@ -5821,18 +5870,14 @@ class RelayAccountsDomainTests(unittest.TestCase):
             )
 
             self.assertEqual([], materials["issues"])
-            group_reads = [path for _, path, _ in fake.requests if path.startswith("/api/user/models?group=")]
-            self.assertEqual(["/api/user/models?group=glm"], group_reads)
-            # The refreshed group answer is the catalog; a second read of the
-            # same key through the gateway would be a duplicate.
-            self.assertEqual([], [path for _, path, _ in fake.requests if path == "/v1/models"])
+            self.assertEqual(
+                [{"Authorization": "Bearer sk-replace-alpha"}],
+                [headers for _, path, headers in fake.requests if path == "/v1/models"],
+            )
+            self.assertEqual([], [path for _, path, _ in fake.requests if path.startswith("/api/user/models")])
 
     def test_sub2api_each_key_keeps_its_own_gateway_model_list(self) -> None:
-        """A key's group models are its own; the channel catalog is only a fallback.
-
-        The dashboard catalog is one union across the deployment, so reading it
-        for every key made every group show the same model list.
-        """
+        """A failed key read leaves its catalog unknown."""
 
         class PerKeyGatewayClient(FakeRelayHTTPClient):
             def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
@@ -5878,9 +5923,10 @@ class RelayAccountsDomainTests(unittest.TestCase):
             resources = domain.refresh_resources(account_id)["resources"]
 
             self.assertEqual(
-                [["model-alpha"], ["model-beta"], ["union-model"]],
+                [["model-alpha"], ["model-beta"], []],
                 [resource["models"] for resource in resources],
             )
+            self.assertEqual("", resources[2]["models_observed_at"])
             self.assertEqual(
                 [
                     {"Authorization": "Bearer sk-replace-alpha-key"},
@@ -5974,6 +6020,7 @@ class RelayAccountsDomainTests(unittest.TestCase):
                     "code": 0,
                     "data": [{"name": "channel", "platforms": [{"platform": "openai", "supported_models": [{"name": "model-a"}]}]}],
                 },
+                "/v1/models": {"object": "list", "data": [{"id": "model-a"}]},
             }
         )
         with tempfile.TemporaryDirectory() as directory:

@@ -635,7 +635,7 @@ function WindowsButton({ title, symbol, symbolWithTitle, symbolTrailing, menuTri
     {busy === true ? <BusyWheel ink={ink} /> : null}
     {/* A symbol-only button *is* its glyph, so a busy one draws the wheel in
         that glyph's place.  Drawing both put two circles in a 24 pt bezel --
-        the refresh arrow behind a spinner -- which is what the Qoder row's
+        the refresh arrow behind a spinner -- which is what a managed row's
         reader saw while the worker was answering. */}
     {symbol && !symbolTrailing && !(busy === true && !showsTitle) ? <ButtonGlyph symbol={symbol} ink={ink} /> : null}
     {showsTitle ? <Text numberOfLines={1} style={[styles.windowsButtonTitle, (link || plainLink) && styles.windowsButtonLinkTitle, { color: ink }, plainLink && styles.windowsButtonPlainLinkTitle]}>{title}</Text> : null}

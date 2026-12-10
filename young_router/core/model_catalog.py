@@ -201,7 +201,6 @@ def _fallback_catalog_model(name: str, priority: int) -> dict[str, Any]:
         "model_messages": {"instructions_template": FALLBACK_INSTRUCTIONS},
         "support_verbosity": True,
         "truncation_policy": {"mode": "tokens", "limit": 10_000},
-        "supports_parallel_tool_calls": True,
         "experimental_supported_tools": [],
     }
 
@@ -589,42 +588,6 @@ def _apply_codex_reasoning_levels(model: dict[str, Any], capability: ReasoningCa
         model.pop("default_reasoning_level", None)
 
 
-def _apply_direct_tool_surface(model: dict[str, Any]) -> None:
-    """Reset an inherited code-mode surface to the classic direct tools.
-
-    Custom routes inherit whichever native profile carries model
-    instructions — today always a GPT profile whose ``unified_exec`` shell
-    and ``tool_mode: "code_mode_only"`` assume a model trained on the GPT
-    code-mode ``exec`` script surface. Third-party chat routes are trained
-    on ordinary per-call JSON function tools, so give inherited profiles the
-    classic surface instead: a ``shell_command`` shell and ``direct`` tool
-    mode. ``apply_patch_tool_type`` stays as inherited because the function
-    (JSON) variant no longer exists in current Codex releases.
-    """
-
-    model["shell_type"] = "shell_command"
-    model["tool_mode"] = "direct"
-    messages = model.get("model_messages")
-    template = messages.get(REQUIRED_MESSAGE_FIELD) if isinstance(messages, Mapping) else None
-    if isinstance(template, str):
-        # The borrowed GPT template also tells the model how to batch work
-        # through the code-mode JS executor. Direct tools have no such entry.
-        direct_template = template.replace(
-            "Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); inspect every result. "
-            "Keep dependencies, edits, approvals, waits, and adaptive follow-ups sequential.",
-            "Gather independent search and read results together before editing. Pass related paths or queries "
-            "to the available tools in batches and inspect every result. Keep dependent operations, approvals, "
-            "waits, and adaptive follow-ups sequential.",
-        ).replace(
-            "When calling `functions.exec`, parallelize independent tool calls by awaiting Promises. "
-            "Dependent operations, approvals, mutations, or operations that may not parallelize cleanly, can be sequential.",
-            "When the necessary results and file contents are available, combine the related edits in one "
-            "apply_patch call with multiple files or hunks. Verify the batch after applying it.",
-        )
-        if direct_template != template:
-            model["model_messages"] = {**messages, REQUIRED_MESSAGE_FIELD: direct_template}
-
-
 def _apply_own_reasoning_top(model: dict[str, Any]) -> None:
     """A borrowed native profile must not pin the route's effort."""
 
@@ -677,16 +640,15 @@ def _catalog_model(
         model["slug"] = name
         if not exact_native_match:
             model["display_name"] = name
-            _apply_direct_tool_surface(model)
+            if model.get("tool_mode") == "code_mode_only":
+                # Give aliases the batch executor described by the inherited
+                # prompt while keeping their direct shell and patch tools.
+                model["tool_mode"] = "code_mode"
             _apply_own_reasoning_top(model)
 
     # These are the route-specific fields owned by Young Router. Everything
     # else remains native metadata whenever a native profile was available.
     model["priority"] = priority
-    # Keep the public catalog shape stable when a native profile is available
-    # as well as when the fallback profile is used.  A native executable may
-    # omit this optional capability field.
-    model.setdefault("supports_parallel_tool_calls", True)
     context = registry.record_for(name)
     # Codex displays the effective window and derives automatic compaction at
     # 90% when no explicit threshold is supplied.  Keeping the raw window,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 
+from . import agent_message as _agent_message_module
 from . import request_context as _request_context_module
 from . import routing as _routing_module
 from . import tools as _tools_module
@@ -270,9 +271,11 @@ def _responses_bridge_tool_description(tool: dict, namespace: Optional[str] = No
     elif tool_name == "exec" and tool.get("type") == "custom":
         notes.append(
             "The raw input to this tool must be executable JavaScript for the "
-            "code-mode runtime. Never pass a bare *** Begin Patch block as the "
-            "tool input. Apply patches from JavaScript with "
-            "text(await tools.apply_patch(patchText))."
+            "code-mode runtime. In one script, run independent searches and reads "
+            "with await Promise.allSettled([...]) and emit each result with text(...). "
+            "Wait for the reads before editing. Combine related edits across files or "
+            "hunks with text(await tools.apply_patch(patchText)). Never pass a bare "
+            "*** Begin Patch block as the tool input."
         )
     elif tool_name == "write_stdin":
         notes.append("Use this only to continue a running exec_command session.")
@@ -772,6 +775,8 @@ def _with_contiguous_responses_chat_tool_records(
 def _responses_chat_bridge_input(
     value: Any,
     tools: Any = None,
+    *,
+    bridge_agent_messages: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     if not isinstance(value, list):
         return value, {"changed": False, "dropped_tool_search_items": 0}
@@ -787,12 +792,35 @@ def _responses_chat_bridge_input(
     flattened_namespace_calls = 0
     dropped_blank_assistant_messages = 0
     lifted_delegation_tasks = 0
+    bridged_agent_messages = 0
+    dropped_agent_messages = 0
+    dropped_agent_message_parts = 0
     # The tool call each delegation result belongs to, so the lifted turn can be
     # placed after the call and its result rather than between them: a chat
     # surface rejects a tool result that is not adjacent to its call.
     delegation_calls: dict[str, str] = {}
     closing_delegations: list[Any] = []
     for item in value:
+        # Codex's multi-agent hand-off uses an OpenAI Beta item type.  A chat
+        # surface has no such item, so the same visible text becomes a normal
+        # user turn before the Responses-to-Chat conversion below sees it.
+        if (
+            bridge_agent_messages
+            and isinstance(item, dict)
+            and item.get("type") == _agent_message_module.AGENT_MESSAGE_TYPE
+        ):
+            converted, item_stats = (
+                _agent_message_module.agent_message_as_user_message(item)
+            )
+            bridged_agent_messages += item_stats.get("converted", 0)
+            dropped_agent_messages += item_stats.get("dropped_empty", 0)
+            dropped_agent_message_parts += item_stats.get(
+                "dropped_encrypted_parts",
+                0,
+            )
+            if converted is not None:
+                filtered.append(converted)
+            continue
         if isinstance(item, dict) and item.get("type") in {
             "tool_search_call",
             "tool_search_output",
@@ -911,6 +939,8 @@ def _responses_chat_bridge_input(
         and converted_custom_tool_outputs == 0
         and flattened_namespace_calls == 0
         and lifted_delegation_tasks == 0
+        and bridged_agent_messages == 0
+        and dropped_agent_messages == 0
         and moved_tool_record_barriers == 0
     ):
         return value, {"changed": False, "dropped_tool_search_items": 0}
@@ -920,6 +950,14 @@ def _responses_chat_bridge_input(
     }
     if lifted_delegation_tasks:
         stats["lifted_delegation_tasks"] = lifted_delegation_tasks
+    if bridged_agent_messages:
+        stats["bridged_agent_messages"] = bridged_agent_messages
+    if dropped_agent_messages:
+        stats["dropped_agent_messages"] = dropped_agent_messages
+    if dropped_agent_message_parts:
+        stats["dropped_agent_message_encrypted_parts"] = (
+            dropped_agent_message_parts
+        )
     if dropped_additional_tools:
         stats["dropped_additional_tools_items"] = dropped_additional_tools
     if dropped_blank_assistant_messages:

@@ -737,6 +737,51 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertNotIn("auth_kind", identity)
         self.assertNotIn("auth_kind", editor)
 
+    def test_relay_login_lets_the_station_page_embed_its_verification_frame(self) -> None:
+        # A station's sign-in page proves it is a browser by running a widget it
+        # embeds from the widget vendor's own origin: 汉堡小站 uses a Cloudflare
+        # Turnstile frame on ``challenges.cloudflare.com``.  The origin rule that
+        # keeps the *document* on the station is not a rule about what that
+        # document may embed, so holding the subframe to the station's origin
+        # cancelled the widget's frame and the page then stated
+        # ``安全验证加载失败或超时`` (auth.turnstileLoadFailed) over a dead
+        # container -- the login button never enabled, while the same page
+        # loaded in any browser.  Measured against the live page: the origin
+        # rule cancels the challenge frame, and allowing subframes loads it
+        # with no cancellation.
+        leaf = (MAC_NATIVE / "AppKitNativeLeaf.swift").read_text(encoding="utf-8")
+        decide = leaf.split(
+            "func webView(\n        _ webView: WKWebView,\n        decidePolicyFor navigationAction:", 1
+        )[1].split("/// Whether a station page may load this URL in an embedded frame.", 1)[0]
+        # A subframe is a different question from the window's own document, and
+        # the station flow answers it separately from the top-level rule.
+        self.assertIn(
+            "let isSubframe = navigationAction.targetFrame.map { !$0.isMainFrame } ?? false", decide
+        )
+        self.assertIn(
+            "} else if isSubframe {\n            allowed = navigationAction.request.url.map(Self.isEmbeddableFrameURL) ?? false",
+            decide,
+        )
+        # The window's own document stays the station's, and the provider flow
+        # keeps naming every origin it accepts, frames included, in its policy.
+        self.assertIn("allowed = navigationAction.request.url.map(handoff.allows) ?? false", decide)
+        self.assertIn("allowed = navigationAction.request.url.map(sameOrigin) ?? false", decide)
+        self.assertLess(decide.index("if let handoff"), decide.index("} else if isSubframe {"))
+        # A frame may be any document origin a page embeds; what it may not be
+        # is a way into this machine through a local file or a custom scheme.
+        frame = leaf.split("private static func isEmbeddableFrameURL(_ url: URL) -> Bool {", 1)[1].split("\n    }", 1)[0]
+        self.assertIn('case "https", "http", "about", "blob", "data":', frame)
+        self.assertIn("return true", frame)
+        for refused in ("file", "young-router"):
+            self.assertNotIn(f'case "{refused}"', frame)
+        # WebView2 raises NavigationStarting only for the main frame (child
+        # frames report through FrameNavigationStarting, which this flow does
+        # not install), so the Windows host never had this defect and needs no
+        # second frame rule.
+        windows_relay = (WIN_NATIVE / "WindowsRelayLogin.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (!SameOrigin(destination, current->origin.uri)) args.Cancel(true);", windows_relay)
+        self.assertNotIn("FrameNavigationStarting", windows_relay)
+
     def test_relay_login_loads_like_a_browser_instead_of_under_a_cover(self) -> None:
         # A web view paints progressively.  The station's own page fills the pane
         # while it loads; an opaque 正在加载登录页面 cover made a slow station look
@@ -2275,20 +2320,42 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn("httpCookieStore.setCookie(cookie)", mac_leaf)
         self.assertIn("localStorage.setItem('access_token', accessToken)", mac_leaf)
         self.assertIn("localStorage.getItem('user')", mac_leaf)
-        self.assertIn("user.token = accessToken", mac_leaf)
-        self.assertIn("if (user && typeof user.token === 'string' && user.token) return user.token;", mac_leaf)
-        # The page's own account record is the authority for the token the
-        # sign-in just produced: a New API fork keeps it in ``user.token`` and
-        # nowhere else, so the capture and the watcher both read that record
-        # first instead of the key names a fork never writes.
-        self.assertIn("const candidate = user && typeof user === 'object' ? user.token : '';", mac_leaf)
+        self.assertIn("if (accessToken && !user.token) user.token = accessToken;", mac_leaf)
+        # The token is read from the key the station's own page uses, in the
+        # family's order: a New API fork keeps it in ``user.token``, a sub2api
+        # console in ``auth_token``.  One expression serves the watcher and the
+        # capture, so the fingerprint that starts a check is the credential the
+        # check sends.
+        self.assertIn("private static let sessionTokenReadScript", mac_leaf)
+        self.assertIn("private var sessionTokenKeys: [String]", mac_leaf)
+        self.assertIn('case "sub2api": return ["auth_token", "access_token", "user.token"]', mac_leaf)
+        self.assertIn('default: return ["user.token", "auth_token", "access_token"]', mac_leaf)
+        self.assertIn("const token = __YOUNG_ROUTER_TOKEN_KEYS__.map(field).find((entry) => entry) || '';", mac_leaf)
+        self.assertIn("__YOUNG_ROUTER_TOKEN_READ__", mac_leaf)
+        self.assertIn("webView.evaluateJavaScript(loginStateReadScript)", mac_leaf)
+        self.assertIn("\\(sessionTokenRead())", mac_leaf)
+        # A token the page minted on this navigation is the station's own answer:
+        # the restored session only fills what the page left empty.
+        self.assertIn("if (!localStorage.getItem('auth_token')) localStorage.setItem('auth_token', accessToken);", mac_leaf)
+        self.assertIn("if (refreshToken && !localStorage.getItem('refresh_token'))", mac_leaf)
         self.assertIn("WKScriptMessageHandler", mac_leaf)
         self.assertIn('configuration.userContentController.add(self, name: "litellmRelayPassword")', mac_leaf)
         self.assertIn("window.webkit.messageHandlers.litellmRelayPassword.postMessage(password)", mac_leaf)
         self.assertIn("capturedPassword = password", mac_leaf)
         sign_in_check = mac_leaf.split("private func startSignInCheck", 1)[1].split("private func isCurrentCheck", 1)[0]
         self.assertNotIn("capturedPassword = nil", sign_in_check)
-        self.assertIn("let probeAccessToken = capturedAccessToken ?? restoredSession?.accessToken", mac_leaf)
+        # The page's own auth answer outranks the copy captured from storage:
+        # a login/refresh response the window accepted is the station's newest
+        # word about this session, and the stored capture is one poll older.
+        # The session the page itself last sent outranks both: a console that
+        # keeps its token in memory (ai.api-server.cc) writes neither, and the
+        # header it did send is the login it just performed.
+        self.assertIn(
+            'let observedToken = sessionAuthorization[originURL.host?.lowercased() ?? ""] ?? ""',
+            mac_leaf,
+        )
+        self.assertIn("let probeAccessToken = observedToken.isEmpty", mac_leaf)
+        self.assertIn("? (browserAccess?.token ?? capturedAccessToken ?? restoredSession?.accessToken)", mac_leaf)
         self.assertIn("!(acceptedCookie?.isEmpty ?? true) || !(accessToken?.isEmpty ?? true)", mac_leaf)
         self.assertIn("guard !cookie.isEmpty || !accessToken.isEmpty else", mac_leaf)
         self.assertIn("let username = detectedUsername ?? self.presetUsername ?? \"\"", mac_leaf)
@@ -2369,7 +2436,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # literals carry must not contain any (a stray escape silently broke
         # the announcement dismissal script once).
         js_scripts = {}
-        for name in ("relayLoginSurfaceScript", "loginStateScript", "embeddedContentHeightScript", "relayPageScrollbarScript"):
+        for name in ("relayLoginSurfaceScript", "loginStateScript", "sessionTokenReadScript", "embeddedContentHeightScript", "relayPageScrollbarScript"):
             match = re.search(rf'private static let {name} = """\n(.*?)\n    """', mac_leaf, re.S)
             self.assertIsNotNone(match, name)
             js_scripts[name] = match.group(1)
@@ -2475,6 +2542,15 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # A token the page minted on this navigation wins; the restored
         # session only fills what the page left empty.
         self.assertIn("if (!user.token) user.token=access;", windows_relay)
+        # The capture reads the same family-ordered key list as macOS: a New API
+        # fork writes `user.token`, a sub2api console `auth_token`, and the
+        # primed record must not shadow the page's own refreshed copy.
+        self.assertIn("std::wstring SessionTokenKeysLiteral(std::string const& account_type)", windows_relay)
+        self.assertIn('account_type == "sub2api"', windows_relay)
+        self.assertIn('{"auth_token", "access_token", "user.token"}', windows_relay)
+        self.assertIn('{"user.token", "auth_token", "access_token"}', windows_relay)
+        self.assertIn("std::wstring const token_keys = SessionTokenKeysLiteral(state->options.account_type);", windows_relay)
+        self.assertIn("const access = (keys.map(field).find((entry) => entry) || '').slice(0,32768);", windows_relay)
         self.assertIn("userInput.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'auto' });", windows_relay)
         self.assertIn("userInput.focus({ preventScroll: true })", windows_relay)
         self.assertIn("bool UseChinese(WindowsRelayLoginOptions const& options)", windows_relay)
@@ -2506,6 +2582,71 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn('HostRequest(L"host/relay/login"', windows_core)
         self.assertIn('HostRequest(L"host/relay/login", body, false, 60000)', windows_core)
         self.assertIn('payload.SetNamedValue(L"password"', windows_core)
+
+    def test_a_signed_in_page_is_read_back_from_its_own_token_key(self) -> None:
+        """A window must read the token its page sends, not the copy it primed.
+
+        Measured on flux-code.cc (a sub2api fork, 2026-12-09): opening the
+        sign-in window on a saved session primed `user.token` with that
+        session's (expired) token.  The console in the window renewed itself —
+        sub2api writes the new pair to `auth_token`/`refresh_token` and never
+        touches `user` — so the page was signed in and live while every probe
+        offered the primed, expired copy: 401, "Waiting for sign-in…", and a
+        window that never closed.  The key order therefore belongs to the
+        station family, one expression serves both the watcher's fingerprint
+        and the probe's capture, and priming never overwrites what the page
+        minted.
+        """
+
+        mac_leaf = (MAC_NATIVE / "AppKitNativeLeaf.swift").read_text(encoding="utf-8")
+        windows_relay = (WIN_NATIVE / "WindowsRelayLogin.cpp").read_text(encoding="utf-8")
+
+        # One reader, two consumers: the fingerprint cannot name a credential
+        # the probe does not send, nor the other way round.
+        self.assertIn("private static let sessionTokenReadScript", mac_leaf)
+        state_read = mac_leaf.split("private static let sessionTokenReadScript = \"\"\"", 1)[1].split('\n    """', 1)[0]
+        self.assertIn("__YOUNG_ROUTER_TOKEN_KEYS__", state_read)
+        self.assertIn("const token = __YOUNG_ROUTER_TOKEN_KEYS__.map(field).find((entry) => entry) || '';", state_read)
+        capture = mac_leaf.split("private func captureBrowserCredentials(", 1)[1].split("private func collectCookies(", 1)[0]
+        self.assertIn("\\(sessionTokenRead())", capture)
+        self.assertIn("accessToken: token,", capture)
+        self.assertIn("refreshToken: read('refresh_token'),", capture)
+        login_state = mac_leaf.split("private var loginStateReadScript: String {", 1)[1].split("private func captureBrowserCredentials(", 1)[0]
+        self.assertIn("with: sessionTokenRead()", login_state)
+        self.assertIn("webView.evaluateJavaScript(loginStateReadScript)", mac_leaf)
+        self.assertNotIn("evaluateJavaScript(Self.loginStateScript)", mac_leaf)
+
+        # The family decides the order, because the family decides the key.
+        keys = mac_leaf.split("private var sessionTokenKeys: [String] {", 1)[1].split("/// `sessionTokenReadScript`", 1)[0]
+        self.assertIn('case "sub2api": return ["auth_token", "access_token", "user.token"]', keys)
+        self.assertIn('default: return ["user.token", "auth_token", "access_token"]', keys)
+        self.assertIn("resolvedType ?? type", keys)
+
+        # Priming is a fill, never an overwrite: the page's own answer is newer
+        # than the session this host remembered.
+        priming = mac_leaf.split("private func restoreLocalStorageWhenReady()", 1)[1].split("private func probeRestoredSession()", 1)[0]
+        for filler in (
+            "if (!localStorage.getItem('auth_token')) localStorage.setItem('auth_token', accessToken);",
+            "if (!localStorage.getItem('access_token')) localStorage.setItem('access_token', accessToken);",
+            "if (accessToken && !user.token) user.token = accessToken;",
+            "if (refreshToken && !localStorage.getItem('refresh_token')) localStorage.setItem('refresh_token', refreshToken);",
+            "if (tokenExpiresAt && !localStorage.getItem('token_expires_at')) localStorage.setItem('token_expires_at', tokenExpiresAt);",
+        ):
+            self.assertIn(filler, priming)
+
+        # Windows reads the same fact the same way, from the same family split:
+        # a named sub2api station reads `auth_token`, anything else its record.
+        self.assertIn("std::vector<std::string>{\"auth_token\", \"access_token\", \"user.token\"}", windows_relay)
+        self.assertIn("std::vector<std::string>{\"user.token\", \"auth_token\", \"access_token\"}", windows_relay)
+        self.assertIn('account_type == "sub2api"', windows_relay)
+        windows_capture = windows_relay.split("winrt::fire_and_forget ProbeLogin", 1)[1].split("winrt::fire_and_forget InitializeBrowser", 1)[0]
+        self.assertIn("SessionTokenKeysLiteral(state->options.account_type)", windows_capture)
+        self.assertIn('const keys = )JS" + token_keys + LR"JS(;', windows_capture)
+        # That script is JavaScript: a C++ `catch (...)` in it is a syntax error
+        # and takes the whole capture with it.
+        probe_script = windows_capture.split('LR"JS((() => {', 1)[1].split('})())JS"', 1)[0]
+        self.assertNotIn("catch (...)", probe_script)
+        self.assertIn("} catch {}", probe_script)
 
     def test_relay_login_headers_name_the_station_not_the_internal_adapter(self) -> None:
         mac_leaf = (MAC_NATIVE / "AppKitNativeLeaf.swift").read_text(encoding="utf-8")
@@ -2579,7 +2720,12 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # the token keys left tken signed out in a window whose cookie was valid.
         self.assertIn("if (accessToken || userID || username) {", mac_leaf)
         self.assertIn("if (userID) user.id = Number(userID);", mac_leaf)
-        self.assertIn("if (accessToken) user.token = accessToken;", mac_leaf)
+        self.assertIn("if (accessToken && !user.token) user.token = accessToken;", mac_leaf)
+        # The record is primed only where the page left it empty: a session that
+        # already renewed itself behind this window holds the newer token, and
+        # overwriting it would make every later read name a credential the page
+        # no longer sends.
+        self.assertIn("if (tokenExpiresAt && !localStorage.getItem('token_expires_at')) localStorage.setItem('token_expires_at', tokenExpiresAt);", mac_leaf)
         # An export that is declared but not implemented is `undefined` in JS,
         # where the optional chain silently does nothing: the two halves of the
         # bridge are asserted together so a half-wired method cannot ship.

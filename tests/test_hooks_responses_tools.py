@@ -391,6 +391,142 @@ class HookResponsesToolBridgeTests(HookTestCase):
         self.assertIs(attempts[0][0].get("strict"), False)
         self.assertFalse("strict" in attempts[1][0])
 
+    async def test_agent_message_handoff_refusal_retries_the_same_route(
+        self,
+    ) -> None:
+        """A refused hand-off is converted and replayed on the same route.
+
+        The preemptive adapter is the deployment's first call for Codex
+        namespace tools.  When the route refuses the OpenAI-only
+        ``agent_message`` item, the replay is repaired in place and the same
+        route is asked again; the turn neither spends a sibling route nor
+        switches to Chat for an item that has a portable message form.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        attempts = []
+        request = {
+            "call_type": "aresponses",
+            "model": "deepseek-v4.1-flash",
+            "input": [
+                {
+                    "type": "agent_message",
+                    "id": "amsg_1",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Message Type: NEW_TASK\nTask name: "
+                            "/root/child\nSender: /root\nPayload:\n",
+                        },
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": "Run the digest test.",
+                        },
+                    ],
+                },
+                {"type": "message", "role": "user", "content": "hello"},
+            ],
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "exec_command",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {},
+                            },
+                        }
+                    ],
+                }
+            ],
+            "stream": True,
+            "_young_router_upstream_url_surface": "openai/responses",
+            "_young_router_attempted_upstream_url_surfaces": [
+                "openai/responses"
+            ],
+            "_young_router_upstream_url_surface_deployment_id": (
+                "hanbao-route"
+            ),
+            "model_info": {
+                "id": "hanbao-route",
+                "order": 0,
+                "provider": "hanbao",
+                "upstream_url_surface": "openai/chat",
+                "upstream_protocol_mode": "fallback",
+                "supports_responses_client_tools": False,
+            },
+            "litellm_params": {
+                "api_base": "https://hanbao.party/v1",
+                "model": "openai/deepseek-v4.1-flash-1017",
+                "order": 0,
+            },
+        }
+
+        async def original_generic_function(**kwargs):
+            # The repair edits the shared input list in place, so record the
+            # item types before the retry can rewrite the first attempt.
+            attempts.append(
+                [item.get("type") for item in kwargs.get("input") or []]
+            )
+            if len(attempts) == 1:
+                error = RuntimeError(
+                    "litellm.BadRequestError: OpenAIException - request "
+                    "field input must be a string. {'message': 'request "
+                    "field input must be a string.', 'type': "
+                    "'invalid_request_error'}"
+                )
+                error.status_code = 400
+                raise error
+            self.assertNotIn("agent_message", json.dumps(kwargs["input"]))
+            self.assertEqual(kwargs["input"][0]["type"], "message")
+            self.assertEqual(kwargs["input"][0]["role"], "user")
+            self.assertIn("Run the digest test.", json.dumps(kwargs["input"]))
+            return {"ok": True}
+
+        wrapped = hooks._wrap_generic_function_for_deployment_failover(
+            original_generic_function
+        )
+        result = await wrapped(**request)
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], ["agent_message", "message"])
+        self.assertEqual(attempts[1], ["message", "message"])
+
+
+    def test_chat_bridge_input_converts_agent_message_handoff(self) -> None:
+        hooks, _ = load_hook_module()
+        items = [
+            {
+                "type": "agent_message",
+                "id": "amsg_1",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "Message Type: NEW_TASK\nPayload:\n",
+                    },
+                    {
+                        "type": "encrypted_content",
+                        "encrypted_content": "Run the digest test.",
+                    },
+                ],
+            }
+        ]
+
+        converted, stats = hooks._responses_chat_bridge_input(items)
+
+        self.assertTrue(stats["changed"])
+        self.assertEqual(stats.get("bridged_agent_messages"), 1)
+        self.assertEqual(converted[0]["type"], "message")
+        self.assertEqual(converted[0]["role"], "user")
+        self.assertIn("Run the digest test.", json.dumps(converted))
+        self.assertNotIn("agent_message", json.dumps(converted))
+        # The caller's history is untouched.
+        self.assertEqual(items[0]["type"], "agent_message")
+
     def test_bridge_carries_relaxed_choice_marker_into_metadata(self) -> None:
         hooks, _ = load_hook_module()
         request = hooks._codex_contract_module._with_injected_tool_choice({
@@ -784,6 +920,7 @@ class HookResponsesToolBridgeTests(HookTestCase):
         )
         self.assertRegex(patch_description, r"re[- ]?read")
         self.assertIn("executable JavaScript", code_exec_tool["description"])
+        self.assertIn("Promise.allSettled", code_exec_tool["description"])
         self.assertIn("Never pass a bare *** Begin Patch", code_exec_tool["description"])
         self.assertIn("tools.apply_patch", code_exec_tool["description"])
 

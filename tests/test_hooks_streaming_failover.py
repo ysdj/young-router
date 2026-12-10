@@ -4807,6 +4807,219 @@ class HookOutputStreamContinuationTests(HookTestCase):
             ["upstream_stream_incomplete"],
         )
 
+    async def test_a_continuation_that_adds_no_text_resumes_on_a_sibling_route(
+        self,
+    ) -> None:
+        """A resume answered with thinking only must not end the turn.
+
+        Live 2026-12-10: ``gemini-4-neon`` spent the first attempt on reasoning
+        and hit its ceiling, then answered the resume with reasoning and its own
+        ``stop``.  Nothing had reached the reader, yet the turn died with
+        ``upstream_stream_incomplete`` and the sentence for a stream that was
+        cut -- a stop the route never made -- leaving the reader to resend onto
+        the route that had just answered nothing.
+        """
+        hooks, proxy_server = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        continuation_module = sys.modules["young_router.proxy.stream_continuation"]
+        self.set_env(continuation_module._STREAM_CONTINUATION_ENV, "1")
+        self.set_env(hooks._RECOVERY_MAX_SECONDS_ENV, "0")
+        calls: list[dict] = []
+
+        class StubRouter:
+            async def acompletion(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+
+                    async def reasoning_only_resume():
+                        yield {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"reasoning_content": "又只思考。"},
+                                    "finish_reason": None,
+                                }
+                            ]
+                        }
+                        yield {
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": "stop"}
+                            ]
+                        }
+
+                    return reasoning_only_resume()
+
+                async def answered():
+                    yield {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "换一条路线后的答案。"},
+                                "finish_reason": None,
+                            }
+                        ]
+                    }
+                    yield {
+                        "choices": [
+                            {"index": 0, "delta": {}, "finish_reason": "stop"}
+                        ]
+                    }
+
+                return answered()
+
+        original_router = getattr(proxy_server, "llm_router", None)
+        proxy_server.llm_router = StubRouter()
+        self.addCleanup(setattr, proxy_server, "llm_router", original_router)
+
+        request_data = self._chat_request()
+        request_data["model_info"] = {"id": "reasoning-only-route"}
+
+        async def upstream():
+            yield {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"reasoning_content": "先思考。"},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+            yield {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]
+            }
+
+        delivered = [
+            chunk
+            async for chunk in streaming._yield_native_stream_with_output_limit_continuation(
+                [], upstream(), request_data
+            )
+        ]
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[1]["_excluded_deployment_ids"],
+            ["reasoning-only-route"],
+        )
+        self.assertEqual(
+            [
+                choice.get("finish_reason")
+                for chunk in delivered
+                for choice in (chunk.get("choices") or [])
+                if choice.get("finish_reason")
+            ],
+            ["stop"],
+        )
+        self.assertEqual(
+            "".join(
+                (choice.get("delta") or {}).get("content") or ""
+                for chunk in delivered
+                for choice in (chunk.get("choices") or [])
+            ),
+            "换一条路线后的答案。",
+        )
+        self.assertEqual(
+            [chunk for chunk in delivered if chunk.get("error")],
+            [],
+        )
+
+    async def test_a_continuation_cut_without_a_terminal_resumes_on_a_sibling(
+        self,
+    ) -> None:
+        """A cut resume is continued on the next route from the text delivered."""
+        hooks, proxy_server = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        continuation_module = sys.modules["young_router.proxy.stream_continuation"]
+        self.set_env(continuation_module._STREAM_CONTINUATION_ENV, "1")
+        self.set_env(hooks._RECOVERY_MAX_SECONDS_ENV, "0")
+        calls: list[dict] = []
+
+        class StubRouter:
+            async def acompletion(self, **kwargs):
+                calls.append(kwargs)
+                if len(calls) == 1:
+
+                    async def cut():
+                        yield {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {"content": "续写的前半段。"},
+                                    "finish_reason": None,
+                                }
+                            ]
+                        }
+                        # The peer closed the body mid-answer: no terminal.
+
+                    return cut()
+
+                async def answered():
+                    yield {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "续写的后半段。"},
+                                "finish_reason": None,
+                            }
+                        ]
+                    }
+                    yield {
+                        "choices": [
+                            {"index": 0, "delta": {}, "finish_reason": "stop"}
+                        ]
+                    }
+
+                return answered()
+
+        original_router = getattr(proxy_server, "llm_router", None)
+        proxy_server.llm_router = StubRouter()
+        self.addCleanup(setattr, proxy_server, "llm_router", original_router)
+
+        request_data = self._chat_request()
+        request_data["model_info"] = {"id": "cut-resume-route"}
+
+        async def upstream():
+            yield {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": "前半句。"},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+            yield {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]
+            }
+
+        delivered = [
+            chunk
+            async for chunk in streaming._yield_native_stream_with_output_limit_continuation(
+                [], upstream(), request_data
+            )
+        ]
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[1]["_excluded_deployment_ids"],
+            ["cut-resume-route"],
+        )
+        self.assertEqual(
+            calls[1]["messages"][-2],
+            {"role": "assistant", "content": "前半句。续写的前半段。"},
+        )
+        self.assertEqual(
+            "".join(
+                (choice.get("delta") or {}).get("content") or ""
+                for chunk in delivered
+                for choice in (chunk.get("choices") or [])
+            ),
+            "前半句。续写的前半段。续写的后半段。",
+        )
+        self.assertEqual(
+            [chunk for chunk in delivered if chunk.get("error")],
+            [],
+        )
+
     async def test_a_continuation_recovery_poll_can_finish_the_answer(self) -> None:
         hooks, proxy_server = load_hook_module()
         streaming = sys.modules["young_router.proxy.streaming"]

@@ -67,6 +67,16 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
     # derivation no matter what the copy happens to spell.
     PRODUCERS = (
         Producer(
+            "a relay key catalog's reuse window",
+            ROOT / "young_router/core/domains/relay_accounts.py",
+            r"def _catalog_confirmed_recently\(",
+        ),
+        Producer(
+            "the optional New API station account header",
+            ROOT / "young_router/core/domains/relay_accounts.py",
+            r'return \{"New-Api-User": resolved\}',
+        ),
+        Producer(
             "the Antigravity API mode shown by the settings switch",
             ROOT / "young_router/core/domains/antigravity.py",
             r"def _api_mode\(",
@@ -87,6 +97,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"toolMediaIndexes\?\.push\(messages\.length\)",
         ),
         Producer(
+            "the state of Antigravity's last acknowledged checklist in the current turn",
+            ROOT / "scripts/antigravity_proxy/planner.ts",
+            r"function plannerState\(",
+        ),
+        Producer(
             "the route's provider reasoning ladder",
             ROOT / "young_router/core/model_contexts.py",
             r"def catalog_reasoning_for\(",
@@ -100,6 +115,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             "the closest supported reasoning level on a request",
             ROOT / "young_router/proxy/reasoning.py",
             r"def _clamp_reasoning_level\(",
+        ),
+        Producer(
+            "the closing phase of an unclassified Codex Desktop message",
+            ROOT / "young_router/proxy/codex_message_phase.py",
+            r"def _closing_phase\(",
         ),
         Producer(
             "a provided key's display name (its group, or its own name when it has none)",
@@ -316,15 +336,19 @@ class AntigravityOutputLimitTests(unittest.TestCase):
         # ``MAX_TOKENS``; collapsing it into ``STOP`` makes a truncated
         # article look complete and ends the agent turn.
         patch = (ROOT / "scripts/antigravity_proxy/upstream.diff").read_text(encoding="utf-8")
+        # A filtered answer is the other way a route reports that what it
+        # produced is not the answer, so it keeps its own terminal too.
         self.assertIn(
-            "const finishReason = choice?.finish_reason === 'stop' ? 'STOP' : choice?.finish_reason === 'length' ? 'MAX_TOKENS' : 'OTHER';",
+            "const finishReason = choice?.finish_reason === 'stop' ? 'STOP'\n"
+            "+    : choice?.finish_reason === 'length' ? 'MAX_TOKENS'\n"
+            "+    : choice?.finish_reason === 'content_filter' ? 'SAFETY' : 'OTHER';",
             patch,
         )
         self.assertIn(
-            "const terminalFinish = finishReason === 'length' ? 'MAX_TOKENS' : 'STOP';",
+            "const terminalFinish = finishReason === 'length' ? 'MAX_TOKENS' : finishReason === 'content_filter' ? 'SAFETY' : 'STOP';",
             patch,
         )
-        self.assertIn("if (pendingToolCalls.length > 0 && finishReason !== 'length') {", patch)
+        self.assertIn("if (pendingToolCalls.length > 0 && finishReason === 'stop') {", patch)
 
 
 if __name__ == "__main__":

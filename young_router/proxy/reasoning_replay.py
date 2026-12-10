@@ -607,6 +607,11 @@ async def call_with_replay_repair(
                 # strip is in place, which is also how the hops after this one
                 # stop paying the same refusal.
                 return await call()
+            if _routing_module._strip_unsupported_agent_messages(kwargs, exc):
+                # A route refused Codex's OpenAI-only hand-off item.  The same
+                # route accepts the text as a normal message, so the task is
+                # not handed to a sibling or a different wire.
+                return await call()
             raise
         _trace_module._route_trace(
             "responses_reasoning_text_replay_start",
@@ -639,6 +644,11 @@ async def call_with_replay_repair(
                 # The repaired thinking answered one refusal; this one is about
                 # the ciphertext beside it.  Both repairs are per turn, so the
                 # stripped body is sent once more instead of failing the hop.
+                return await call()
+            if _routing_module._strip_unsupported_agent_messages(
+                kwargs,
+                retry_exc,
+            ):
                 return await call()
             _trace_module._route_trace(
                 "responses_reasoning_text_replay_error",

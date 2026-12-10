@@ -38,6 +38,19 @@ _PENDING_RECENT_REQUESTS: dict[str, dict[str, Any]] = {}
 _PENDING_RECENT_REQUESTS_LOCK = threading.Lock()
 _PENDING_SETTLEMENT_TASKS: set[Any] = set()
 
+# A reader can close a turn before its attempt reports.  The cancellation path
+# settles the row as ``client_disconnect``, but the transport still closes
+# normally, so LiteLLM runs the success callback and reads that close as a
+# delivery: it logs a success row and clears the route's failure count.  Live
+# 2026-12-10 03:31 the order-0 gemini route produced no head for 39 s, the
+# reader left, and ``deployment_success`` cleared the count the next turn
+# needed to park the route.  Keep the settlement where the success callback can
+# find it; the request object it receives is a copy and carries no such mark.
+_CLIENT_CANCELLED_REQUESTS: dict[str, float] = {}
+_CLIENT_CANCELLED_REQUESTS_LOCK = threading.Lock()
+_CLIENT_CANCELLED_REQUEST_TTL_SECONDS = 15 * 60.0
+_CLIENT_CANCELLED_REQUEST_LIMIT = 4096
+
 # Every in-flight start gets a serial number.  A settlement watch is scheduled
 # for the attempt that was published when it was created, and a later attempt
 # under the same request id (a retry, a fallback round) must not be closed by
@@ -263,6 +276,54 @@ def _in_flight_attempt(request_id: Any) -> Optional[int]:
         return int(entry.get("attempt") or 0) if entry else None
 
 
+def _remember_client_cancelled_request(
+    request_id: Any,
+    *,
+    now: Optional[float] = None,
+) -> None:
+    """Keep a client-stopped row's id for its late success callback.
+
+    The callback receives a copy of the request, not the proxy's own object, so
+    a mark on that object is lost.  The row id is the join key both sides
+    already carry; a bounded TTL keeps this from becoming a second log.
+    """
+
+    if not isinstance(request_id, str) or not request_id.strip():
+        return
+    request_id = request_id.strip()
+    moment = time.monotonic() if now is None else now
+    with _CLIENT_CANCELLED_REQUESTS_LOCK:
+        _CLIENT_CANCELLED_REQUESTS[request_id] = moment
+        for key, recorded_at in list(_CLIENT_CANCELLED_REQUESTS.items()):
+            if moment - recorded_at > _CLIENT_CANCELLED_REQUEST_TTL_SECONDS:
+                _CLIENT_CANCELLED_REQUESTS.pop(key, None)
+        while len(_CLIENT_CANCELLED_REQUESTS) > _CLIENT_CANCELLED_REQUEST_LIMIT:
+            _CLIENT_CANCELLED_REQUESTS.pop(
+                next(iter(_CLIENT_CANCELLED_REQUESTS)), None
+            )
+
+
+def _request_was_client_cancelled(
+    request_id: Any,
+    *,
+    now: Optional[float] = None,
+) -> bool:
+    """Whether this attempt's row was settled by a reader closing the turn."""
+
+    if not isinstance(request_id, str) or not request_id.strip():
+        return False
+    request_id = request_id.strip()
+    moment = time.monotonic() if now is None else now
+    with _CLIENT_CANCELLED_REQUESTS_LOCK:
+        recorded_at = _CLIENT_CANCELLED_REQUESTS.get(request_id)
+        if recorded_at is None:
+            return False
+        if moment - recorded_at > _CLIENT_CANCELLED_REQUEST_TTL_SECONDS:
+            _CLIENT_CANCELLED_REQUESTS.pop(request_id, None)
+            return False
+        return True
+
+
 def _settle_recent_request(
     request_id: str,
     reason: str,
@@ -285,6 +346,8 @@ def _settle_recent_request(
         entry = _PENDING_RECENT_REQUESTS.pop(request_id, None)
     if entry is None:
         return False
+    if reason == "client_disconnect":
+        _remember_client_cancelled_request(request_id)
     _append_recent_request(
         _aborted_recent_request_record(entry.get("record") or {}, reason)
     )

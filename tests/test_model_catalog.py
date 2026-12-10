@@ -668,7 +668,7 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual("v4", model["multi_agent_version"])
         self.assertEqual(["kept"], model["future_native_field"])
 
-    def test_inherited_code_mode_profile_gets_the_direct_tool_surface(self) -> None:
+    def test_alias_with_inherited_code_mode_can_use_batch_and_direct_tools(self) -> None:
         template = (
             "Native prompt\n"
             "- Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); "
@@ -693,13 +693,11 @@ class ModelCatalogTests(unittest.TestCase):
         ):
             model, native = catalog_payload(["kimi-k3", "gpt-6-astra"])["models"]
 
-        self.assertEqual("shell_command", model["shell_type"])
-        self.assertEqual("direct", model["tool_mode"])
+        self.assertEqual("unified_exec", model["shell_type"])
+        self.assertEqual("code_mode", model["tool_mode"])
         self.assertEqual("freeform", model["apply_patch_tool_type"])
-        instructions = model["model_messages"]["instructions_template"]
-        self.assertNotIn("functions.exec", instructions)
-        self.assertIn("apply_patch call", instructions)
-        self.assertIn("Avoid unnecessary output.", instructions)
+        self.assertEqual(template, model["model_messages"]["instructions_template"])
+        self.assertEqual("code_mode_only", native["tool_mode"])
         self.assertEqual(template, native["model_messages"]["instructions_template"])
         self.assertEqual(
             ["send_user_message_async", "clock"],
@@ -1589,7 +1587,6 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertFalse(catalog_is_current(path, ["5.6 Sol"]))
             write_catalog(path, ["deepseek-v4-flash"])
             self.assertEqual(["deepseek-v4-flash"], catalog_model_names(path))
-            self.assertIn("supports_parallel_tool_calls", json.loads(path.read_text(encoding="utf-8")).get("models")[0])
             path.write_text('{"models":[{}]}\n', encoding="utf-8")
             self.assertIsNone(catalog_model_names(path))
 

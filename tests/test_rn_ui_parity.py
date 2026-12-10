@@ -158,7 +158,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # mid-action.  A child window keeps no strip of its own.
         # The strip keeps its permanent strip and, since the usage pager lives
         # at its right end, it may also carry that route's own controls.
-        self.assert_ui_has('{shell ? <View style={[styles.routeStatusBar, isWindowsShell && styles.routeStatusBarWindows]}><View style={styles.routeStatusLead}>{busy ? <NativeBusySpinner label={translate("common.working")} /> : null}<Text numberOfLines={2} style={[styles.routeStatusText, isWindowsShell && styles.routeStatusTextWindows]}>{routeStatus ?? translate("common.ready")}</Text></View>{statusBarControls}</View> : null}')
+        self.assert_ui_has('<Text accessible accessibilityLabel={routeStatus} accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.routeStatusText, isWindowsShell && styles.routeStatusTextWindows]}>{routeStatus}</Text>')
         # The strip reads from the same Windows palette as the pane above it.
         self.assert_ui_has('routeStatusBarWindows: { backgroundColor: WINDOWS_CONTROL.fillSolid, borderTopColor: WINDOWS_CONTROL.strokeSubtle }')
         self.assertNotIn("{shell && routeStatus ? <View style={styles.routeStatusBar}>", self.ui)
@@ -166,7 +166,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # A counted run clears its result before it starts, so the strip has to
         # state the wait itself or a held window reads 就绪 while it answers
         # nothing.
-        self.assert_ui_has('const routeStatus = result ?? (busy ? translate("common.working") : undefined);')
+        self.assert_ui_has('const routeStatus = result ?? translate(busy ? "common.working" : "common.ready");')
         self.assertIn('"common.working": "Working…"', self.en)
         self.assertIn('"common.working": "处理中…"', self.zh)
         self.assert_ui_has('{busy ? <NativeBusySpinner label={translate("common.working")} /> : null}')
@@ -272,7 +272,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("export function setGroupManagerOpen(open: boolean): void {", gate)
         self.assertIn("export function isGroupManagerOpen(): boolean {", gate)
         self.assert_ui_has("return isProviderWizardOpen() || isAssistantEditorOpen() || isGroupManagerOpen() || isWebDavSettingsOpen();")
-        self.assert_ui_has("const result = await applyOutcome({ quiet: true });")
+        self.assert_ui_has("const result = await applyOutcome({ quiet: true, domain: requestedDomain });")
         # A host whose sheet can only save on close stages those same edits
         # after it is gone and states that host's outcome in the pane.
         self.assertIn('onStatus?.(translate("common.saved"));', self.relay)
@@ -653,7 +653,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '}, IMMEDIATE_APPLY_DEBOUNCE_MS);',
             # A single text edit must re-run the effect once its dirty flag
             # clears, so the pending-field counter is part of the deps.
-            '}, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, shell, translate]);',
+            '}, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, providerDeletionPending, shell, translate]);',
         ):
             self.assert_ui_has(marker)
         # The provider wizard is the exempted sub-sheet: its partial steps must
@@ -749,7 +749,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
 
     def test_apply_rebases_one_live_projection_revision_conflict(self) -> None:
         apply_body = self.ui.split('const applyOutcome = ', 1)[1].split(
-            'const activateProviderAndRestart',
+            'const apply = async',
             1,
         )[0]
         self.assertIn('const applyOnce = (nextRevision: number): Promise<IpcResults["apply"]>', apply_body)
@@ -798,10 +798,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("if (domains.every((name) => !currentDomains.includes(name))) {", apply_body)
         self.assertIn("if (!sameDiskState || current.revision < plan.revision) throw reason;", apply_body)
         self.assertIn('status: "applied", domains: [...domains]', apply_body)
-        # Routine Applies join the current write. A confirmed route deletion
-        # must be able to save itself while that write waits on another domain.
+        # Routine Applies join the current write. Provider deletion is a queued
+        # Core transaction, so it never starts a second pane Apply.
         self.assertIn("const applyInFlight = useRef<Promise<ApplyOutcome> | undefined>(undefined);", self.ui)
-        self.assertIn("if (running && !options?.providerDeletion) return running;", apply_body)
+        self.assertIn("while (applyInFlight.current) await applyInFlight.current;", self.ui)
+        self.assertIn("if (running) return running;", apply_body)
         self.assertIn("applyInFlight.current = started;", apply_body)
         self.assertIn("if (applyInFlight.current === started) applyInFlight.current = undefined;", apply_body)
         self.assertNotIn('appliedRevision.current', self.ui)
@@ -1625,6 +1626,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('(loginBusy || resourcesBusy || autoGroupingBusy) ? <View style={styles.providerWizardKeyEmpty}>')
         self.assert_ui_has('translate(autoGroupingBusy ? "relay.autoGroupingInProgress" : "relay.keysLoading")')
         self.assert_ui_has('await relay.apiKeyActions?.alignAutoGrouping?.(landedID);')
+        self.assertIn('await relay.applyStagedQuietly("relay_accounts");', wizard)
         self.assert_ui_has('await relay.refreshAccounts();')
         zh = (ROOT / "rn/packages/shared/src/i18n/zh-Hans.ts").read_text(encoding="utf-8")
         en = (ROOT / "rn/packages/shared/src/i18n/en.ts").read_text(encoding="utf-8")
@@ -1676,6 +1678,38 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('"providers.wizard.saveProviderOnly": "Save Provider Only"', en)
         self.assertIn("中转站不会单独成行", zh)
         self.assertIn("station is never a row of its own", en)
+
+    def test_a_self_grouped_account_finishes_without_asking_for_a_key(self) -> None:
+        """保存密码 + 自动分组 is an answered key step, not an unasked question.
+
+        The sign-in that lands on such an account already left it with one key
+        per group (that is what the switch means) and with nothing to pick: on
+        ai.api-server.cc (2026-12-10) the fresh sign-in had ten keys across
+        twenty-four groups and neither a chosen key nor a chosen model.  Asking
+        for a key anyway put a wall of radios in front of the person, and 下一步
+        then walked into a 模型 step whose roster was empty — so 完成 was three
+        presses away from an account that had nothing left to decide.
+        """
+
+        wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
+        self.assertIn("const stationSelfGrouped = keyPath === \"login\" && !isOfficialLoginType", wizard)
+        self.assertIn("&& selectedStationAccount?.autoGrouping === true", wizard)
+        self.assertIn("&& selectedStationAccount?.passwordSaved === true;", wizard)
+        self.assertIn("const keyStepSkipped = needsKeyStep && stationSelfGrouped;", wizard)
+        # The step states the layout and offers 完成, instead of the key radios.
+        self.assertIn('{keyStepSkipped ? <View style={styles.providerWizardKeyEmpty}>', wizard)
+        self.assertIn('{translate("providers.wizard.keysAutoGrouped")}', wizard)
+        self.assertIn('{translate("providers.wizard.keysAutoGroupedHint")}', wizard)
+        # The primary action of that step finishes the provider, and it says 完成.
+        self.assertIn('title={step === "model" || (step === "keys" && keyStepSkipped) ? translate("providers.wizard.finish") : translate("providers.wizard.next")}', wizard)
+        self.assertIn('if (step === "keys" && keyStepSkipped) { void finishProviderOnly(); return; }', wizard)
+        zh = (ROOT / "rn/packages/shared/src/i18n/zh-Hans.ts").read_text(encoding="utf-8")
+        en = (ROOT / "rn/packages/shared/src/i18n/en.ts").read_text(encoding="utf-8")
+        self.assertIn('"providers.wizard.keysAutoGrouped":', zh)
+        self.assertIn('"providers.wizard.keysAutoGroupedHint":', en)
+        types = (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8")
+        self.assertIn('| "providers.wizard.keysAutoGrouped"', types)
+        self.assertIn('| "providers.wizard.keysAutoGroupedHint"', types)
 
     def test_save_provider_only_is_not_offered_for_an_existing_provider(self) -> None:
         """The action saves a new provider; an existing one saves nothing.
@@ -1928,13 +1962,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertNotIn("applyProviders", self.ui)
         login = wizard.split("const beginRelayLogin = async (signInAnother = false): Promise<void> => {", 1)[1]
         login = login.split("const refreshStationResources", 1)[0]
-        self.assertNotIn('dispatchWithOutcome("provider.add"', login)
-        self.assertNotIn('dispatchWithOutcome("provider.select_relay_station"', login)
+        self.assertNotIn('stageWithOutcome("provider.add"', login)
+        self.assertNotIn('stageWithOutcome("provider.select_relay_station"', login)
         # One create, on 完成, and nothing on the steps before it.
         commit = wizard.split("const commitWizardProvider = async (importNameCase?: ImportNameCase): Promise<string | undefined> => {", 1)[1]
         commit = commit.split("const createKey", 1)[0]
-        self.assertEqual(wizard.count('dispatchWithOutcome("provider.add"'), 1)
-        self.assertIn('const next = await dispatchWithOutcome("provider.add", {', commit)
+        self.assertEqual(wizard.count('stageWithOutcome("provider.add"'), 1)
+        self.assertIn('const next = await stageWithOutcome("provider.add", {', commit)
         provider_step = wizard.split("if (step === \"provider\") {", 1)[1].split('if (step === "keys") {', 1)[0]
         self.assertNotIn("provider.add", provider_step)
         self.assertNotIn("provider.select_relay_station", provider_step)
@@ -2014,7 +2048,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         """
 
         wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
-        self.assertIn('const next = await dispatchWithOutcome("provider.import_relay_key", {', wizard)
+        self.assertIn('const next = await stageWithOutcome("provider.import_relay_key", {', wizard)
         self.assertIn("const providedKey = usingProvidedKey && selectedProvidedChoice", wizard)
         self.assertIn("const keyNameForModels = usingProvidedKey", wizard)
         # The reference is the slot, never the station's label.
@@ -2063,6 +2097,42 @@ class ReactNativeUiParityTests(unittest.TestCase):
             (self.en, '"providers.wizard.finishWithoutModels": "Finish Without Models"'),
         ):
             self.assertIn(sentence, locale)
+
+    def test_the_wizard_reads_only_the_answer_its_own_step_needs(self) -> None:
+        """完成 and 获取模型 read the action's summary, not the projection.
+
+        A create answers with the provider it made and a model add with the rows
+        it added; a listing carries its roster in the same answer.  Reading every
+        settings document between those steps was the wizard's slow half — two
+        full projections after 完成 before the pane could draw the new row.
+        `stageWithOutcome` is the read-free lane, and the wizard's steps use it.
+        """
+
+        self.assert_ui_has("const stageWithOutcome: StageWithOutcome = async")
+        wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
+        for marker in (
+            'stageWithOutcome(serviceCatalogRequest.action,',
+            'stageWithOutcome(action, payload',
+            'stageWithOutcome("providers.fetch_models", { provider_id: providerID, account_ref: officialAccountRef }',
+            'stageWithOutcome("provider.import_relay_key"',
+            'stageWithOutcome("provider.select_relay_station"',
+            'stageWithOutcome("service_provider.add"',
+            'stageWithOutcome("provider.add"',
+            'stageWithOutcome("model.add_many"',
+            'stageWithOutcome("model.import_service_catalog"',
+        ):
+            self.assertIn(marker, wizard)
+        for marker in (
+            'dispatchWithOutcome("provider.add"',
+            'dispatchWithOutcome("provider.import_relay_key"',
+            'dispatchWithOutcome("model.add_many"',
+            'dispatchWithOutcome("model.import_service_catalog"',
+        ):
+            self.assertNotIn(marker, wizard)
+        # The answer read is the action's own summary, not the shared slot a
+        # second window's poll could replace.
+        self.assertIn("const summary = asRecord(next?.action_summary);", wizard)
+        self.assertIn("const summary = asRecord(next.action_summary);", wizard)
 
     def test_the_model_pane_states_no_empty_roster_and_no_keyless_fetch(self) -> None:
         """A blank model table is the empty state; only its actions are gated.
@@ -2146,7 +2216,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # A symbol-only button has no title to keep beside a leading wheel, so
         # the wheel takes the glyph's place: drawing both put a refresh arrow
         # behind a spinner inside a 24 pt bezel, which is what a reader saw in
-        # the Qoder account row while its worker was answering.
+        # a managed account row while its worker was answering.
         self.assertIn("{symbol && !symbolTrailing && !(busy === true && !showsTitle) ? <ButtonGlyph symbol={symbol} ink={ink} /> : null}", self.native_controls)
         self.assertIn("{symbol && symbolTrailing && !(busy === true && !showsTitle) ? <ButtonGlyph symbol={symbol} ink={ink} /> : null}", self.native_controls)
         # The button asks one wheel for its slot instead of a host's progress
@@ -2157,7 +2227,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         for marker in (
             # The wizard's own progress stays pressable; the second clause is
             # content, not busy: 完成 has nothing to write with no model picked.
-            'busy={processing} disabled={(wizardBusy && !processing) || (step === "model" && genericModelStep && modelPicksEmpty)}',
+            'disabled={(wizardBusy && !processing) || (step === "model" && genericModelStep && modelPicksEmpty)}',
             'busy={loginBusy} disabled={(wizardBusy && !loginBusy)',
             # The toolbar row is the wheel alone while a listing runs, and the
             # control that started it returns with the answer: neither a second
@@ -3033,8 +3103,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'statuses={dataManagementStatuses}',
             'const actionRow = (controls: React.ReactNode, result?: string, hint?: string): React.JSX.Element => <View style={SETTINGS_FIELD}>',
             '<Text numberOfLines={2} style={styles.dataManagementActionStatus}>{result ?? ""}</Text>',
-            'const routeStatus = result ?? (busy ? translate("common.working") : undefined);',
-            '{routeStatus ?? translate("common.ready")}',
+            'const routeStatus = result ?? translate(busy ? "common.working" : "common.ready");',
+            'accessibilityLabel={routeStatus}',
         ):
             self.assert_ui_has(marker)
         # The command and its result share one field row: the row names the
@@ -6507,8 +6577,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
 
         The provider summary is what a window reads, so the facts Core keeps for
         exactly this purpose have to survive it; and a read that never answered
-        must not be rendered as "not signed in".  On lv that pair left the Qoder
-        row saying the desktop app was not signed in over a seeded account the
+        must not be rendered as "not signed in".  On lv that pair left a row
+        saying the desktop app was not signed in over a seeded account the
         worker was answering ``signed-in`` for (2026-11-12).
         """
 
@@ -6516,13 +6586,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         summary = service_source.split("def _providers_summary(", 1)[1].split("def _webdav_summary(", 1)[0]
         self.assertIn('provider_summary["auth_observed"] = dict(observed)', summary)
         self.assertIn('provider_summary["auth_observed_seconds_ago"] = observed_age', summary)
-        # One window rule for both blocks, one three-state row each, and no UI
-        # deadline that can answer "not signed in" for a read Core would serve.
+        # One window rule for the block, one three-state row, and no UI deadline
+        # that can answer "not signed in" for a read Core would serve.
         self.assertEqual(1, self.ui.count("function managedObservationIsFresh("))
-        self.assertEqual(2, self.ui.count("if (managedObservationIsFresh(provider, serviceAccountRecheckSeconds("))
-        self.assertIn('translate(qoderUnread ? "providers.accountUnread" : "providers.wizard.qoderSignInRequired")', self.ui)
+        self.assertEqual(1, self.ui.count("if (managedObservationIsFresh(provider, serviceAccountRecheckSeconds("))
         self.assertIn('translate(workbuddyUnread ? "providers.accountUnread" : "providers.wizard.workbuddySignInRequired"', self.ui)
-        self.assertNotIn("QODER_STATUS_TIMEOUT_MS", self.ui)
         # Both languages state the unanswered read, and neither renders it as a
         # signed-out account.
         self.assertIn('"providers.accountUnread"', self.zh)
@@ -6531,24 +6599,18 @@ class ReactNativeUiParityTests(unittest.TestCase):
     def test_workbuddy_provider_types_borrow_the_desktop_app_sign_in(self) -> None:
         """WorkBuddy keeps its sign-in and its model catalog in its own app."""
         for marker in (
-            'type WizardType = "api" | "openai" | "workbuddy" | "workbuddyGlobal" | "qoder" | "qoderGlobal" | "ourFreeModel" | "ourFreeModelKilo";',
+            'type WizardType = "api" | "openai" | "workbuddy" | "workbuddyGlobal" | "ourFreeModel" | "ourFreeModelKilo";',
             'const isWorkBuddyType = providerType === "workbuddy" || providerType === "workbuddyGlobal";',
             'const workbuddyAuthKind: ServiceProviderKind = providerType === "workbuddyGlobal" ? "workbuddy_global_login" : "workbuddy_login";',
             'dispatchWithOutcome("workbuddy_status", { refresh }, "providers_models", true);',
             # A managed-account action carries no draft value to invalidate, and
-            # staging the PAT in the same press advances the shared revision:
+            # staging an account in the same press advances the shared revision:
             # without the rebase the sign-in reported a conflict it never had.
             "const TRANSIENT_READ_ACTIONS: ReadonlySet<string> = new Set([",
-            '  "qoder_status",',
-            '  "qoder_models",',
-            '  "qoder_login",',
-            '  "qoder_logout",',
-            '  "qoder_open_app",',
-            '    || normalized.startsWith("qoder_")',
             # The wizard's model step states the account beside the roster it
             # makes readable, and 完成 creates the entry with the entries the
             # user picked — never a second visit to the pane.
-            'kind: isQoderType ? qoderAuthKind : workbuddyAuthKind,',
+            'kind: workbuddyAuthKind,',
             'models: kept,',
             'const kept = modelCandidates.filter((model) => selectedModels.includes(model));',
             'translate("providers.wizard.serviceUrlFixed")',
@@ -6598,7 +6660,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             # right-hand control follows the sign-in state, and an account-backed
             # provider keeps its key slot and fetch path.
             '{translate(providerService(provider) ? "providers.serviceLinks" : "providers.accounts")}',
-            '{(!isLogin || isWorkBuddyAccount || isQoderAccount) && !station ? <View style={styles.providerAccountsHeader}>',
+            '{(!isLogin || isWorkBuddyAccount) && !station ? <View style={styles.providerAccountsHeader}>',
             # An account-backed row is a real provider: it takes ＋ for a model
             # that names the account it answers with.
             'provider ? <IconButton label="+" title={translate("providers.newModel")}',
@@ -6620,7 +6682,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # The account is stated on the model step, beside the roster it makes
         # readable; the WorkBuddy branch asks for no WorkBuddy secret.
         wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
-        workbuddy_model = wizard.split('</> : isWorkBuddyType ? <>', 1)[1].split('</> : null}', 1)[0]
+        workbuddy_model = wizard.split("isWorkBuddyType ? <>", 1)[1].split("</> : null}", 1)[0]
         self.assertNotIn("NativeSecureTextInput", workbuddy_model)
         self.assertNotIn("NativePicker", workbuddy_model)
         # Both products and both service labels are named for the user.
@@ -6635,22 +6697,22 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('"providers.wizard.pathCustomKey": "自定义 API 密钥"', self.zh)
 
     def test_a_catalog_service_walks_two_steps_and_creates_with_its_picks(self) -> None:
-        """Qoder, WorkBuddy and the free lane share one model step.
+        """WorkBuddy and the free lane share one model step.
 
-        The three publish their own catalogs, so none of them has a 密钥 step:
-        the rail is 供应商 → 模型, and the pick is part of the create instead of
-        a second visit to 获取模型.  The step lists the public name the row will
-        serve (`Qwen3.8-Max` as `qwen3.8-max`) while the pick itself stays the
-        catalog id, because the adapter owns that mapping.
+        Both publish their own catalogs, so neither has a 密钥 step: the rail is
+        供应商 → 模型, and the pick is part of the create instead of a second
+        visit to 获取模型.  The step lists the public name the row will serve
+        while the pick itself stays the catalog id, because the adapter owns
+        that mapping.
         """
 
         wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
         for marker in (
-            'const isServiceCatalogType = isOurFreeModelType || isQoderType || isWorkBuddyType;',
+            'const isServiceCatalogType = isOurFreeModelType || isWorkBuddyType;',
             # No 密钥 step for a keyless service: the walk is 供应商 → 模型.
             'const needsKeyStep = !isServiceCatalogType;',
             'const serviceCatalogRequest = serviceType === undefined || !isServiceCatalogType',
-            # One branch draws the model step for all three types.
+            # One branch draws the model step for both types.
             'isServiceCatalogType ? <View style={styles.providerWizardModelPane}>',
             'const fetchServiceCatalogModels = async (): Promise<void> => {',
             'else if (isServiceCatalogType) void fetchServiceCatalogModels();',
@@ -6660,24 +6722,17 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'function serviceCatalogModelLabel(entry: UnknownRecord, lane: boolean): string {',
             'return (stringValue(entry.publicName).trim() || modelID).toLowerCase();',
             # 完成 creates the entry with the entries the user ticked.
-            'kind: isQoderType ? qoderAuthKind : workbuddyAuthKind,',
+            'kind: workbuddyAuthKind,',
             'models: kept,',
         ):
             self.assert_ui_has(marker)
         # The account strip has no refresh of its own: 重新获取模型 is the one
         # read that re-states the account and lists the roster again.
-        self.assertNotIn("providers.wizard.qoderRefresh", wizard)
         self.assertNotIn("providers.wizard.workbuddyRefresh", wizard)
-        # No token input exists anywhere: both accounts are the desktop apps'
-        # own sign-ins, so the step states the account and offers the app —
-        # never a field for a credential of this app's own.
-        self.assertNotIn("qoderPat", wizard)
-        self.assertNotIn("qoder_pat", wizard)
-        self.assertNotIn("qoderSignIn\"", wizard)
-        self.assertNotIn("qoderSignOut", wizard)
-        self.assertNotIn("NativeSecureTextInput", wizard.split("isQoderType ? <>", 1)[1].split("</> : isWorkBuddyType ? <>", 1)[0])
+        # No token input exists anywhere: the account is the desktop app's own
+        # sign-in, so the step states the account and offers the app — never a
+        # field for a credential of this app's own.
         self.assertNotIn("NativeSecureTextInput", wizard.split("isWorkBuddyType ? <>", 1)[1].split("</> : null}", 1)[0])
-        self.assert_ui_has('translate("providers.wizard.qoderOpenApp")')
         self.assert_ui_has('translate("providers.wizard.workbuddyOpenApp")')
         # ...and no product wording offers one, in either language.
         for text in (self.en, self.zh):
@@ -6706,7 +6761,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
         self.assertIn("const providedModelStepIdentity = step === \"model\" && usingProvidedKeyPath(keyPath) && modelCandidates.length === 0", wizard)
         self.assertIn("const status = await relay.refreshResources(selectedStationAccount.id, { force: true });", wizard)
-        self.assertIn("{usingProvidedKeyPath(keyPath) && modelCandidates.length === 0 ? <View style={styles.providerWizardModelGroup}>", wizard)
+        self.assertIn('<Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.providedModels")}</Text>', wizard)
         self.assertIn('translate(providedModelsFailed\n                  ? "relay.resourcesUnavailable"', wizard)
         self.assertIn('title={translate("providers.wizard.refreshModels")} compact link disabled={wizardBusy} onPress={() => { providedModelsReadFor.current = ""; setProvidedModelsTicket((value) => value + 1); }}', wizard)
         # A key the station put in no group serves nothing: the row says so
@@ -6782,9 +6837,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '"our_free_model_models",',
             # The model step lists the lane's own free roster, so the user picks
             # what the entry carries instead of being handed the whole catalog.
-            # The same read and the same step serve Qoder and WorkBuddy: their
-            # own catalogs answer through `serviceCatalogRead`.
-            'const isServiceCatalogType = isOurFreeModelType || isQoderType || isWorkBuddyType;',
+            # The same read and the same step serve WorkBuddy: its own catalog
+            # answers through `serviceCatalogRead`.
+            'const isServiceCatalogType = isOurFreeModelType || isWorkBuddyType;',
             'const serviceCatalogRequest = serviceType === undefined || !isServiceCatalogType',
             'const fetchServiceCatalogModels = async (): Promise<void> => {',
             'else if (isServiceCatalogType) void fetchServiceCatalogModels();',
@@ -6844,7 +6899,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
         self.assertIn("isServiceCatalogType ? <View style={styles.providerWizardModelPane}>", wizard)
         self.assertIn("isOurFreeModelType ? <>", wizard)
-        self.assertIn('translate(isOurFreeModelType ? "providers.wizard.ourFreeModelHint" : isQoderType ? "providers.wizard.qoderModelsHint" : "providers.wizard.workbuddyAssociationHint")', wizard)
+        self.assertIn('translate(isOurFreeModelType ? "providers.wizard.ourFreeModelHint" : "providers.wizard.workbuddyAssociationHint")', wizard)
         self.assertNotIn("fetchOurFreeModelModels", wizard)
         # Both languages name the type for the user, not for the integration:
         # the picker and the entry's own name are "Our Free Model" and the
@@ -7053,8 +7108,6 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '  | "openai_login"\n'
             '  | "workbuddy_login"\n'
             '  | "workbuddy_global_login"\n'
-            '  | "qoder_login"\n'
-            '  | "qoder_global_login"\n'
             '  | "our_free_model_login";',
             types,
         )
@@ -7069,10 +7122,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "function serviceFromURL(value: string): ServiceID | undefined {",
             "function providerAuthKind(provider: UnknownRecord | undefined): ProviderAuthKind {",
             "function providerKindLabel(kind: ProviderKind, translate: Translate): string {",
-            "const providers = useMemo(() => snapshotProviderRecords(snapshot), [snapshot?.providers_models.providers, state.providers]);",
+            "const providers = useMemo(() => snapshotProviderRecords(snapshot).filter((item) => (",
             "<ProviderListTable providers={providers}",
             "const name = providerNameDrafts[id] !== undefined",
-            "return { key: id, cells: [name] };",
         ):
             self.assert_ui_has(marker)
         # Deleting routes through the kind-specific core action.
@@ -8715,13 +8767,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("loadingLabel: translate(\"relay.groupManagerLoading\"),", relay)
         self.assertIn('"relay.groupManagerLoading": "正在读取中转站…"', self.zh)
         self.assertIn('"relay.groupManagerLoading": "Reading the station…"', self.en)
-        self.assertIn("const shouldRead = !groupManagerHasUsableFacts(account) || Boolean(account.autoGrouping && alignAutoGroupingAction);", relay)
-        self.assertIn("const pending = update && shouldRead ? loadGroupManagerAccount(account) : undefined;", relay)
-        # Opening the window is where a checked switch is made true: the read
-        # asks the station for the account's keys and then asks Core to align
-        # to them, so the rows and the switch can never disagree.
+        # Every opening refreshes the account. A checked switch then aligns and
+        # applies the layout before the loaded snapshot reaches the sheet, so a
+        # newly created key already carries its own catalog.
+        self.assertIn("const pending = update ? loadGroupManagerAccount(account) : undefined;", relay)
         self.assertIn("const align = current.autoGrouping ? alignAutoGroupingAction : undefined;", relay)
-        self.assertIn("const readsStation = !groupManagerHasUsableFacts(current) || Boolean(align);", relay)
         self.assertIn("if (align) {", relay)
         self.assertIn("await align(current.id);", relay)
         self.assertIn("await applyStagedQuietly();", relay)
@@ -8892,18 +8942,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # footer, beside its buttons.
         self.assertIn("auto show_copy_status = [footer_status, status_timer]", windows_leaf)
         self.assertIn("controls::Grid::SetColumn(footer_status, 1);", windows_leaf)
-        # 自动分组 is a *preview* inside the sheet: the switch stages the layout
-        # over the rows already on screen, and the groups with no key yet are
-        # listed as draft rows.  The window reads the station whenever the
-        # account's 自动分组 is on — a checked switch is Core keeping one key per
-        # group, so this window opens on the station's own keys and aligns to
-        # them; drawing the pane's last reading instead is the stale list a user
-        # sees after the station renamed a group.  An account with the switch off
-        # has no layout to be wrong about and keeps the cheap opening.
-        self.assertIn("const groupManagerHasUsableFacts = (current: RelayAccount): boolean =>", relay)
-        self.assertIn('current.resourceStatus === "ready" && current.resources.length > 0;', relay)
+        # Every opening can fill unknown catalogs. Core reuses recent answers,
+        # and Apply completes catalogs on keys the alignment creates or moves.
+        self.assertIn("const pending = update ? loadGroupManagerAccount(account) : undefined;", relay)
         self.assertIn('if (await refreshResources(current.id) !== "ready") return current;', relay)
-        self.assertIn("if (!readsStation) return current;", relay)
         self.assertIn("if (align) {", relay)
         self.assertIn("await applyStagedQuietly();", relay)
         self.assertIn("pendingDelete: entry.pending_delete === true,", relay)
@@ -9188,7 +9230,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("const isLogin = isLoginProviderKind(kind);", identity)
         # The predicate itself names every login service, the lane included.
         self.assert_ui_has(
-            'return kind === "openai" || kind === "workbuddy" || kind === "workbuddyGlobal" || kind === "qoder" || kind === "qoderGlobal" || kind === "ourFreeModel";'
+            'return kind === "openai" || kind === "workbuddy" || kind === "workbuddyGlobal" || kind === "ourFreeModel";'
         )
         # ...and the panel refuses Core's own slot itself, so the guarantee does
         # not rest on every caller naming the service correctly.  The panel no
@@ -9332,7 +9374,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('"binding_issues": [dict(item) for item in self._binding_issues],', providers)
         self.assertIn('row = {"code": code, "provider_key_id": target_key, "model_id": target}', providers)
         service = (ROOT / "young_router/core/service.py").read_text(encoding="utf-8")
-        self.assertIn('recorder(materialized.get("issues") if isinstance(materialized, Mapping) else ())', service)
+        self.assertIn('recorder(captured_binding_issues)', service)
         self.assertIn("asRecords(state.binding_issues)", self.ui)
         # The lookup is shared by the provider list
         # and the inspector, so both mark the same row; the callback still
@@ -9699,7 +9741,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('if (!providerStepValid()) return;\n        advanceFromProviderStep();\n        return;', wizard)
         self.assertIn('if (creatingProvider) {', wizard)
         self.assertIn("const targetProviderID = providerID || await commitWizardProvider();", wizard)
-        self.assertIn('dispatchWithOutcome("provider.add", {\n      provider: {', wizard)
+        self.assertIn('stageWithOutcome("provider.add", {\n      provider: {', wizard)
         # The token, never the secret target it was staged under: Core files
         # the value under the bare token and adopts it by that name, so a
         # payload that echoed the target would be refused as unknown.
@@ -10468,7 +10510,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("function providerModelDraftKey(providerID: string, modelID: string)", self.ui)
         self.assertIn("key={`model:${providerId}:${editorIdentifier(model)}`}", self.ui)
         self.assertIn('const name = providerNameDrafts[id] !== undefined\n        ? providerNameDrafts[id]\n        : displayLabel(item.display_name, displayLabel(item.name, translate("providers.newProvider")));', self.ui)
-        self.assertIn('return { key: id, cells: [name] };', self.ui)
+        self.assertIn('`${name} · ${translate("providers.deleting")}` : name', self.ui)
         self.assertIn(r'cells: [`\t${modelUpstreamDisplay(editorIdentifier(entry.provider), entry.model)', self.ui)
         self.assertIn("modelUpstreamDisplay", self.ui)
         self.assertIn("providerKeyDisplayName", self.ui)
@@ -10634,7 +10676,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # A + / − that cannot act on the current state is hidden, never greyed
         # out: an empty list shows only the actions that apply to it.
         self.assertIn(
-            '{provider ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteProvider} /> : null}',
+            '{provider ? <IconButton label="−" title={translate("common.delete")} disabled={deletingProviderId !== undefined} onPress={confirmDeleteProvider} /> : null}',
             self.ui,
         )
         # An account-backed row takes ＋ too: a model added there names the

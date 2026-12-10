@@ -1522,6 +1522,108 @@ class HookStreamingResponseEventTests(HookTestCase):
         self.assertEqual([chunk["type"] for chunk in chunks][-1], "response.completed")
         self.assertNotIn("incomplete_details", chunks[-1]["response"])
 
+    async def test_responses_stream_a_budget_spent_on_thinking_is_not_completed(self) -> None:
+        """A turn that answered nothing must not leave as a normal completion.
+
+        Live 2026-12-10 05:58: the output budget went entirely to reasoning, the
+        route ended with ``response.incomplete`` / ``max_output_tokens``, and
+        that terminal was rewritten into ``response.completed``.  The request
+        had used its stated budget, so the compatibility path had no shortfall
+        to object to -- and the reasoning it counted as output is not an answer.
+        The reader saw a compaction card and then nothing: no answer, no error,
+        no retry.  A terminal with no answer text is the route's stop and must
+        reach the client as one.
+        """
+
+        hooks, proxy_server = load_hook_module()
+
+        class FakeRouter:
+            async def aresponses(self, **payload):
+                raise AssertionError("a thinking-only stop has no answer to replay")
+
+        proxy_server.llm_router = FakeRouter()
+
+        async def original_stream():
+            yield {"type": "response.created", "response": {"id": "resp-thinking"}}
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "rs-thinking",
+                    "type": "reasoning",
+                    "summary": [],
+                },
+            }
+            yield {
+                "type": "response.reasoning_summary_text.delta",
+                "output_index": 0,
+                "item_id": "rs-thinking",
+                "summary_index": 0,
+                "delta": "Weighing the two options.",
+            }
+            yield {
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp-thinking",
+                    "object": "response",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [
+                        {
+                            "id": "rs-thinking",
+                            "type": "reasoning",
+                            "status": "completed",
+                            "summary": [
+                                {"type": "summary_text", "text": "Weighing the two options."}
+                            ],
+                        },
+                        {
+                            "id": "msg-thinking",
+                            "type": "message",
+                            "status": "incomplete",
+                            "role": "assistant",
+                            "content": [
+                                {"type": "output_text", "text": "", "annotations": []}
+                            ],
+                        },
+                    ],
+                    "usage": {
+                        "input_tokens": 480000,
+                        "output_tokens": 12459,
+                        "total_tokens": 492459,
+                    },
+                },
+            }
+
+        hook = hooks.YoungRouterHook()
+        request_data = {
+            "model": "default-chat",
+            "input": [{"role": "user", "content": "Decide which option wins."}],
+            "stream": True,
+            "max_output_tokens": 12459,
+            "tools": [],
+            "tool_choice": "auto",
+            "model_info": {"id": "order1-a", "order": 1},
+            "reasoning": {"summary": "auto"},
+        }
+
+        chunks = [
+            jsonable_stream_chunk(chunk)
+            async for chunk in hook.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=None,
+                response=original_stream(),
+                request_data=request_data,
+            )
+        ]
+
+        types = [chunk["type"] for chunk in chunks]
+        self.assertNotIn("response.completed", types)
+        self.assertEqual(types[-1], "response.failed")
+        # Pi retries on this phrase; without it the turn is simply over.
+        self.assertIn("ended without", chunks[-1]["response"]["error"]["message"])
+        # The thinking the reader already watched stays in the transcript.
+        self.assertIn("Weighing the two options.", json.dumps(chunks))
+
     async def test_responses_stream_output_limit_error_message_after_text_completes_without_retry(self) -> None:
         hooks, proxy_server = load_hook_module()
 
@@ -4577,6 +4679,7 @@ class ContextWindowRefusalTerminalTests(HookTestCase):
         # this contract, not a style choice.
         self.assertIn("ended without", error["message"])
         self.assertIn("deepseek-v4.1-flash", error["message"])
+        self.assertNotIn("has been parked", error["message"])
         self.assertTrue(getattr(event, "_young_router_terminal_failure", False))
 
         chunk = streaming_module._synthesized_native_stream_error_chunk(
@@ -4589,6 +4692,7 @@ class ContextWindowRefusalTerminalTests(HookTestCase):
         )
         self.assertEqual("upstream_stream_truncated", chunk["error"]["code"])
         self.assertNotIn("could not classify", chunk["error"]["message"])
+        self.assertNotIn("has been parked", chunk["error"]["message"])
 
     def test_a_history_no_route_can_decrypt_states_its_cause(self) -> None:
         """The station's encrypted-history envelope must not read as unclassified.
@@ -5851,6 +5955,122 @@ class TerminalFailureHandoffTests(HookTestCase):
         self.assertIs(
             exception, hooks._take_terminal_failure_for_request(logging_copy)
         )
+
+
+class CodexDesktopMessagePhaseTests(HookTestCase):
+    @staticmethod
+    def _stream(item, call, release, *, interleaved=False):
+        async def upstream():
+            response = {"id": "resp-phase", "object": "response", "output": []}
+            yield {"type": "response.created", "response": {**response, "status": "in_progress"}}
+            yield {
+                "type": "response.output_item.added", "output_index": 0,
+                "item": {**item, "content": [], "status": "in_progress"},
+            }
+            text = item["content"][0]["text"]
+            for delta in (text[:12], text[12:]):
+                yield {
+                    "type": "response.output_text.delta", "output_index": 0,
+                    "item_id": item["id"], "content_index": 0, "delta": delta,
+                }
+                await release.wait()
+            if call is not None:
+                open_call = {
+                    "type": "response.output_item.added", "output_index": 1,
+                    "item": {**call, "arguments": "", "status": "in_progress"},
+                }
+                if interleaved:
+                    yield open_call
+            yield {"type": "response.output_item.done", "output_index": 0, "item": item}
+            output = [item]
+            if call is not None:
+                if not interleaved:
+                    yield open_call
+                yield {"type": "response.output_item.done", "output_index": 1, "item": call}
+                output.append(call)
+            yield {
+                "type": "response.completed",
+                "response": {**response, "output": output, "status": "completed"},
+            }
+
+        return upstream()
+
+    async def test_progress_starts_streaming_before_the_tool_and_closes_as_commentary(self):
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        progress = {
+            "type": "message", "id": "msg-progress", "role": "assistant", "status": "completed",
+            "content": [{"type": "output_text", "text": "Checking the sample status."}],
+        }
+        call = {
+            "type": "function_call", "id": "fc-check", "call_id": "call-check", "name": "check",
+            "arguments": "{}", "status": "completed",
+        }
+        request = {
+            "model": "fixture", "stream": True,
+            "input": [{"role": "user", "content": "Check the sample status."}],
+            "proxy_server_request": {"path": "/v1/responses", "headers": {"Originator": "Codex Desktop"}},
+            "tools": [{"type": "function", "name": "check"}],
+        }
+        release_tool = asyncio.Event()
+        stream = hook.async_post_call_streaming_iterator_hook(None, self._stream(progress, call, release_tool), request)
+        try:
+            frames = []
+            while not frames or frames[-1]["type"] != "response.output_text.delta":
+                frames.append(jsonable_stream_chunk(await asyncio.wait_for(anext(stream), timeout=2)))
+            started = next(f for f in frames if f["type"] == "response.output_item.added")
+            self.assertEqual("commentary", started["item"]["phase"])
+            self.assertEqual(progress["id"], frames[-1]["item_id"])
+            release_tool.set()
+            frames.extend([jsonable_stream_chunk(frame) async for frame in stream])
+        finally:
+            await stream.aclose()
+
+        self.assertEqual(progress["content"][0]["text"], "".join(
+            f["delta"] for f in frames if f["type"] == "response.output_text.delta"
+        ))
+        commentary = {**progress, "phase": "commentary"}
+        closes = [f["item"] for f in frames if f["type"] == "response.output_item.done"]
+        self.assertEqual([commentary, call], closes)
+        self.assertEqual("response.completed", frames[-1]["type"])
+        self.assertEqual(closes, frames[-1]["response"]["output"])
+
+        # Some providers open the call before closing the preceding text.
+        # The phase follows the output indexes; frame order still follows SSE.
+        interleaved = [jsonable_stream_chunk(frame) async for frame in hook.async_post_call_streaming_iterator_hook(
+            None, self._stream(progress, call, release_tool, interleaved=True), request.copy(),
+        )]
+        self.assertEqual([
+            ("response.output_item.added", progress["id"], "commentary"),
+            ("response.output_item.added", call["id"], None),
+            ("response.output_item.done", progress["id"], "commentary"),
+            ("response.output_item.done", call["id"], None),
+        ], [(f["type"], f["item"]["id"], f["item"].get("phase")) for f in interleaved if "item" in f])
+        self.assertEqual(closes, interleaved[-1]["response"]["output"])
+
+        # A new sample in the same turn returns its final answer after the call.
+        # Its deltas keep the activity open, but its completed item retains
+        # the upstream phase (including an absent phase).
+        reply_request = {**request, "input": [
+            *request["input"], *closes,
+            {"type": "function_call_output", "call_id": call["call_id"], "output": "Ready."},
+        ]}
+        for phase in ({}, {"phase": "final_answer"}):
+            answer = {**progress, "id": "msg-answer", "content": [{"type": "output_text", "text": "The sample is ready."}], **phase}
+            reply = [jsonable_stream_chunk(frame) async for frame in hook.async_post_call_streaming_iterator_hook(
+                None, self._stream(answer, None, release_tool), reply_request.copy(),
+            )]
+            opened = next(f["item"] for f in reply if f["type"] == "response.output_item.added")
+            self.assertEqual(phase.get("phase", "commentary"), opened["phase"])
+            self.assertEqual(answer, next(f["item"] for f in reply if f["type"] == "response.output_item.done"))
+            self.assertEqual([answer], reply[-1]["response"]["output"])
+
+        generic = {**request, "proxy_server_request": {"path": "/v1/responses"}}
+        generic_frames = [jsonable_stream_chunk(frame) async for frame in hook.async_post_call_streaming_iterator_hook(
+            None, self._stream(progress, call, release_tool), generic,
+        )]
+        self.assertNotIn("phase", next(f["item"] for f in generic_frames if f["type"] == "response.output_item.added"))
+        self.assertEqual([progress, call], generic_frames[-1]["response"]["output"])
 
 
 class CodexRepeatedToolLoopResponseBoundaryTests(HookTestCase):

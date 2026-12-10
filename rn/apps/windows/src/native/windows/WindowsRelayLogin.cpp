@@ -496,6 +496,31 @@ std::wstring JsonLiteral(std::string const& value) {
   return text.size() >= 2 ? text.substr(1, text.size() - 2) : L"\"\"";
 }
 
+// Where the station's own page keeps the token it sends with every read, as a
+// JSON array in the family's own order.
+//
+// Each console keeps one key and rewrites only that one: a New API fork keeps
+// the token in its `user` record, a sub2api console keeps it in `auth_token` and
+// never touches `user`.  A restored session primes every record, so a fixed
+// order makes this host read back the copy it wrote itself instead of the token
+// the page minted behind it (measured on flux-code.cc, a sub2api fork,
+// 2026-12-09: the page was signed in and live, every probe answered 401).
+std::wstring SessionTokenKeysLiteral(std::string const& account_type) {
+  // A family nobody named yet is read the New API way, its record first: that
+  // is the only case with no primed record of this host's to read back (a
+  // pending sign-in starts empty), so whichever key the page wrote answers.
+  std::vector<std::string> keys = account_type == "sub2api"
+      ? std::vector<std::string>{"auth_token", "access_token", "user.token"}
+      : std::vector<std::string>{"user.token", "auth_token", "access_token"};
+  std::wstring literal = L"[";
+  for (size_t index = 0; index < keys.size(); ++index) {
+    if (index > 0) literal += L",";
+    literal += JsonLiteral(keys[index]);
+  }
+  literal += L"]";
+  return literal;
+}
+
 bool ChineseLocale() {
   wchar_t locale[LOCALE_NAME_MAX_LENGTH]{};
   return GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH) > 0 &&
@@ -923,6 +948,13 @@ struct LoginState {
   std::optional<StoredSession> restored_session;
   std::optional<std::string> restored_password;
   std::optional<std::string> captured_password;
+  // The token the station's own page sent with its reads.  One sub2api fork
+  // (measured on ai.api-server.cc, 2026-12-09) keeps its console session
+  // entirely in memory and writes nothing to local storage, so the probe below
+  // found no credential at all and `/api/v1/auth/me` answered
+  // "Authorization header is required" for ever while the console on screen was
+  // signed in.  This is the credential that page did use.
+  std::optional<std::string> observed_authorization;
   std::optional<WindowsRelayLoginResult> result;
   std::atomic_bool finished{false};
   std::atomic_bool canceled{false};
@@ -1020,6 +1052,8 @@ void ShowLoginDialog(std::shared_ptr<LoginState> const& state) {
   }
 }
 
+void StartLoginCheck(std::shared_ptr<LoginState> const& state);
+
 winrt::fire_and_forget ProbeLogin(
     std::shared_ptr<LoginState> state,
     std::shared_ptr<RelayLoginAttempt> attempt) {
@@ -1035,19 +1069,34 @@ winrt::fire_and_forget ProbeLogin(
   state->status.Text(Text(state->options, L"Verifying sign-in...", L"正在验证登录..."));
   auto dispatcher = state->dialog.DispatcherQueue();
   try {
+    std::wstring const token_keys = SessionTokenKeysLiteral(state->options.account_type);
     std::wstring script = LR"JS((() => {
-      let userToken = '';
       let userID = '';
       try {
         const user = JSON.parse(localStorage.getItem('user') || 'null');
-        userToken = typeof user?.token === 'string' ? user.token : '';
         const value = user && typeof user === 'object' ? user.id : null;
         // A New API fork parses this header as a decimal integer, so the page
         // is asked for its id only in that form.
         const text = typeof value === 'number' ? String(value) : typeof value === 'string' ? value.trim() : '';
         userID = /^[0-9]{1,32}$/.test(text) ? text : '';
-      } catch (...) {}
-      const access = (localStorage.getItem('auth_token') || localStorage.getItem('access_token') || userToken).slice(0,32768);
+      } catch {}
+      // The family's key order, so the token read here is the one the page
+      // itself would send.  A bare key lives in local storage; `record.field`
+      // is read out of the JSON record under `record`.
+      const keys = )JS" + token_keys + LR"JS(;
+      const field = (key) => {
+        const dot = key.indexOf('.');
+        if (dot < 0) {
+          const value = localStorage.getItem(key);
+          return typeof value === 'string' ? value : '';
+        }
+        try {
+          const record = JSON.parse(localStorage.getItem(key.slice(0, dot)) || 'null');
+          const value = record && typeof record === 'object' && !Array.isArray(record) ? record[key.slice(dot + 1)] : null;
+          return typeof value === 'string' ? value : '';
+        } catch { return ''; }
+      };
+      const access = (keys.map(field).find((entry) => entry) || '').slice(0,32768);
       const refresh = (localStorage.getItem('refresh_token') || '').slice(0,32768);
       const password = (document.querySelector('input[type=password],input[autocomplete=current-password]')?.value || '').slice(0,4096);
       return JSON.stringify({password,accessToken:access,refreshToken:refresh,userID});
@@ -1058,6 +1107,11 @@ winrt::fire_and_forget ProbeLogin(
     if (outer.ValueType() != json::JsonValueType::String) throw winrt::hresult_error(E_INVALIDARG);
     auto probe = json::JsonObject::Parse(outer.GetString());
     auto access_token = JsonString(probe, L"accessToken");
+    // What the page itself sent outranks anything this window primed into
+    // storage or remembers from an older session: the console's current
+    // session is the login it just performed.  Read here, on the UI thread
+    // that files it, so the background verification below sees one value.
+    auto probe_access = state->observed_authorization ? state->observed_authorization : access_token;
     auto refresh_token = JsonString(probe, L"refreshToken");
     auto user_id = JsonString(probe, L"userID");
     if (user_id) {
@@ -1089,7 +1143,7 @@ winrt::fire_and_forget ProbeLogin(
     }
     co_await winrt::resume_background();
     if (state->canceled.load() || state->finished.load() || !attempt->IsPending()) co_return;
-    auto verified = ProbeEndpoint(state->options, state->origin, cookie_header, access_token, refresh_token, user_id);
+    auto verified = ProbeEndpoint(state->options, state->origin, cookie_header, probe_access, refresh_token, user_id);
     if (state->canceled.load() || state->finished.load() || !attempt->IsPending()) co_return;
     if (!verified) throw winrt::hresult_error(E_ACCESSDENIED);
     if (!attempt->BeginCommit()) co_return;
@@ -1266,10 +1320,20 @@ winrt::fire_and_forget InitializeBrowser(std::shared_ptr<LoginState> state) {
         winrt::Windows::Foundation::Uri source(args.Source());
         if (!SameOrigin(source, current->origin.uri)) return;
         auto message = WideToUtf8(args.TryGetWebMessageAsString().c_str());
-        constexpr char prefix[] = "relay-password:";
-        if (message.rfind(prefix, 0) == 0) {
-          auto value = message.substr(sizeof(prefix) - 1);
+        constexpr char password_prefix[] = "relay-password:";
+        constexpr char authorization_prefix[] = "relay-authorization:";
+        if (message.rfind(password_prefix, 0) == 0) {
+          auto value = message.substr(sizeof(password_prefix) - 1);
           if (!value.empty() && value.size() <= kMaxPasswordBytes) current->captured_password = std::move(value);
+        } else if (message.rfind(authorization_prefix, 0) == 0) {
+          auto value = message.substr(sizeof(authorization_prefix) - 1);
+          if (!value.empty() && value.size() <= 32768) {
+            auto changed = current->observed_authorization != value;
+            current->observed_authorization = std::move(value);
+            // A page that has just sent a session is the moment to verify it:
+            // this station never writes a key the storage probe could see.
+            if (changed) StartLoginCheck(current);
+          }
         }
       } catch (...) {}
     });
@@ -1278,6 +1342,42 @@ winrt::fire_and_forget InitializeBrowser(std::shared_ptr<LoginState> state) {
       document.addEventListener('input', e => { if (e.target?.matches?.('input[type=password],input[autocomplete=current-password]')) capture(e.target); }, true);
       document.addEventListener('change', e => { if (e.target?.matches?.('input[type=password],input[autocomplete=current-password]')) capture(e.target); }, true);
       document.addEventListener('submit', e => capture(e.target?.querySelector?.('input[type=password],input[autocomplete=current-password]')), true);
+    })())JS");
+    // The session the station page sends is watched for the same reason the
+    // password is: a console that keeps its token in memory (measured on
+    // ai.api-server.cc, 2026-12-09) stores nothing this probe can read, and
+    // without this the window waited on a sign-in the page had already made.
+    // It reports only the token, never the rest of the request.
+    co_await core.AddScriptToExecuteOnDocumentCreatedAsync(LR"JS((() => {
+      if (window.__youngRouterAuthorizationWatch) return;
+      window.__youngRouterAuthorizationWatch = true;
+      const report = (value) => {
+        if (typeof value !== 'string') return;
+        const match = /^Bearer\s+(\S+)$/i.exec(value.trim());
+        if (!match) return;
+        try { chrome.webview.postMessage(`relay-authorization:${match[1].slice(0,32768)}`); } catch {}
+      };
+      const originalSet = XMLHttpRequest.prototype.setRequestHeader;
+      XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+        try { if (String(name).toLowerCase() === 'authorization') report(value); } catch {}
+        return originalSet.apply(this, arguments);
+      };
+      if (typeof window.fetch === 'function') {
+        const originalFetch = window.fetch;
+        window.fetch = function (input, init) {
+          try {
+            const headers = (init && init.headers) || (input instanceof Request ? input.headers : null);
+            if (headers instanceof Headers) {
+              headers.forEach((value, name) => { if (name.toLowerCase() === 'authorization') report(value); });
+            } else if (headers && typeof headers === 'object') {
+              for (const name of Object.keys(headers)) {
+                if (name.toLowerCase() === 'authorization') report(headers[name]);
+              }
+            }
+          } catch {}
+          return originalFetch.apply(this, arguments);
+        };
+      }
     })())JS");
 
     if (state->restored_session) {

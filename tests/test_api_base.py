@@ -5,6 +5,7 @@ import unittest
 from young_router.api_base import (
     api_base_for_surface,
     apply_surface_api_base,
+    infer_api_surface,
     is_unversioned_anthropic_messages_endpoint,
     normalize_configured_api_base,
     service_root,
@@ -91,6 +92,62 @@ class APIBaseTests(unittest.TestCase):
         ):
             with self.subTest(source=source):
                 self.assertEqual(api_base_for_surface(source, "anthropic"), expected)
+
+    def test_minimax_mounts_each_wire_under_its_own_root(self) -> None:
+        """A service that names its wires in the path keeps that path.
+
+        MiniMax publishes ``https://api.minimax.cn/anthropic`` for Messages and
+        ``https://api.minimax.cn/v1`` for Chat.  Appending ``/v1`` to the
+        Anthropic root changed the address the user typed, and the listing then
+        read ``/anthropic/v1/v1/models`` on the paths that also added a version.
+        """
+
+        for source in (
+            "https://api.minimax.cn/anthropic",
+            "https://api.minimax.cn/anthropic/",
+            "https://api.minimax.cn/anthropic/v1",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    "https://api.minimax.cn/anthropic/v1/messages",
+                    api_base_for_surface(source, "anthropic"),
+                )
+                self.assertEqual(
+                    "https://api.minimax.cn/anthropic/v1",
+                    api_base_for_surface(source, "openai/chat"),
+                )
+        self.assertEqual(
+            "https://api.minimax.cn/anthropic",
+            normalize_configured_api_base("https://api.minimax.cn/anthropic"),
+        )
+        self.assertEqual(
+            "https://api.minimax.cn/anthropic/v1/models",
+            f"{service_root('https://api.minimax.cn/anthropic')}/v1/models",
+        )
+        self.assertEqual(
+            "https://api.minimax.cn/v1",
+            normalize_configured_api_base("https://api.minimax.cn/v1"),
+        )
+        self.assertEqual(
+            "https://api.minimax.cn/openai",
+            normalize_configured_api_base("https://api.minimax.cn/openai"),
+        )
+
+    def test_the_base_url_names_the_wire_when_it_states_one(self) -> None:
+        cases = {
+            "https://api.minimax.cn/anthropic": "anthropic",
+            "https://api.minimax.cn/anthropic/v1": "anthropic",
+            "https://api.minimax.cn/anthropic/v1/messages": "anthropic",
+            "https://api.example.test/messages": "anthropic",
+            "https://api.example.test/v1/responses": "openai/responses",
+            "https://api.example.test/responses": "openai/responses",
+            "https://api.minimax.cn/v1": None,
+            "https://api.minimax.cn/openai": None,
+            "https://api.example.test/gateway": None,
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(infer_api_surface(source), expected)
 
     def test_documented_messages_root_leaves_the_openai_wires_on_the_openai_base(self) -> None:
         for surface in ("openai/chat", "openai/responses"):

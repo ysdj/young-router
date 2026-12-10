@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
 import json
+import os
 import tempfile
 import textwrap
 import threading
@@ -14,6 +15,7 @@ from unittest import mock
 from young_router.core.domains.codex import CodexSettingsDomain
 from young_router.core.domains.providers_models import ProvidersModelsDomain
 from young_router.core.domains.runtime import RuntimeSettingsDomain
+from young_router.core.operations import CoreServiceController
 from young_router.core.persistence import atomic_write_json
 from young_router.core.service import CoreStore, MemoryDomain
 
@@ -69,20 +71,78 @@ class CoreServiceReloadTests(unittest.TestCase):
                     release.wait(5)
 
             core = CoreStore(domains=[ProvidersModelsDomain(config), SlowCatalog("codex", {})])
+            core.snapshot()
+            original_bytes = config.read_bytes()
+            original_mtime = config.stat().st_mtime_ns
 
             def delete_provider() -> dict:
-                staged = core.dispatch({"domain": "providers_models", "type": "provider.delete", "payload": {"provider_id": "primary"}})
-                return core.apply("providers_models", revision=staged["revision"])
+                return core.dispatch({"domain": "providers_models", "type": "provider.delete", "payload": {"provider_id": "primary"}})
 
             refreshing = pool.submit(core.refresh_client_model_lists, refresh_contexts=False, include_claude=False)
             try:
                 self.assertTrue(entered.wait(2))
-                self.assertTrue(pool.submit(delete_provider).result(2)["applied"])
+                result = pool.submit(delete_provider).result(2)
+                self.assertTrue(result["action_summary"]["applied"])
+                self.assertNotEqual(original_bytes, config.read_bytes())
+                self.assertGreater(config.stat().st_mtime_ns, original_mtime)
                 self.assertIn("model_list: []", config.read_text(encoding="utf-8"))
+                disk_domain = ProvidersModelsDomain(config)
+                self.assertEqual([], disk_domain.snapshot()["providers"])
                 self.assertFalse(refreshing.done())
             finally:
                 release.set()
             self.assertEqual("succeeded", refreshing.result(2)[0])
+            self.assertEqual([], core.snapshot()["domains"]["providers_models"]["providers"])
+
+    def test_provider_delete_only_reloads_when_the_served_configuration_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / ".litellm-runtime" / "config.yaml"
+            config.parent.mkdir()
+            config.write_text(textwrap.dedent("""\
+                providers:
+                  zz-parked: {api_base: 'https://example.test/v1', enabled: false}
+                  zz-serving:
+                    api_base: https://active.example.test/v1
+                    api_keys: [{name: default, value: fixture-key}]
+                model_list:
+                  - model_name: public-chat
+                    litellm_params: {model: openai/upstream, api_key: fixture-key}
+                    model_info: {id: deadbeef, provider: zz-serving}
+                """), encoding="utf-8")
+            with mock.patch.dict(os.environ, {
+                "LITELLM_CONFIG_FILE": str(config),
+                "LITELLM_RUNTIME_CONFIG": str(config),
+                "YOUNG_ROUTER_HOST_PROFILE": "",
+            }):
+                controller = CoreServiceController(root)
+            # Use the real controller and the desktop's single config file.
+            # Save with the editor first so the starting document is normalised.
+            providers = ProvidersModelsDomain(config)
+            providers.apply()
+            reloads: list[str] = []
+            core = CoreStore(
+                domains=[providers],
+                service_handlers={
+                    "status": lambda _operation: {"state": "running"},
+                    "reload": lambda operation: (reloads.append(operation), {"state": "running"})[1],
+                    "runtime_fingerprint": controller.runtime_fingerprint,
+                    "stage_runtime_config": controller.stage_runtime_config,
+                },
+            )
+            core.snapshot()
+            with mock.patch.dict(os.environ, {"YOUNG_ROUTER_HOST_PROFILE": ""}):
+                for name, expected in (("zz-parked", []), ("zz-serving", ["reload"])):
+                    with self.subTest(name=name):
+                        deleted = core.dispatch({
+                            "domain": "providers_models",
+                            "type": "provider.delete",
+                            "payload": {"provider_id": name},
+                        })
+                        self.assertTrue(deleted["action_summary"]["applied"])
+                        self.assertNotIn(name, config.read_text(encoding="utf-8"))
+                        self.assertTrue(core.wait_for_service_reload(1.0))
+                        self.assertEqual(expected, reloads)
 
     def test_provider_apply_reloads_service_after_source_config_commit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

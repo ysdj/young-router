@@ -1,5 +1,5 @@
 """Adapters and worker scripts for the third-party integrations this app
-bundles (modelprint, the precision probe, WorkBuddy, Qoder, Our Free Model,
+bundles (modelprint, the precision probe, WorkBuddy, Our Free Model,
 dsh-vision-router).
 
 A staged worker that serves a model endpoint publishes the base URL it is
@@ -18,7 +18,7 @@ from typing import Any, Iterable, Mapping
 
 # The bundled workers that serve a model endpoint, by adapter module name.  A
 # worker adds itself here; nothing else in the app has to name it.
-_MANAGED_ENDPOINT_MODULES = ("workbuddy", "qoder", "our_free_model")
+_MANAGED_ENDPOINT_MODULES = ("workbuddy", "our_free_model")
 
 
 def _managed_modules() -> list[Any]:

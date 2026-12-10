@@ -45,6 +45,7 @@ HOOK_MODULE_NAMES = (
     "proxy.image_context",
     "proxy.image_context_store",
     "proxy.image_context_mcp",
+    "proxy.agent_message",
     "proxy.responses_request",
     "proxy.responses_execution",
     "proxy.codex_contract",

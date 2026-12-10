@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import io
+import json
 import tempfile
 import unittest
+import urllib.error
 from typing import get_args, get_type_hints
 
-from young_router.core.domains.relay_accounts import RelayAccountsDomain, RelayHTTPClient
+from young_router.core.domains.relay_accounts import (
+    RelayAccountsDomain,
+    RelayAccountsError,
+    RelayHTTPClient,
+    RelayLoginIdentityError,
+    RelayPasswordRejectedError,
+)
 
 
 class EmptySub2APIClient:
@@ -242,6 +251,74 @@ class _LoginOpener:
     def open(self, _request: object, timeout: float | None = None) -> _LoginResponse:
         del timeout
         return _LoginResponse(self._set_cookie)
+
+
+class _RecordingOpener:
+    """An opener that answers with one canned HTTP error, and keeps the body."""
+
+    def __init__(self, status: int, body: bytes) -> None:
+        self._status = status
+        self._body = body
+        self.requests: list[object] = []
+
+    def open(self, request: object, timeout: float | None = None) -> object:
+        del timeout
+        self.requests.append(request)
+        raise urllib.error.HTTPError(
+            "https://relay.example.test", self._status, "refused", _SetCookieHeaders([]), io.BytesIO(self._body)
+        )
+
+
+class RelayLoginIdentityTests(unittest.TestCase):
+    """sub2api signs in by email, and says so when it is given a name.
+
+    Measured on ai.api-server.cc (2026-12-10): `{"email":"riveryang6"}` answers
+    400 "Key: 'LoginRequest.Email' Error:Field validation for 'Email' failed on
+    the 'email' tag", while the same person's address signs in.  Reporting that
+    as "the username or password is invalid" sent the user to retype a password
+    the station had never read, so the refusal is its own type and the form says
+    what the station will accept.
+    """
+
+    _REFUSAL = (
+        b'{"code":400,"message":"Invalid request: Key: \'LoginRequest.Email\' Error:'
+        b'Field validation for \'Email\' failed on the \'email\' tag"}'
+    )
+
+    def test_a_bare_account_name_is_reported_as_needing_an_address(self) -> None:
+        opener = _RecordingOpener(400, self._REFUSAL)
+        with self.assertRaises(RelayLoginIdentityError):
+            RelayHTTPClient(opener=opener).password_login(
+                "https://relay.example.test", "sub2api", "riveryang6", "replace-password"
+            )
+
+    def test_the_identity_refusal_is_not_a_credential_verdict(self) -> None:
+        # The distinction is what the caller acts on: a rejected password backs
+        # off, while this is answered by typing an address.
+        opener = _RecordingOpener(400, self._REFUSAL)
+        with self.assertRaises(RelayLoginIdentityError) as caught:
+            RelayHTTPClient(opener=opener).password_login(
+                "https://relay.example.test", "sub2api", "riveryang6", "replace-password"
+            )
+        self.assertNotIsInstance(caught.exception, RelayPasswordRejectedError)
+
+    def test_an_address_is_sent_as_the_email_field(self) -> None:
+        opener = _RecordingOpener(400, b'{"code":"something-else","message":"no"}')
+        with self.assertRaises(RelayAccountsError):
+            RelayHTTPClient(opener=opener).password_login(
+                "https://relay.example.test", "sub2api", "person@example.test", "replace-password"
+            )
+        body = json.loads(opener.requests[0].data.decode("utf-8"))
+        self.assertEqual({"email": "person@example.test", "password": "replace-password"}, body)
+
+    def test_a_plain_wrong_password_is_still_a_credential_verdict(self) -> None:
+        # The email rule must not swallow the ordinary refusal: 401 with no
+        # field sentence is about the credential and keeps backing off.
+        opener = _RecordingOpener(401, b'{"code":"AUTH_INVALID_CREDENTIALS","message":"invalid"}')
+        with self.assertRaises(RelayPasswordRejectedError):
+            RelayHTTPClient(opener=opener).password_login(
+                "https://relay.example.test", "sub2api", "person@example.test", "wrong-password"
+            )
 
 
 class RelayLoginCookieTests(unittest.TestCase):

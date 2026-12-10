@@ -42,6 +42,43 @@ class HookResponsesWebSearchBridgeTests(HookTestCase):
         ]
         self.assertEqual([], private)
 
+    async def test_raw_reasoning_parts_do_not_open_an_assistant_message(self) -> None:
+        hooks, _ = load_hook_module()
+
+        async def upstream():
+            yield {
+                "type": "response.output_item.added", "output_index": 0,
+                "item": {"id": "tco_search-0", "type": "reasoning"},
+            }
+            yield {
+                "type": "response.output_item.added", "output_index": 1,
+                "item": {"id": "rs_visible", "type": "reasoning", "summary": []},
+            }
+            for phase, text in (("added", ""), ("done", "Checking the source")):
+                yield {
+                    "type": f"response.content_part.{phase}", "item_id": "rs_visible",
+                    "output_index": 1, "content_index": 0,
+                    "part": {"type": "reasoning_text", "text": text},
+                }
+            yield {
+                "type": "response.output_text.delta", "item_id": "msg_answer",
+                "output_index": 2, "content_index": 0, "delta": "Found it.",
+            }
+
+        chunks = [
+            hooks._jsonable(chunk)
+            async for chunk in hooks._adapt_provider_hidden_web_search_stream(
+                upstream(), {"tools": [{"type": "web_search"}], "reasoning": {"summary": "auto"}},
+            )
+        ]
+        messages = [
+            chunk["item"]["id"] for chunk in chunks
+            if chunk["type"] == "response.output_item.added" and chunk["item"]["type"] == "message"
+        ]
+        self.assertEqual(["msg_answer"], messages)
+        types = [chunk["type"] for chunk in chunks]
+        self.assertLess(types.index("response.content_part.done"), types.index("response.web_search_call.completed"))
+
     def test_hidden_search_adapter_preserves_terminal_responses_failure(self) -> None:
         hooks, _ = load_hook_module()
         request = {

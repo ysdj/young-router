@@ -41,6 +41,7 @@ _DSH_VISION_ROUTER_ATTEMPTED_METADATA_KEY = "dsh_vision_router_attempted"
 _ROUTE_RECOVERY_POLL_METADATA_KEY = "route_recovery_poll_attempt"
 _REQUEST_BODY_SIZE_REJECTED_METADATA_KEY = "request_body_size_rejected"
 _ENCRYPTED_REPLAY_STRIPPED_METADATA_KEY = "encrypted_replay_stripped"
+_AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY = "agent_message_items_bridged"
 _REQUEST_BODY_SIZE_REJECTED_STATUS_CODE = 413
 _STREAM_IDLE_TIMEOUT_METADATA_KEY = "stream_idle_timeout_triggered"
 _STREAM_START_TIMEOUT_METADATA_KEY = "stream_start_timeout_triggered"
@@ -104,6 +105,11 @@ _STREAM_START_TIMEOUT_PHASE_ATTR = "stream_start_timeout_phase"
 _STREAM_START_TIMEOUT_DISPATCH_PHASE = "dispatch"
 _STREAM_START_TIMEOUT_FIRST_FRAME_PHASE = "first_frame"
 _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE = "head_hedge_lost"
+# The same missing head, but the reader left before any sibling answered.
+# This is not a lost race: no route won it.  It is still strong evidence that
+# the wait was already longer than the reader would accept, so it gets its own
+# strike count (default one) instead of the ordinary two.
+_STREAM_START_TIMEOUT_HEDGE_ABANDONED_PHASE = "head_hedge_abandoned"
 # How long a dispatch waits for the response head before a sibling is raced.
 # This is a *hedge trigger*, never a deadline: the primary keeps running, and
 # the first head wins.  The base is widened by the body's upload/prefill
@@ -564,6 +570,13 @@ _STREAM_ROUTE_EXHAUSTION_RETRY_AFTER_MAX_SECONDS = 60.0
 _SAME_DEPLOYMENT_RETRIES_ENV = "YOUNG_ROUTER_SAME_DEPLOYMENT_RETRIES"
 _SAME_DEPLOYMENT_RETRIES_DEFAULT = 0
 _DEPLOYMENT_COOLDOWN_FAILURES_ENV = "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES"
+# A head-race abandonment is its own kind of evidence: the route had no head
+# after the hedge trigger, and the reader gave up.  One such turn is enough to
+# skip it next time; the ordinary cooldown threshold stays for every other
+# failure shape.  The value is a count, not a duration: the ordinary cooldown
+# duration still applies.
+_HEAD_HEDGE_ABANDONED_FAILURES_ENV = "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES"
+_HEAD_HEDGE_ABANDONED_FAILURES_DEFAULT = 1
 _DEPLOYMENT_COOLDOWN_SECONDS_ENV = "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS"
 _DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV = (
     "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED"
@@ -1436,8 +1449,8 @@ _UPSTREAM_SESSION_REJECTED_ERROR_MARKERS = (
     "invalid api key",
 )
 # An upstream can refuse with a status that reads like a credential answer
-# while its own body says the *model* is queued.  Qoder's CN gateway answers
-# ``http 403`` with ``{"code":"10605","message":"{\"isqueued\":true,
+# while its own body says the *model* is queued.  One gateway answers
+# ``http 403`` with ``{"message":"{\"isqueued\":true,
 # \"modelkey\":\"hmodel\",\"queuecount\":9031,\"retryafterseconds\":30,
 # \"serviceavailable\":true}"}``: the account is fine, the model is behind a
 # 9000-deep queue, and the upstream itself states when to come back.  Read by
@@ -1455,12 +1468,10 @@ _UPSTREAM_QUEUE_WAIT_DETAIL_MARKERS = (
     "queuecount",
     "queuetype",
 )
-# Spellings that state the queue on their own: the plugin's business-code line
-# (``上游业务错误 code=10605``) and this proxy's own worker sentence, which is
-# what a retried envelope looks like once it has no body left.
+# A spelling that states the queue on its own: this proxy's own worker
+# sentence, which is what a retried envelope looks like once it has no body
+# left.
 _UPSTREAM_QUEUE_WAIT_EXPLICIT_MARKERS = (
-    "code=10605",
-    "code 10605",
     "upstream queued",
 )
 # The wait the same envelope states, in the spellings the upstream and the local

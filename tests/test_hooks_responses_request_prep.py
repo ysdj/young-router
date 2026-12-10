@@ -3170,6 +3170,126 @@ class HookResponsesRequestPrepTests(HookTestCase):
             },
         )
 
+    async def test_pre_call_deployment_hook_bridges_agent_message_for_non_openai_route(
+        self,
+    ) -> None:
+        """A non-OpenAI route receives the portable hand-off message.
+
+        The ``agent_message`` item is OpenAI Beta-specific.  hanbao answers it
+        with ``request field input must be a string`` although the same route
+        accepts ordinary message lists, so the pre-call hook sends the visible
+        envelope and its plaintext task as a user message before dispatch.
+        """
+
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        plaintext_value = "Run a shell command to compute the digest."
+        original = {
+            "call_type": "aresponses",
+            "model": "default-chat",
+            "input": [
+                {
+                    "type": "agent_message",
+                    "id": "agent_plaintext",
+                    "author": "/root",
+                    "recipient": "/root/child",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Message Type: NEW_TASK\nTask name: "
+                            "/root/child\nSender: /root\nPayload:\n",
+                        },
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": plaintext_value,
+                        },
+                    ],
+                },
+                {
+                    "type": "agent_message",
+                    "id": "agent_ciphertext",
+                    "content": [
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": "gAAAAABopaque",
+                        }
+                    ],
+                },
+                {"type": "message", "role": "user", "content": "hello"},
+            ],
+            "litellm_params": {"api_base": "https://hanbao.party/v1"},
+            "model_info": {"provider": "hanbao"},
+        }
+
+        modified = await hook.async_pre_call_deployment_hook(
+            original,
+            call_type="aresponses",
+        )
+
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertNotIn("agent_message", json.dumps(modified["input"]))
+        converted = modified["input"][0]
+        self.assertEqual(converted["type"], "message")
+        self.assertEqual(converted["role"], "user")
+        self.assertEqual(converted["id"], "agent_plaintext")
+        self.assertIn("Task name: /root/child", json.dumps(converted))
+        self.assertIn(plaintext_value, json.dumps(converted))
+        self.assertNotIn("gAAAAABopaque", json.dumps(modified))
+        self.assertEqual(len(modified["input"]), 2)
+        stats = modified["litellm_metadata"][
+            hooks._AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY
+        ]
+        self.assertEqual(stats["converted"], 1)
+        self.assertEqual(stats["dropped_empty"], 1)
+        # The caller's history is not rewritten; only the outbound body is.
+        self.assertEqual(original["input"][0]["type"], "agent_message")
+
+    async def test_pre_call_deployment_hook_keeps_agent_message_for_openai_route(
+        self,
+    ) -> None:
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        original = {
+            "call_type": "aresponses",
+            "model": "default-chat",
+            "input": [
+                {
+                    "type": "agent_message",
+                    "id": "agent_openai",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Message Type: NEW_TASK\nPayload:\n",
+                        },
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": "Run the digest test.",
+                        },
+                    ],
+                }
+            ],
+            "litellm_params": {"api_base": "https://api.openai.com/v1"},
+            "model_info": {"provider": "openai"},
+        }
+
+        modified = await hook.async_pre_call_deployment_hook(
+            original,
+            call_type="aresponses",
+        )
+
+        body = modified if modified is not None else original
+        self.assertEqual(body["input"][0]["type"], "agent_message")
+        metadata = (
+            body.get("litellm_metadata")
+            or body.get("metadata")
+            or {}
+        )
+        self.assertNotIn(
+            hooks._AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY,
+            metadata,
+        )
+
     async def test_pre_call_deployment_hook_ignores_other_api_bases(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module

@@ -722,6 +722,7 @@ def _native_stream_incomplete_exception(
     *,
     buffered_chunks: int,
     selected_deployment_box: Optional[dict[str, Any]] = None,
+    empty_completion: bool = False,
 ) -> Exception:
     is_anthropic = _streaming_module._request_is_anthropic_messages_stream(request_data)
     protocol_name = "Anthropic Messages" if is_anthropic else "Chat Completions"
@@ -740,6 +741,14 @@ def _native_stream_incomplete_exception(
         "reason": reason,
         "buffered_chunks": buffered_chunks,
     }
+    if empty_completion:
+        # The route did close its own call; it just spent it without answer
+        # text.  The marker has to be set before the failover mark below records
+        # this attempt, or the route is charged with a cooldown for an empty
+        # answer its own thinking budget produced -- the same reading as a
+        # Responses turn whose answer was empty (``routing`` declines a cooldown
+        # for exactly this marker).
+        exception.empty_completion = True  # type: ignore[attr-defined]
     failure_request = request_data.copy()
     _routing_module._apply_current_selected_deployment_to_request(
         failure_request,
@@ -751,13 +760,56 @@ def _native_stream_incomplete_exception(
     )
     return exception
 
+def _validate_antigravity_completion(
+    chunks: list[Any], request_data: dict, selected_deployment_box: Optional[dict[str, Any]] = None,
+) -> None:
+    antigravity = _streaming_module._antigravity_module
+    required = antigravity.requires_bridge_call(request_data)
+    if not required and not antigravity.is_bridge_tool_followup(request_data):
+        return
+    # The native bridge consumes choice zero. A stop label alone does not say
+    # whether that choice supplied any actual function-call deltas.
+    choices = [
+        choice for chunk in chunks for frame in _streaming_module._stream_chunk_dumps(chunk)
+        for choice in frame.get("choices") or [] if isinstance(choice, dict) and choice.get("index", 0) == 0
+    ]
+    if not any(choice.get("finish_reason") in {"stop", "tool_calls"} for choice in choices):
+        return
+    if required:
+        declared = {tool["function"].get("name") for tool in request_data.get("tools") or []
+                    if isinstance(tool, dict) and isinstance(tool.get("function"), dict)}
+        names: dict[int, str] = {}
+        for choice in choices:
+            delta = choice.get("delta") or choice.get("message") or {}
+            for offset, call in enumerate(delta.get("tool_calls") or []):
+                if not isinstance(call, dict):
+                    continue
+                index = call.get("index", offset)
+                function = call.get("function") or {}
+                names[index] = names.get(index, "") + (function.get("name") or "")
+        if names and all(name and name in declared for name in names.values()):
+            return
+        message = ("Antigravity received a call outside the tools offered for this step." if names else
+                   "Antigravity required a tool call, but the upstream model completed without one.")
+    elif any(_streaming_module._stream_chunk_has_visible_output(part) for part in chunks):
+        return
+    else:
+        message = "Upstream completed without assistant text or structured tool calls"
+    exception = RuntimeError(message)
+    exception.status_code = 502  # type: ignore[attr-defined]
+    failure_request = request_data.copy()
+    _routing_module._apply_current_selected_deployment_to_request(failure_request, selected_box=selected_deployment_box)
+    _routing_module._mark_exception_for_deployment_failover(exception, failure_request)
+    raise exception
+
+
 async def _yield_native_stream_after_terminal(
     response: Any,
     request_data: dict,
     *,
     selected_deployment_box: Optional[dict[str, Any]] = None,
 ) -> AsyncIterator[Any]:
-    """Validate a native SSE fallback before committing it to the client.
+    """Validate a native SSE attempt before committing it to the client.
 
     Chat Completions and Anthropic Messages use different terminal frames, but
     both can be buffered until their own terminal frame. That preserves the
@@ -773,8 +825,9 @@ async def _yield_native_stream_after_terminal(
         and isinstance(stream_options, dict)
         and stream_options.get("include_usage") is True
     )
+    source = _streaming_module._stream_with_idle_timeout(response, request_data)
     try:
-        async for chunk in _streaming_module._stream_with_idle_timeout(response, request_data):
+        async for chunk in source:
             if saw_terminal:
                 if _streaming_module._stream_chunk_dump(chunk).get("usage") is not None:
                     yield chunk
@@ -793,13 +846,14 @@ async def _yield_native_stream_after_terminal(
                 )
                 raise chunk_exception
             buffered_chunks.append(chunk)
-            saw_terminal = saw_terminal or _native_stream_chunk_is_terminal(
+            if not _native_stream_chunk_is_terminal(
                 chunk,
                 request_data,
                 finished_choice_indices,
-            )
-            if not saw_terminal:
+            ):
                 continue
+            _validate_antigravity_completion(buffered_chunks, request_data, selected_deployment_box)
+            saw_terminal = True
             success_request = request_data.copy()
             _routing_module._apply_current_selected_deployment_to_request(
                 success_request,
@@ -824,6 +878,8 @@ async def _yield_native_stream_after_terminal(
         if saw_terminal:
             return
         raise
+    finally:
+        await source.aclose()
 
     if saw_terminal:
         return

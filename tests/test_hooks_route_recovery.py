@@ -94,6 +94,68 @@ class HookRouteRecoveryTests(HookTestCase):
                 ]
             self.assertEqual(chunks[-1]["type"], terminal)
             self.assertEqual(record.call_count, int(terminal == "response.completed"))
+
+    async def test_a_fallback_round_leaves_the_failed_verdict_for_its_callback(
+        self,
+    ) -> None:
+        """The retry must not erase the verdict the failed attempt still owns.
+
+        The round starts a new attempt in the same turn.  Consuming the terminal
+        verdict here made the failed attempt's own success callback -- the
+        transport closes normally because the proxy replaced the body with this
+        fallback -- log a delivered answer and clear the cooldown 60 ms later
+        (live 2026-12-10 03:21, gemini-4-neon on the order-0 relay).
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        hooks._TERMINAL_FAILURE_REQUESTS.clear()
+        self.addCleanup(hooks._TERMINAL_FAILURE_REQUESTS.clear)
+        failure = RuntimeError("upstream failed")
+        failure.failed_deployment_id = "failed-route"
+        request = {
+            "call_type": "aresponses",
+            "model": "default-chat",
+            "input": "hello",
+            "stream": True,
+            "litellm_params": {"litellm_call_id": "call-fallback-verdict"},
+        }
+        hooks._mark_terminal_failure_for_request(request, failure)
+
+        async def upstream():
+            yield {
+                "type": "response.completed",
+                "response": {"id": "response", "status": "completed"},
+            }
+
+        async def fallback(*_args, **_kwargs):
+            return upstream(), request.copy()
+
+        async def guarded(*_args, **_kwargs):
+            yield {
+                "type": "response.completed",
+                "response": {"id": "response", "status": "completed"},
+            }
+
+        with (
+            mock.patch.object(streaming, "_streaming_error_fallback_response", fallback),
+            mock.patch.object(streaming, "_yield_guarded_original_stream", guarded),
+            mock.patch.object(
+                streaming,
+                "_request_with_selected_deployment",
+                return_value=request,
+            ),
+        ):
+            chunks = [
+                chunk
+                async for chunk in streaming._stream_streaming_error_fallback_round(
+                    request.copy(), failure
+                )
+            ]
+
+        self.assertEqual(chunks[-1]["type"], "response.completed")
+        self.assertIs(failure, hooks._peek_terminal_failure_for_request(request))
+
     async def test_messages_recovery_is_recognized_as_a_stream_by_litellm(self) -> None:
         from collections.abc import AsyncIterator
 
@@ -5613,6 +5675,211 @@ class HookRouteRecoveryTests(HookTestCase):
         # A route that cut a turn is parked on the first occurrence: the client
         # already reconnected, so waiting for a second cut buys nothing.
         self.assertTrue(hooks._should_count_deployment_failure_for_cooldown(exc))
+
+    def test_a_transport_cut_across_hosts_is_one_outage_not_many_failures(self) -> None:
+        """A local transport outage must not park the route the user is using.
+
+        Live 2026-12-10 00:16 (+08): sisct2 cut two Responses bodies at :01 and
+        :06, youyangai cut three at :11-:14 and tken lost one at :39 -- four
+        providers in 38 s, while youyangai had answered a fresh turn at :04.
+        Each cut had been charged to its route, so the youyangai deepseek route
+        was parked for 300 s off three failures that were one local outage.
+
+        The first route to report the cut is already parked when the second host
+        proves the correlation.  It is the same outage, not a second verdict,
+        so its cooldown is withdrawn; later hosts never accrue a failure.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        routing = sys.modules["young_router.proxy.routing"]
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cooldown_file = Path(temp_dir) / "deployment-cooldowns.json"
+            self.set_env(hooks._DEPLOYMENT_COOLDOWN_FILE_ENV, str(cooldown_file))
+
+            def cut(host: str, deployment_id: str) -> Exception:
+                exception = type("ReadError", (Exception,), {})(
+                    "response payload is not completed: <transferencodingerror: 400, "
+                    "message='not enough data to satisfy transfer length header.'>"
+                )
+                exception.failed_deployment_id = deployment_id
+                exception.failed_deployment_order = 0
+                exception.failed_deployment_route_key = (
+                    f"model=deepseek-v4.1-flash / provider={host} / "
+                    f"upstream=openai/deepseek-v4.1-flash / host={host} / order=0"
+                )
+                return exception
+
+            def request(host: str, deployment_id: str) -> dict:
+                return {
+                    "model": "deepseek-v4.1-flash",
+                    "litellm_params": {
+                        "model": "openai/deepseek-v4.1-flash",
+                        "api_base": f"https://{host}/v1",
+                    },
+                    "model_info": {
+                        "id": deployment_id,
+                        "model_name": "deepseek-v4.1-flash",
+                        "provider": host,
+                    },
+                }
+
+            with mock.patch.object(routing._trace_module, "_route_trace") as trace:
+                routing._record_deployment_failure_for_cooldown(
+                    cut("api.sisct2.xyz", "sisct2-a"),
+                    request("api.sisct2.xyz", "sisct2-a"),
+                )
+                first = routing._DEPLOYMENT_COOLDOWNS["id:sisct2-a"]
+                self.assertGreater(
+                    float(first.get("cooldown_until") or 0.0), time.time()
+                )
+
+                routing._record_deployment_failure_for_cooldown(
+                    cut("new.youyangai.top", "youyangai-ds"),
+                    request("new.youyangai.top", "youyangai-ds"),
+                )
+                routing._record_deployment_failure_for_cooldown(
+                    cut("tken.fun", "tken-sol"),
+                    request("tken.fun", "tken-sol"),
+                )
+
+            self.assertEqual(
+                0.0,
+                float(
+                    routing._DEPLOYMENT_COOLDOWNS["id:sisct2-a"][
+                        "cooldown_until"
+                    ]
+                ),
+            )
+            first_state = routing._DEPLOYMENT_COOLDOWNS["id:sisct2-a"]
+            self.assertTrue(first_state.get("correlated_transport_cut"))
+            self.assertEqual("new.youyangai.top", first_state.get("correlated_with"))
+            for key in ("youyangai-ds", "tken-sol"):
+                state = routing._DEPLOYMENT_COOLDOWNS[f"id:{key}"]
+                self.assertEqual(0, state["failures"])
+                self.assertEqual(0.0, float(state["cooldown_until"]))
+                self.assertTrue(state.get("correlated_transport_cut"))
+                self.assertEqual(1, len(state["stream_cut_strikes"]))
+            self.assertEqual(
+                "api.sisct2.xyz",
+                routing._DEPLOYMENT_COOLDOWNS["id:youyangai-ds"].get(
+                    "correlated_with"
+                ),
+            )
+
+            cleared = [
+                call
+                for call in trace.call_args_list
+                if call.args and call.args[0] == "deployment_cooldown_cleared"
+            ]
+            self.assertEqual(1, len(cleared))
+            self.assertEqual(
+                "correlated_transport_cut", cleared[0].kwargs.get("reason")
+            )
+            declined = [
+                call
+                for call in trace.call_args_list
+                if call.args and call.args[0] == "deployment_cooldown_declined"
+            ]
+            self.assertEqual(2, len(declined))
+            self.assertTrue(
+                str(declined[-1].kwargs.get("reason") or "").startswith(
+                    "correlated_transport_cut:"
+                )
+            )
+
+    def test_two_routes_on_one_host_still_park_independently(self) -> None:
+        """Correlation needs two hosts, not two cut bodies.
+
+        A station that cuts every stream it serves is still the station's own
+        problem: two of its routes failing together is not evidence that this
+        machine's path is down, and leaving both in rotation would keep serving
+        a station that cannot finish a turn.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        routing = sys.modules["young_router.proxy.routing"]
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+
+            def cut(deployment_id: str) -> Exception:
+                exception = type("ReadError", (Exception,), {})(
+                    "response payload is not completed: <transferencodingerror: 400, "
+                    "message='not enough data to satisfy transfer length header.'>"
+                )
+                exception.failed_deployment_id = deployment_id
+                exception.failed_deployment_order = 0
+                return exception
+
+            def request(deployment_id: str) -> dict:
+                return {
+                    "model": "gpt-6.2-sol",
+                    "litellm_params": {
+                        "model": "openai/gpt-6.2-sol",
+                        "api_base": "https://api.sisct2.xyz/v1",
+                    },
+                    "model_info": {
+                        "id": deployment_id,
+                        "model_name": "gpt-6.2-sol",
+                        "provider": "sisct2",
+                    },
+                }
+
+            for deployment_id in ("sisct2-a", "sisct2-b"):
+                routing._record_deployment_failure_for_cooldown(
+                    cut(deployment_id), request(deployment_id)
+                )
+
+            for deployment_id in ("sisct2-a", "sisct2-b"):
+                state = routing._DEPLOYMENT_COOLDOWNS[f"id:{deployment_id}"]
+                self.assertGreater(
+                    float(state.get("cooldown_until") or 0.0), time.time()
+                )
+                self.assertFalse(state.get("correlated_transport_cut"))
+
+    def test_a_stale_correlation_marker_is_forgotten(self) -> None:
+        """The cross-host memory must not grow into a permanent route entry."""
+
+        hooks, _proxy_server = load_hook_module()
+        routing = sys.modules["young_router.proxy.routing"]
+        now = time.time()
+        marker = {
+            "failures": 0,
+            "cooldown_until": 0.0,
+            "correlated_transport_cut": True,
+            "correlated_with": "relay-b.example",
+        }
+        fresh = dict(
+            marker,
+            stream_cut_strikes=[now - 1.0],
+        )
+        stale = dict(
+            marker,
+            stream_cut_strikes=[
+                now - routing._TRANSPORT_CUT_CORRELATION_WINDOW_SECONDS - 1.0
+            ],
+        )
+
+        self.assertIsNotNone(
+            routing._clean_deployment_cooldown_state(fresh, now=now)
+        )
+        self.assertIsNone(
+            routing._clean_deployment_cooldown_state(stale, now=now)
+        )
 
     def test_a_truncated_body_with_a_connectivity_cause_keeps_recovering(self) -> None:
         """A cut body this machine caused by losing the link is not route evidence.

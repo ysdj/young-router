@@ -724,8 +724,8 @@ class ReactNativeReleaseTests(unittest.TestCase):
         commit.  The archive is written under the ignored `output/` directory
         and is never uploaded: sending it to the host is the operator's step.
         On 2026-11-08 a host running 15ca916 served the page built for 3153fa3
-        for an hour -- a provider list with no Qoder row, and a tab title the
-        page had already stopped saying -- which is why the build reads a clean
+        for an hour -- a provider list missing a row the build had added, and a tab
+        title the page had already stopped saying -- which is why the build reads a clean
         checkout of the commit rather than a working tree.
         """
 
@@ -854,14 +854,13 @@ class ReactNativeReleaseTests(unittest.TestCase):
         # An empty array has to be initialized, and an exit must stop every
         # staged update rather than leave a child writing a cache that the
         # next installer begins to modify.
-        # Nine: the six staged releases (WorkBuddy, Qoder, modelprint, the
-        # precision probe, the vision router, and the free-model lane's
-        # sources), the Context Attachment Manager gate that verifies the
-        # release this app's image context mirrors, and the two runtimes that
-        # ship beside them and are their own stagers because neither is a
-        # release -- Node, and the Bun the free-model lane's official OC
-        # inference runs every request through.
-        self.assertEqual(10, script.count('STAGING_PIDS+=("$!")'))
+        # Nine: the five staged releases (WorkBuddy, modelprint, the precision
+        # probe, the vision router, and the free-model lane's sources), the
+        # Context Attachment Manager gate that verifies the release this app's
+        # image context mirrors, the Antigravity proxy's sources, and the two
+        # runtimes (Node and the Bun the free-model lane's official OC
+        # inference runs every request through).
+        self.assertEqual(9, script.count('STAGING_PIDS+=("$!")'))
         self.assertIn('STAGING_PIDS[@]+"${STAGING_PIDS[@]}"', script)
         self.assertIn('INSTALL_LOCK_PID=$!', script)
         self.assertIn('rm -f "$INSTALL_LOCK_OWNER"', script)

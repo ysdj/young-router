@@ -238,6 +238,119 @@ class ProviderWizardStagingTests(unittest.TestCase):
         finally:
             server.shutdown()
 
+    def test_an_anthropic_root_lists_with_its_own_header_and_keeps_its_path(self) -> None:
+        """A provider published at ``/anthropic`` is not an OpenAI base.
+
+        MiniMax documents ``https://api.minimax.cn/anthropic`` for Messages and
+        ``GET /anthropic/v1/models`` for the roster, authenticated with
+        ``X-Api-Key``.  The wizard previously sent ``Authorization: Bearer``
+        (the OpenAI header), so 获取模型 answered unavailable for a key that
+        worked; and the base was normalized to ``/anthropic/v1``, which is not
+        the address the service names.  Both facts belong to the address.
+        """
+
+        requests: list[tuple[str, str, str]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                requests.append((
+                    self.path,
+                    self.headers.get("X-Api-Key", ""),
+                    self.headers.get("Authorization", ""),
+                ))
+                body = json.dumps({
+                    "data": [
+                        {"id": "MiniMax-M4", "type": "model"},
+                        {"id": "MiniMax-M3.1-Flash", "type": "model"},
+                    ],
+                    "has_more": False,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            base = f"http://127.0.0.1:{port}/anthropic"
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.yaml"
+                path.write_text(textwrap.dedent(EMPTY_CONFIG).lstrip(), encoding="utf-8")
+                domain = ProvidersModelsDomain(path)
+                target = wizard_target("wizard-anthropic", "quartz")
+                domain.stage_secret("api_key", target, "replace-anthropic-secret")
+
+                fetched = domain.dispatch(
+                    "providers.fetch_models",
+                    {
+                        "pending_provider": {
+                            "pending_api_key": "wizard-anthropic",
+                            "name": "minimax",
+                            "api_base": base,
+                            "api_key_name": "quartz",
+                        }
+                    },
+                )["operation_summary"]
+                self.assertTrue(fetched["available"])
+                self.assertEqual(["MiniMax-M4", "MiniMax-M3.1-Flash"], fetched["models"])
+                self.assertEqual(
+                    [("/anthropic/v1/models", "replace-anthropic-secret", "")],
+                    requests,
+                )
+
+                created = domain.dispatch(
+                    "provider.add",
+                    {
+                        "provider": {
+                            "name": "minimax",
+                            "api_base": base,
+                            "auth_kind": "api_key",
+                            "enabled": True,
+                            "models": [],
+                            "create_default_api_key": True,
+                            "initial_api_key_name": "quartz",
+                        },
+                        "pending_api_key": "wizard-anthropic",
+                    },
+                )
+                created_id = created["providers"][0]["id"]
+                added = domain.dispatch(
+                    "model.add_many",
+                    {
+                        "provider_id": created_id,
+                        "models": [{
+                            "name": "minimax-m4",
+                            "upstream_model": "MiniMax-M4",
+                            "imported": True,
+                            "imported_name_case": "lower",
+                            "api_key_name": "quartz",
+                            "enabled": True,
+                            "order": 0,
+                        }],
+                    },
+                )
+                model = added["providers"][0]["models"][0]
+                # The address names the wire, so the row that names no wire
+                # starts on Messages instead of probing Chat first.
+                self.assertEqual("anthropic", model["upstream_url_surface"])
+                self.assertEqual("fixed", model["upstream_protocol_mode"])
+                self.assertEqual("anthropic/MiniMax-M4", model["litellm_model"])
+
+                domain.apply()
+                written = path.read_text(encoding="utf-8")
+                self.assertIn(f'"{base}"', written)
+                self.assertNotIn(f"{base}/v1", written)
+                self.assertIn("model: anthropic/MiniMax-M4", written)
+        finally:
+            server.shutdown()
+
     def test_the_wizard_sequence_stages_then_creates_the_whole_provider(self) -> None:
         """Stage the key, list models, create once, then add the models.
 

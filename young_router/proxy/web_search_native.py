@@ -1112,6 +1112,16 @@ class _ProviderHiddenWebSearchStreamAdapter:
             # item id is consumed only to expose the standard web-search
             # lifecycle.
             return events
+        if (
+            chunk_type in {"response.content_part.added", "response.content_part.done"}
+            and _response_item_get(dumped.get("part"), "type") == "reasoning_text"
+        ):
+            # These parts belong to a reasoning item. Treating them as answer
+            # parts opens an empty assistant item with the reasoning id and
+            # closes the live thinking view before the summary starts.
+            if _provider_hidden_web_search_reasoning_item_id(dumped.get("item_id")):
+                return []
+            return [self._forward_event(chunk)]
         if self._message_output_begins(chunk_type, dumped):
             events.extend(self._completed_events())
         forwarded_payload: Optional[dict[str, Any]] = None

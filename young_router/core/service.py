@@ -116,12 +116,6 @@ BROWSER_LOGIN_REAP_SECONDS = 15.0
 
 _SECRET_FIELDS: dict[tuple[str, str], bool] = {
     ("providers_models", "api_key"): True,
-    # A Qoder PAT is a real upstream credential, but it belongs to the Qoder
-    # worker's own store rather than to the provider key editor: the wizard
-    # stages it under this field, the sign-in action hands it to the worker,
-    # and the worker writes it to its 0600 file.  Keying the slot by region
-    # means one window's paste can never answer for the other region.
-    ("providers_models", "qoder_pat"): True,
     ("codex", "api_key"): False,
     ("codex", "direct_api_key"): True,
     ("claude", "direct_api_key"): True,
@@ -538,6 +532,9 @@ _PROVIDER_RELAY_STATION_ACTIONS = frozenset({"provider_select_relay_station"})
 #: leaves a sign-in no row anywhere names -- it stayed in the store forever,
 #: because the only cleanup lived in the pane and only knew bound providers.
 _PROVIDER_RELAY_RELEASING_ACTIONS = frozenset({"provider_delete", "delete_provider"})
+_SERVICE_PROVIDER_DELETION_ACTIONS = frozenset(
+    {"service_provider_delete", "service_delete_provider"}
+)
 
 #: Relay actions that stage the account's resources into the provider draft.
 _RELAY_RESOURCE_IMPORT_ACTIONS = frozenset(
@@ -1475,7 +1472,6 @@ class CoreStore:
         file_capabilities: FileCapabilityRegistry | None = None,
         service_handlers: Mapping[str, Callable[[str], object]] | None = None,
         workbuddy_runtime: object | None = None,
-        qoder_runtime: object | None = None,
         our_free_model_runtime: object | None = None,
         scheduled_tasks_path: Path | None = None,
         image_context_runtime_root: Path | None = None,
@@ -1518,9 +1514,6 @@ class CoreStore:
         # The WorkBuddy worker is Core-owned: it must not outlive the process
         # that keeps its credential copy and its loopback bearer.
         self._workbuddy_runtime = workbuddy_runtime
-        # The Qoder worker is Core-owned for the same reason: it stores the
-        # region's PAT and holds the loopback bearer every Qoder route uses.
-        self._qoder_runtime = qoder_runtime
         # The Our Free Model worker is Core-owned for the same reason: it must
         # not outlive the process that holds its loopback bearer.
         self._our_free_model_runtime = our_free_model_runtime
@@ -2110,7 +2103,6 @@ class CoreStore:
         from .operations import CoreServiceController
         from .provider_auth import ProviderAuthManager
         from ..adapters.workbuddy import WorkBuddyRuntime
-        from ..adapters.qoder import QoderRuntime
         from ..adapters.our_free_model import OurFreeModelRuntime
 
         controller = CoreServiceController(runtime_root)
@@ -2155,11 +2147,6 @@ class CoreStore:
         # so the proxy child receives the very base URLs it is serving.
         workbuddy_runtime = WorkBuddyRuntime(resolved_runtime_root)
         controller.attach_workbuddy(workbuddy_runtime)
-        # One worker per Core process serves both Qoder regions; the service
-        # controller and the provider domain share that instance so the proxy
-        # child receives the very base URLs it is serving.
-        qoder_runtime = QoderRuntime(resolved_runtime_root)
-        controller.attach_qoder(qoder_runtime)
         # One worker per Core process serves every Our Free Model route; the
         # service controller and the provider domain share that instance so the
         # proxy child receives the very base URL it is serving.
@@ -2238,7 +2225,6 @@ class CoreStore:
                     runtime_settings_path=resolved_runtime_settings_path,
                     auth_manager=provider_auth,
                     workbuddy=workbuddy_runtime,
-                    qoder=qoder_runtime,
                     our_free_model=our_free_model_runtime,
                 ),
             ),
@@ -2356,7 +2342,6 @@ class CoreStore:
             domains=adapters,
             service_handlers=service_handlers,
             workbuddy_runtime=workbuddy_runtime,
-            qoder_runtime=qoder_runtime,
             our_free_model_runtime=our_free_model_runtime,
             scheduled_tasks_path=resolved_runtime_root / "scheduled-task-history.json",
             image_context_runtime_root=controller.paths.root,
@@ -2447,7 +2432,7 @@ class CoreStore:
     def _stop_managed_workers(self) -> None:
         """Stop every Core-owned worker; never fail Core shutdown."""
 
-        for runtime in (self._workbuddy_runtime, self._qoder_runtime, self._our_free_model_runtime):
+        for runtime in (self._workbuddy_runtime, self._our_free_model_runtime):
             if runtime is None:
                 continue
             try:
@@ -4558,6 +4543,7 @@ class CoreStore:
                     # pane's words are already localized.
                     from .domains.relay_accounts import (
                         RelayAccountsError,
+                        RelayLoginIdentityError,
                         RelaySessionLimitError,
                         RelayTransportError,
                     )
@@ -4586,6 +4572,15 @@ class CoreStore:
                         ) from None
                     except RelayTransportError:
                         raise CoreError("relay_unreachable", "Relay is unavailable") from None
+                    except RelayLoginIdentityError:
+                        # The station wants an address where an account name was
+                        # written, and it never judged the password: the form has
+                        # to say so, or the person retypes a credential the
+                        # station had not read.
+                        raise CoreError(
+                            "relay_login_email_required",
+                            "Relay login requires the account's email address",
+                        ) from None
                     except RelayLoginSaveError:
                         raise
                     except RelayAccountsError:
@@ -4769,6 +4764,14 @@ class CoreStore:
         # from: Core watches the browser it opened.  Nothing is stored unless
         # the answer says so.
         relay_browser.start_capture(browser)
+        # The session itself may never reach storage: a console that keeps its
+        # token in memory (measured on ai.api-server.cc, 2026-12-09) writes no
+        # key this process can read, and the jar's `sub2_refresh` cookie is not
+        # a credential a profile read accepts -- every poll answered
+        # "Authorization header is required" while the page was signed in.  The
+        # header the page sends is that session, so it is watched beside the
+        # password.
+        relay_browser.start_authorization_capture(browser)
         with self._lock:
             self._browser_logins[login_id] = {
                 "browser": browser,
@@ -4874,12 +4877,18 @@ class CoreStore:
         except Exception:
             return None
         header = relay_browser.cookie_header(cookies, entry["origin"])
-        token = ""
-        for key in ("access_token", "token", "accessToken", "auth_token"):
-            value = storage.get(key)
-            if isinstance(value, str) and value.strip():
-                token = value.strip()
-                break
+        # A console that keeps its session in memory (see
+        # `relay_browser.start_authorization_capture`) writes nothing to local
+        # storage, so the token the page *sent* is read before the keys a
+        # storage-shaped family writes.  Both are the page's own answer, and a
+        # value the page used ranks above one this app primed itself.
+        token = str(getattr(browser, "captured_access_token", "") or "").strip()
+        if not token:
+            for key in ("access_token", "token", "accessToken", "auth_token"):
+                value = storage.get(key)
+                if isinstance(value, str) and value.strip():
+                    token = value.strip()
+                    break
         if not header and not token:
             # Neither credential yet: the page is still the login form.
             return None
@@ -5752,7 +5761,7 @@ class CoreStore:
             except Exception as exc:
                 raise CoreError(getattr(exc, "code", None) or "domain_error", safe_exception_message(exc)) from None
             # A read stages nothing, so the draft cannot say whether a window's
-            # row moved: a WorkBuddy/Qoder read is what learns the desktop app's
+            # row moved: a WorkBuddy read is what learns the desktop app's
             # sign-in, and the provider row it answers is what the model pane
             # reads before it offers 获取模型.  Advancing only when the domain
             # says a drawn account row changed keeps a poll that re-answers the
@@ -5836,6 +5845,7 @@ class CoreStore:
                 current = relay.binding_source(data)
                 if current["api_base"] != material["api_base"]:
                     raise CoreError("domain_error", "Relay API key does not match the provider Base URL")
+                account_headers = relay.key_catalog_account_headers(current)
                 imported, target = providers.prepare_relay_model_list({"provider_id": data.get("provider_id"),
                     "source": {**current, "api_key": material["api_key"]}})
                 if imported["imported"]:
@@ -5845,7 +5855,7 @@ class CoreStore:
             if imported["imported"]:
                 self._request_emit()
             with self._domain_scope(name):
-                summary = _safe_public(providers.read_relay_model_list(imported, target))
+                summary = _safe_public(providers.read_relay_model_list(imported, target, account_headers=account_headers))
                 self._last_actions[name] = {"operation_summary": summary}
                 self._record_relay_key_catalog(current, summary)
                 return {"revision": self._revision, "action_summary": summary}
@@ -6152,7 +6162,9 @@ class CoreStore:
             from . import client_model_sync as _client_model_sync
 
             self._client_model_sync = _client_model_sync.attach(
-                self, self.client_model_documents(), tasks=self._scheduled_tasks,
+                self, self.client_model_documents(),
+                change_scope=lambda: self._domain_scope("providers_models", "runtime"),
+                tasks=self._scheduled_tasks,
             )
         return self._client_model_sync
 
@@ -6972,10 +6984,84 @@ class CoreStore:
         elif name == "providers_models" and (
             normalized_action in _PROVIDER_RELAY_RESOURCE_ACTIONS
             or normalized_action in _PROVIDER_RELAY_STATION_ACTIONS
-            or normalized_action in _PROVIDER_RELAY_RELEASING_ACTIONS
         ):
             names.add("relay_accounts")
         return tuple(sorted(names))
+
+    def _dispatch_provider_delete(
+        self, payload: object, expected_revision: object | None, *, service_provider: bool,
+    ) -> dict[str, Any]:
+        """Publish a provider removal only after its local Apply commits.
+
+        Keep the write lanes through staging and persistence so snapshots and
+        events cannot expose a removed row while its document still contains it.
+        The checkpoint predates staging, which also restores the row and any
+        earlier edits when the Apply refuses the deletion.
+        """
+
+        name = "providers_models"
+        relay_name = "relay_accounts"
+        names = [name, relay_name] if relay_name in self._domains else [name]
+        with self._domain_scope(*names):
+            revision_before_refresh = self._revision
+            self._refresh_external_disk_state(names)
+            self._check_revision_before_refresh(expected_revision, revision_before_refresh)
+            providers = self._domains.get(name)
+            if providers is None:
+                raise DomainNotFound(name)
+            delete = getattr(providers, "stage_provider_delete", None)
+            if not callable(delete):
+                raise CoreError("domain_error", "Provider deletion is unavailable")
+            relay = self._domains.get(relay_name)
+            station_ids = getattr(relay, "station_identities", None)
+            relay_checkpoint = None
+            provider_checkpoint = _checkpoint_adapter(providers, error_code="apply_failed")
+            drafts_before = {section: copy.deepcopy(self._drafts[section]) for section in names}
+            reached_before = set() if service_provider else set(self._relay_reachable_stations(providers, relay))
+            try:
+                summary, refs = delete(payload, service_provider=service_provider)
+                released = set()
+                if reached_before and callable(station_ids):
+                    released = reached_before.difference(self._relay_reachable_stations(providers, relay))
+                    released.intersection_update(station["id"] for station in station_ids())
+                if released:
+                    relay_checkpoint = _checkpoint_adapter(relay, error_code="apply_failed")
+                    for station_id in sorted(released):
+                        relay.stage_provider_station_release(station_id)
+                    self._mark_domain(relay_name, dirty=True)
+                self._mark_domain(name, dirty=True)
+                # Apply owns file rollback, including a provider file written
+                # before a relay write fails. This checkpoint only undoes the
+                # unpublished staging, so it cannot restore over an external edit.
+                applied = self.apply(
+                    domains=names if released else [name],
+                    _relay_released=bool(released),
+                )
+                if applied.get("applied") is not True:
+                    raise CoreError("apply_failed", "Provider deletion could not be committed")
+            except Exception as exc:
+                try:
+                    _restore_adapter(providers, provider_checkpoint)
+                    if relay_checkpoint is not None:
+                        # Preserve any newer verified session saved by binding
+                        # resolution while restoring the staged station removal.
+                        relay.restore_apply_transaction(relay_checkpoint["value"])
+                except Exception:
+                    raise CoreError("apply_failed", "Provider deletion could not be rolled back") from None
+                finally:
+                    self._drafts.update(drafts_before)
+                if isinstance(exc, CoreError):
+                    raise
+                raise CoreError("apply_failed", safe_exception_message(exc)) from None
+            providers.cleanup_deleted_provider_auth(summary["auth_kind"], refs)
+            safe_summary = _safe_public(summary)
+            self._last_actions[name] = {"operation_summary": safe_summary}
+            response = {
+                "revision": applied["revision"],
+                "action_summary": {**safe_summary, "applied": True},
+            }
+        self._request_emit()
+        return response
 
     def dispatch(
         self,
@@ -6994,7 +7080,7 @@ class CoreStore:
         if not isinstance(action_type, str) or not action_type.strip():
             raise CoreError("invalid_action", "A Core action is required")
         domain_value = data.get("domain")
-        normalized_action = action_type.strip().replace("-", "_").replace(".", "_").lower()
+        normalized_action = action_type.strip().replace("-", "_").replace(".", "_").replace("/", "_").lower()
         if normalized_action == "model_list_plugin":
             from . import model_list_plugin
             payload = _as_mapping(data.get("payload"))
@@ -7161,11 +7247,6 @@ class CoreStore:
                 "workbuddy_status",
                 "workbuddy_models",
                 "workbuddy_login",
-                "qoder_status",
-                "qoder_models",
-                "qoder_login",
-                "qoder_logout",
-                "qoder_open_app",
                 "our_free_model_status",
                 "our_free_model_models",
             }
@@ -7183,6 +7264,16 @@ class CoreStore:
             if response["revision"] != previous_revision:
                 self._request_emit()
             return response
+        if (
+            domain_value is not None
+            and _canonical_domain(domain_value) == "providers_models"
+            and normalized_action in _PROVIDER_RELAY_RELEASING_ACTIONS | _SERVICE_PROVIDER_DELETION_ACTIONS
+        ):
+            return self._dispatch_provider_delete(
+                data.get("payload"),
+                expected_revision if expected_revision is not None else data.get("expected_revision"),
+                service_provider=normalized_action in _SERVICE_PROVIDER_DELETION_ACTIONS,
+            )
         should_emit = False
         # Which write lanes this action declares before it touches anything.
         # A plain domain action takes only its own, so an edit here cannot
@@ -7267,25 +7358,6 @@ class CoreStore:
                 provider_before = self._adapter_draft_state("providers_models") if providers is not None else None
                 relay_checkpoint = _checkpoint_adapter(adapter, error_code="domain_error") if (relay_dependency_action or relay_station_update) else None
                 provider_checkpoint = _checkpoint_adapter(providers, error_code="domain_error") if providers is not None else None
-                # The reverse direction: a provider delete releases the relay
-                # stations only that provider still reached.  The set is read
-                # before and after the delete through the provider draft, so a
-                # station another row still reaches is untouched.
-                releasing_relay = (
-                    name == "providers_models"
-                    and normalized_action in _PROVIDER_RELAY_RELEASING_ACTIONS
-                )
-                released_relay = self._domains.get("relay_accounts") if releasing_relay else None
-                released_relay_checkpoint = (
-                    _checkpoint_adapter(released_relay, error_code="domain_error") if released_relay is not None else None
-                )
-                provider_action_checkpoint = (
-                    _checkpoint_adapter(adapter, error_code="domain_error") if releasing_relay else None
-                )
-                reached_before = (
-                    self._relay_reachable_stations(adapter, released_relay) if released_relay is not None else []
-                )
-                released_station_ids: list[str] = []
                 auth_observation_changed = False
                 try:
                     if name == "providers_models" and normalized_action in _PROVIDER_RELAY_RESOURCE_ACTIONS:
@@ -7357,30 +7429,6 @@ class CoreStore:
                                 target_station_id=target_station.get("id"),
                                 station_name=target_station.get("name", ""),
                             )
-                    if released_relay is not None:
-                        # What the delete stopped reaching is what it owned: the
-                        # station and its accounts go through the relay domain's
-                        # own removal, which keeps the durable credential
-                        # tombstones the native host confirms.
-                        reached_after = self._relay_reachable_stations(adapter, released_relay)
-                        released_station_ids = [
-                            station_id for station_id in reached_before if station_id not in reached_after
-                        ]
-                        # A station this provider reached but the relay store no
-                        # longer has is already released: an account delete that
-                        # landed first took it (and its account) with it.  Asking
-                        # for its removal again answered "Relay station is
-                        # unavailable", which rolled back the provider delete --
-                        # measured on the live app as 校验未通过，更改未生效。 over a
-                        # row whose station had been gone for hours.
-                        present_stations = set(self._relay_domain_ids(released_relay, "stations"))
-                        for station_id in released_station_ids:
-                            if station_id not in present_stations:
-                                continue
-                            released_relay.dispatch(
-                                "station_remove",
-                                {"id": station_id, "dependency_policy": "detach"},
-                            )
                     if relay_dependency_action and providers is not None:
                         relay_snapshot = adapter.snapshot()
                         details = relay_snapshot.get("last_action") if isinstance(relay_snapshot, Mapping) else None
@@ -7430,8 +7478,6 @@ class CoreStore:
                         _restore_adapter(adapter, relay_checkpoint)
                     if providers is not None and provider_checkpoint is not None:
                         _restore_adapter(providers, provider_checkpoint)
-                    if released_relay is not None and released_relay_checkpoint is not None:
-                        _restore_adapter(released_relay, released_relay_checkpoint)
                     raise
                 except Exception as exc:
                     if relay_checkpoint is not None:
@@ -7441,16 +7487,6 @@ class CoreStore:
                                 _restore_adapter(providers, provider_checkpoint)
                         except Exception:
                             raise CoreError("domain_error", "Linked model dependency handling could not be rolled back") from None
-                    if released_relay is not None and released_relay_checkpoint is not None:
-                        # The delete deleted nothing it could not undo: a relay
-                        # removal that failed half way would otherwise leave the
-                        # provider gone and its station standing.
-                        try:
-                            _restore_adapter(released_relay, released_relay_checkpoint)
-                            if provider_action_checkpoint is not None:
-                                _restore_adapter(adapter, provider_action_checkpoint)
-                        except Exception:
-                            raise CoreError("domain_error", "Relay release could not be rolled back") from None
                     # Domain exceptions are authored to be safe; normalize
                     # them into the stable Core protocol error shape.  A cause
                     # the domain named travels as the IPC code, so the window's
@@ -7562,23 +7598,6 @@ class CoreStore:
                             base_revision=(
                                 self._drafts.get("providers_models", {}).get("base_revision", self._revision)
                                 if provider_dirty
-                                else self._revision
-                            ),
-                        )
-                    if released_relay is not None and released_station_ids:
-                        # The station and its accounts went with the provider, so
-                        # this dispatch staged the relay domain too.  Without
-                        # this the removal would sit in a draft nobody marks
-                        # dirty: the Apply that follows would write the deleted
-                        # provider and leave the sign-in behind.
-                        relay_after = self._adapter_draft_state("relay_accounts")
-                        relay_dirty = relay_after != self._baselines.get("relay_accounts")
-                        self._mark_domain(
-                            "relay_accounts",
-                            dirty=relay_dirty,
-                            base_revision=(
-                                self._drafts.get("relay_accounts", {}).get("base_revision", self._revision)
-                                if relay_dirty
                                 else self._revision
                             ),
                         )
@@ -7851,11 +7870,7 @@ class CoreStore:
             self._advance_projection_revision()
 
     def _runtime_document_fingerprint(self) -> str | None:
-        """What the running proxy loads, read before a commit rewrites it.
-
-        ``runtime_config`` is written only by start/reload, so before an Apply
-        commits it still holds the exact bytes the live proxy was handed.
-        """
+        """The served settings, read before a commit rewrites the document."""
 
         reader = self._service_handlers.get("runtime_fingerprint")
         value = reader() if callable(reader) else None
@@ -7892,13 +7907,9 @@ class CoreStore:
     ) -> None:
         """Restart the proxy only for a commit it can actually see.
 
-        A providers Apply rewrites ``config.yaml`` whether or not the edit
-        reaches the runtime list.  A parked row, a renamed parked row, and the
-        credential materialization that writes a relay slot's value all change
-        the editor document while leaving the document the proxy loads
-        byte-identical.  Each of those used to replace the proxy anyway — a full
-        drain, minutes on a machine with long turns in flight — during which
-        every window sat at 启动中 for a reload that could not change anything.
+        A providers Apply can rewrite ``config.yaml`` without changing the
+        served settings, for example when a parked provider is removed. The
+        controller compares those settings even when both paths use one file.
 
         ``runtime`` applies always restart: those settings reach the proxy
         through its process environment, which no document digest covers.
@@ -7934,12 +7945,22 @@ class CoreStore:
             # the restart below reports the failure on the service's own row.
             staged = None
         fingerprint = staged.get("fingerprint") if isinstance(staged, Mapping) else None
+        if fingerprint is not None and self._client_model_sync is not None:
+            provider = self._domains.get("providers_models")
+            path = getattr(provider, "config_path", None)
+            disk_state = getattr(provider, "external_disk_state", None)
+            if isinstance(path, Path) and callable(disk_state):
+                try:
+                    self._client_model_sync.note_local_write(path, is_current=lambda: disk_state().get("changed") is False)
+                except Exception as exc:
+                    # A failed read must not suppress the watcher's next check
+                    # or turn a successful config commit into a failed delete.
+                    _note("client model watcher could not verify the committed provider document", trace=exc)
         if isinstance(staged, Mapping) and staged.get("requires_restart") is True:
             self._schedule_service_reload_after_apply(replace_process=True)
             return
         if isinstance(fingerprint, str) and fingerprint == runtime_document_before:
-            # The proxy already holds this document; replacing it would spend
-            # the whole drain budget to load the bytes it is serving now.
+            # The proxy already serves this configuration.
             return
         self._schedule_service_reload_after_apply()
 
@@ -8437,18 +8458,22 @@ class CoreStore:
             return 0
         if not isinstance(state, Mapping):
             return 0
+        # A written-off operation is not outstanding work: it was reported, the
+        # station will not take it, and nothing this app does can change that.
+        # Counting it kept every later Apply answering `partial` over entries
+        # its own finalize was about to remove.
+        entries = state.get("pending_operations")
+        if isinstance(entries, Sequence) and not isinstance(entries, (str, bytes, bytearray)):
+            return sum(
+                1
+                for entry in entries
+                if isinstance(entry, Mapping)
+                and str(entry.get("status", entry.get("state", "staged"))) not in {"completed", "failed"}
+            )
         count = state.get("pending_operation_count")
         if type(count) is int and count >= 0:
             return count
-        entries = state.get("pending_operations")
-        if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes, bytearray)):
-            return 0
-        return sum(
-            1
-            for entry in entries
-            if isinstance(entry, Mapping)
-            and str(entry.get("status", entry.get("state", "staged"))) != "completed"
-        )
+        return 0
 
     @staticmethod
     def _relay_apply_issues(count: int, *, phase: str = "relay_apply") -> list[dict[str, str]]:
@@ -8493,6 +8518,7 @@ class CoreStore:
         overwrite_codes: set[str],
         *,
         relay_dependency_only: bool = False,
+        relay_released: bool = False,
     ) -> dict[str, Any]:
         """Apply relay and linked model changes around irreversible remote work.
 
@@ -8541,6 +8567,7 @@ class CoreStore:
                 overwrite_codes,
                 relay=relay,
                 relay_dependency_only=relay_dependency_only,
+                relay_released=relay_released,
                 prepare=prepare,
                 execute=execute,
                 reconcile=reconcile,
@@ -8561,6 +8588,7 @@ class CoreStore:
         *,
         relay: DomainAdapter,
         relay_dependency_only: bool,
+        relay_released: bool = False,
         prepare: Any,
         execute: Any,
         reconcile: Any,
@@ -8575,12 +8603,11 @@ class CoreStore:
             name: _checkpoint_adapter(adapter, error_code="apply_failed")
             for name, adapter in transaction_adapters.items()
         }
-        # Read before anything commits: the runtime document still holds the
-        # bytes the running proxy was handed, so this is what the proxy is
-        # serving now.
-        runtime_document_before = self._runtime_document_fingerprint()
+        # Only the provider comparison needs the settings before the write.
+        runtime_document_before = self._runtime_document_fingerprint() if "providers_models" in adapters and "runtime" not in adapters else None
         core_checkpoint = {
             "revision": self._revision,
+            "settings_advanced_at": self._settings_advanced_at,
             "drafts": copy.deepcopy(self._drafts),
             "last_actions": copy.deepcopy(self._last_actions),
             "baselines": copy.deepcopy(self._baselines),
@@ -8608,6 +8635,7 @@ class CoreStore:
         # every validation failure then reached the strip as a bare 校验未通过
         # with no row marked.  Publish these after the restore instead.
         captured_validation: dict[str, Any] = {}
+        captured_binding_issues: Sequence[Mapping[str, Any]] = ()
 
         def read_station(operation, *, after_commit: bool = False):
             """Run a journal phase with only the relay writer, then check the local plan."""
@@ -8642,7 +8670,7 @@ class CoreStore:
                     restore_relay(checkpoint["value"])
                 else:
                     _restore_adapter(adapter, checkpoint)
-            self._restore_revision(core_checkpoint["revision"])
+            self._restore_revision(core_checkpoint["revision"], core_checkpoint["settings_advanced_at"])
             self._drafts = copy.deepcopy(core_checkpoint["drafts"])
             self._last_actions = copy.deepcopy(core_checkpoint["last_actions"])
             self._baselines = copy.deepcopy(core_checkpoint["baselines"])
@@ -8750,19 +8778,40 @@ class CoreStore:
                 # and that is the relay's own outstanding work, which the relay
                 # message names, never the edit the user just made.
                 if self._relay_public_issue_count(reconciled):
-                    if non_destructive or "providers_models" not in adapters:
+                    # A written-off operation reports an issue too, and that is
+                    # the only issue an Apply that has already given up on it
+                    # can still carry.  Raising here meant the finalize that
+                    # clears it never ran: measured on ai.api-server.cc
+                    # (2026-12-10) as a journal stuck at eighty entries with
+                    # seventy-five of them already failed, re-marked on every
+                    # pass and never removed.
+                    abandoned = getattr(relay, "abandoned_operation_count", None)
+                    given_up = abandoned() if callable(abandoned) else 0
+                    if given_up and not non_destructive:
+                        # Nothing here can be tried again without a person: the
+                        # pass that found the failures already reported them.
+                        # Run the remaining phases so the journal drains.
+                        # Everything still unresolved has already been written
+                        # off.  This Apply is the one that clears it, so it runs
+                        # the journal's remaining phases instead of reporting the
+                        # backlog: skipping them here is what left seventy-five
+                        # failed entries in the journal of ai.api-server.cc on
+                        # every pass (2026-12-10), re-marked and never removed.
+                        pass
+                    elif non_destructive or "providers_models" not in adapters:
                         raise CoreError("relay_not_ready", "Fix the relay connection or binding issues")
-                    # Nothing this Apply staged was sent to the station: every
-                    # unresolved entry is work an earlier attempt left behind,
-                    # and the reconciliation could not answer for it because
-                    # the session or the station is not there.  That backlog
-                    # belongs to the relay's own surface; it must not refuse
-                    # the provider document this Apply is writing, whose keys
-                    # are already on their slots.  It stays journaled and
-                    # retryable where it is.
-                    relay_dependency_only = True
-                    prepared = {"ready": True, "operations": ()}
-                    operations = ()
+                    else:
+                        # Nothing this Apply staged was sent to the station: every
+                        # unresolved entry is work an earlier attempt left behind,
+                        # and the reconciliation could not answer for it because
+                        # the session or the station is not there.  That backlog
+                        # belongs to the relay's own surface; it must not refuse
+                        # the provider document this Apply is writing, whose keys
+                        # are already on their slots.  It stays journaled and
+                        # retryable where it is.
+                        relay_dependency_only = True
+                        prepared = {"ready": True, "operations": ()}
+                        operations = ()
 
             providers = adapters.get("providers_models")
             if providers is not None and not relay_dependency_only:
@@ -8909,9 +8958,10 @@ class CoreStore:
                     # of the linked rows: a successful one clears it, a failed
                     # one marks the key or route that refused the write.
                     recorder = getattr(providers, "record_binding_issues", None)
-                    if callable(recorder):
-                        recorder(materialized.get("issues") if isinstance(materialized, Mapping) else ())
                     if self._relay_public_issue_count(materialized):
+                        captured_binding_issues = materialized["issues"]
+                        if callable(recorder) and remote_boundary_crossed:
+                            recorder(captured_binding_issues)
                         # A linked key that the relay could not resolve — a moved
                         # or disabled resource, a base-URL conflict, an upstream
                         # model the group does not serve — refused the write, so
@@ -8921,6 +8971,8 @@ class CoreStore:
                             "relay_binding_failed",
                             "A linked relay binding could not be resolved",
                         )
+                    if callable(recorder):
+                        recorder(())
                 validation = self.validate("providers_models")
                 if not validation["valid"]:
                     # The strict validator runs on the *materialized* draft.
@@ -8978,19 +9030,16 @@ class CoreStore:
             # The relay's durable draft includes operation-journal state. It
             # is committed only after model materialization has reached disk,
             # so a remote create cannot be lost if the app exits now.
-            if relay_dependency_only:
-                # The relay domain took part — it resolved the keys this edit
-                # binds — but it committed no journal work, so its own pending
-                # operations stay exactly as they were, retryable from the
-                # relay's own surfaces.
-                applied.append("relay_accounts")
-            else:
+            # Resolving a provider binding normally only reads relay state. A
+            # station release must commit that document too, without replaying
+            # the remote journal.
+            if relay_released or not relay_dependency_only:
                 commit()
                 relay_locally_applied = True
                 self._mark_relay_coordinated_applied("relay_accounts")
-                applied.append("relay_accounts")
+            applied.append("relay_accounts")
 
-            if provider_locally_applied or "runtime" in applied:
+            if not relay_dependency_only and (provider_locally_applied or "runtime" in applied):
                 self._schedule_reload_for_applied_domains(
                     applied,
                     runtime_document_before,
@@ -9044,19 +9093,19 @@ class CoreStore:
                 # backlog.
                 if not relay_dependency_only:
                     self._drafts["relay_accounts"]["dirty"] = True
-                self._drafts["relay_accounts"]["validation"] = {"valid": True, "issues": []}
-                self._advance_revision()
-                self._persist_metadata()
-                self._request_emit()
-                return {
-                    "revision": self._revision,
-                    "applied": False,
-                    "status": "partial",
-                    "domains": applied,
-                    "completed_operations": max(operation_total - pending, 0),
-                    "pending_operations": pending,
-                    "issues": self._relay_apply_issues(issue_count),
-                }
+                    self._drafts["relay_accounts"]["validation"] = {"valid": True, "issues": []}
+                    self._advance_revision()
+                    self._persist_metadata()
+                    self._request_emit()
+                    return {
+                        "revision": self._revision,
+                        "applied": False,
+                        "status": "partial",
+                        "domains": applied,
+                        "completed_operations": max(operation_total - pending, 0),
+                        "pending_operations": pending,
+                        "issues": self._relay_apply_issues(issue_count),
+                    }
 
             self._advance_revision()
             self._persist_metadata()
@@ -9072,6 +9121,10 @@ class CoreStore:
                     raise CoreError("apply_failed", "Settings could not be rolled back") from None
                 self._mark_refused_draft(transaction_adapters)
                 self._overlay_captured_validation(captured_validation)
+                if captured_binding_issues:
+                    recorder = getattr(adapters.get("providers_models"), "record_binding_issues", None)
+                    if callable(recorder):
+                        recorder(captured_binding_issues)
                 if isinstance(exc, CoreError):
                     raise
                 raise CoreError("apply_failed", safe_exception_message(exc)) from None
@@ -9097,6 +9150,8 @@ class CoreStore:
                 "issues": self._relay_apply_issues(1),
             }
 
+        if relay_dependency_only and (provider_locally_applied or "runtime" in applied):
+            self._schedule_reload_for_applied_domains(applied, runtime_document_before)
         self._request_emit()
         return {
             "revision": self._revision,
@@ -9197,8 +9252,10 @@ class CoreStore:
         return bool(targets()) if callable(targets) else False
 
     @contextlib.contextmanager
-    def _apply_write_scope(self, hints: tuple[str, ...]):
-        guard = self._relay_apply_guard if "relay_accounts" in hints else contextlib.nullcontext()
+    def _apply_write_scope(self, hints: tuple[str, ...], *, relay_released: bool = False):
+        # A provider deletion already owns both writers and commits only local
+        # state. The guard belongs to the station journal's remote phases.
+        guard = self._relay_apply_guard if "relay_accounts" in hints and not relay_released else contextlib.nullcontext()
         with guard:
             with self._domain_scope(*hints):
                 if "relay_accounts" in hints or "providers_models" not in hints or not self._provider_apply_needs_relay():
@@ -9215,9 +9272,10 @@ class CoreStore:
         revision: int | None = None,
         confirmation: str | Sequence[str] | None = None,
         _direct_api: dict[str, Any] | None = None,
+        _relay_released: bool = False,
     ) -> dict[str, Any]:
         should_emit = False
-        with self._apply_write_scope(self._apply_domain_hints(domain, domains)) as write_domains:
+        with self._apply_write_scope(self._apply_domain_hints(domain, domains), relay_released=_relay_released) as write_domains:
             # The caller's revision names the projection it read its edit from.
             # A refresh *inside* this Apply can advance the shared revision by
             # adopting a clean draft whose file changed since that read, and
@@ -9255,7 +9313,7 @@ class CoreStore:
             relay_candidate = self._domains.get("relay_accounts")
             provider_candidate = self._domains.get("providers_models")
             relay_coordinator_available = callable(getattr(relay_candidate, "prepare_apply", None))
-            relay_dependency_only = False
+            relay_dependency_only = _relay_released
             dependency_summary = getattr(provider_candidate, "dependency_summary", None)
             linked_provider_key_count = 0
             if callable(dependency_summary):
@@ -9334,6 +9392,7 @@ class CoreStore:
                     confirm_codes,
                     overwrite_codes,
                     relay_dependency_only=relay_dependency_only,
+                    relay_released=_relay_released,
                 )
                 if "webdav" in result["domains"]:
                     self._kick_webdav_scheduler()
@@ -9351,12 +9410,11 @@ class CoreStore:
                 name: _checkpoint_adapter(adapter, error_code="apply_failed")
                 for name, adapter in transaction_adapters.items()
             }
-            # Read before anything commits: the runtime document still holds the
-            # bytes the running proxy was handed, so this is what the proxy is
-            # serving now.
-            runtime_document_before = self._runtime_document_fingerprint()
+            # Only the provider comparison needs the settings before the write.
+            runtime_document_before = self._runtime_document_fingerprint() if "providers_models" in adapters and "runtime" not in adapters else None
             core_checkpoint = {
                 "revision": self._revision,
+                "settings_advanced_at": self._settings_advanced_at,
                 "drafts": copy.deepcopy(self._drafts),
                 "last_actions": copy.deepcopy(self._last_actions),
                 "baselines": copy.deepcopy(self._baselines),
@@ -9439,12 +9497,6 @@ class CoreStore:
                     }
                     self._mark_domain(name, dirty=False, validation={"valid": True, "issues": []}, base_revision=self._revision + 1)
                     applied.append(name)
-                if "providers_models" in applied or "runtime" in applied:
-                    # The restart takes seconds; hand it to the background so
-                    # the committed edit stays fast and the next request is
-                    # not stuck behind the Core lock.  Only a commit that
-                    # changed the document the proxy loads needs one.
-                    self._schedule_reload_for_applied_domains(applied, runtime_document_before)
                 # Codex's own MCP list follows the image-context switch: the two
                 # are written together, and the proxy restart above is unrelated.
                 self._sync_codex_image_context_mcp(applied)
@@ -9460,7 +9512,7 @@ class CoreStore:
                         _restore_adapter(adapter, adapter_checkpoints[name])
                 except Exception:
                     rollback_failed = True
-                self._restore_revision(core_checkpoint["revision"])
+                self._restore_revision(core_checkpoint["revision"], core_checkpoint["settings_advanced_at"])
                 self._drafts = core_checkpoint["drafts"]
                 self._last_actions = core_checkpoint["last_actions"]
                 self._baselines = core_checkpoint["baselines"]
@@ -9479,6 +9531,8 @@ class CoreStore:
                 # rolled-back write; the rows it named were already published
                 # above.
                 raise CoreError("apply_failed", safe_exception_message(exc)) from None
+            if "providers_models" in applied or "runtime" in applied:
+                self._schedule_reload_for_applied_domains(applied, runtime_document_before)
             should_emit = True
             response = {
                 "revision": self._revision,

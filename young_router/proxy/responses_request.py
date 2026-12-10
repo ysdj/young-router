@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import NamedTuple
 
 from .. import browser_identity as _browser_identity
+from . import agent_message as _agent_message_module
 from . import codex_edit_replay as _edit_replay
 from . import request_context as _request_context_module
 from . import routing as _routing_module
@@ -18,6 +19,7 @@ from .base import (
     Dict,
     List,
     Optional,
+    _AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY,
     _BROWSER_COMPATIBLE_HEADERS,
     _BROWSER_COMPATIBLE_HEADER_HOSTS,
     _BROWSER_COMPATIBLE_HEADERS_RETRY_METADATA_KEY,
@@ -115,9 +117,7 @@ _CODEX_COMPACTION_UPSTREAM_HEADER_NAMES = (
 
 
 def _agent_message_encrypted_part_is_plain_text(value: Any) -> bool:
-    if not isinstance(value, str) or not value.strip():
-        return False
-    return any(character.isspace() or ord(character) > 127 for character in value)
+    return _agent_message_module.encrypted_part_is_plain_text(value)
 
 
 def _with_plaintext_agent_message_content_restored(
@@ -169,6 +169,72 @@ def _with_plaintext_agent_message_content_restored(
         return None
     modified_kwargs = request_kwargs.copy()
     modified_kwargs["input"] = updated_items
+    return modified_kwargs
+
+
+def _request_route_keeps_agent_message_items(request_kwargs: dict) -> bool:
+    """Whether this route is the OpenAI endpoint the Beta item belongs to.
+
+    An unknown host keeps the item for the refusal-triggered repair instead of
+    guessing: converting it before an OpenAI call would change a request that
+    the endpoint can already read.  Known non-OpenAI routes get the portable
+    form before dispatch, which is also the shape Codex recommends for an
+    external provider.
+    """
+
+    host = _api_base_host(_request_api_base(request_kwargs))
+    if not host:
+        # Unknown wire: keep the item for the refusal-triggered repair instead
+        # of guessing.  A route that states an OpenAI host is never rewritten;
+        # a route that states a third-party host is converted before dispatch.
+        return True
+    return (
+        host == "api.openai.com"
+        or host.endswith(".openai.com")
+        or host == "chatgpt.com"
+        or host.endswith(".chatgpt.com")
+    )
+
+
+def _with_agent_message_items_as_messages(request_kwargs: dict) -> Optional[dict]:
+    """Hand a non-OpenAI route the portable form of Codex ``agent_message``.
+
+    The item type is OpenAI Beta-specific.  Third-party Responses endpoints
+    reject it with a shape error or silently drop it, and the recipient then
+    starts with no task.  The visible envelope and any plaintext payload are
+    portable, so the same hand-off is sent as a standard user message.  An
+    OpenAI endpoint keeps the item untouched.
+    """
+
+    if not _request_has_responses_shape(request_kwargs):
+        return None
+    if _request_route_keeps_agent_message_items(request_kwargs):
+        return None
+    input_items = request_kwargs.get("input")
+    if not isinstance(input_items, list) or not input_items:
+        return None
+    updated_items, stats, changed = (
+        _agent_message_module.agent_messages_as_user_messages(input_items)
+    )
+    if not changed:
+        return None
+
+    modified_kwargs = request_kwargs.copy()
+    modified_kwargs["input"] = updated_items
+    metadata = _request_context_module._request_metadata_dict(
+        modified_kwargs,
+        "litellm_metadata",
+    ) or {}
+    updated_metadata = metadata.copy()
+    updated_metadata[_AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY] = stats
+    modified_kwargs["litellm_metadata"] = updated_metadata
+    _trace_module._request_route_trace(
+        "agent_message_items_bridged",
+        request_kwargs,
+        converted=stats.get("converted", 0),
+        dropped_empty=stats.get("dropped_empty", 0),
+        dropped_encrypted_parts=stats.get("dropped_encrypted_parts", 0),
+    )
     return modified_kwargs
 
 

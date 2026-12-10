@@ -27,7 +27,6 @@ __pycache__
 config.yaml
 config.yaml.*
 young_router/adapters/connect-workbuddy
-young_router/adapters/connect-qoder
 young_router/adapters/dsh-vision-router
 young_router/adapters/llm-fingerprint-detector
 young_router/adapters/modelprint

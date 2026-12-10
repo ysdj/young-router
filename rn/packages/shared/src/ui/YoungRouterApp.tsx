@@ -87,6 +87,16 @@ type UnknownRecord = Record<string, unknown>;
  * a clock (see ``useChosenValue``).
  */
 type Dispatch = (type: string, payload?: UnknownRecord, domain?: ConfigDomain) => Promise<boolean>;
+/**
+ * One staged action's own answer, without the projection read around it.
+ *
+ * A wizard create and a model listing read their operation summary, not the
+ * settings projection: dispatching already answers with the rows it made.  The
+ * full read is kept for the surfaces that need the state beside the answer, so
+ * a finished wizard does not pay a whole-document read per step.
+ */
+type StageWithOutcome = (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean, reportFailure?: (message: string) => void) => Promise<IpcResults["dispatch"] | undefined>;
+type DeleteProvider = (action: "provider.delete" | "service_provider.delete", providerId: string) => Promise<number | undefined>;
 type ApplyProbedSurface = (providerId: string, modelId: string, surface: ProbeSurfaceName, inputs: string, isCurrent: () => boolean, options?: { confirmRecommendation?: boolean }) => Promise<boolean>;
 type NativeSecretClear = (options: {
   domain: "providers_models" | "codex" | "claude" | "runtime" | "webdav";
@@ -167,7 +177,7 @@ type DataManagementAction = "inspect" | "import" | "export" | "sync";
  */
 type ResultMessage = string | null | ((value: unknown) => string | null);
 
-const PROVIDER_AUTH_OPTIONS = ["api_key", "openai_login", "workbuddy_login", "workbuddy_global_login", "qoder_login", "qoder_global_login", "our_free_model_login"] as const satisfies readonly ProviderAuthKind[];
+const PROVIDER_AUTH_OPTIONS = ["api_key", "openai_login", "workbuddy_login", "workbuddy_global_login", "our_free_model_login"] as const satisfies readonly ProviderAuthKind[];
 
 
 function providerAuthKind(provider: UnknownRecord | undefined): ProviderAuthKind {
@@ -186,15 +196,13 @@ function providerAuthStatus(provider: UnknownRecord | undefined): ProviderAuthSt
 }
 
 /** The merged workspace shows every provider kind; this drives row labels. */
-type ProviderKind = "relay" | "openai" | "workbuddy" | "workbuddyGlobal" | "qoder" | "qoderGlobal" | "ourFreeModel" | "apiKey";
+type ProviderKind = "relay" | "openai" | "workbuddy" | "workbuddyGlobal" | "ourFreeModel" | "apiKey";
 
 function providerKind(provider: UnknownRecord | undefined): ProviderKind {
   const auth = providerAuthKind(provider);
   if (auth === "openai_login") return "openai";
   if (auth === "workbuddy_login") return "workbuddy";
   if (auth === "workbuddy_global_login") return "workbuddyGlobal";
-  if (auth === "qoder_login") return "qoder";
-  if (auth === "qoder_global_login") return "qoderGlobal";
   if (auth === "our_free_model_login") return "ourFreeModel";
   return stringValue(provider?.provider_type, "custom") === "relay" ? "relay" : "apiKey";
 }
@@ -226,7 +234,7 @@ function providerReachesStation(provider: UnknownRecord, station: { id: string; 
  * which address a provider carries, and whether its association section reads
  * as a service link rather than a relay station link.
  */
-type ServiceID = "openai" | "workbuddy" | "workbuddyGlobal" | "qoder" | "qoderGlobal" | "ourFreeModel";
+type ServiceID = "openai" | "workbuddy" | "workbuddyGlobal" | "ourFreeModel";
 /**
  * The auth kinds that own the key slot their provider mints.
  *
@@ -240,8 +248,6 @@ type ServiceID = "openai" | "workbuddy" | "workbuddyGlobal" | "qoder" | "qoderGl
 const MANAGED_SLOT_AUTH_KINDS = new Set<ProviderAuthKind>([
   "workbuddy_login",
   "workbuddy_global_login",
-  "qoder_login",
-  "qoder_global_login",
   "our_free_model_login",
 ]);
 
@@ -273,11 +279,10 @@ function publicModelNameForLane(modelID: string): string {
 /**
  * The public name one catalog entry will be filed under, as the step lists it.
  *
- * A service catalog states the label people read (`publicName`: Qoder's menu
- * says `Qwen3.8-Max`) apart from the key the wire is called by (`qmodel_38max`),
- * and a route's public name is that label in lower case — a client types one
- * spelling, and the spellings this app files are the ones every other import
- * lands on (`public_names.imported_public_name`).  The step lists the spelling
+ * A service catalog states the label people read apart from the key the wire
+ * is called by, and a route's public name is that label in lower case — a
+ * client types one spelling, and the spellings this app files are the ones
+ * every other import lands on (`public_names.imported_public_name`).  The step lists the spelling
  * the created row will serve, so what the user picks is what their client gets;
  * the pick itself stays the catalog id, because only the adapter owns the
  * mapping.  The lane's ids are already their public names.
@@ -347,12 +352,6 @@ const SERVICE_BASE_URLS: Record<ServiceID, string> = {
   openai: "https://api.openai.com/v1",
   workbuddy: "https://copilot.tencent.com",
   workbuddyGlobal: "https://www.workbuddy.ai",
-  // Qoder is served by a Core-owned worker on this machine, exactly like Our
-  // Free Model: its port is assigned at launch, so there is no fixed address
-  // to print.  The entry names no address: the `os.environ/` reference Core
-  // holds lives on the provider's own endpoint, not here.
-  qoder: "",
-  qoderGlobal: "",
   // Our Free Model is served by a Core-owned worker on this machine, and
   // its port is assigned at launch, so it has no fixed address to print here.
   // The entry names no address: Core's `os.environ/` reference on the provider
@@ -376,8 +375,6 @@ function serviceFromURL(value: string): ServiceID | undefined {
   if (matches("workbuddy.ai")) return "workbuddyGlobal";
   if (matches("codebuddy.ai") || matches("codebuddy.cn") || matches("copilot.tencent.com")) return "workbuddy";
   if (matches("opencode.ai")) return "ourFreeModel";
-  if (matches("qoder.sh")) return "qoderGlobal";
-  if (matches("qoder.com.cn")) return "qoder";
   if (matches("api.openai.com") || matches("openai.com") || matches("chatgpt.com")) return "openai";
   return undefined;
 }
@@ -385,7 +382,7 @@ function serviceFromURL(value: string): ServiceID | undefined {
 /** The service behind one provider entry: its kind first, then its address. */
 function providerService(provider: UnknownRecord | undefined): ServiceID | undefined {
   const kind = providerKind(provider ?? {});
-  if (kind === "openai" || kind === "workbuddy" || kind === "workbuddyGlobal" || kind === "qoder" || kind === "qoderGlobal" || kind === "ourFreeModel") return kind;
+  if (kind === "openai" || kind === "workbuddy" || kind === "workbuddyGlobal" || kind === "ourFreeModel") return kind;
   return serviceFromURL(stringValue(provider?.endpoint, stringValue(provider?.api_base)));
 }
 
@@ -478,8 +475,6 @@ function hasFreshServiceRates(service: ServiceID | undefined, providerId?: strin
 function serviceCatalogRead(service: ServiceID, channel?: string): { action: string; providerId: string } | undefined {
   if (service === "workbuddy") return { action: "workbuddy_models", providerId: "workbuddy" };
   if (service === "workbuddyGlobal") return { action: "workbuddy_models", providerId: "workbuddy-global" };
-  if (service === "qoder") return { action: "qoder_models", providerId: "qoder" };
-  if (service === "qoderGlobal") return { action: "qoder_models", providerId: "qoder-global" };
   // One worker serves every channel, so the id decides which slice of the
   // roster comes back.  Defaulting to the lane's own id would list the
   // anonymous channel's rows for a Kilo entry.
@@ -596,32 +591,6 @@ function serviceCatalogRates(models: UnknownRecord[]): Record<string, string> {
   return rates;
 }
 
-/**
- * Where a Qoder region's sign-in comes from, as the pane states it.
- *
- * The account this app offers is the desktop app's own session, which follows
- * that app: a new sign-in there is picked up on the next read.  A host may also
- * state the region's credential in its environment, and naming that source is
- * how the pane says which of the two it is looking at; anything else is a
- * credential this window neither placed nor manages, so the region's gateway is
- * what it reports rather than a source it cannot account for.
- */
-function qoderCredentialSourceLabel(account: UnknownRecord | undefined, translate: Translate): string {
-  const source = stringValue(account?.signInSource);
-  if (source === "app") return translate("providers.wizard.qoderSourceApp");
-  if (source === "env") return translate("providers.wizard.qoderSourceEnv");
-  // Anything else is a credential this window did not place and cannot manage:
-  // the region's own gateway is what it states rather than naming a token.
-  return stringValue(account?.domain) || translate("common.notAvailable");
-}
-
-/** Which Qoder product a provider kind borrows its sign-in from. */
-function qoderProviderIDFor(kind: ProviderKind): "qoder" | "qoder-global" | undefined {
-  if (kind === "qoder") return "qoder";
-  if (kind === "qoderGlobal") return "qoder-global";
-  return undefined;
-}
-
 /** Which WorkBuddy product a provider kind borrows its sign-in from. */
 function workbuddyProviderIDFor(kind: ProviderKind): "workbuddy" | "workbuddy-global" | undefined {
   if (kind === "workbuddy") return "workbuddy";
@@ -706,8 +675,8 @@ function workbuddyAccountFacts(live: UnknownRecord, observed: UnknownRecord): Un
 /**
  * Whether Core's own account read is still inside its window.
  *
- * A WorkBuddy or Qoder entry reads the desktop app's account (WorkBuddy adds
- * its credit), and each of those may start a worker and read a credential or an
+ * A WorkBuddy entry reads the desktop app's account (and adds its credit), and
+ * each of those may start a worker and read a credential or an
  * upstream catalog, so the pane applies the same window Core applies (运行时
  * adjusts it) before it asks: an account Core read seconds ago is not a
  * question to ask again, and the projection beside it already states the
@@ -776,20 +745,16 @@ function providerKindLabel(kind: ProviderKind, translate: Translate): string {
           ? translate("providers.type.workbuddy")
           : kind === "workbuddyGlobal"
             ? translate("providers.type.workbuddyGlobal")
-            : kind === "qoder"
-              ? translate("providers.type.qoder")
-              : kind === "qoderGlobal"
-                ? translate("providers.type.qoderGlobal")
-                : kind === "ourFreeModel"
-                  ? translate("providers.type.ourFreeModel")
-                  : translate("providers.type.apiProvider");
+            : kind === "ourFreeModel"
+              ? translate("providers.type.ourFreeModel")
+              : translate("providers.type.apiProvider");
 }
 
 /** Whether this provider kind is one of the account-backed login services, whose
  * name, address, and key all belong to the service surface rather than to the
  * provider editor. */
 function isLoginProviderKind(kind: ProviderKind): boolean {
-  return kind === "openai" || kind === "workbuddy" || kind === "workbuddyGlobal" || kind === "qoder" || kind === "qoderGlobal" || kind === "ourFreeModel";
+  return kind === "openai" || kind === "workbuddy" || kind === "workbuddyGlobal" || kind === "ourFreeModel";
 }
 
 const DATA_PACKAGE_SECTIONS: ReadonlyArray<{ domain: ConfigDomain; labelKey: string }> = [
@@ -1514,6 +1479,11 @@ const RELAY_BINDING_ISSUE_KEYS: Record<string, TranslationKey> = {
   multiplier_missing: "providers.bindingIssueCatalog",
   api_base_missing: "providers.bindingIssueBaseUrl",
   provider_api_base_conflict: "providers.bindingIssueBaseUrl",
+  // The station answered the create with its own budget or its own ban: the
+  // batch stops rather than walking into the same refusal, so the pane says
+  // which of the two it was instead of a generic "requires attention".
+  relay_create_rate_limited: "providers.bindingIssueCreateRateLimited",
+  relay_create_banned: "providers.bindingIssueCreateBanned",
 };
 
 function relayBindingIssueText(issue: UnknownRecord, keyLabel: string, translate: Translate): string {
@@ -1776,11 +1746,6 @@ const TRANSIENT_READ_ACTIONS: ReadonlySet<string> = new Set([
   "workbuddy_status",
   "workbuddy_models",
   "workbuddy_login",
-  "qoder_status",
-  "qoder_models",
-  "qoder_login",
-  "qoder_logout",
-  "qoder_open_app",
   "our_free_model_status",
   "our_free_model_models",
   "service_provider_auth_status",
@@ -1838,8 +1803,6 @@ const PRIORITY_MUTATION_ACTIONS: ReadonlySet<string> = new Set([
   "model_delete",
   "public_model_delete",
   "model_discard_added",
-  "provider_delete",
-  "service_provider_delete",
 ]);
 
 const READ_BACKED_MUTATIONS: ReadonlySet<string> = new Set([
@@ -1926,6 +1889,7 @@ function isRevisionRetryableAction(type: string): boolean {
     // Without it a rename lost the race against the pane's own debounced
     // Apply, was reported as a conflict, and the field visibly reverted.
     || normalized === "service_provider_patch"
+    || normalized === "service_provider_delete"
     || normalized === "service_patch_provider"
     || normalized.startsWith("service_provider_auth_")
     || normalized.startsWith("provider_auth_")
@@ -1940,7 +1904,6 @@ function isRevisionRetryableAction(type: string): boolean {
     // reads the account and catalog its worker owns, addressed by region, and
     // every one of them advances Core's shared revision without touching the
     // draft.
-    || normalized.startsWith("qoder_")
     || normalized.startsWith("workbuddy_")
     || normalized.startsWith("our_free_model_")
     || normalized === "api_key_set_auto_grouping"
@@ -2315,6 +2278,8 @@ export function YoungRouterApp({ ipc, native, translate: hostTranslate, initialS
       relaySignInRejected: translate("relay.signInRejected"),
       relaySignInUnreachable: translate("relay.signInUnreachable"),
       relaySignInLimit: translate("relay.loginRefusedElsewhere"),
+      relaySignInEmailRequired: translate("relay.signInEmailRequired"),
+      relaySignInEmail: translate("relay.signInEmail"),
       relayBrowserShow: translate("relay.browserShow"),
       relayBrowserWaiting: translate("relay.browserWaiting"),
       relayRememberPasswordTitle: translate("relay.rememberPasswordTitle"),
@@ -3238,6 +3203,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   const domain = settingsRoute ? undefined : domainForRoute(route);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<string>();
+  const [providerDeletionPending, setProviderDeletionPending] = useState(false);
   const [settingsRawReloadToken, setSettingsRawReloadToken] = useState(0);
   const [settingsRawBaselineToken, setSettingsRawBaselineToken] = useState(0);
   // Windows hosts one window, so its editor is a plain route the shared UI
@@ -3638,18 +3604,17 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // advanced the shared revision first.
   const enqueueServiceDispatch = (type: string, payload: UnknownRecord = {}): Promise<IpcResults["dispatch"]> => enqueueDispatch(type, payload, null);
   const dispatch: Dispatch = async (type, payload = {}, targetDomain = domain) => {
-    const providerDeletion = targetDomain === "providers_models" && isPriorityMutationAction(type);
     const staged = await runOutcome(async () => {
       const result = await enqueueDispatch(type, payload, targetDomain);
       if (targetDomain === "codex" || targetDomain === "claude" || targetDomain === "antigravity") {
         setSettingsRawReloadToken((current) => current + 1);
       }
       return result;
-    }, null, true, !providerDeletion);
+    }, null, true);
     if (staged === undefined) return false;
-    if (providerDeletion) {
-      // Save before any snapshot fallback, which can ask the proxy for status.
-      await applyOutcome({ providerDeletion: true });
+    if (targetDomain === "providers_models" && isPriorityMutationAction(type)) {
+      await applyInFlight.current;
+      await applyOutcome();
     }
     return true;
   };
@@ -3691,6 +3656,26 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     }, null, keepControlsEnabled || isNonStagingAction(type) || isReadBackedMutation(type), false, undefined, reportFailure);
     return succeeded ? outcome : undefined;
   };
+  /**
+   * Run one action and answer the action's own summary.
+   *
+   * `dispatchWithOutcome` reads the whole settings projection after every
+   * action because its callers draw rows from it.  A wizard does not: the
+   * create names the provider it made, the model add names the rows it added,
+   * and a listing carries the roster in its own answer.  Reading every settings
+   * document between those steps made 完成 wait for two projections the window
+   * never drew — the slow half of the wizard on a workspace with many providers.
+   */
+  const stageWithOutcome: StageWithOutcome = async (type, payload = {}, targetDomain = domain, keepControlsEnabled = false, reportFailure) => {
+    let answered: IpcResults["dispatch"] | undefined;
+    let succeeded = false;
+    await runOutcome(async () => {
+      answered = await enqueueDispatch(type, payload, targetDomain);
+      succeeded = true;
+      return answered;
+    }, null, keepControlsEnabled, false, undefined, reportFailure);
+    return succeeded ? answered : undefined;
+  };
   const addOfficialAccount = async (kind: ServiceProviderKind, name?: string): Promise<string> => {
     const currentProviders = serviceProviderRecords(latestSnapshot.current ?? snapshot);
     // A caller that holds the account's own name wins: the surface the user
@@ -3699,7 +3684,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     const next = await dispatchWithOutcome("service_provider.add", { kind, name: resolvedName }, "providers_models");
     if (!next) throw new Error("service_provider.add was rejected");
     const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
-    const summaryID = stringValue(summary.provider_id);
+    const summaryID = stringValue(summary.editor_id, stringValue(summary.provider_id));
     const added = serviceProviderRecords(next).find((provider) => {
       const displayName = stringValue(provider.display_name, stringValue(provider.name)).trim();
       return displayName === resolvedName;
@@ -3926,21 +3911,20 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // moving revision through every retry and reports the save it just made as
   // 更改未生效.  A second caller joins the write already in flight.
   const applyInFlight = useRef<Promise<ApplyOutcome> | undefined>(undefined);
-  const applyOutcome = (options?: { silent?: boolean; quiet?: boolean; message?: string; providerDeletion?: boolean }): Promise<ApplyOutcome> => {
+  const applyOutcome = (options?: { silent?: boolean; quiet?: boolean; message?: string; domain?: "relay_accounts" }): Promise<ApplyOutcome> => {
     // The data-management pane owns no single domain: an import stages several
     // package sections at once, so its Apply writes every dirty one.
     if ((!settingsRoute && !domain && route !== "data-management") || domain === "logs") return Promise.resolve(undefined);
     const running = applyInFlight.current;
-    if (running && !options?.providerDeletion) return running;
-    const stagedDomains = options?.providerDeletion
-      ? (plan: { drafts: CoreSnapshot["drafts"] }): ConfigDomain[] => plan.drafts.providers_models?.dirty ? ["providers_models"] : []
+    if (running) return running;
+    const requestedDomain = options?.domain;
+    const stagedDomains = requestedDomain
+      ? (plan: { drafts: CoreSnapshot["drafts"] }) => plan.drafts[requestedDomain]?.dirty ? [requestedDomain] : []
       : stagedDomainsForRoute;
-    const readPlan = () => readCommitPlan(options?.providerDeletion ? ["providers_models"] : APPLY_PLAN_DOMAINS);
+    const readPlan = () => readCommitPlan();
     const started = runOutcome<ApplyOutcome>(async () => {
-      if (!options?.providerDeletion) {
-        await flushPendingFields();
-        await dispatchQueue.current;
-      }
+      await flushPendingFields();
+      await dispatchQueue.current;
       // The plan, not the projection.  An Apply needs the head revision, which
       // domains carry a staged draft, and whether an external edit stands in
       // front of one of them; reading the whole snapshot for those facts cost
@@ -3967,11 +3951,12 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       }
       const confirmations = [...risks, ...diskConflicts.map((name) => `overwrite_external_${name}`)];
       const applyOnce = (nextRevision: number): Promise<IpcResults["apply"]> => (
-        settingsRoute || route === "providers-models" || route === "data-management" || route === "general-settings" || domain === undefined
+      requestedDomain ? ipc.apply(requestedDomain, nextRevision, confirmations.length > 0 ? confirmations : undefined)
+        : settingsRoute || route === "providers-models" || route === "data-management" || route === "general-settings" || domain === undefined
           ? ipc.applyDomains([...domains], nextRevision, confirmations.length > 0 ? confirmations : undefined)
           : ipc.apply(domain, nextRevision, confirmations.length > 0 ? confirmations : undefined)
       );
-      // Every providers Apply restarts the managed proxy, and that restart is
+      // A providers Apply can reload the managed proxy, and that reload is
       // itself a state change; relay discovery and the official-account status
       // are live projections with the same effect.  So the revision a window
       // read can move before its write arrives, and one rebase was not enough
@@ -4068,17 +4053,41 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     }, options?.silent ? null : (options?.message ?? "common.saved"), true, true, undefined, options?.quiet ? (failure) => ({ failure }) : undefined).finally(() => {
       if (applyInFlight.current === started) applyInFlight.current = undefined;
     });
-    if (!options?.providerDeletion) applyInFlight.current = started;
+    applyInFlight.current = started;
     return started;
   };
   const apply = async (options?: { silent?: boolean; message?: string }): Promise<void> => {
     await applyOutcome(options);
   };
+  const deleteProvider: DeleteProvider = async (action, providerId) => {
+    setProviderDeletionPending(true);
+    setResult(translate("providers.deleting"));
+    try {
+      // The existing Apply can still be waiting for dispatchQueue. Join it
+      // before enqueueing the delete so each write can finish in turn.
+      while (applyInFlight.current) await applyInFlight.current;
+      const revisionBefore = revision.current;
+      const committed = await enqueueDispatch(action, { provider_id: providerId }, "providers_models");
+      if (asRecord(committed.action_summary).applied !== true) throw new Error(translate("common.notApplied"));
+      if (postActionRefreshNeeded({ channel: eventChannel.current, revisionBefore, revisionAfter: committed.revision, localRevision: revision.current })) {
+        void refresh().catch(() => undefined);
+      }
+      setResult(translate("common.saved"));
+      return committed.revision;
+    } catch (reason: unknown) {
+      setResult(translate("providers.deleteFailed", {
+        reason: validationFailureCode(reason) === "apply_failed" ? translate("providers.deleteCommitFailed") : errorMessage(reason, translate),
+      }));
+      return undefined;
+    } finally {
+      setProviderDeletionPending(false);
+    }
+  };
   // A child surface reports its own save, including a refusal to apply.
-  const applyStagedQuietly = async (): Promise<void> => {
+  const applyStagedQuietly = async (requestedDomain?: "relay_accounts"): Promise<void> => {
     // The write in flight may have read its plan before this child staged.
     await applyInFlight.current;
-    const result = await applyOutcome({ quiet: true });
+    const result = await applyOutcome({ quiet: true, domain: requestedDomain });
     if (result && "failure" in result) throw new Error(result.failure);
     if (result && !("cancelled" in result)) {
       if (result.status === "applied") return;
@@ -4121,6 +4130,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     : "";
   useEffect(() => {
     if (!shell) return;
+    if (providerDeletionPending) return;
     if (!autoApplyKey) {
       autoAppliedKey.current = "";
       return;
@@ -4153,7 +4163,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       // argument that set it is gone, and nothing else will clear it.
       if (!started) clearSaving();
     };
-  }, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, shell, translate]);
+  }, [autoApplyKey, busy, hasPendingFieldEdits, pendingFieldRevision, providerDeletionPending, shell, translate]);
   // The shell owns the window-close path; expose one flush so it can commit a
   // focused text/secret field and apply it before the native window closes.
   // It reports false when a field still holds an invalid draft, so the shell
@@ -4741,7 +4751,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // so a window whose controls are held by an in-flight action would otherwise
   // read 就绪 while nothing answered it — the one word that must not describe a
   // window that is still waiting.
-  const routeStatus = result ?? (busy ? translate("common.working") : undefined);
+  const routeStatus = result ?? translate(busy ? "common.working" : "common.ready");
   // A route may put controls in this strip instead of drawing a bar of its own:
   // the usage pager belongs beside the status it changes, not in a second row
   // above an empty strip.
@@ -4764,9 +4774,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   return <TranslationContext.Provider value={settingsRoute ? translate : undefined}><PendingFieldContext.Provider value={fieldRegistry}><View style={[styles.windowSurface, shell && isWindowsShell && styles.windowSurfaceShellWindows]}>
     {!shell && route !== "providers-models" && route !== "logs" && route !== "provider-wizard" && route !== "file-editor" && route !== "data-management" && route !== "webdav-settings" ? <WindowTitle title={windowTitle} /> : null}
     {route === "providers-models" || route === "provider-wizard" || route === "file-editor" || route === "webdav-settings" || settingsRoute || route === "logs" || route === "runtime-settings" || route === "data-management" || route === "general-settings" ? <View style={[styles.windowContent, compactStyles.windowContent, styles.windowContentFixed, route === "file-editor" && styles.fileEditorRouteContent, route === "providers-models" && styles.providersContent, (route === "provider-wizard" || route === "webdav-settings") && styles.childRouteContent, (settingsRoute || route === "runtime-settings" || route === "data-management" || route === "general-settings") && SETTINGS_PANE_ROUTE, route === "logs" && styles.logsContent]}>
-    {route === "providers-models" ? <ProviderWorkspace snapshot={snapshot} ipc={ipc} onSnapshot={onSnapshot} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} dispatchModelPick={(type, payload) => enqueueDispatch(type, payload, "providers_models")} withModelPickSave={withModelPickSave} onStatus={setResult} onSecretState={onSecretState} applyProbedSurface={applyProbedSurface} applyStagedQuietly={applyStagedQuietly} onOpenWizard={() => { native.window.open("provider-wizard"); native.window.focus("provider-wizard"); }} relay={relayBridge} /> : null}
+    {route === "providers-models" ? <ProviderWorkspace snapshot={snapshot} ipc={ipc} onSnapshot={onSnapshot} native={native} busy={busy} translate={translate} dispatch={dispatch} deleteProvider={deleteProvider} dispatchWithOutcome={dispatchWithOutcome} dispatchModelPick={(type, payload) => enqueueDispatch(type, payload, "providers_models")} withModelPickSave={withModelPickSave} onStatus={setResult} onSecretState={onSecretState} applyProbedSurface={applyProbedSurface} applyStagedQuietly={applyStagedQuietly} onOpenWizard={() => { native.window.open("provider-wizard"); native.window.focus("provider-wizard"); }} relay={relayBridge} /> : null}
     {route === "file-editor" ? <FileEditorWorkspace file={inlineEditorFile} fileId={fileIdRequest} nativeAction={nativeAction} ipc={ipc} native={native} translate={translate} busy={busy} onEditorConflict={resolveRawEditorConflict} reloadToken={settingsRawReloadToken} baselineToken={settingsRawBaselineToken} syncRevision={snapshot?.revision} onFlushPendingFields={flushPendingFields} onClose={closeRoute} /> : null}
-    {route === "provider-wizard" ? <ProviderSetupWizard snapshot={snapshot} native={native} providers={providerWizardProviders} relaySources={providerWizardRelaySources} relayStations={providerWizardRelayStations} busy={busy} translate={translate} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onClose={closeRoute} onKeyToken={registerProviderWizardKeyToken} relay={relayBridge} addOfficialAccount={addOfficialAccount} applyStagedQuietly={applyStagedQuietly} /> : null}
+    {route === "provider-wizard" ? <ProviderSetupWizard snapshot={snapshot} native={native} providers={providerWizardProviders} relaySources={providerWizardRelaySources} relayStations={providerWizardRelayStations} busy={busy} translate={translate} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onClose={closeRoute} onKeyToken={registerProviderWizardKeyToken} relay={relayBridge} addOfficialAccount={addOfficialAccount} applyStagedQuietly={applyStagedQuietly} stageWithOutcome={stageWithOutcome} /> : null}
     {route === "webdav-settings" ? <WebDavSettingsPanel snapshot={snapshot} busy={busy} status={dataManagementStatuses.webdav} translate={translate} onSecretState={onSecretState} onFlushPendingFields={flushPendingFields} onProbe={probeWebDavDetails} onSave={saveWebDavDetails} onSync={syncWebDavAndReadState} onCompareConflict={compareWebDavConflict} onResolveConflict={resolveWebDavConflictAndReadState} onSetContentSize={(width, height) => { void native.window.setContentSize?.("webdav-settings", width, height); }} onClose={closeRoute} /> : null}
     {settingsRoute ? <AssistantSettingsWorkspace
       initialClient={initialClient} busy={busy} native={native}
@@ -4797,7 +4807,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
         mid-action and the pane below it keeps a stable height.  A child window
         keeps no strip of its own: it states its result beside its own footer
         buttons instead. */}
-    {shell ? <View style={[styles.routeStatusBar, isWindowsShell && styles.routeStatusBarWindows]}><View style={styles.routeStatusLead}>{busy ? <NativeBusySpinner label={translate("common.working")} /> : null}<Text numberOfLines={2} style={[styles.routeStatusText, isWindowsShell && styles.routeStatusTextWindows]}>{routeStatus ?? translate("common.ready")}</Text></View>{statusBarControls}</View> : null}
+    {shell ? <View style={[styles.routeStatusBar, isWindowsShell && styles.routeStatusBarWindows]}><View style={styles.routeStatusLead}>{busy ? <NativeBusySpinner label={translate("common.working")} /> : null}<Text accessible accessibilityLabel={routeStatus} accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.routeStatusText, isWindowsShell && styles.routeStatusTextWindows]}>{routeStatus}</Text></View>{statusBarControls}</View> : null}
   </View></PendingFieldContext.Provider></TranslationContext.Provider>;
 }
 
@@ -4836,7 +4846,7 @@ function providerWizardKeyTarget(token: string, keyName: string): string {
   return `${WIZARD_PENDING_KEY_PREFIX}${token}\u001f${keyName}`;
 }
 
-type ServiceProviderKind = "openai_login" | "workbuddy_login" | "workbuddy_global_login" | "qoder_login" | "qoder_global_login" | "our_free_model_login";
+type ServiceProviderKind = "openai_login" | "workbuddy_login" | "workbuddy_global_login" | "our_free_model_login";
 
 /**
  * Every provider the snapshot carries, whatever its kind.
@@ -4862,8 +4872,6 @@ function serviceProviderRecords(snapshot: CoreSnapshot | undefined): UnknownReco
 function serviceProviderKindLabel(kind: ServiceProviderKind, translate: Translate): string {
   if (kind === "workbuddy_login") return translate("providers.type.workbuddy");
   if (kind === "workbuddy_global_login") return translate("providers.type.workbuddyGlobal");
-  if (kind === "qoder_login") return translate("providers.type.qoder");
-  if (kind === "qoder_global_login") return translate("providers.type.qoderGlobal");
   if (kind === "our_free_model_login") return translate("providers.type.ourFreeModel");
   return translate("relay.officialProviderOpenAI");
 }
@@ -4883,8 +4891,6 @@ function nextServiceProviderName(providers: UnknownRecord[], kind: ServiceProvid
   const base = kind === "openai_login" ? "OpenAI"
     : kind === "workbuddy_login" ? "WorkBuddy"
       : kind === "workbuddy_global_login" ? "WorkBuddy Global"
-        : kind === "qoder_login" ? "Qoder"
-          : kind === "qoder_global_login" ? "Qoder Global"
         // A lane channel states its own name: the name is what Core reads to
         // know which channel an entry is, so two entries cannot share one.
         : laneChannelName || "Our Free Model · OpenCode";
@@ -4895,9 +4901,9 @@ function nextServiceProviderName(providers: UnknownRecord[], kind: ServiceProvid
   return `${base} ${suffix}`;
 }
 
-function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayStations, busy, translate, dispatchWithOutcome, onSecretState, onClose, onKeyToken, relay, addOfficialAccount, applyStagedQuietly }: { snapshot?: CoreSnapshot; native: NativeLeafAdapter; providers: UnknownRecord[]; relaySources: RelaySourceOption[]; relayStations: RelayStationOption[]; busy: boolean; translate: Translate; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean, reportFailure?: (message: string) => void) => Promise<CoreSnapshot | undefined>; onSecretState: (state: SecretState) => void; onClose: () => void; onKeyToken: (token: string) => void; relay: RelayWorkspaceBridge; addOfficialAccount: (kind: ServiceProviderKind, name?: string) => Promise<string>; applyStagedQuietly: () => Promise<void> }): React.JSX.Element {
+function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayStations, busy, translate, dispatchWithOutcome, stageWithOutcome, onSecretState, onClose, onKeyToken, relay, addOfficialAccount, applyStagedQuietly }: { snapshot?: CoreSnapshot; native: NativeLeafAdapter; providers: UnknownRecord[]; relaySources: RelaySourceOption[]; relayStations: RelayStationOption[]; busy: boolean; translate: Translate; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean, reportFailure?: (message: string) => void) => Promise<CoreSnapshot | undefined>; stageWithOutcome: StageWithOutcome; onSecretState: (state: SecretState) => void; onClose: () => void; onKeyToken: (token: string) => void; relay: RelayWorkspaceBridge; addOfficialAccount: (kind: ServiceProviderKind, name?: string) => Promise<string>; applyStagedQuietly: () => Promise<void> }): React.JSX.Element {
   type WizardStep = "provider" | "keys" | "model";
-  type WizardType = "api" | "openai" | "workbuddy" | "workbuddyGlobal" | "qoder" | "qoderGlobal" | "ourFreeModel" | "ourFreeModelKilo";
+  type WizardType = "api" | "openai" | "workbuddy" | "workbuddyGlobal" | "ourFreeModel" | "ourFreeModelKilo";
   const [step, setStep] = useState<WizardStep>("provider");
   // The step the last advance left, so one press cannot advance twice.
   const stepRef = useRef<WizardStep | undefined>("provider");
@@ -4987,11 +4993,11 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   const [upstreamModel, setUpstreamModel] = useState("");
   const [fetchedModelCandidates, setFetchedModelCandidates] = useState<string[]>([]);
   // The name each catalog row is listed under, by the selector the pick sends
-  // back.  A service catalog publishes the label for people (`publicName`,
-  // `Qwen3.8-Max`) apart from the key the wire is called by (`qmodel_38max`),
-  // and the row this app files is the label in lower case; the step therefore
-  // lists the spelling the created route will serve, not the wire key.  The
-  // lane's ids are already their public names, so its rows list themselves.
+  // back.  A service catalog can publish a label for people (`publicName`)
+  // apart from the key the wire is called by, and the row this app files is the
+  // label in lower case; the step therefore lists the spelling the created
+  // route will serve, not the wire key.  The lane's ids are already their
+  // public names, so its rows list themselves.
   const [fetchedModelLabels, setFetchedModelLabels] = useState<Record<string, string>>({});
   // The reason a catalog read answered no roster, when it stated one.  The
   // account-backed steps show it beside the sign-in controls they offer.
@@ -5034,10 +5040,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // its live catalog, so the wizard reads both instead of asking for a secret.
   const [workbuddyAccount, setWorkbuddyAccount] = useState<UnknownRecord | undefined>(undefined);
   const [workbuddyBusy, setWorkbuddyBusy] = useState(false);
-  // Qoder: the account is the Qoder desktop app's own sign-in, so the wizard
-  // reads its state and never asks for a credential of its own.
-  const [qoderAccount, setQoderAccount] = useState<UnknownRecord | undefined>(undefined);
-  const [qoderBusy, setQoderBusy] = useState(false);
   // The footer states a failure and nothing else.  A success printed here
   // ("登录成功。…", "配置已保存。") outlived the step it described and sat under
   // every later one, reading as a message about the work on screen; a wait is
@@ -5052,7 +5054,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
 
   const isOfficialLoginType = providerType === "openai";
   const isWorkBuddyType = providerType === "workbuddy" || providerType === "workbuddyGlobal";
-  const isQoderType = providerType === "qoder" || providerType === "qoderGlobal";
   // Our Free Model has no sign-in and no user secret at all: the lane signs
   // itself in, so this type shares neither the key step's fields nor the
   // official services' web login.  Every lane channel is its own entry, so
@@ -5066,10 +5067,10 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     : isOurFreeModelType ? "ourFreeModel" : providerType;
   /** The provider this entry creates; the wizard names it. */
   const ourFreeModelProviderID = ourFreeModelProviderIDFor(providerType);
-  // The three keyless services list their own catalog on the model step: a
-  // lane, Qoder and WorkBuddy all publish their roster, so none of them has a
-  // key of the user's to type and all three walk 供应商 → 模型.
-  const isServiceCatalogType = isOurFreeModelType || isQoderType || isWorkBuddyType;
+  // The two keyless services list their own catalog on the model step: the
+  // lane and WorkBuddy all publish their roster, so neither of them has a
+  // key of the user's to type and both walk 供应商 → 模型.
+  const isServiceCatalogType = isOurFreeModelType || isWorkBuddyType;
   /** The read one service catalog answers through, when this type has one. */
   const serviceCatalogRequest = serviceType === undefined || !isServiceCatalogType
     ? undefined
@@ -5077,15 +5078,11 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // The account-backed model steps state why no roster came back beside the
   // account they belong to: a signed-out desktop app is not a failed read, so
   // the list area stays quiet then and the strip above says what to do.
-  const serviceCatalogAccountSignedIn = isQoderType
-    ? stringValue(qoderAccount?.state) === "signed-in"
-    : isWorkBuddyType ? stringValue(workbuddyAccount?.state) === "signed-in" : true;
+  const serviceCatalogAccountSignedIn = isWorkBuddyType
+    ? stringValue(workbuddyAccount?.state) === "signed-in"
+    : true;
   const workbuddyProvider = providerType === "workbuddyGlobal" ? "workbuddy-global" : "workbuddy";
   const workbuddyAuthKind: ServiceProviderKind = providerType === "workbuddyGlobal" ? "workbuddy_global_login" : "workbuddy_login";
-  // The catalog id the worker's document answers under, and the auth kind the
-  // configuration stores: one region, two spellings.
-  const qoderProviderId = providerType === "qoderGlobal" ? "qoder-global" : "qoder";
-  const qoderAuthKind: ServiceProviderKind = providerType === "qoderGlobal" ? "qoder_global_login" : "qoder_login";
   const selectedProvider = providers.find((entry) => editorIdentifier(entry) === providerSelection);
   const providerID = selectedProvider ? editorIdentifier(selectedProvider) : "";
   const selectedProviderName = selectedProvider
@@ -5351,8 +5348,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     { type: "openai", label: translate("providers.type.openai") },
     { type: "workbuddy", label: translate("providers.type.workbuddy") },
     { type: "workbuddyGlobal", label: translate("providers.type.workbuddyGlobal") },
-    { type: "qoder", label: translate("providers.type.qoder") },
-    { type: "qoderGlobal", label: translate("providers.type.qoderGlobal") },
     // One entry per upstream channel, because each channel is a provider of its
     // own: a channel decides the wire its rows answer on and the window they
     // accept, and a provider is the only unit this app states those on. Adding
@@ -5371,18 +5366,31 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     : SERVICE_BASE_URLS[serviceType] || translate("common.notAvailable");
   const selectedServiceLabel = servicePickerItems.find((item) => item.type === providerType)?.label ?? servicePickerLabels[0] ?? "";
   // The wizard asks for 基础 URL only where the user can state one.  A service
-  // whose address belongs to Core (Our Free Model, Qoder, WorkBuddy) has no
-  // value to print, and a required field reading 「不适用」 asks for something
-  // that cannot be given.
-  const wizardEditsBaseURL = !isWorkBuddyType && !isQoderType && !isOurFreeModelType;
+  // whose address belongs to Core (Our Free Model, WorkBuddy) has no value to
+  // print, and a required field reading 「不适用」 asks for something that cannot
+  // be given.
+  const wizardEditsBaseURL = !isWorkBuddyType && !isOurFreeModelType;
   // A service that publishes its own catalog has no secret of the user's to
-  // type: the lane signs itself in, and Qoder/WorkBuddy borrow their desktop
-  // app's sign-in, so 密钥 is not a step of theirs at all.  Their walk is
-  // 供应商 → 模型, exactly like Our Free Model's, and the model step states
-  // (and, for Qoder, offers) that sign-in beside the catalog it lists.  A step
-  // that only says "nothing to type here" is a page walked through for no
-  // reason; the rail reflects the two steps that exist.
+  // type: the lane signs itself in, and WorkBuddy borrows its desktop app's
+  // sign-in, so 密钥 is not a step of theirs at all.  Their walk is
+  // 供应商 → 模型, exactly like Our Free Model's, and the model step states that
+  // sign-in beside the catalog it lists.  A step that only says "nothing to type
+  // here" is a page walked through for no reason; the rail reflects the two
+  // steps that exist.
   const needsKeyStep = !isServiceCatalogType;
+  // 自动分组 plus a saved password is the whole of what a station's key step
+  // would ask for.  The sign-in that just landed created one key per group
+  // (that is what the switch means), so asking the user to pick one of them and
+  // then to pick models route-by-route is a step with nothing left to decide:
+  // measured on ai.api-server.cc (2026-12-10), the fresh sign-in had ten keys,
+  // twenty-four groups and no model picked, so 密钥 was a wall of radios before
+  // an empty 模型 step.  Such an account finishes on the account itself — 完成
+  // binds the station and creates the provider — and its keys and models stay
+  // reachable from the provider pane.
+  const stationSelfGrouped = keyPath === "login" && !isOfficialLoginType
+    && selectedStationAccount?.autoGrouping === true
+    && selectedStationAccount?.passwordSaved === true;
+  const keyStepSkipped = needsKeyStep && stationSelfGrouped;
   const stepItems: Array<{ id: WizardStep; title: string }> = [
     { id: "provider", title: translate("providers.wizard.stepProvider") },
     ...(needsKeyStep ? [{ id: "keys" as WizardStep, title: translate("providers.wizard.stepKeys") }] : []),
@@ -5406,21 +5414,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       setWorkbuddyBusy(false);
     }
   };
-  const loadQoderAccount = async (refresh = false): Promise<UnknownRecord | undefined> => {
-    setQoderBusy(true);
-    try {
-      // Reading the account is this step's own wait: it can start the worker
-      // and exchange a jobToken, so every other control stays usable.
-      const next = await dispatchWithOutcome("qoder_status", { refresh, provider: qoderProviderId }, "providers_models", true);
-      if (!next) return undefined;
-      const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
-      const account = asRecord(asRecord(summary.providers)[qoderProviderId]);
-      setQoderAccount(account);
-      return account;
-    } finally {
-      setQoderBusy(false);
-    }
-  };
   /**
    * Hand a signed-out region to the desktop app that owns its sign-in.
    *
@@ -5430,29 +5423,28 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
    * the action and the account it re-reads rather than two copies of it.
    */
   const openServiceDesktopApp = async (): Promise<void> => {
-    const setBusy = isQoderType ? setQoderBusy : setWorkbuddyBusy;
-    setBusy(true);
+    setWorkbuddyBusy(true);
     setValidation("");
     try {
       const next = await dispatchWithOutcome(
-        isQoderType ? "qoder_open_app" : "workbuddy_login",
-        { provider: isQoderType ? qoderProviderId : workbuddyProvider },
+        "workbuddy_login",
+        { provider: workbuddyProvider },
         "providers_models",
         true,
       );
       const summary = asRecord(asRecord(next?.action_summaries?.providers_models).operation_summary);
       if (summary.installed === false) {
-        setValidation(translate(isQoderType ? "providers.wizard.qoderAppMissing" : "providers.wizard.workbuddyAppMissing"));
+        setValidation(translate("providers.wizard.workbuddyAppMissing"));
         return;
       }
-      const account = isQoderType ? await loadQoderAccount(true) : await loadWorkBuddyAccount(true);
+      const account = await loadWorkBuddyAccount(true);
       // The app may have completed the sign-in while it was in front; that is
       // exactly the case this button exists for, so the roster is re-read then.
       if (stringValue(account?.state) === "signed-in") setModelFetchTicket((current) => current + 1);
     } catch (reason: unknown) {
       setValidation(errorMessage(reason, translate));
     } finally {
-      setBusy(false);
+      setWorkbuddyBusy(false);
     }
   };
   useEffect(() => {
@@ -5461,7 +5453,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     // (运行时 adjusts the window), so walking back and forth through the wizard
     // costs no worker round trip and never repaints the account.
     if (step === "model" && isWorkBuddyType) void loadWorkBuddyAccount(false);
-    if (step === "model" && isQoderType) void loadQoderAccount(false);
     // The selected type and the reached step are the only triggers: a reload
     // on every render would fight the refresh button beside the account.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -5542,11 +5533,15 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   }, [dispatchWithOutcome, officialAccountRef, officialStatus, providerID, selectedProviderName, translate]);
 
   // The sign-in page has a window of its own, so this one keeps the size its
-  // step needs instead of growing to fit a page it no longer shows.
+  // step needs instead of growing to fit a page it no longer shows.  The model
+  // step is the one step whose form is taller than the default: it carries the
+  // roster and the manual entry together, and at 460 the manual fields ran past
+  // the roster's box.  Its own height keeps the two in one column without a
+  // scrollbar over the form.
   useEffect(() => {
     if (Platform.OS === "windows") return;
-    void native.window.setContentSize?.("provider-wizard", 620, 460);
-  }, [loginPhase, native.window]);
+    void native.window.setContentSize?.("provider-wizard", 620, step === "model" ? 600 : 460);
+  }, [loginPhase, native.window, step]);
 
   useEffect(() => {
     if (!selectedProvider || processing || keySelection === PROVIDER_WIZARD_NEW_KEY || keyOptions.some((choice) => choice.value === keySelection)) return;
@@ -5627,13 +5622,10 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     const channelName = OUR_FREE_MODEL_CHANNEL[value]?.name;
     setProviderName(value === "workbuddy" ? nextServiceProviderName(providers, "workbuddy_login")
       : value === "workbuddyGlobal" ? nextServiceProviderName(providers, "workbuddy_global_login")
-        : value === "qoder" ? nextServiceProviderName(providers, "qoder_login")
-          : value === "qoderGlobal" ? nextServiceProviderName(providers, "qoder_global_login")
-            : channelName ? nextServiceProviderName(providers, "our_free_model_login", channelName)
-              : value === "openai" ? nextServiceProviderName(providers, "openai_login")
-                  : "");
+        : channelName ? nextServiceProviderName(providers, "our_free_model_login", channelName)
+          : value === "openai" ? nextServiceProviderName(providers, "openai_login")
+              : "");
     setWorkbuddyAccount(undefined);
-    setQoderAccount(undefined);
     // A type switch retargets the whole model step.  The key-field effect
     // below only runs when its own identity changes; switching between two
     // types with the same key identity left the previous catalog's rows,
@@ -5663,10 +5655,8 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     if (step !== "provider" || providerMode !== "new" || providerType === "api") return;
     const kind: ServiceProviderKind = providerType === "workbuddy" ? "workbuddy_login"
       : providerType === "workbuddyGlobal" ? "workbuddy_global_login"
-        : providerType === "qoder" ? "qoder_login"
-          : providerType === "qoderGlobal" ? "qoder_global_login"
-            : providerType === "ourFreeModel" || providerType === "ourFreeModelKilo" ? "our_free_model_login"
-              : "openai_login";
+        : providerType === "ourFreeModel" || providerType === "ourFreeModelKilo" ? "our_free_model_login"
+          : "openai_login";
     // The channel states its own name here too, or this repair would rewrite a
     // Kilo entry's suggestion back to the lane's default the moment the
     // provider list arrived.
@@ -5870,19 +5860,16 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   /**
    * List one service's own catalog for the model step.
    *
-   * A lane, Qoder and WorkBuddy each publish the roster their routes answer
-   * from, so none of them has a key to fetch with or an address this app could
-   * probe: the read is the staged adapter's own document.  The answer is the
-   * same pick the generic path offers — the user chooses which entries this
-   * entry carries, and 刷新 asks again — so all three types walk the one model
-   * step below.
+   * A lane and WorkBuddy each publish the roster their routes answer from, so
+   * neither has a key to fetch with or an address this app could probe: the
+   * read is the staged adapter's own document.  The answer is the same pick the
+   * generic path offers — the user chooses which entries this entry carries, and
+   * 刷新 asks again — so both types walk the one model step below.
    *
-   * The row a pick creates is the catalog's public name in lower case
-   * (``Qwen3.8-Max`` is listed and filed as ``qwen3.8-max`` while the upstream
-   * keeps ``qmodel_38max``), and the step lists that spelling because it is the
-   * name the entry will serve.  The pick itself is the catalog id: the adapter
-   * that stated the entry is what resolves it, so no label is ever matched
-   * against a second rule here.
+   * The row a pick creates is the catalog's public name in lower case, and the
+   * step lists that spelling because it is the name the entry will serve.  The
+   * pick itself is the catalog id: the adapter that stated the entry is what
+   * resolves it, so no label is ever matched against a second rule here.
    */
   const fetchServiceCatalogModels = async (): Promise<void> => {
     if (!serviceCatalogRequest) {
@@ -5898,17 +5885,16 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // The id in the request decides which slice of a shared worker's roster
       // comes back, so it travels with the read rather than being fixed to the
       // lane's anonymous channel.
-      const next = await dispatchWithOutcome(serviceCatalogRequest.action, { provider: serviceCatalogRequest.providerId, refresh: true }, "providers_models", true);
+      const next = await stageWithOutcome(serviceCatalogRequest.action, { provider: serviceCatalogRequest.providerId, refresh: true }, "providers_models", true);
       if (request !== modelFetchRequest.current) return;
-      const summary = asRecord(asRecord(next?.action_summaries?.providers_models).operation_summary);
+      const summary = asRecord(next?.action_summary);
       const answered = stringValue(summary.operation) === serviceCatalogRequest.action;
       // The catalog read answers the account question too, so the step's one
       // refresh is this read: it re-states where the account stands before it
       // says whether a roster came back.
       const accountStatus = asRecord(summary.status);
       if (answered && stringValue(accountStatus.state)) {
-        if (isQoderType) setQoderAccount(accountStatus);
-        else if (isWorkBuddyType) setWorkbuddyAccount(accountStatus);
+        if (isWorkBuddyType) setWorkbuddyAccount(accountStatus);
       }
       if (!answered || summary.available !== true) {
         setModelFetchDetail(stringValue(summary.detail));
@@ -5997,9 +5983,9 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // Listing a provider's models is a read of the upstream (and, for a
       // WorkBuddy key, of the desktop app's own live catalog).  The step
       // reports it on 获取模型 alone, so the pane stays editable throughout.
-      const next = await dispatchWithOutcome(action, payload, "providers_models", true);
+      const next = await stageWithOutcome(action, payload, "providers_models", true);
       if (request !== modelFetchRequest.current) return;
-      const summary = asRecord(asRecord(next?.action_summaries?.providers_models).operation_summary);
+      const summary = asRecord(next?.action_summary);
       const summaryProviderID = stringValue(summary.provider_id);
       const providerIdentity = selectedProvider ? identifier(selectedProvider) : "";
       if (stringValue(summary.operation) !== "fetch_models" || summary.available !== true
@@ -6046,9 +6032,9 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     modelFetchInFlight.current = true;
     setModelFetchState("loading");
     try {
-      const next = await dispatchWithOutcome("providers.fetch_models", { provider_id: providerID, account_ref: officialAccountRef }, "providers_models", true);
+      const next = await stageWithOutcome("providers.fetch_models", { provider_id: providerID, account_ref: officialAccountRef }, "providers_models", true);
       if (request !== modelFetchRequest.current) return;
-      const summary = asRecord(asRecord(next?.action_summaries?.providers_models).operation_summary);
+      const summary = asRecord(next?.action_summary);
       if (summary.available === false) {
         setModelFetchState("unavailable");
         setValidation(stringValue(summary.detail));
@@ -6073,9 +6059,9 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     // This sits after the listing's own declaration so calling it here is not
     // a temporal-dead-zone reference.
     if (modelFetchTicket === 0 || step !== "model") return;
-    // An official login lists the account's own roster; a lane, Qoder and
-    // WorkBuddy list the catalog their adapter publishes; every other provider
-    // lists from the key/address its keys step staged.
+    // An official login lists the account's own roster; a lane and WorkBuddy
+    // list the catalog their adapter publishes; every other provider lists from
+    // the key/address its keys step staged.
     if (isOfficialLoginType && keyPath === "login") void fetchOfficialAccountModels();
     else if (isServiceCatalogType) void fetchServiceCatalogModels();
     else void fetchWizardModels();
@@ -6095,7 +6081,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
    * what the routes name.
    */
   const importProvidedKey = async (targetProviderID: string, choice: RelaySourceOption): Promise<{ id: string; name: string } | undefined> => {
-    const next = await dispatchWithOutcome("provider.import_relay_key", {
+    const next = await stageWithOutcome("provider.import_relay_key", {
       provider_id: targetProviderID,
       // The slot is named the way the label reads -- 账号/分组 -- so the key the
       // document stores carries the account that owns it.  A bare group name
@@ -6111,7 +6097,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       },
     }, "providers_models", false, setValidation);
     if (!next) return undefined;
-    const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
+    const summary = asRecord(next.action_summary);
     const id = stringValue(summary.slot_id);
     const name = stringValue(summary.api_key_name);
     if (!id || !name) {
@@ -6124,7 +6110,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     ?? relayStations.find((candidate) => candidate.id === (selectedProvidedChoice?.stationID ?? selectedStationAccount?.stationID));
   const bindWizardStation = async (targetProviderID: string): Promise<boolean> => {
     if (!wizardRelayStation) return true;
-    const bound = await dispatchWithOutcome("provider.select_relay_station", {
+    const bound = await stageWithOutcome("provider.select_relay_station", {
       provider_id: targetProviderID,
       station_id: wizardRelayStation.id,
     }, "providers_models", false, setValidation);
@@ -6154,30 +6140,29 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     // returned silently, and 完成 read as a press that did nothing.
     if (!providerStepValid(true)) return undefined;
     const name = providerName.trim();
-    if (isWorkBuddyType || isQoderType) {
+    if (isWorkBuddyType) {
       // The account publishes the roster this step listed, and the pick is the
       // entries the user ticked.  The create names those entries rather than
       // rebuilding their rows: the adapter owns each entry's upstream key and
       // public label, and Core files each picked row under that label in lower
-      // case (Qoder's `Qwen3.8-Max` becomes `qwen3.8-max`, the wire keeps
-      // `qmodel_38max`) — exactly the spelling this step showed.  An empty pick
-      // is refused here, because 完成 is the only place these models enter.
+      // case — exactly the spelling this step showed.  An empty pick is refused
+      // here, because 完成 is the only place these models enter.
       const kept = modelCandidates.filter((model) => selectedModels.includes(model));
       if (kept.length === 0) {
         setValidation(translate("providers.wizard.selectAtLeastOneModel"));
         return undefined;
       }
-      const next = await dispatchWithOutcome("service_provider.add", {
-        kind: isQoderType ? qoderAuthKind : workbuddyAuthKind,
+      const next = await stageWithOutcome("service_provider.add", {
+        kind: workbuddyAuthKind,
         name,
         models: kept,
       });
       if (!next) return undefined;
-      const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
-      const added = snapshotProviderRecords(next).find((entry) => editorIdentifier(entry) === stringValue(summary.provider_id))
-        ?? snapshotProviderRecords(next).find((entry) => stringValue(entry.display_name, stringValue(entry.name)).trim() === name);
-      if (!added) return undefined;
-      const createdServiceID = editorIdentifier(added);
+      const summary = asRecord(next.action_summary);
+      // The row's identity, not the display name the summary also carries:
+      // the pane's selection compares editor ids, and a name is renameable.
+      const createdServiceID = stringValue(summary.editor_id) || stringValue(summary.provider_id);
+      if (!createdServiceID) return undefined;
       setProviderMode("existing");
       setProviderSelection(createdServiceID);
       focusProviderAfterWizard(createdServiceID);
@@ -6196,7 +6181,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // it for this roster; asking again put two blocking dialogs in front of
       // one create.
       const keptNameCase = importNameCase ?? await importNameCaseAnswer(native, translate, kept);
-      const next = await dispatchWithOutcome("service_provider.add", {
+      const next = await stageWithOutcome("service_provider.add", {
         kind: "our_free_model_login",
         // The channel is stored identity; the name beside it is a label the
         // user may change later.
@@ -6217,11 +6202,11 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
         })),
       });
       if (!next) return undefined;
-      const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
-      const added = snapshotProviderRecords(next).find((entry) => editorIdentifier(entry) === stringValue(summary.provider_id))
-        ?? snapshotProviderRecords(next).find((entry) => stringValue(entry.display_name, stringValue(entry.name)).trim() === name);
-      if (!added) return undefined;
-      const createdServiceID = editorIdentifier(added);
+      const summary = asRecord(next.action_summary);
+      // The row's identity, not the display name the summary also carries:
+      // the pane's selection compares editor ids, and a name is renameable.
+      const createdServiceID = stringValue(summary.editor_id) || stringValue(summary.provider_id);
+      if (!createdServiceID) return undefined;
       setProviderMode("existing");
       setProviderSelection(createdServiceID);
       focusProviderAfterWizard(createdServiceID);
@@ -6233,7 +6218,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       return undefined;
     }
     const usingProvidedKey = keyPath === "login";
-    const next = await dispatchWithOutcome("provider.add", {
+    const next = await stageWithOutcome("provider.add", {
       provider: {
         name,
         api_base: baseURL,
@@ -6251,7 +6236,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       ...(providerType === "api" ? { reuse_same_provider: true } : {}),
     }, "providers_models", false, setValidation);
     if (!next) return undefined;
-    const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
+    const summary = asRecord(next.action_summary);
     const createdID = stringValue(summary.provider_id);
     if (stringValue(summary.operation) !== "provider_add" || !createdID) return undefined;
     // The wizard now edits the provider it just made: a 完成 that still has
@@ -6430,19 +6415,17 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // A verified sign-in states nothing here: the steps below are the answer
       // to it, and the footer is the place failures are reported.
       else setLoginFailure(undefined);
-      // The post-login choice may have turned 自动分组 on.  The refresh above is
-      // the read that layout needs, so this is the moment to stage it; the
-      // pane's next Apply settles it with the station.  The staged layout is
-      // read back before the spinner clears, or the key list would show the
-      // station's old rows (or nothing) under a switch that is already on.
-      if (refreshed?.autoGrouping) {
+      // Complete grouping and its key catalogs before presenting selectable
+      // keys. A staged key has no credential or model list yet.
+      if (status === "ready" && refreshed?.autoGrouping) {
         setAutoGroupingBusy(true);
         try {
           await relay.apiKeyActions?.alignAutoGrouping?.(landedID);
-          await relay.refreshAccounts();
+          await relay.applyStagedQuietly("relay_accounts");
         } catch {
           setLoginFailure(translate("relay.autoGroupingFailed"));
         } finally {
+          await relay.refreshAccounts().catch(() => undefined);
           setAutoGroupingBusy(false);
         }
       }
@@ -6480,12 +6463,24 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     }
   }, [native]);
   const refreshStationResources = async (): Promise<void> => {
-    if (resourcesBusy || !selectedStationAccount) return;
+    const account = selectedStationAccount;
+    if (resourcesBusy || !account) return;
     setResourcesBusy(true);
     try {
-      await relay.refreshResources(selectedStationAccount.id, { force: true });
+      const status = await relay.refreshResources(account.id, { force: true });
+      setLoginFailure(status === "ready" ? undefined : translate("relay.resourcesUnavailable"));
+      if (status === "ready" && account.autoGrouping) {
+        setAutoGroupingBusy(true);
+        try {
+          await relay.apiKeyActions.alignAutoGrouping?.(account.id);
+          await relay.applyStagedQuietly("relay_accounts");
+        } catch {
+          setLoginFailure(translate("relay.autoGroupingFailed"));
+        } finally {
+          setAutoGroupingBusy(false);
+        }
+      }
       await relay.refreshAccounts();
-      setLoginFailure(undefined);
     } catch {
       setLoginFailure(translate("relay.resourcesUnavailable"));
     } finally {
@@ -6604,6 +6599,11 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       if (providerMode === "new" && providerType === "api" && !providerID && keyPath === "manual" && stationForProvider) {
         setKeyPath("login");
       }
+      // An account that already keeps its password and its 自动分组 layout has
+      // answered this step before: its keys are one per group, so there is no
+      // key left to choose and the step would be a wall of radios over a
+      // decision that is already made.  The step is still entered — it is where
+      // 完成 lives — but it states the layout instead of asking for a key.
       setStep("keys");
       stepRef.current = "keys";
       return;
@@ -6801,7 +6801,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       }
       setProcessing(true);
       try {
-        const next = await dispatchWithOutcome("model.add_many", {
+        const next = await stageWithOutcome("model.add_many", {
           provider_id: providerID,
           models: selectedModels.map((name) => ({
             name,
@@ -6836,7 +6836,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
             onClose();
             return;
           }
-          const next = await dispatchWithOutcome("model.import_service_catalog", { provider_id: providerID, models: picked, public_name_case: importNameCase });
+          const next = await stageWithOutcome("model.import_service_catalog", { provider_id: providerID, models: picked, public_name_case: importNameCase });
           if (!next) return;
         } else {
           if (picked.length === 0) {
@@ -6908,7 +6908,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
         ...(keyIDForModels ? { provider_key_id: keyIDForModels } : {}),
         enabled: true,
       }));
-      const next = await dispatchWithOutcome("model.add_many", { provider_id: targetProviderID, models: modelPayload });
+      const next = await stageWithOutcome("model.add_many", { provider_id: targetProviderID, models: modelPayload });
       if (!next) return;
       onClose();
     } finally {
@@ -7053,14 +7053,20 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
           {providerMode === "new" && wizardEditsBaseURL && providerType !== "api" ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.serviceUrlFixed")}</Text> : null}
           {providerMode === "new" && isOfficialLoginType && keyPath === "login" ? <Text style={styles.providerWizardHint}>{translate("relay.officialProviderWebViewHint")}</Text> : null}
           {providerMode === "new" && isWorkBuddyType ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.workbuddyAppHint")}</Text> : null}
-          {providerMode === "new" && isQoderType ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.qoderAppHint")}</Text> : null}
           {providerMode === "new" && isOurFreeModelType ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.ourFreeModelHint")}</Text> : null}
           {providerMode === "existing" && selectedProvider ? <Text numberOfLines={1} style={styles.providerWizardHint}>{activeProviderBaseURL || translate("common.notAvailable")}</Text> : null}
         </View> : null}
         {step === "keys" ? <View style={keyPath === "login" ? styles.providerWizardKeyFormSection : styles.providerWizardFormSection}>
           {/* The hint names what this step is about: the key, not the provider. */}
           <View style={styles.providerWizardSectionHeader}><Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.stepKeys")}</Text><Text numberOfLines={1} style={styles.providerWizardHint}>{selectedProviderName}</Text></View>
-          {isOfficialLoginType && keyPath === "login" ? <>
+          {keyStepSkipped ? <View style={styles.providerWizardKeyEmpty}>
+            {/* The account already keeps its password and runs 自动分组, so its
+                keys are one per group and there is nothing here for the user
+                to pick.  The step says what the layout already did and offers
+                完成, instead of a wall of radios followed by an empty 模型 step. */}
+            <Text accessibilityLiveRegion="polite" style={styles.providerWizardKeyEmptyText}>{translate("providers.wizard.keysAutoGrouped")}</Text>
+            <Text style={styles.providerWizardKeyEmptyText}>{translate("providers.wizard.keysAutoGroupedHint")}</Text>
+          </View> : isOfficialLoginType && keyPath === "login" ? <>
             <Text style={styles.providerWizardHint}>{translate("providers.wizard.loginKeyHint")}</Text>
             <View style={styles.providerWizardAuthRow}>
               <Text style={styles.providerWizardAuthStatus}>{officialStatusLabel(officialStatus, translate)}</Text>
@@ -7177,21 +7183,12 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
         </View> : isServiceCatalogType ? <View style={styles.providerWizardModelPane}>
           <View style={styles.providerWizardModelFormSection}>
             <View style={styles.providerWizardSectionHeader}><Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.models")}</Text><Text numberOfLines={1} style={styles.providerWizardHint}>{translate("providers.wizard.providerName")}: {selectedProviderName}</Text></View>
-            {/* Qoder and WorkBuddy sign in through their own desktop apps, so
-                the account is stated here rather than walked through as a step
-                of its own: the account *is* that app's session, and the only
-                thing this window can do about a signed-out one is hand the user
-                to the app and read again afterwards. */}
-            {isQoderType ? <>
-              <View style={styles.providerWizardAuthRow}>
-                <Text style={styles.providerWizardAuthStatus}>{stringValue(qoderAccount?.state) === "signed-in" ? translate("providers.authStatusSignedIn") : progressText(qoderBusy, translate) ?? translate("providers.authStatusSignedOut")}</Text>
-                <NativeButton title={translate("providers.wizard.qoderOpenApp")} compact busy={qoderBusy} disabled={busy && !qoderBusy} onPress={() => { void openServiceDesktopApp(); }} />
-              </View>
-              {stringValue(qoderAccount?.state) === "signed-in" ? <>
-                <Text numberOfLines={1} style={styles.providerWizardHint}>{translate("providers.wizard.qoderAccount")}: {stringValue(qoderAccount?.nickname) || translate("common.notAvailable")} · {qoderCredentialSourceLabel(qoderAccount, translate)}</Text>
-                {workbuddyCreditsText(qoderAccount, translate) ? <Text numberOfLines={1} style={styles.providerWizardHint}>{translate("providers.wizard.qoderCredits")}: {workbuddyCreditsText(qoderAccount, translate)}</Text> : null}
-              </> : <Text style={styles.providerWizardHint}>{translate("providers.wizard.qoderSignInRequired")}</Text>}
-            </> : isWorkBuddyType ? <>
+            {/* WorkBuddy signs in through its own desktop app, so the account
+                is stated here rather than walked through as a step of its own:
+                the account *is* that app's session, and the only thing this
+                window can do about a signed-out one is hand the user to the
+                app and read again afterwards. */}
+            {isWorkBuddyType ? <>
               <View style={styles.providerWizardAuthRow}>
                 <Text style={styles.providerWizardAuthStatus}>{stringValue(workbuddyAccount?.state) === "signed-in" ? translate("providers.authStatusSignedIn") : progressText(workbuddyBusy, translate) ?? translate("providers.authStatusSignedOut")}</Text>
                 <NativeButton title={translate("providers.wizard.workbuddyOpenApp")} compact busy={workbuddyBusy} disabled={busy && !workbuddyBusy} onPress={() => { void openServiceDesktopApp(); }} />
@@ -7201,7 +7198,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
                 {workbuddyCreditsText(workbuddyAccount, translate) ? <Text numberOfLines={1} style={styles.providerWizardHint}>{translate("providers.wizard.workbuddyCredits")}: {workbuddyCreditsText(workbuddyAccount, translate)}</Text> : null}
               </> : <Text style={styles.providerWizardHint}>{translate("providers.wizard.workbuddySignInRequired")}</Text>}
             </> : null}
-            <Text style={styles.providerWizardHint}>{translate(isOurFreeModelType ? "providers.wizard.ourFreeModelHint" : isQoderType ? "providers.wizard.qoderModelsHint" : "providers.wizard.workbuddyAssociationHint")}</Text>
+            <Text style={styles.providerWizardHint}>{translate(isOurFreeModelType ? "providers.wizard.ourFreeModelHint" : "providers.wizard.workbuddyAssociationHint")}</Text>
             {/* The toolbar is the roster's controls and nothing else: 全选, 反选,
                 and 重新获取模型.  How many models came back and how many are
                 picked are both visible from the list below, so a sentence
@@ -7269,51 +7266,53 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
             </View> : modelFetchState === "empty" ? <Text style={styles.providerWizardHint}>{translate("providers.fetchEmpty")}</Text> : modelFetchState === "unavailable" && serviceCatalogAccountSignedIn ? <Text style={styles.providerWizardHint}>{modelFetchDetail || translate("providers.fetchEmpty")}</Text> : null}
           </View>
         </View> : <View style={styles.providerWizardModelPane}>
-          <View style={styles.providerWizardModelFormSection}>
-            <View style={styles.providerWizardSectionHeader}><Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.models")}</Text><Text numberOfLines={1} style={styles.providerWizardHint}>{translate("providers.wizard.providerName")}: {selectedProviderName}</Text></View>
-            {!usingProvidedKeyPath(keyPath) ? <View style={styles.providerWizardModelToolbar}>
-              {/* One wheel for one wait: the row is the wheel while the read it
-                  started is running, and the button carries the same wait in
-                  the control that owns it once it answers. */}
-              {modelFetchState === "loading" ? <NativeBusySpinner label={translate("providers.wizard.fetchingModels")} /> : <NativeButton title={translate("providers.wizard.refreshModels")} compact link disabled={wizardBusy || !manualSelectedKeyName || (creatingProvider ? !serviceBaseURL.trim() : !providerID)} onPress={() => { void fetchWizardModels(); }} />}
-            </View> : null}{
-              /* One wheel for one wait: the toolbar's row above already states
-                 it above, so no block repeats the same wait below. */
-            }
-            {!usingProvidedKeyPath(keyPath) && modelFetchState === "empty" ? <Text style={styles.providerWizardHint}>{translate("providers.fetchEmpty")}</Text> : null}
-            {!usingProvidedKeyPath(keyPath) && modelFetchState === "unavailable" ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.modelsUnavailable")}</Text> : null}
-            {modelCandidates.length > 0 ? <View style={styles.providerWizardModelGroup}>
-              <View style={styles.providerWizardModelGroupHeader}><Text style={styles.providerWizardPanelTitle}>{translate(usingProvidedKeyPath(keyPath) ? "providers.wizard.providedModels" : "providers.wizard.discoveredModels")}</Text></View>
-              <View style={styles.providerWizardModelListFrame}><PersistentScrollView style={styles.providerWizardModelListScroll} contentContainerStyle={styles.providerWizardModelList} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
-                {modelCandidates.map((name) => <NativeCheckbox key={`discovered:${name}`} label={name} value={selectedModels.includes(name)} disabled={wizardBusy} onValueChange={(checked) => setModelChecked(name, checked)} style={styles.providerWizardModelCheckbox} />)}
-              </PersistentScrollView></View>
-            </View> : null}
-            {usingProvidedKeyPath(keyPath) && modelCandidates.length === 0 ? <View style={styles.providerWizardModelGroup}>
-              {/* An empty roster names the fact that made it empty: the station
-                  declared no model for this key, or the read that would have
-                  listed them did not land.  A header over nothing was what the
-                  step drew before — a selected key and a blank page. */}
-              {providedModelsBusy ? <NativeBusySpinner label={translate("providers.wizard.fetchingModels")} /> : <>
-                <Text style={styles.providerWizardHint}>{translate(providedModelsFailed
+          {/* The whole step scrolls in one place.  The roster used to own the
+              only scroller while the manual form below it was laid out at the
+              leftover height, so a short window (the 460 pt default, or one the
+              user resized) gave the roster its minimum and let the manual rows
+              draw over it: the fifth model read as the 手动添加的模型 header.  The
+              footer stays pinned, and the list and the form keep their order. */}
+          <PersistentScrollView style={styles.providerWizardModelBodyScroll} contentContainerStyle={styles.providerWizardModelBody} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
+            <View style={styles.providerWizardModelFormSectionScroll}>
+              <View style={styles.providerWizardSectionHeader}><Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.models")}</Text><Text numberOfLines={1} style={styles.providerWizardModelProviderName}>{translate("providers.wizard.providerName")}: {selectedProviderName}</Text></View>
+              {!usingProvidedKeyPath(keyPath) ? <View style={styles.providerWizardModelGroupScroll}>
+                {/* One wheel for one wait: the header is where the read is
+                    requested, so the read's own wheel replaces its button. */}
+                <View style={styles.providerWizardModelGroupHeader}>
+                  <Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.discoveredModels")}</Text>
+                  {modelFetchState === "loading" ? <NativeBusySpinner label={translate("providers.wizard.fetchingModels")} /> : <NativeButton title={translate("providers.wizard.refreshModels")} compact link disabled={wizardBusy || !manualSelectedKeyName || (creatingProvider ? !serviceBaseURL.trim() : !providerID)} onPress={() => { void fetchWizardModels(); }} />}
+                </View>
+                {modelCandidates.length > 0 ? <View style={styles.providerWizardModelListFrameInline}><View style={styles.providerWizardModelList}>
+                  {modelCandidates.map((name) => <NativeCheckbox key={`discovered:${name}`} label={name} value={selectedModels.includes(name)} disabled={wizardBusy} onValueChange={(checked) => setModelChecked(name, checked)} style={styles.providerWizardModelCheckbox} />)}
+                </View></View> : null}
+                {modelFetchState === "empty" ? <Text style={styles.providerWizardHint}>{translate("providers.fetchEmpty")}</Text> : null}
+                {modelFetchState === "unavailable" ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.modelsUnavailable")}</Text> : null}
+              </View> : <View style={styles.providerWizardModelGroupScroll}>
+                <View style={styles.providerWizardModelGroupHeader}>
+                  <Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.providedModels")}</Text>
+                  {providedModelsBusy ? <NativeBusySpinner label={translate("providers.wizard.fetchingModels")} /> : modelCandidates.length === 0 ? <NativeButton title={translate("providers.wizard.refreshModels")} compact link disabled={wizardBusy} onPress={() => { providedModelsReadFor.current = ""; setProvidedModelsTicket((value) => value + 1); }} /> : null}
+                </View>
+                {modelCandidates.length > 0 ? <View style={styles.providerWizardModelListFrameInline}><View style={styles.providerWizardModelList}>
+                  {modelCandidates.map((name) => <NativeCheckbox key={`provided:${name}`} label={name} value={selectedModels.includes(name)} disabled={wizardBusy} onValueChange={(checked) => setModelChecked(name, checked)} style={styles.providerWizardModelCheckbox} />)}
+                </View></View> : providedModelsBusy ? null : <Text style={styles.providerWizardHint}>{translate(providedModelsFailed
                   ? "relay.resourcesUnavailable"
                   : selectedProvidedChoice?.ungrouped
                     ? "providers.wizard.providedKeyNoGroupModels"
-                    : "providers.wizard.providedKeyNoModels")}</Text>
-                <NativeButton title={translate("providers.wizard.refreshModels")} compact link disabled={wizardBusy} onPress={() => { providedModelsReadFor.current = ""; setProvidedModelsTicket((value) => value + 1); }} />
-              </>}
-            </View> : null}
-            {!usingProvidedKeyPath(keyPath) ? <View style={styles.providerWizardModelGroup}>
-              <Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.manualModels")}</Text>
-              {manualModels.map((model) => <View key={model.id} style={styles.providerWizardManualModelRow}>
-                <NativeCheckbox label={model.name} value={selectedManualModelIDs.includes(model.id)} disabled={wizardBusy} onValueChange={(checked) => { setSelectedManualModelIDs((current) => checked ? (current.includes(model.id) ? current : [...current, model.id]) : current.filter((item) => item !== model.id)); setValidation(""); }} style={styles.providerWizardManualModelCheckbox} />
-                <Text numberOfLines={1} style={styles.providerWizardManualModelUpstream}>{model.upstream_model}</Text>
-                <NativeButton title={translate("providers.wizard.removeManualModel")} compact link disabled={wizardBusy} onPress={() => removeManualModel(model.id)} />
-              </View>)}
-              <NativeFormRow label={translate("providers.wizard.modelName")}><NativeTextField value={modelName} placeholder={translate("providers.wizard.modelNamePlaceholder")} editable={!wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={(value) => { setModelName(value); setValidation(""); }} accessibilityLabel={translate("providers.wizard.modelName")} style={styles.providerWizardInput} /></NativeFormRow>
-              <NativeFormRow label={translate("providers.wizard.upstreamModel")}><NativeTextField value={upstreamModel} placeholder={translate("providers.wizard.upstreamModelPlaceholder")} editable={!wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={(value) => { setUpstreamModel(value); setValidation(""); }} accessibilityLabel={translate("providers.wizard.upstreamModel")} style={styles.providerWizardInput} /></NativeFormRow>
-              <NativeButton title={translate("providers.wizard.addManualModel")} compact link disabled={wizardBusy} onPress={addManualModel} />
-            </View> : null}
-          </View>
+                    : "providers.wizard.providedKeyNoModels")}</Text>}
+              </View>}
+              {!usingProvidedKeyPath(keyPath) ? <View style={[styles.providerWizardModelGroupScroll, styles.providerWizardManualModelSection]}>
+                <Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.manualModels")}</Text>
+                {manualModels.map((model) => <View key={model.id} style={styles.providerWizardManualModelRow}>
+                  <NativeCheckbox label={model.name} value={selectedManualModelIDs.includes(model.id)} disabled={wizardBusy} onValueChange={(checked) => { setSelectedManualModelIDs((current) => checked ? (current.includes(model.id) ? current : [...current, model.id]) : current.filter((item) => item !== model.id)); setValidation(""); }} style={styles.providerWizardManualModelCheckbox} />
+                  <Text numberOfLines={1} style={styles.providerWizardManualModelUpstream}>{model.upstream_model}</Text>
+                  <NativeButton title={translate("providers.wizard.removeManualModel")} compact link disabled={wizardBusy} onPress={() => removeManualModel(model.id)} />
+                </View>)}
+                <NativeFormRow label={translate("providers.wizard.modelName")}><NativeTextField value={modelName} placeholder={translate("providers.wizard.modelNamePlaceholder")} editable={!wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={(value) => { setModelName(value); setValidation(""); }} accessibilityLabel={translate("providers.wizard.modelName")} style={styles.providerWizardInput} /></NativeFormRow>
+                <NativeFormRow label={translate("providers.wizard.upstreamModel")}><NativeTextField value={upstreamModel} placeholder={translate("providers.wizard.upstreamModelPlaceholder")} editable={!wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={(value) => { setUpstreamModel(value); setValidation(""); }} accessibilityLabel={translate("providers.wizard.upstreamModel")} style={styles.providerWizardInput} /></NativeFormRow>
+                <View style={styles.providerWizardManualModelActions}><NativeButton title={translate("providers.wizard.addManualModel")} compact link disabled={wizardBusy} onPress={addManualModel} /></View>
+              </View> : null}
+            </View>
+          </PersistentScrollView>
         </View> : null}
         </>}
       </View>
@@ -7335,7 +7334,11 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
           : null}
         {loginPhase === "sign-in"
           ? null
-          : <NativeButton primary title={step === "model" ? translate("providers.wizard.finish") : translate("providers.wizard.next")} busy={processing} disabled={(wizardBusy && !processing) || (step === "model" && genericModelStep && modelPicksEmpty)} onPress={() => { void goNext(); }} />}
+          : <NativeButton primary
+              title={step === "model" || (step === "keys" && keyStepSkipped) ? translate("providers.wizard.finish") : translate("providers.wizard.next")}
+              busy={processing}
+              disabled={(wizardBusy && !processing) || (step === "model" && genericModelStep && modelPicksEmpty)}
+              onPress={() => { if (step === "keys" && keyStepSkipped) { void finishProviderOnly(); return; } void goNext(); }} />}
       </View>
     </View>
   </View>;
@@ -7380,7 +7383,7 @@ function presentProviderAuthChallenge(native: NativeLeafAdapter, translate: Tran
 }
 
 /** The table uses the same provider projection as its highlight and inspector. */
-const ProviderListTable = React.memo(function ProviderListTable({ providers, bindingIssues, translate, selectedProviderId, providerNameDrafts, validationIssues, onSelect }: {
+const ProviderListTable = React.memo(function ProviderListTable({ providers, bindingIssues, translate, selectedProviderId, providerNameDrafts, validationIssues, deletingProviderId, deletionFailedId, onSelect }: {
   providers: UnknownRecord[];
   bindingIssues: UnknownRecord[];
   translate: Translate;
@@ -7388,6 +7391,8 @@ const ProviderListTable = React.memo(function ProviderListTable({ providers, bin
   providerNameDrafts: Record<string, string>;
   /** Validation issues for this domain, from the staged draft beside it. */
   validationIssues: UnknownRecord[];
+  deletingProviderId?: string;
+  deletionFailedId?: string;
   onSelect: (key: string) => void;
 }): React.JSX.Element {
   const rows = useMemo(
@@ -7396,24 +7401,25 @@ const ProviderListTable = React.memo(function ProviderListTable({ providers, bin
       const name = providerNameDrafts[id] !== undefined
         ? providerNameDrafts[id]
         : displayLabel(item.display_name, displayLabel(item.name, translate("providers.newProvider")));
-      return { key: id, cells: [name] };
+      return { key: id, cells: [id === deletingProviderId ? `${name} · ${translate("providers.deleting")}` : name] };
     }),
-    [providerNameDrafts, providers, translate],
+    [deletingProviderId, providerNameDrafts, providers, translate],
   );
   const secondaryRowKeys = useMemo(
     () => providers.filter((item) => !booleanValue(item.enabled, true)).map(editorIdentifier),
     [providers],
   );
   const alertRowKeys = useMemo(
-    () => providers.filter((item) => validationIssues.some((issue) => validationIssueMatchesProvider(issue, item))
+    () => providers.filter((item) => editorIdentifier(item) === deletionFailedId
+      || validationIssues.some((issue) => validationIssueMatchesProvider(issue, item))
       || bindingIssues.some((issue) => stringValue(issue.provider) === editorIdentifier(item))
       || asRecords(item.models).some((model) => modelNeedsAttention(model, translate) || bindingIssueRow(bindingIssues, model) !== undefined)).map(editorIdentifier),
-    [bindingIssues, providers, translate, validationIssues],
+    [bindingIssues, deletionFailedId, providers, translate, validationIssues],
   );
   return <NativeTable columns={[{ label: translate("providers.provider"), width: 112 }]} rows={rows} secondaryRowKeys={secondaryRowKeys} alertRowKeys={alertRowKeys} selectedKey={selectedProviderId} compact firstColumnHorizontalPadding={0} onSelectionChange={(key) => { if (key) onSelect(key); }} style={styles.nativeProviderTable} />;
 });
 
-function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate, dispatch, dispatchWithOutcome, dispatchModelPick, withModelPickSave, onStatus, onSecretState, applyProbedSurface, applyStagedQuietly, onOpenWizard, relay }: { snapshot?: CoreSnapshot; ipc: IpcClient; onSnapshot: (next: CoreSnapshot) => void; native: NativeLeafAdapter; busy: boolean; translate: Translate; dispatch: Dispatch; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean) => Promise<CoreSnapshot | undefined>; dispatchModelPick: (type: string, payload: UnknownRecord) => Promise<IpcResults["dispatch"]>; withModelPickSave: (save: () => Promise<void>) => Promise<void>; onStatus: (status?: string) => void; onSecretState: (state: SecretState) => void; applyProbedSurface: ApplyProbedSurface; applyStagedQuietly: () => Promise<void>; onOpenWizard: () => void; relay: RelayWorkspaceBridge }): React.JSX.Element {
+function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate, dispatch, deleteProvider, dispatchWithOutcome, dispatchModelPick, withModelPickSave, onStatus, onSecretState, applyProbedSurface, applyStagedQuietly, onOpenWizard, relay }: { snapshot?: CoreSnapshot; ipc: IpcClient; onSnapshot: (next: CoreSnapshot) => void; native: NativeLeafAdapter; busy: boolean; translate: Translate; dispatch: Dispatch; deleteProvider: DeleteProvider; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean) => Promise<CoreSnapshot | undefined>; dispatchModelPick: (type: string, payload: UnknownRecord) => Promise<IpcResults["dispatch"]>; withModelPickSave: (save: () => Promise<void>) => Promise<void>; onStatus: (status?: string) => void; onSecretState: (state: SecretState) => void; applyProbedSurface: ApplyProbedSurface; applyStagedQuietly: () => Promise<void>; onOpenWizard: () => void; relay: RelayWorkspaceBridge }): React.JSX.Element {
   const [modelTableWidth, setModelTableWidth] = useState(0);
   const [routeTableWidth, setRouteTableWidth] = useState(0);
   const state = domainState(snapshot, "providers_models");
@@ -7421,7 +7427,19 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   const relayStations = useMemo(() => relayStationsFromSnapshot(snapshot), [snapshot]);
   const relayAccounts = useMemo(() => accountsFromSnapshot(snapshot), [snapshot]);
   const relayStationsFull = useMemo(() => stationsFromSnapshot(snapshot, relayAccounts), [relayAccounts, snapshot]);
-  const providers = useMemo(() => snapshotProviderRecords(snapshot), [snapshot?.providers_models.providers, state.providers]);
+  // The receipt can arrive before the patch reaches this window. Hide only
+  // rows Core has committed and hand them back to the next projection.
+  const [providerDeletionReceipts, setProviderDeletionReceipts] = useState<Record<string, number>>({});
+  const projectedRevision = snapshotProjectionRevision(snapshot) ?? -1;
+  const providers = useMemo(() => snapshotProviderRecords(snapshot).filter((item) => (
+    (providerDeletionReceipts[editorIdentifier(item)] ?? -1) <= projectedRevision
+  )), [snapshot?.providers_models.providers, state.providers, providerDeletionReceipts, projectedRevision]);
+  useEffect(() => {
+    setProviderDeletionReceipts((current) => {
+      const pending = Object.entries(current).filter(([, committedRevision]) => committedRevision > projectedRevision);
+      return pending.length === Object.keys(current).length ? current : Object.fromEntries(pending);
+    });
+  }, [projectedRevision]);
   const validationIssues = useMemo(
     () => asRecords(snapshot?.drafts.providers_models?.validation.issues).filter((issue) => stringValue(issue.severity, "error") === "error"),
     // The draft's issue list is what this memo reads; keying on the whole
@@ -7640,6 +7658,8 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   // pane's visual busy state, otherwise a fast double-click creates/deletes
   // the same record twice before Core publishes the next snapshot.
   const mutationInFlight = useRef(new Set<string>());
+  const [deletingProviderId, setDeletingProviderId] = useState<string>();
+  const [deletionFailedId, setDeletionFailedId] = useState<string>();
   const runMutationOnce = (key: string, action: () => Promise<unknown>): void => {
     if (mutationInFlight.current.has(key)) return;
     mutationInFlight.current.add(key);
@@ -7717,10 +7737,10 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   // choice, but the lane's adapter publishes the roster 获取模型 reads; its own
   // availability, not a credential, is what the fetch row needs.  Hiding the
   // row here left that roster with no way to ask again.
-  // A WorkBuddy/Qoder sign-in belongs to its desktop app, so this gate reads
-  // Core's last observed account, not a key: the pane's own account read
-  // republishes that row (see `_current_auth_observation` in Core), which is
-  // what turns the row on.  A cached projection that omitted the read kept the
+  // A WorkBuddy sign-in belongs to its desktop app, so this gate reads Core's
+  // last observed account, not a key: the pane's own account read republishes
+  // that row (see `_current_auth_observation` in Core), which is what turns the
+  // row on.  A cached projection that omitted the read kept the
   // button hidden while the same pane showed the account and its credits -- do
   // not replace this with a local guess about the desktop app.
   const providerHasModelCredential = useMemo(() => {
@@ -7733,8 +7753,6 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
       providerKindSelected === "openai"
       || providerKindSelected === "workbuddy"
       || providerKindSelected === "workbuddyGlobal"
-      || providerKindSelected === "qoder"
-      || providerKindSelected === "qoderGlobal"
     ) && providerAuthStatus(provider) === "signed_in";
   }, [fetchKeyChoices, provider, providerKindSelected]);
   // The first choice is not always a choice the roster can answer: a relay
@@ -8121,10 +8139,9 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
    */
   const handleFetchedServiceModels = (summary: UnknownRecord, service: ServiceID): void => {
     // The chooser shows the name the catalog states for people, not the key it
-    // is called by: Qoder's roster is `qmodel_38max` → `Qwen3.8-Max`, and a
-    // picker listing the key asks the user to recognize a model by a slug.
-    // A label two entries share is disambiguated with its id, which Core
-    // resolves back to that exact entry.
+    // is called by: a picker listing the key asks the user to recognize a model
+    // by a slug.  A label two entries share is disambiguated with its id, which
+    // Core resolves back to that exact entry.
     const roster = asRecords(summary.models)
       .map((entry) => ({
         id: stringValue(entry.id).trim(),
@@ -8590,14 +8607,20 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
           models: models.length,
         })
       : `${label} (${models.length} ${translate("providers.models")})`;
-    runMutationOnce(`provider.delete:${providerId}`, () => native.showConfirmation({ title: translate("providers.deleteProvider"), message, confirmLabel: translate("common.delete"), destructive: true }).then((confirmed) => {
+    runMutationOnce("provider.delete", () => native.showConfirmation({ title: translate("providers.deleteProvider"), message, confirmLabel: translate("common.delete"), destructive: true }).then(async (confirmed) => {
       if (!confirmed) return undefined;
-      // The station and its accounts go with the provider inside Core's own
-      // delete: one writer, one transaction, and a caller that deletes without
-      // this pane (another window, an IPC client) gets the same cleanup.  The
-      // native credential leases are released from Core's durable tombstone,
-      // so a delete that happens while this window is closed still clears them.
-      return dispatch(action, { provider_id: providerId });
+      setDeletionFailedId(undefined);
+      setDeletingProviderId(providerId);
+      try {
+        const committedRevision = await deleteProvider(action, providerId);
+        if (committedRevision === undefined) {
+          setDeletionFailedId(providerId);
+        } else if (committedRevision > projectedRevision) {
+          setProviderDeletionReceipts((current) => ({ ...current, [providerId]: committedRevision }));
+        }
+      } finally {
+        setDeletingProviderId(undefined);
+      }
     }));
   };
   const confirmDeleteModel = (): void => {
@@ -8880,8 +8903,8 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
         </View>
       </View> : <View style={styles.providerWorkspace}>
         <View style={[styles.providerModelColumns, compactWeb && styles.providerModelColumnsCompact]}>
-          <TablePane style={[styles.providerListPane, compactWeb && styles.providerListPaneCompact]} title={translate("providers.providers")} actions={<><IconButton label="+" title={translate("providers.newProvider")} disabled={busy} onPress={addProvider} />{provider ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteProvider} /> : null}</>}>
-            <ProviderListTable providers={providers} bindingIssues={bindingIssues} translate={translate} selectedProviderId={providerId} providerNameDrafts={providerNameDrafts} validationIssues={validationIssues} onSelect={selectProviderRow} />
+          <TablePane style={[styles.providerListPane, compactWeb && styles.providerListPaneCompact]} title={translate("providers.providers")} actions={<><IconButton label="+" title={translate("providers.newProvider")} disabled={busy} onPress={addProvider} />{provider ? <IconButton label="−" title={translate("common.delete")} disabled={deletingProviderId !== undefined} onPress={confirmDeleteProvider} /> : null}</>}>
+            <ProviderListTable providers={providers} bindingIssues={bindingIssues} translate={translate} selectedProviderId={providerId} providerNameDrafts={providerNameDrafts} validationIssues={validationIssues} deletingProviderId={deletingProviderId} deletionFailedId={deletionFailedId} onSelect={selectProviderRow} />
           </TablePane>
           <View style={[styles.providerMiddlePane, compactWeb && styles.providerMiddlePaneCompact]} onLayout={({ nativeEvent }) => setModelTableWidth(nativeEvent.layout.width)}>
             <TablePane style={[styles.modelListPane]} title={translate("providers.models")} actions={<>{provider ? <IconButton label="+" title={translate("providers.newModel")} disabled={busy} onPress={addModel} /> : null}{model ? <IconButton label="⧉" title={translate("common.copy")} disabled={busy} onPress={duplicateModel} /> : null}{model ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteModel} /> : null}</>}>
@@ -10702,7 +10725,6 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
   const drafts = useContext(ProviderWorkspaceDraftContext);
   const kind = providerKind(provider);
   const isWorkBuddyAccount = kind === "workbuddy" || kind === "workbuddyGlobal";
-  const isQoderAccount = kind === "qoder" || kind === "qoderGlobal";
   // The one predicate, not a second spelling of it: a login service owns its
   // key, so no key editor may be drawn for it.  Re-deriving this locally from
   // the two kinds this pane also branches on left the Our Free Model lane
@@ -10928,91 +10950,6 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
     // state instead of calling the worker (a cold start here once froze every
     // window). The mount read below fills it in moments after the pane opens.
     || stringValue(asRecord(provider.auth_observed).state) === "signed-in";
-  // A Qoder account is read through the same Core-owned worker WorkBuddy uses.
-  // This block never starts a sign-in: the account is the desktop app's own
-  // session, so all it can do is re-read what that app holds and hand the user
-  // to it when it is signed out.
-  const [qoderStatusBusy, setQoderStatusBusy] = useState(false);
-  const [qoderAccount, setQoderAccount] = useState<UnknownRecord | undefined>(undefined);
-  // A read that never answered is not a signed-out account; the row states the
-  // difference (see the account row below).
-  const [qoderUnread, setQoderUnread] = useState(false);
-  const loadQoderAccount = async (refresh: boolean): Promise<UnknownRecord | undefined> => {
-    const providerKey = qoderProviderIDFor(kind);
-    if (!providerKey) return undefined;
-    setQoderStatusBusy(true);
-    try {
-      // The wait is Core's own, not a UI deadline: the worker starts (45 s
-      // ceiling), exchanges a jobToken and re-reads both catalogs (60 s
-      // ceiling), and the read either answers or fails inside those.  This row
-      // used to give up after 20 s and render the unanswered read as "the
-      // desktop app is not signed in" -- over a gateway whose Qoder sign-in is
-      // a seeded file that the worker had just reported signed in (2026-11-12,
-      // lv: filtered by the 20 s race, not by the account).  An unanswered read
-      // now states that it could not read, and the account row keeps the facts
-      // Core last observed while it waits.
-      const next = await dispatchWithOutcome("qoder_status", { refresh, provider: providerKey }, "providers_models", true);
-      if (!next) {
-        setQoderUnread(true);
-        return undefined;
-      }
-      const summary = asRecord(asRecord(next.action_summaries?.providers_models).operation_summary);
-      const account = asRecord(asRecord(summary.providers)[providerKey]);
-      setQoderAccount(account);
-      setQoderUnread(!stringValue(account.state));
-      return account;
-    } catch {
-      setQoderUnread(true);
-      return undefined;
-    } finally {
-      setQoderStatusBusy(false);
-    }
-  };
-  const refreshQoderAccount = async (): Promise<void> => {
-    if (qoderStatusBusy) return;
-    try {
-      const account = await loadQoderAccount(true);
-      if (!account) {
-        onStatus?.(translate("providers.accountUnread"));
-        return;
-      }
-      if (stringValue(account.state) !== "signed-in") {
-        onStatus?.(translate("providers.wizard.qoderSignInRequired"));
-        return;
-      }
-      const credits = workbuddyCreditsText(account, translate);
-      onStatus?.(credits ? `${translate("providers.wizard.qoderCredits")}: ${credits}` : translate("providers.authStatusSignedIn"));
-    } catch {
-      onStatus?.(translate("relay.operationFailed"));
-    }
-  };
-  useEffect(() => {
-    if (!isQoderAccount) return;
-    // The credential a Qoder account serves with is not this app's to know
-    // from a stored token: it comes from the desktop app, which can sign in or
-    // out under the pane -- or, on a gateway (lv), from the session that
-    // machine was handed, which this app never opens.  The mount read is the
-    // credit-carrying one (the same reason the WorkBuddy block's is), and it
-    // applies the same window WorkBuddy applies: Core's own observation states
-    // the account without a worker round trip, so re-entering the pane inside
-    // the window does not repaint an account it already knows.  Outside it the
-    // read is the live one, and it is not skipped just because Core remembers
-    // an observation that has aged out.
-    // One read.  A signed-out answer used to be read again at once, which
-    // doubled the wait this row spends saying 正在加载 -- two worker round
-    // trips instead of one -- for an answer the first read had already given.
-    if (managedObservationIsFresh(provider, serviceAccountRecheckSeconds(snapshotForCleanups))) return;
-    void loadQoderAccount(true);
-    // The provider id and its kind are the only triggers: a reload on every
-    // render would fight the refresh button beside the account.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id, kind]);
-  const qoderObserved = asRecord(provider.auth_observed);
-  const qoderFacts = workbuddyAccountFacts(asRecord(qoderAccount), qoderObserved);
-  const qoderSignedIn = stringValue(qoderAccount?.state) === "signed-in"
-    // Until this block has read the account itself, the sign-in state is the
-    // one Core last observed rather than a guess.
-    || stringValue(qoderObserved.state) === "signed-in";
   const addSiblingAccount = async (): Promise<void> => {
     if (authPending !== undefined) return;
     setAuthPending("sibling");
@@ -11142,7 +11079,17 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
       if (resourceError === "login_expired") onStatus?.(translate("relay.loginSessionExpired"));
       else if (resourceStatus !== "ready" && resourceError === "unavailable") onStatus?.(translate("relay.loginResourcesUnavailable"));
       else onStatus?.(translate("relay.loginComplete"));
-      if (refreshed?.autoGrouping) await relay.apiKeyActions?.alignAutoGrouping?.(refreshed.id).catch(() => undefined);
+      let groupingFailed = false;
+      if (resourceStatus === "ready" && refreshed?.autoGrouping) {
+        try {
+          await relay.apiKeyActions?.alignAutoGrouping?.(refreshed.id);
+          await relay.applyStagedQuietly("relay_accounts");
+        } catch {
+          groupingFailed = true;
+        } finally {
+          await relay.refreshAccounts().catch(() => undefined);
+        }
+      }
       // Bind this vendor to the station it just signed in to, the way the
       // wizard binds the vendor it creates: that is what makes the station's
       // keys linkable here, and it is why the pane does not depend on the
@@ -11154,6 +11101,7 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
         const bound = await dispatchWithOutcome("provider.select_relay_station", { provider_id: id, station_id: stationID });
         if (!bound) return;
       }
+      if (groupingFailed) onStatus?.(translate("relay.autoGroupingFailed"));
     } catch {
       onStatus?.(translate("relay.operationFailed"));
     } finally {
@@ -11283,7 +11231,7 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
       showConnectionFields={false}
       onStatus={onStatus}
     /> : null}
-    {(!isLogin || isWorkBuddyAccount || isQoderAccount) && !station ? <View style={styles.providerAccountsHeader}>
+    {(!isLogin || isWorkBuddyAccount) && !station ? <View style={styles.providerAccountsHeader}>
       <View style={styles.panelHeader}>
         {/* The one association block: a station-backed provider links a relay
             station, a provider addressed at an official service links that
@@ -11291,7 +11239,6 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
         <Text style={styles.panelTitle}>{translate(providerService(provider) ? "providers.serviceLinks" : "providers.accounts")}</Text>
         <View style={styles.panelActions}>
           {isWorkBuddyAccount && workbuddySignedIn ? <NativeButton title="" symbol="refresh" compact accessibilityLabel={translate("providers.wizard.workbuddyRefresh")} busy={workbuddyStatusBusy} disabled={busy && !workbuddyStatusBusy} onPress={() => { void refreshWorkBuddyAccount(); }} style={styles.iconButton} /> : null}
-          {isQoderAccount ? <NativeButton title="" symbol="refresh" compact accessibilityLabel={translate("providers.wizard.qoderRefresh")} busy={qoderStatusBusy} disabled={busy && !qoderStatusBusy} onPress={() => { void refreshQoderAccount(); }} style={styles.iconButton} /> : null}
           {isWorkBuddyAccount && !workbuddySignedIn && workbuddyAccount ? <NativeButton title={translate("providers.wizard.workbuddyLogin")} compact busy={workbuddyStatusBusy} disabled={busy && !workbuddyStatusBusy} onPress={() => { void openWorkBuddyApp(); }} /> : null}
           {vendorBaseURL && !providerService(provider) ? <NativeButton title="" symbol="plus" compact accessibilityLabel={translate("providers.addRelayAccount")} busy={relayAddBusy} disabled={busy} onPress={() => { void addRelayAccountToVendor(); }} style={styles.iconButton} /> : null}
         </View>
@@ -11313,20 +11260,7 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
           <Text numberOfLines={1} style={styles.providerAuthStatusValue}>{workbuddyCreditsText(workbuddyFacts, translate) || progressText(workbuddyStatusBusy, translate) || translate("providers.workbuddyCreditUnavailable")}</Text>
         </View> : null}
       </> : null}
-      {isQoderAccount ? <>
-        <View style={styles.officialStatusRow}>
-          <Text style={styles.providerAuthStatusLabel}>{translate("providers.qoderAccount")}</Text>
-          <Text numberOfLines={1} style={styles.providerAuthStatusValue}>{stringValue(qoderFacts.state) === "signed-in"
-            ? [stringValue(qoderFacts.nickname), qoderCredentialSourceLabel(qoderFacts, translate)].filter(Boolean).join(" · ") || translate("common.notAvailable")
-            : progressText(qoderStatusBusy, translate)
-              ?? translate(qoderUnread ? "providers.accountUnread" : "providers.wizard.qoderSignInRequired")}</Text>
-        </View>
-        {qoderSignedIn ? <View style={styles.officialStatusRow}>
-          <Text style={styles.providerAuthStatusLabel}>{translate("providers.wizard.qoderCredits")}</Text>
-          <Text numberOfLines={1} style={styles.providerAuthStatusValue}>{workbuddyCreditsText(qoderFacts, translate) || progressText(qoderStatusBusy, translate) || translate("providers.workbuddyCreditUnavailable")}</Text>
-        </View> : null}
-      </> : null}
-      {providerService(provider) && !isWorkBuddyAccount && !isQoderAccount ? <Text style={styles.keysHint}>{translate("providers.serviceKeyHint")}</Text> : null}
+      {providerService(provider) && !isWorkBuddyAccount ? <Text style={styles.keysHint}>{translate("providers.serviceKeyHint")}</Text> : null}
     </View> : null}
     </View>
   </PersistentScrollView>;
@@ -18603,9 +18537,12 @@ const styles = StyleSheet.create({
   // then 状态 and the session action, wrapping before anything overlaps.
   accountEditor: { minWidth: 0, gap: 5 },
   fieldRow: { minHeight: 26, flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" },
-  providerWizardSectionHeader: { minHeight: 24, flexDirection: "row", alignItems: "center", gap: 6 }, providerWizardPanelTitle: { color: systemColors.label, fontSize: UI_FONT_SIZE, fontWeight: "600" }, providerWizardFormSection: { width: "100%", maxWidth: 520, minHeight: 0, paddingVertical: 0, gap: 10 }, providerWizardKeyFormSection: { flex: 1, minHeight: 0, width: "100%", maxWidth: 520, paddingVertical: 0, gap: 10 }, providerWizardModelFormSection: { flex: 1, minHeight: 0, width: "100%", maxWidth: 520, paddingVertical: 0, gap: 10 }, // The model step scrolls in exactly one place: the roster box.  The step body is an
- // ordinary column, so the pane can never grow a second scroller beside the list.
- providerWizardModelPane: { flex: 1, minHeight: 0, width: "100%", justifyContent: "flex-start", paddingBottom: 8 }, // One row, so the state sentence is the part that gives way: it shrinks and
+  providerWizardSectionHeader: { minHeight: 24, flexDirection: "row", alignItems: "center", gap: 6 }, providerWizardPanelTitle: { color: systemColors.label, fontSize: UI_FONT_SIZE, fontWeight: "600" }, providerWizardFormSection: { width: "100%", maxWidth: 520, minHeight: 0, paddingVertical: 0, gap: 10 }, providerWizardKeyFormSection: { flex: 1, minHeight: 0, width: "100%", maxWidth: 520, paddingVertical: 0, gap: 10 }, providerWizardModelFormSection: { flex: 1, minHeight: 0, width: "100%", maxWidth: 520, paddingVertical: 0, gap: 10 }, // The roster-only steps (official account and service catalog) scroll in
+ // exactly one place: their list, so the pane never grows a scroller beside it.
+ // The generic step (discovered + manual) instead scrolls its whole body:
+ // its form is taller than a short window, and a list that took the leftover
+ // height laid the manual fields over its last rows.
+ providerWizardModelPane: { flex: 1, minHeight: 0, width: "100%", justifyContent: "flex-start", paddingBottom: 8 }, providerWizardModelBodyScroll: { flex: 1, minHeight: 0, width: "100%" }, providerWizardModelBody: { width: "100%", paddingRight: 8, paddingBottom: 4, gap: 10 }, providerWizardModelFormSectionScroll: { width: "100%", maxWidth: 520, gap: 10 }, providerWizardModelGroupScroll: { gap: 6, paddingTop: 4 }, providerWizardModelListFrameInline: { width: "100%", borderWidth: 1, borderColor: systemColors.separator, backgroundColor: systemColors.textBackground, overflow: "hidden" }, providerWizardModelProviderName: { flex: 1, minWidth: 0, textAlign: "right", color: systemColors.secondaryLabel, fontSize: UI_TIP_FONT_SIZE }, providerWizardManualModelSection: { gap: 8, marginTop: 2, paddingTop: 10, borderTopWidth: 1, borderTopColor: systemColors.separator }, providerWizardManualModelActions: { flexDirection: "row", justifyContent: "flex-end" }, // One row, so the state sentence is the part that gives way: it shrinks and
   // ellipsizes, while the controls beside it keep the width their labels need.
   // Nothing here wraps, because a second line is the crossed block this row
   // exists to avoid.

@@ -22,7 +22,6 @@ RUN python3 scripts/update_bun_runtime.py --output /stage/runtime/bin \
     && python3 scripts/update_modelprint.py --output /stage/adapters/modelprint \
     && python3 scripts/update_llm_fingerprint.py --output /stage/adapters/llm-fingerprint-detector \
     && python3 scripts/update_connect_workbuddy.py --output /stage/adapters/connect-workbuddy \
-    && python3 scripts/update_connect_qoder.py --output /stage/adapters/connect-qoder \
     && python3 scripts/update_dsh_vision_router.py --output /stage/adapters/dsh-vision-router \
     && python3 scripts/update_our_free_model.py --output /stage/adapters/our-free-model \
     && cp /usr/local/bin/node /stage/runtime/bin/node \
@@ -61,7 +60,6 @@ ENV HOME=/data \
     LITELLM_NUM_WORKERS=2 \
     YOUNG_ROUTER_BROWSER=chromium \
     WORKBUDDY_AUTH_FILE=/data/workbuddy/auth/workbuddy-desktop.info \
-    YOUNG_ROUTER_QODER_SESSION_FILE=/data/qoder/auth/qoder-desktop.info \
     PYTHONPATH=/opt/young-router \
     PATH=/opt/young-router/runtime/bin:$PATH
 USER 1000:1000

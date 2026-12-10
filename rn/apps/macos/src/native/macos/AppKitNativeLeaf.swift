@@ -6421,30 +6421,60 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
     })();
     """
 
-    /// The station keeps its session in local storage, and a single-page sign-in
-    /// never reloads the document, so no navigation callback announces it. The
-    /// watcher polls that storage and returns only a compact signature: a new
-    /// credential fingerprint starts one server-side verification.
-    private static let loginStateScript = """
-    (() => {
+    /// How the station's own page reads the token it sends with every read.
+    ///
+    /// Each console keeps one key and rewrites only that one: a New API fork
+    /// keeps the token in `user.token`, a sub2api console keeps it in
+    /// `auth_token` (with `auth_user` and `refresh_token` beside it) and never
+    /// touches `user`.  A restored session primes every record, so a fixed
+    /// order makes this host read back the copy it wrote itself.  Measured on
+    /// flux-code.cc (a sub2api fork, 2026-12-09): a window opened on a saved
+    /// session primed `user.token` with that session's token, the page renewed
+    /// itself behind the window and wrote the new one to `auth_token`, and
+    /// every probe kept offering the expired copy from `user.token` — a 401
+    /// for ever while the console in the window was signed in and live, its
+    /// own reads succeeding with the token this host could not see.
+    ///
+    /// One expression, used by both the watcher and the capture, so the token
+    /// that starts a check is the token that check probes with.
+    /// `__YOUNG_ROUTER_TOKEN_KEYS__` carries the family's order: a bare key is
+    /// read from local storage, `record.field` out of the JSON record under
+    /// `record`.
+    private static let sessionTokenReadScript = """
       const read = (key) => {
         try {
           const value = window.localStorage.getItem(key);
           return typeof value === 'string' ? value : '';
         } catch { return ''; }
       };
-      // The page's own account record is where a New API fork keeps the token
-      // it just created, and the token keys are the fallbacks for a station
-      // that writes one there instead.  Reading only the key names reported a
-      // signed-in page as "no token", which is what kept the sign-in watcher
-      // from ever recognizing the session the page had already established.
-      let token = '';
-      try {
-        const user = JSON.parse(read('user') || 'null');
-        const candidate = user && typeof user === 'object' ? user.token : '';
-        if (typeof candidate === 'string') token = candidate;
-      } catch {}
-      if (!token) token = read('auth_token') || read('access_token') || '';
+      const record = (key) => {
+        try {
+          const value = JSON.parse(read(key) || 'null');
+          return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        } catch { return {}; }
+      };
+      const field = (key) => {
+        const name = String(key);
+        const dot = name.indexOf('.');
+        if (dot < 0) return read(name);
+        const value = record(name.slice(0, dot))[name.slice(dot + 1)];
+        return typeof value === 'string' ? value : '';
+      };
+      const token = __YOUNG_ROUTER_TOKEN_KEYS__.map(field).find((entry) => entry) || '';
+    """
+
+    /// The station keeps its session in local storage, and a single-page sign-in
+    /// never reloads the document, so no navigation callback announces it. The
+    /// watcher polls that storage and returns only a compact signature: a new
+    /// credential fingerprint starts one server-side verification.
+    ///
+    /// `__YOUNG_ROUTER_TOKEN_READ__` is filled from `sessionTokenReadScript`,
+    /// which is also what the probe's own capture reads: a fingerprint taken
+    /// from another key than the probe sends is how a page that renewed its
+    /// session left this window waiting on a credential nothing used any more.
+    private static let loginStateScript = """
+    (() => {
+      __YOUNG_ROUTER_TOKEN_READ__
       const loginField = document.querySelector('input[type=password],input[autocomplete=current-password]');
       return {
         token: token ? `${token.length}:${token.slice(-8)}` : '',
@@ -6496,6 +6526,62 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
         let token: String
         let userID: String?
     }
+
+    /// The token the station page itself sends with its own reads.
+    ///
+    /// One sub2api fork (measured on ai.api-server.cc, 2026-12-09) keeps its
+    /// console session entirely in memory: the sign-in answer carries an
+    /// `access_token`, the page holds it in a variable, and every read travels
+    /// as `Authorization: Bearer <token>`.  Nothing reaches local storage — no
+    /// `auth_token`, no `auth_user`, no `refresh_token` — so this window's
+    /// watcher and its probe both read nothing, and `/api/v1/auth/me` answered
+    /// `401 Authorization header is required` while the console on screen was
+    /// signed in and live.  The window then waited for ever.
+    ///
+    /// `sessionAuthorization` is what such a page *did* use.  It is filed by
+    /// origin so a page that signs in on one host and reads on another cannot
+    /// hand this window a credential from the wrong station.
+    private var sessionAuthorization: [String: String] = [:]
+
+    /// The watcher that reads it: installed at document start, on every
+    /// document, before the station's own scripts run.
+    private static let authorizationWatchScript = """
+    (() => {
+      if (window.__youngRouterAuthorizationWatch) return;
+      window.__youngRouterAuthorizationWatch = true;
+      const report = (value) => {
+        if (typeof value !== 'string') return;
+        const match = /^Bearer\\s+(\\S+)$/i.exec(value.trim());
+        if (!match) return;
+        try {
+          window.webkit.messageHandlers.litellmRelayPage.postMessage({
+            kind: 'authorization', token: match[1].slice(0, 32768), origin: location.origin
+          });
+        } catch {}
+      };
+      const originalSet = XMLHttpRequest.prototype.setRequestHeader;
+      XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+        try { if (String(name).toLowerCase() === 'authorization') report(value); } catch {}
+        return originalSet.apply(this, arguments);
+      };
+      if (typeof window.fetch === 'function') {
+        const originalFetch = window.fetch;
+        window.fetch = function (input, init) {
+          try {
+            const headers = (init && init.headers) || (input instanceof Request ? input.headers : null);
+            if (headers instanceof Headers) {
+              headers.forEach((value, name) => { if (name.toLowerCase() === 'authorization') report(value); });
+            } else if (headers && typeof headers === 'object') {
+              for (const name of Object.keys(headers)) {
+                if (name.toLowerCase() === 'authorization') report(headers[name]);
+              }
+            }
+          } catch {}
+          return originalFetch.apply(this, arguments);
+        };
+      }
+    })();
+    """
 
     private let accountID: String
     /// The account type shared only when the caller already knew it; ``auto``
@@ -6691,6 +6777,13 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
                       }, true);
                     })();
                     """,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true
+                )
+            )
+            configuration.userContentController.addUserScript(
+                WKUserScript(
+                    source: Self.authorizationWatchScript,
                     injectionTime: .atDocumentStart,
                     forMainFrameOnly: true
                 )
@@ -7306,14 +7399,18 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
           // was what the station rejected.  The token fields are filled only when
           // the lease actually carries a token.
           if (accessToken || userID || username) {
+            // A token the page minted on this navigation is the station's own
+            // answer, and this record only fills what the page left empty:
+            // overwriting a refreshed token with the copy this host remembered
+            // is what made the window read back its own stale credential.
             if (accessToken) {
-              localStorage.setItem('auth_token', accessToken);
-              localStorage.setItem('access_token', accessToken);
+              if (!localStorage.getItem('auth_token')) localStorage.setItem('auth_token', accessToken);
+              if (!localStorage.getItem('access_token')) localStorage.setItem('access_token', accessToken);
             }
             try {
               const current = JSON.parse(localStorage.getItem('user') || 'null');
               const user = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
-              if (accessToken) user.token = accessToken;
+              if (accessToken && !user.token) user.token = accessToken;
               if (username && !user.username) user.username = username;
               // The record the page itself rewrites is kept coherent with the
               // stored session, so the next capture reads the same account id
@@ -7333,10 +7430,10 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
               // The console drops a token it cannot date, so the lease states
               // when this one stops being trusted; its own refresh extends it
               // from the refresh token beside it, as after a sign-in.
-              if (tokenExpiresAt) localStorage.setItem('token_expires_at', tokenExpiresAt);
+              if (tokenExpiresAt && !localStorage.getItem('token_expires_at')) localStorage.setItem('token_expires_at', tokenExpiresAt);
             } catch {}
           }
-          if (refreshToken) localStorage.setItem('refresh_token', refreshToken);
+          if (refreshToken && !localStorage.getItem('refresh_token')) localStorage.setItem('refresh_token', refreshToken);
         })();
         """
         webView.evaluateJavaScript(script) { [weak self] _, _ in
@@ -7498,7 +7595,8 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
             guard let self, let attempt, self.isCurrentCheck(attempt) else { return }
             self.collectCookies(attempt: attempt) { [weak self, weak attempt] cookieHeader in
                 guard let self, let attempt, self.isCurrentCheck(attempt) else { return }
-                guard !automatically || cookieHeader != nil || self.capturedAccessToken != nil || self.browserAccess != nil else {
+                guard !automatically || cookieHeader != nil || self.capturedAccessToken != nil || self.browserAccess != nil
+                    || !(self.sessionAuthorization[self.originURL.host?.lowercased() ?? ""] ?? "").isEmpty else {
                     self.finishCheckingFailure(
                         text("Waiting for sign-in...", "等待完成登录..."),
                         attempt: attempt,
@@ -7519,6 +7617,27 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
         guard mode == .login, message.frameInfo.isMainFrame else { return }
         if message.name == "litellmRelayPage" {
             if let fields = message.body as? [String: Any] {
+                if firstString(in: fields, paths: [["kind"]]) == "authorization" {
+                    // The session a console that keeps it in memory actually
+                    // sends.  Filed by the host that sent it, so a page on
+                    // another origin cannot lend this window a credential.
+                    guard isBrowserFlowLive,
+                          let url = message.frameInfo.request.url, sameOrigin(url),
+                          let token = firstString(in: fields, paths: [["token"]]),
+                          token.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                          !token.isEmpty, token.utf8.count <= 32_768 else { return }
+                    let key = url.host?.lowercased() ?? ""
+                    guard !key.isEmpty else { return }
+                    if sessionAuthorization[key] == token { return }
+                    sessionAuthorization[key] = token
+                    // The page has just proved it holds a session; probe it
+                    // rather than waiting for a storage key this station never
+                    // writes.  The probe is the same one whose answer accepts
+                    // the login, so nothing is trusted here.
+                    signInProbeAttempts = 0
+                    scheduleAutomaticSignInCheck()
+                    return
+                }
                 guard isBrowserFlowLive, type != "sub2api",
                       let url = message.frameInfo.request.url, sameOrigin(url),
                       let token = firstString(in: fields, paths: [["access_token"]]),
@@ -7557,34 +7676,66 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
         !finished && !panelClosedDuringCommit
     }
 
+    /// Where the station's own page keeps the token it sends with every read.
+    ///
+    /// The order belongs to the family, because each console rewrites only its
+    /// own key: a New API fork its `user` record, a sub2api console
+    /// `auth_token`.  The family settles on the first probe (`resolvedType`),
+    /// so the order follows the station's own answer as soon as there is one.
+    /// A family nobody has named yet is read the New API way, its record first:
+    /// that is the only case with no primed record of this host's to read back
+    /// (a pending sign-in starts empty), so whichever key the page wrote is the
+    /// one that answers.
+    private var sessionTokenKeys: [String] {
+        switch resolvedType ?? type {
+        case "sub2api": return ["auth_token", "access_token", "user.token"]
+        default: return ["user.token", "auth_token", "access_token"]
+        }
+    }
+
+    /// `sessionTokenReadScript` with this family's key order in it.
+    private func sessionTokenRead() -> String {
+        let order = sessionTokenKeys.map(jsonLiteral).joined(separator: ", ")
+        return Self.sessionTokenReadScript.replacingOccurrences(
+            of: "__YOUNG_ROUTER_TOKEN_KEYS__",
+            with: "[\(order)]"
+        )
+    }
+
+    private var loginStateReadScript: String {
+        Self.loginStateScript.replacingOccurrences(
+            of: "__YOUNG_ROUTER_TOKEN_READ__",
+            with: sessionTokenRead()
+        )
+    }
+
     private func captureBrowserCredentials(attempt: NativeRelayLoginAttempt, completion: @escaping () -> Void) {
         let passwordExpression = mode == .login
             ? "sessionStorage.getItem('__young_router_relay_password') || document.querySelector('input[type=password],input[autocomplete=current-password]')?.value || ''"
             : "''"
         let script = """
-        (() => ({
-          accessToken: (() => {
-            // The page's own account record is the authority for the session it
-            // just created; the token keys are the fallbacks for a station that
-            // writes one there instead.  A New API fork keeps its token in
-            // ``user.token`` and nowhere else, so reading only the key names
-            // dropped the very credential the sign-in had just produced.
-            try {
-              const user = JSON.parse(localStorage.getItem('user') || 'null');
-              if (user && typeof user.token === 'string' && user.token) return user.token;
-            } catch {}
-            return localStorage.getItem('auth_token') || localStorage.getItem('access_token') || '';
-          })(),
-          refreshToken: localStorage.getItem('refresh_token') || '',
-          userID: (() => {
-            try {
-              const user = JSON.parse(localStorage.getItem('user') || 'null');
-              const value = user && typeof user === 'object' ? user.id : null;
-              return typeof value === 'number' || typeof value === 'string' ? String(value).slice(0, 32) : '';
-            } catch { return ''; }
-          })(),
-          password: \(passwordExpression)
-        }))();
+        (() => {
+        \(sessionTokenRead())
+          // The account id beside the token: a New API fork states it in its
+          // `user` record, a sub2api console in `auth_user`.  Both records are
+          // read and the first decimal id wins; a fork compares this as an
+          // integer, so anything else is "no id" rather than an invented one.
+          // The probe's own answer overrides it either way.
+          const userID = (() => {
+            for (const source of [record('user'), record('auth_user')]) {
+              const value = source.id;
+              const text = typeof value === 'number' ? String(value) : (typeof value === 'string' ? value.trim() : '');
+              if (/^[0-9]{1,32}$/.test(text)) return text;
+            }
+            return '';
+          })();
+          return {
+            accessToken: token,
+            refreshToken: read('refresh_token'),
+            userID: userID,
+            password: \(passwordExpression)
+          };
+        })();
         """
         webView.evaluateJavaScript(script) { [weak self, weak attempt] value, _ in
             DispatchQueue.main.async {
@@ -7693,7 +7844,14 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
         request.setValue(originHeader, forHTTPHeaderField: "Referer")
         if let cookieHeader, !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
         let browserAccess = self.browserAccess
-        let probeAccessToken = browserAccess?.token ?? capturedAccessToken ?? restoredSession?.accessToken
+        // What the page itself sent outranks anything this window primed into
+        // storage: a session the station's own console is currently using is
+        // the login it just performed, while a stored copy may be the token
+        // this app wrote from an older session.
+        let observedToken = sessionAuthorization[originURL.host?.lowercased() ?? ""] ?? ""
+        let probeAccessToken = observedToken.isEmpty
+            ? (browserAccess?.token ?? capturedAccessToken ?? restoredSession?.accessToken)
+            : observedToken
         if let probeAccessToken, !probeAccessToken.isEmpty {
             request.setValue("Bearer \(probeAccessToken)", forHTTPHeaderField: "Authorization")
         }
@@ -8296,10 +8454,19 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
 
     private func pollLoginState() {
         guard mode == .login, isBrowserFlowLive else { return }
-        webView.evaluateJavaScript(Self.loginStateScript) { [weak self] value, _ in
+        webView.evaluateJavaScript(loginStateReadScript) { [weak self] value, _ in
             guard let self, self.isBrowserFlowLive else { return }
             let fields = value as? [String: Any]
-            let token = (fields?["token"] as? String) ?? ""
+            // A console that keeps its session in memory writes no storage key,
+            // so the storage fingerprint alone says "no token" on a page that
+            // is signed in.  The header it has actually sent is the missing
+            // half, and its last eight characters join the fingerprint for the
+            // same reason: a renewal must count as a new credential.
+            let observed = self.sessionAuthorization[self.originURL.host?.lowercased() ?? ""] ?? ""
+            let stored = (fields?["token"] as? String) ?? ""
+            let token = stored.isEmpty
+                ? (observed.isEmpty ? "" : "\(observed.count):\(observed.suffix(8))")
+                : stored
             let path = (fields?["path"] as? String) ?? ""
             let formPresent = (fields?["form"] as? Bool) ?? false
             // The page is the authority on whether the station has accepted a
@@ -8353,6 +8520,7 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
         capturedRefreshToken = nil
         capturedUserID = nil
         capturedPassword = nil
+        sessionAuthorization = [:]
     }
 
     /// Release the lock this window holds over the workspace it was opened
@@ -8679,9 +8847,24 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
         // One rule per flow: the station may stay on its own origin, while a
         // provider hands its window the authentication policy it needs (the
         // provider's sign-in hosts plus the challenge frame it embeds).
+        //
+        // The origin rule governs the *document* this window shows.  A frame a
+        // document embeds is a different question: a station's sign-in page
+        // proves it is a browser with a widget it embeds from the widget
+        // vendor's own origin (a Cloudflare Turnstile frame on
+        // ``challenges.cloudflare.com``), and a document WebKit is told not to
+        // load leaves its host waiting on an answer that can never arrive.  The
+        // page then states "安全验证加载失败或超时" over a dead container while
+        // the same page loads in any browser.  A station's top-level navigation
+        // is therefore held to its origin while a subframe may load from the
+        // origins the page itself embeds; a provider flow already names every
+        // origin it accepts, frames included, in its own policy.
         let allowed: Bool
+        let isSubframe = navigationAction.targetFrame.map { !$0.isMainFrame } ?? false
         if let handoff {
             allowed = navigationAction.request.url.map(handoff.allows) ?? false
+        } else if isSubframe {
+            allowed = navigationAction.request.url.map(Self.isEmbeddableFrameURL) ?? false
         } else {
             allowed = navigationAction.request.url.map(sameOrigin) ?? false
         }
@@ -8690,6 +8873,25 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
             return
         }
         decisionHandler(.allow)
+    }
+
+    /// Whether a station page may load this URL in an embedded frame.
+    ///
+    /// A page embeds its widgets from wherever the widget lives, so no origin
+    /// list belongs here: the station's own page decides what it embeds, and
+    /// this window is only showing that page.  What stays refused is what is
+    /// not a document at all -- a local file the page has no business reading,
+    /// a custom scheme that would reach the app -- so an embedded frame cannot
+    /// become a way into this machine.  The top-level document keeps the
+    /// station's origin rule, so the page this window shows is still the
+    /// station's own.
+    private static func isEmbeddableFrameURL(_ url: URL) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "https", "http", "about", "blob", "data":
+            return true
+        default:
+            return false
+        }
     }
 
     /// A provider's sign-in sometimes continues in a pop-up (an identity

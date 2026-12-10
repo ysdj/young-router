@@ -122,3 +122,33 @@ class ClaudeCodeViewTests(unittest.TestCase):
             generic = build(models, {"deepseek-v4.1-flash": "DeepSeek"}, {})["data"][0]
             self.assertEqual("claude-mythos-eb1394[1m]", generic["claude_alias"])
             self.assertEqual("claude-opus-5-5", generic["behaves_as"])
+
+    def test_a_newer_builder_keyword_reaches_the_original(self) -> None:
+        # LiteLLM 1.113.1 added a keyword-only ``descriptions=`` map to
+        # ``create_anthropic_model_list_response``.  The patch replaced the
+        # function with a three-argument wrapper, so every listing request
+        # raised "patched() got an unexpected keyword argument 'descriptions'"
+        # and answered 500 (live 2026-12-10 09:36:44).
+        from litellm.llms.anthropic import common_utils
+
+        claude_desktop_listing.install_patch()
+        build = common_utils.create_anthropic_model_list_response
+        models = [{
+            "id": "gemini-4-neon",
+            "max_input_tokens": 1_000_000,
+            "max_output_tokens": 65_536,
+        }]
+        with mock.patch.object(claude_desktop_listing, "_public_context_window", return_value=1_000_000):
+            try:
+                rows = build(
+                    models,
+                    {"gemini-4-neon": "Neon"},
+                    {},
+                    descriptions={"gemini-4-neon": "A route the app describes"},
+                )["data"]
+            except TypeError as error:  # pragma: no cover - the regression
+                self.fail(f"the listing builder rejected its own keyword: {error}")
+            self.assertEqual("gemini-4-neon", rows[0]["id"])
+            self.assertEqual(
+                "A route the app describes", rows[0].get("description")
+            )

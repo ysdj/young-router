@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pathlib
 import tempfile
+import threading
 import time
 import unittest
 
@@ -122,6 +123,38 @@ class ClientModelSyncSchedulerTests(unittest.TestCase):
         before = len(calls)
         document.write_text("two\n", encoding="utf-8")
         self.assertTrue(_wait_for(lambda: len(calls) >= before + 2, seconds=6.0))
+
+    def test_a_core_commit_does_not_reload_but_other_edits_still_do(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory) / "config.yaml"
+            settings = config.with_name("runtime-settings.env")
+            config.write_text("before\n", encoding="utf-8")
+            changes: list[int] = []
+            refreshes: list[int] = []
+            writer = threading.Lock()
+            scheduler = ClientModelSyncScheduler(
+                refresh=lambda: _record_refresh(refreshes, 1),
+                on_change=lambda: changes.append(1),
+                watch_paths=[config, settings],
+                change_scope=lambda: writer,
+                poll_seconds=0.05,
+                settle_seconds=(0.0,),
+            )
+            scheduler.start()
+            try:
+                self.assertTrue(_wait_for(lambda: refreshes))
+                with writer:
+                    config.write_text("after Core commit\n", encoding="utf-8")
+                    scheduler.note_local_write(config, is_current=lambda: True)
+                self.assertFalse(_wait_for(lambda: len(changes) > 1, seconds=0.25))
+
+                with writer:
+                    settings.write_text("independent external edit\n", encoding="utf-8")
+                    config.write_text("after another Core commit\n", encoding="utf-8")
+                    scheduler.note_local_write(config, is_current=lambda: True)
+                self.assertTrue(_wait_for(lambda: len(changes) == 2))
+            finally:
+                scheduler.stop()
 
     def test_the_background_pass_rewrites_claude_too(self) -> None:
         # The picker it generates is the one both Claude apps read, and a reload

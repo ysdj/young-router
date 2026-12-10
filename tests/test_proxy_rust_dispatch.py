@@ -276,6 +276,18 @@ class RustDispatchTests(unittest.TestCase):
             ''')
 
     def test_a_real_rate_limit_is_not_an_unbounded_network_wait(self) -> None:
+        """A genuine 429 waits out its park; the client is never handed the 429.
+
+        The route answered ``upstream quota exceeded`` and was parked for its
+        own cooldown.  Re-raising the refusal -- or LiteLLM's own "no
+        deployments available" on the client's next attempt -- answered HTTP
+        429, and a client that honours that status retries on the router's
+        schedule against the same park (live 2026-12-10 13:26-13:29: five 429s
+        and ``exceeded retry limit, last status: 429 Too Many Requests``).  The
+        turn now holds the connection and waits out the cooldown instead, and
+        it is a *bounded* wait: no connectivity marker was recorded, so the
+        poll keeps the recovery window's deadline.
+        """
         self.run_router_probe('''
             import asyncio
             import os
@@ -284,8 +296,8 @@ class RustDispatchTests(unittest.TestCase):
             import litellm
             from litellm import Router
             from litellm.proxy import proxy_server
-            from litellm.types.router import RouterRateLimitError
             from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import routing
 
             litellm.callbacks = [image_generation_routing_hook]
             router = Router(model_list=[{
@@ -301,18 +313,115 @@ class RustDispatchTests(unittest.TestCase):
                     raise litellm.RateLimitError(message="upstream quota exceeded", model="probe", llm_provider="openai")
 
                 with patch.object(litellm, "aresponses", refusal), patch.dict(os.environ, {
-                    "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES": "1", "YOUNG_ROUTER_STREAM_HEDGE_ENABLED": "0",
+                    "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES": "1",
+                    "YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS": "0.02",
+                    "YOUNG_ROUTER_RECOVERY_MAX_SECONDS": "1",
+                    "YOUNG_ROUTER_STREAM_HEDGE_ENABLED": "0",
                 }):
                     for _ in range(2):
+                        response = await router.aresponses(model="probe", input="test", stream=True)
+                        assert routing._is_route_recovery_stream_response(response), response
                         try:
-                            await router.aresponses(model="probe", input="test", stream=True)
-                        except (litellm.RateLimitError, RouterRateLimitError) as exc:
-                            assert exc.status_code == 429
-                        else:
-                            raise AssertionError("quota refusal opened a network recovery stream")
+                            opening = await anext(response)
+                        finally:
+                            await response.aclose()
+                        # The park is ours, not an outage: waiting on it must not
+                        # become the unbounded network wait.
+                        assert opening["metadata"]["phase"] == "cooldown", opening
                     assert attempts == ["only"], attempts
 
-            asyncio.run(main())
+            asyncio.run(asyncio.wait_for(main(), 10))
+            ''')
+
+    def test_an_all_cooling_pool_waits_instead_of_answering_429(self) -> None:
+        """A pool whose every route is parked holds the turn, never 429s it.
+
+        Live 2026-12-10 13:26-13:29 (deepseek-v4.1-flash): the relay route was
+        already cooling when the vendor route answered 402 ``insufficient
+        balance``, so the next hop found ``filter_deployments`` empty and
+        LiteLLM raised its own ``RouterRateLimitError`` -- HTTP 429 "no
+        deployments available ... try again in 45 seconds".  The client
+        retried on that header five times, met the same park every time and
+        ended the task with ``exceeded retry limit, last status: 429 Too Many
+        Requests``.  A busy pool is a wait, not an answer: the recovery poll
+        serves the earliest cooldown with keepalives and reopens the whole pool
+        on the connection the client already holds.
+        """
+        self.run_router_probe('''
+            import asyncio
+            import json
+            import os
+            import time
+            from pathlib import Path
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import routing, state as proxy_state
+
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/gpt-4o", "order": order, "api_key": f"sk-fake-{route}"},
+                "model_info": {"id": route},
+            } for order, route in enumerate(("primary", "peer"))],
+                num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+
+            cooldown_file = Path(proxy_state._deployment_cooldown_file_path())
+            cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+            parked_until = time.time() + 0.4
+            cooldown_file.write_text(json.dumps({
+                "schema_version": 1,
+                "cooldowns": {
+                    f"id:{route}": {
+                        "deployment_id": route,
+                        "cooldown_until": parked_until,
+                        "failures": 1,
+                        "network_failure": False,
+                    }
+                    for route in ("primary", "peer")
+                },
+            }))
+
+            async def main():
+                attempts = []
+
+                async def provider(**kwargs):
+                    attempts.append(kwargs["model_info"]["id"])
+                    async def stream():
+                        yield {"type": "response.output_text.delta", "delta": "served"}
+                        yield {"type": "response.completed", "response": {"id": "resp-reopened"}}
+                    return stream()
+
+                with patch.object(litellm, "aresponses", provider), patch.dict(os.environ, {
+                    "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES": "1",
+                    "YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS": "0.02",
+                    "YOUNG_ROUTER_RECOVERY_MAX_SECONDS": "5",
+                    "YOUNG_ROUTER_STREAM_HEDGE_ENABLED": "0",
+                }):
+                    response = await router.aresponses(model="probe", input="test", stream=True)
+                    assert routing._is_route_recovery_stream_response(response), response
+                    phases = []
+                    served = False
+                    try:
+                        async for frame in response:
+                            if isinstance(frame, dict) and frame.get("type") == "response.metadata":
+                                phases.append(frame["metadata"]["phase"])
+                            if isinstance(frame, dict) and frame.get("delta") == "served":
+                                served = True
+                                break
+                    finally:
+                        await response.aclose()
+
+                assert "cooldown" in phases, phases
+                assert "network" not in phases, phases
+                assert served, "the turn was never served after the pool reopened"
+                assert attempts == ["primary"], attempts
+
+            asyncio.run(asyncio.wait_for(main(), 15))
             ''')
 
     def test_real_router_bounds_dispatch_and_races_with_separate_credentials(self) -> None:
@@ -385,6 +494,14 @@ class RustDispatchTests(unittest.TestCase):
                 ):
                     with patch.object(litellm, endpoint, provider), patch.dict(os.environ, {
                         "YOUNG_ROUTER_STREAM_HEDGE_ENABLED": "0",
+                        # This probe is about the dispatch budget, not about what
+                        # a cut head means for the client: a cut is parked for
+                        # its cooldown by default, and the client-facing
+                        # dispatch now holds the turn for that park (see
+                        # ``test_an_all_cooling_pool_waits_instead_of_answering_429``).
+                        # Pin the policy to ``error`` so the budget itself stays
+                        # the thing under test.
+                        "YOUNG_ROUTER_RECOVERY_POLICY_STREAM_START_TIMEOUT": "error",
                         # The dispatch budget is the request's first-event
                         # budget, so a short first-event timeout is what makes
                         # these attempts expire.
@@ -1000,6 +1117,167 @@ class RustDispatchTests(unittest.TestCase):
                     ), rows
                 finally:
                     relay.shutdown()
+
+            asyncio.run(main())
+            ''')
+
+    def test_an_images_content_refusal_advances_to_a_sibling_route(self) -> None:
+        """One relay's content-policy 400 is that route's verdict, not the turn's.
+
+        Live 2026-12-09 07:05: ``/v1/images/edits`` on ``gpt-image-2.6-sunburst``
+        walked youyangai's timeout and sisct2's "similar to third-party content"
+        refusal, then stopped on wawapii's ``ContentPolicyViolationError`` ("this
+        request may violate our content policy") while flux-code of the same
+        order stood healthy and was never asked -- the client got 400 and litellm
+        logged "No fallback was attempted".  The walk reads the exception's class
+        name as terminal, which is right for a chat prompt and wrong for an
+        Images call: every deployment draws its own picture, so the guard judges
+        that route's output.  Each candidate is still asked once, and the caller
+        still receives the refusing route's own 400 once all of them have.
+
+        This probe is the incident: two relays on the same order, one refusing
+        with the same body wawapii sent, one serving.
+        """
+
+        self.run_router_probe('''
+            import asyncio
+            import base64
+            import json
+            import threading
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            from unittest.mock import patch
+
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.proxy import patches, trace
+
+            patches.install_all()
+
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            b64 = base64.b64encode(png).decode()
+            # The sentence two relays answered live on 2026-12-09.  Its body is
+            # what litellm maps to ContentPolicyViolationError.
+            policy_reply = (
+                "本次请求可能违反我们的内容政策，因此暂时无法生成结果，请调整内容后重新尝试。"
+            )
+            # This installation's own router_settings: a 400 gets no retry on the
+            # deployment that answered it, and num_retries covers the transports.
+            retry_policy = {
+                "AuthenticationErrorRetries": 0,
+                "BadRequestErrorRetries": 0,
+                "TimeoutErrorRetries": 2,
+                "RateLimitErrorRetries": 8,
+                "InternalServerErrorRetries": 2,
+            }
+
+            def relays(kinds):
+                """One Images API per route name; ``kinds`` says who refuses."""
+                calls, hosts, servers = [], {}, []
+
+                class Relay(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers.get("content-length") or 0))
+                        name = next(
+                            route for route, host in hosts.items()
+                            if host == self.headers.get("host")
+                        )
+                        calls.append(name)
+                        if kinds[name] == "policy":
+                            self._answer(400, {"error": {
+                                "message": policy_reply,
+                                "type": "invalid_request_error",
+                                "code": "content_policy_violation",
+                            }})
+                        else:
+                            self._answer(200, {
+                                "created": 1,
+                                "data": [{"b64_json": b64}],
+                            })
+
+                    def _answer(self, status, payload):
+                        body = json.dumps(payload, ensure_ascii=False).encode()
+                        self.send_response(status)
+                        self.send_header("content-type", "application/json")
+                        self.send_header("content-length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def log_message(self, *args):
+                        pass
+
+                for name in kinds:
+                    server = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                    servers.append(server)
+                    hosts[name] = f"127.0.0.1:{server.server_address[1]}"
+                return calls, hosts, servers
+
+            async def ask(kinds):
+                calls, hosts, servers = relays(kinds)
+                router = Router(model_list=[{
+                    "model_name": "probe-image",
+                    "litellm_params": {
+                        "model": "openai/banana",
+                        "api_base": f"http://{hosts[name]}/v1",
+                        "api_key": "sk-fake",
+                        "order": 1,
+                    },
+                    "model_info": {
+                        "id": f"route-{name}",
+                        "order": 1,
+                        "upstream_url_surface": "openai/chat",
+                    },
+                } for name in kinds], num_retries=2, disable_cooldowns=True,
+                    enable_weighted_failover=True, retry_policy=retry_policy,
+                    max_fallbacks=8)
+                proxy_server.llm_router = router
+                calls.clear()
+                try:
+                    answer = await router.aimage_edit(
+                        model="probe-image", image=png, prompt="画一只猫"
+                    )
+                    return "served", list(calls), answer
+                except Exception as error:
+                    return "raised", list(calls), error
+                finally:
+                    for server in servers:
+                        server.shutdown()
+
+            async def main():
+                events = []
+
+                def record(event, **fields):
+                    events.append(event)
+
+                with patch.object(trace, "_route_trace", record):
+                    # The pick is a weighted shuffle, so the refusing route has
+                    # to come first for the walk to be the incident's.
+                    for _ in range(20):
+                        outcome, calls, answer = await ask({"a": "policy", "b": "ok"})
+                        if calls and calls[0] == "a":
+                            break
+                    else:
+                        raise AssertionError("the refusing route was never picked first")
+                    assert outcome == "served", (outcome, calls, answer)
+                    assert calls == ["a", "b"], calls
+                    assert answer.data[0].b64_json.strip() == b64, answer
+
+                    outcome, calls, error = await ask({"a": "policy", "b": "policy"})
+                    assert outcome == "raised", (outcome, calls, error)
+                    assert type(error).__name__ == "ContentPolicyViolationError", error
+                    # Each deployment answered once: no byte replay onto a route
+                    # that already refused this picture.
+                    assert sorted(calls) == ["a", "b"], calls
+                    assert policy_reply.split("，")[0] in str(error), error
+
+                    outcome, calls, error = await ask({"a": "policy"})
+                    assert outcome == "raised", (outcome, calls, error)
+                    assert calls == ["a"], calls
+
+                assert "images_route_refusal_failover_allowed" in events, events
 
             asyncio.run(main())
             ''')

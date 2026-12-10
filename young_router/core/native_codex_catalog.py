@@ -123,17 +123,20 @@ def native_codex_executable_candidates() -> tuple[Path, ...]:
         seen,
         os.environ.get("YOUNG_ROUTER_CODEX_EXECUTABLE", ""),
     )
-    for command in ("codex", "codex-cli"):
-        _append_candidate(result, seen, shutil.which(command))
-
     if sys.platform == "darwin":
+        # Use the desktop client's profiles when it is installed. An older
+        # standalone CLI on PATH can make its native models look like aliases.
         for root in (Path("/Applications"), Path.home() / "Applications"):
             for app in ("ChatGPT.app", "Codex.app"):
                 for candidate in codex_app_cli_candidates(
                     root / app / "Contents" / "Resources"
                 ):
                     _append_candidate(result, seen, candidate)
-    elif os.name == "nt":
+
+    for command in ("codex", "codex-cli"):
+        _append_candidate(result, seen, shutil.which(command))
+
+    if sys.platform == "win32":
         roots = [
             os.environ.get("LOCALAPPDATA", ""),
             os.environ.get("APPDATA", ""),

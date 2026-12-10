@@ -982,6 +982,7 @@ function relaySignInFailure(error: unknown, strings: NativeLocalization | undefi
     ? (error as { code: string }).code
     : "";
   if (code === "relay_session_limit") return strings?.relaySignInLimit || strings?.relaySignInRejected || "";
+  if (code === "relay_login_email_required") return strings?.relaySignInEmailRequired || strings?.relaySignInRejected || "";
   if (code === "relay_unreachable") return strings?.relaySignInUnreachable || "";
   return strings?.relaySignInRejected || "";
 }
@@ -1381,7 +1382,15 @@ export function createBrowserLeafBridge(core: BrowserCoreBridge, options: {
         hint: [browserLoginFallbackHint(strings), strings?.relaySignInHint].filter((part) => part && part !== "").join(" "),
         labels: {
           origin: strings?.relaySignInOrigin ?? "",
-          username: strings?.relaySignInAccount ?? "",
+          // The field is an email address on the one station family that signs
+          // in by one, and naming it 账号 there invites the account name its
+          // console shows: sub2api validates `email` before it reads the
+          // password, so a name is refused with a field error the person has no
+          // way to connect to this box.  The station family is already known
+          // here — it is what the login request states — so the label says what
+          // the station will actually accept.
+          username: (options.type === "sub2api" ? strings?.relaySignInEmail : undefined)
+            ?? strings?.relaySignInAccount ?? "",
           password: strings?.relaySignInPassword ?? "",
           remember: strings?.relaySignInRemember ?? "",
           rememberHint: strings?.relaySignInRememberHint ?? "",

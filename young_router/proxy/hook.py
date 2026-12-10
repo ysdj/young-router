@@ -9,6 +9,7 @@ from . import image_inputs as _image_inputs_module
 from . import images_wire_bridge as _images_wire_bridge_module
 from . import messages_web_search as _messages_web_search_module
 from . import codex_contract as _codex_contract_module
+from . import codex_message_phase as _codex_message_phase_module
 from . import codex_workspace as _codex_workspace_module
 from . import context_window as _context_window_module
 from . import responses_fragments as _responses_fragments_module
@@ -255,14 +256,80 @@ class YoungRouterHook(CustomLogger):
         # decides this, not the shape of the close.
         terminal_failure = None
         if isinstance(kwargs, dict):
-            terminal_failure = kwargs.pop(_TERMINAL_FAILURE_REQUEST_KEY, None)
+            terminal_failure = kwargs.get(_TERMINAL_FAILURE_REQUEST_KEY)
         if terminal_failure is None:
             # This callback receives a copy of the request that never carried
             # the flag above; the turn's verdict is held under its request
             # identifiers so that both copies can find it.
-            terminal_failure = _routing_module._take_terminal_failure_for_request(
+            terminal_failure = _routing_module._peek_terminal_failure_for_request(
                 kwargs
             )
+        # The reader closed this turn before the attempt reported.  The
+        # cancellation path wrote the row's real ending; the transport's
+        # normal close is not a delivery for it, and a charge the cancellation
+        # path recorded for a stalled primary is not a second row either.
+        # Clearing the route's failure count here would turn every abandoned
+        # slow turn into a fresh start for the route that caused it (live
+        # 2026-12-10 03:31: the order-0 gemini route produced no head for
+        # 39 s, the reader left, and its success callback cleared the count).
+        if _state_module._request_was_client_cancelled(
+            _routing_module._trace_request_id(kwargs)
+        ) or _state_module._request_was_client_cancelled(
+            _routing_module._litellm_call_id(kwargs)
+        ):
+            return
+        if terminal_failure is not None:
+            # A fallback attempt shares the turn's identifiers with the attempt
+            # that failed, so the verdict alone cannot say which callback it
+            # belongs to.  The call id usually can: a retry -- on this route or
+            # another -- allocates a new one, and its success must leave the
+            # verdict (and the cooldown the failed route just earned) for that
+            # attempt's own callback.  It is not proof on its own, though: a
+            # dispatch built from this turn's copies carries the turn's call id
+            # in its metadata, so two attempts of one turn can present the same
+            # id.  The route the verdict names is the stronger fact -- a close
+            # logged for a different deployment did not serve that failure, and
+            # a delivered answer is not retroactively that route's ending
+            # (live 2026-12-10 10:49: the sibling's 402 was stamped on the
+            # youyangai answer that had just delivered 475k tokens).  Without
+            # this split the failed attempt's own success callback -- the
+            # transport closed normally because the proxy turned the failure
+            # into a fallback -- cleared the cooldown 60 ms later, and the dead
+            # route stayed first.
+            failed_deployment_id = getattr(
+                terminal_failure, "failed_deployment_id", None
+            )
+            served_deployment_id = _routing_module._deployment_id_from_request(
+                kwargs
+            )
+            failed_call_id = getattr(
+                terminal_failure,
+                _routing_module._FAILED_ATTEMPT_CALL_ID_ATTR,
+                None,
+            )
+            served_call_id = _routing_module._litellm_call_id(kwargs)
+            different_call = (
+                isinstance(failed_call_id, str)
+                and failed_call_id.strip()
+                and isinstance(served_call_id, str)
+                and served_call_id.strip()
+                and failed_call_id.strip() != served_call_id.strip()
+            )
+            different_deployment = (
+                isinstance(failed_deployment_id, str)
+                and failed_deployment_id.strip()
+                and isinstance(served_deployment_id, str)
+                and served_deployment_id.strip()
+                and failed_deployment_id.strip() != served_deployment_id.strip()
+            )
+            if different_call or different_deployment:
+                if isinstance(kwargs, dict):
+                    kwargs.pop(_TERMINAL_FAILURE_REQUEST_KEY, None)
+                terminal_failure = None
+            else:
+                if isinstance(kwargs, dict):
+                    kwargs.pop(_TERMINAL_FAILURE_REQUEST_KEY, None)
+                _routing_module._take_terminal_failure_for_request(kwargs)
         if terminal_failure is not None:
             if _routing_module._is_local_shutdown_exception(terminal_failure):
                 # This worker's own retirement cut the turn, and the stop the
@@ -398,6 +465,7 @@ class YoungRouterHook(CustomLogger):
             _reasoning_module._with_model_reasoning_parameter_support,
             _responses_request_module._with_dsh_messages_plaintext_content_restored,
             _responses_request_module._with_plaintext_agent_message_content_restored,
+            _responses_request_module._with_agent_message_items_as_messages,
             _responses_request_module._with_codex_function_call_arguments_repaired,
             _responses_request_module._with_codex_function_call_output_text,
             _responses_request_module._with_historical_reasoning_notes_removed,
@@ -663,6 +731,7 @@ class YoungRouterHook(CustomLogger):
         call_type: Any,
     ) -> Optional[Any]:
         if request_data.get("stream") is not True:
+            _streaming_module._validate_antigravity_completion([response], request_data)
             _routing_module._record_deployment_success_for_cooldown(request_data)
             # The turn is over, so the slot it claimed is not in flight.  Without
             # this a successful turn held its route's slot until the lease aged
@@ -791,6 +860,11 @@ class YoungRouterHook(CustomLogger):
             workspace_retry = _codex_workspace_module.receipt_state(request_data)
             if workspace_retry is not None:
                 delivery = _codex_workspace_module.recover_handoff(delivery, request_data, workspace_retry)
+            if any(
+                _responses_request_module._header_value(headers, "Originator") == "Codex Desktop"
+                for headers in _responses_request_module._incoming_request_headers(request_data)
+            ):
+                delivery = _codex_message_phase_module.keep_activity_open(delivery)
         try:
             async for chunk in _streaming_module._yield_downstream_keepalive_stream(
                 delivery, request_data,
@@ -947,30 +1021,13 @@ class YoungRouterHook(CustomLogger):
         # frame is left alone and only the done-only completion is repaired.
         image_generation_opened_item_ids: set[str] = set()
 
-        reasoning_summary_texts: dict[str, str] = {}
-        reasoning_summary_seen: set[str] = set()
-        reasoning_summary_done: set[str] = set()
+        reasoning_summary = _patches_module.ReasoningSummaryDelivery(request_data)
 
         async def deliver_stream(stream: AsyncIterator[Any]) -> AsyncIterator[Any]:
             async for stream_chunk in stream:
-                suppress_reasoning_text = (
-                    _patches_module.reasoning_summary_suppresses_chunk(
-                        stream_chunk,
-                        request_data,
-                    )
-                )
-                for summary_chunk in _patches_module.reasoning_summary_chunks_for_delivery(
-                    stream_chunk,
-                    reasoning_summary_texts,
-                    reasoning_summary_seen,
-                    reasoning_summary_done,
-                    request_data,
-                ):
-                    yield deliver_chunk(summary_chunk)
-                if suppress_reasoning_text:
-                    continue
-                for image_chunk in image_generation_chunks_for_delivery(stream_chunk):
-                    yield deliver_chunk(image_chunk)
+                for chunk in reasoning_summary.feed(stream_chunk):
+                    for image_chunk in image_generation_chunks_for_delivery(chunk):
+                        yield deliver_chunk(image_chunk)
 
         def image_generation_chunks_for_delivery(stream_chunk: Any) -> list[Any]:
             return _image_generation_module._image_generation_stream_chunks_for_delivery(

@@ -780,7 +780,7 @@ class HookTraceLoggingTests(HookTestCase):
             }
             await hook.async_pre_call_deployment_hook(kwargs, call_type="aresponses")
             exception = RuntimeError(
-                "qoder upstream queued: (queuecount 9031); retry after 30s"
+                "upstream queued: (queuecount 9031); retry after 30s"
             )
             exception.status_code = 502
             await hook.async_log_failure_event(
@@ -804,7 +804,7 @@ class HookTraceLoggingTests(HookTestCase):
     async def test_a_queued_upstream_keeps_its_row_in_flight(self) -> None:
         """The upstream's queue is a wait, not the end of the attempt.
 
-        Qoder's CN gateway answers ``http 403`` with ``isQueued: true`` and
+        A gateway can answer ``http 403`` with ``isQueued: true`` and
         ``retryAfterSeconds: 30`` while its model sits in its own queue.  The
         turn is still in flight: the client waits through the stated delay
         inside the same request.  Writing the attempt's terminal row there made
@@ -832,7 +832,7 @@ class HookTraceLoggingTests(HookTestCase):
                 request_data, call_type="aresponses"
             )
             exception = RuntimeError(
-                "qoder upstream queued: (queuecount 9031); retry after 30s"
+                "upstream queued: (queuecount 9031); retry after 30s"
             )
             exception.status_code = 502
 

@@ -12,7 +12,7 @@ wrong list.
 The rule these tests hold is the one that would have caught it: every stager
 that resolves a ``latest`` release needs a verifier, and every artifact build
 plus the scheduled upstream check must run that verifier.  A verifier is
-allowed to be a seam check (Qoder) or to drive a call (WorkBuddy); what is not
+allowed to drive a call (WorkBuddy); what is not
 allowed is a package that reaches a release build unverified.
 """
 
@@ -34,7 +34,7 @@ class UpstreamContractWiringTests(unittest.TestCase):
         """A package resolved from ``latest`` must state what the build checks."""
 
         stagers = sorted(path.stem.removeprefix("update_") for path in SCRIPTS.glob("update_connect_*.py"))
-        self.assertEqual(stagers, ["connect_qoder", "connect_workbuddy"])
+        self.assertEqual(stagers, ["connect_workbuddy"])
         for stager in stagers:
             verifier = SCRIPTS / f"verify_{stager}.mjs"
             self.assertTrue(verifier.is_file(), f"{stager} has no {verifier.name}")

@@ -636,6 +636,163 @@ async def _capture_page_password(browser: "LoginBrowser", ws_url: str) -> None:
                 _record_captured_password(browser, message)
 
 
+# The station page's own `Authorization` header, watched over the same CDP
+# target the password capture uses.
+#
+# One sub2api fork (measured on ai.api-server.cc, 2026-12-09) keeps its console
+# session *entirely* in memory: the sign-in answer carries an `access_token`,
+# the page holds it in a JS variable, and every read travels as
+# `Authorization: Bearer <token>`.  Nothing is written to local storage -- not
+# `auth_token`, not `auth_user`, not `refresh_token` -- so a reader that looks
+# only at the cookie jar and a fixed key list finds nothing at all.  Its jar
+# holds a `sub2_refresh` cookie and nothing else that a profile read accepts, so
+# `/api/v1/auth/me` answers `401 Authorization header is required` for ever:
+# the person is signed in on screen and the waiting surface never closes.
+#
+# Reading the header the page itself sends is the answer the native hosts give
+# (their New API observer reads the login response body), and it needs no
+# per-station knowledge of where a family keeps its token: whichever request the
+# console makes first, this is the credential it used.
+_AUTH_BINDING = "__youngRouterCaptureAuthorization"
+
+_AUTH_CAPTURE_SCRIPT = """
+(() => {
+  const report = (value) => {
+    if (typeof value !== 'string') return;
+    const match = /^Bearer\\s+(\\S+)$/i.exec(value.trim());
+    if (!match) return;
+    try { window.__youngRouterCaptureAuthorization(match[1]); } catch {}
+  };
+  if (window.__youngRouterAuthCapture) return;
+  window.__youngRouterAuthCapture = true;
+  const originalSet = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    try { if (String(name).toLowerCase() === 'authorization') report(value); } catch {}
+    return originalSet.apply(this, arguments);
+  };
+  if (typeof window.fetch === 'function') {
+    const originalFetch = window.fetch;
+    window.fetch = function (input, init) {
+      try {
+        const headers = (init && init.headers) || (input instanceof Request ? input.headers : null);
+        if (headers instanceof Headers) {
+          headers.forEach((value, name) => { if (name.toLowerCase() === 'authorization') report(value); });
+        } else if (headers && typeof headers === 'object') {
+          for (const name of Object.keys(headers)) {
+            if (name.toLowerCase() === 'authorization') report(headers[name]);
+          }
+        }
+      } catch {}
+      return originalFetch.apply(this, arguments);
+    };
+  }
+})();
+"""
+
+
+def _record_captured_authorization(browser: "LoginBrowser", message: Mapping[str, Any]) -> None:
+    if message.get("method") != "Runtime.bindingCalled":
+        return
+    params = message.get("params")
+    if not isinstance(params, Mapping) or params.get("name") != _AUTH_BINDING:
+        return
+    value = params.get("payload")
+    if isinstance(value, str) and value.strip():
+        browser.captured_access_token = value.strip()[:32768]
+
+
+async def _capture_page_authorization(browser: "LoginBrowser", ws_url: str) -> None:
+    """Keep the access token the station's page sends with its own reads.
+
+    Attached to the page target while the window is open, for the same reason
+    the password capture is: a navigation keeps its target, and the header is
+    seen as the console makes its first authenticated read.  A page that
+    states its token in local storage instead is unaffected: this only records
+    what was *sent*, and a send is proof the page considers itself signed in.
+    """
+
+    import websockets
+
+    origin = urlsplit(browser.origin)
+    base = f"{origin.scheme}://{origin.netloc}"
+    script = f"if (location.origin === {json.dumps(base)}) {{\n{_AUTH_CAPTURE_SCRIPT}\n}}"
+    async with websockets.connect(
+        ws_url,
+        max_size=64 * 1024 * 1024,
+        open_timeout=5.0,
+    ) as socket_:
+        commands = (
+            (1, "Runtime.enable", {}),
+            (2, "Page.enable", {}),
+            (3, "Runtime.addBinding", {"name": _AUTH_BINDING}),
+            (4, "Page.addScriptToEvaluateOnNewDocument", {"source": script}),
+            (5, "Runtime.evaluate", {"expression": script, "returnByValue": True, "awaitPromise": False}),
+        )
+        for identifier, method, params in commands:
+            await socket_.send(json.dumps({"id": identifier, "method": method, "params": params}))
+            deadline = time.monotonic() + 5.0
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Relay authorization capture setup timed out")
+                raw = await asyncio.wait_for(socket_.recv(), timeout=remaining)
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(message, Mapping):
+                    continue
+                _record_captured_authorization(browser, message)
+                if message.get("id") == identifier:
+                    if "error" in message:
+                        raise RuntimeError("Relay authorization capture setup failed")
+                    break
+        while not browser.closed:
+            try:
+                raw = await asyncio.wait_for(socket_.recv(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            try:
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(message, Mapping):
+                _record_captured_authorization(browser, message)
+
+
+def _authorization_capture_loop(browser: "LoginBrowser") -> None:
+    """Watch the sign-in page for its own Authorization header, until it closes."""
+
+    while not browser.closed:
+        target = _page_target(browser.port, browser.origin)
+        ws_url = target.get("webSocketDebuggerUrl") if isinstance(target, Mapping) else None
+        if not isinstance(ws_url, str) or not ws_url:
+            time.sleep(CAPTURE_INTERVAL_SECONDS)
+            continue
+        try:
+            _run(_capture_page_authorization(browser, ws_url))
+        except Exception:
+            # A navigation can replace the page target.  Reattach while this
+            # login is still open, keeping any token already received.
+            pass
+        if not browser.closed:
+            time.sleep(CAPTURE_INTERVAL_SECONDS)
+
+
+def start_authorization_capture(browser: "LoginBrowser") -> None:
+    """Remember the token the station's own page sends, for the next probe.
+
+    Nothing is kept beyond this browser object: the value is offered to the
+    station as one credential, and the window that produced it closes the
+    moment a profile answers.
+    """
+
+    thread = threading.Thread(
+        target=_authorization_capture_loop, args=(browser,), name="yr-auth-capture", daemon=True,
+    )
+    thread.start()
+
+
 def _capture_loop(browser: "LoginBrowser") -> None:
     """Watch the sign-in page for a password, until the window closes.
 
@@ -752,6 +909,12 @@ class LoginBrowser:
     # The post-login question offers to keep it; nothing is stored until that
     # answer, and the value dies with this window.
     captured_password: str = ""
+    # The access token the station's own page sent with its reads.  A console
+    # that keeps its session in memory writes nothing this process can read
+    # from storage, and this is the credential it did use (see
+    # `start_authorization_capture`).  It dies with this window like the
+    # password does.
+    captured_access_token: str = ""
 
     @property
     def expired(self) -> bool:

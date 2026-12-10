@@ -1285,6 +1285,7 @@ def _responses_tool_adapter_preemptive_kwargs(
     bridge_input, input_stats = _responses_tools_module._responses_chat_bridge_input(
         bridge_kwargs.get("input"),
         bridge_kwargs.get("tools"),
+        bridge_agent_messages=False,
     )
     if input_stats.get("changed"):
         bridge_kwargs["input"] = bridge_input
@@ -1638,6 +1639,7 @@ def _responses_tool_adapter_retry_kwargs(
         _responses_tools_module._responses_chat_bridge_input(
             bridge_kwargs.get("input"),
             bridge_kwargs.get("tools"),
+            bridge_agent_messages=False,
         )
     )
     if input_stats.get("changed"):

@@ -1159,7 +1159,12 @@ def _rust_router_subsystem() -> bool:
 
 
 def _install_relay_balance_selection_patch() -> None:
-    """Exclude negative balances both before tier selection and for direct IDs."""
+    """Exclude non-positive balances both before tier selection and for direct IDs.
+
+    A free route on the same account is kept: ``filter_deployments`` knows
+    which routes the upstream prices at nothing, and the native handle receives
+    only the ids it actually excludes.
+    """
     if not _rust_router_subsystem():
         return
     from litellm.router_rust.core import RustCore
@@ -2778,6 +2783,36 @@ def _install_rust_dispatch_patch() -> None:
                     previous_marker,
                     self.last_error,
                 )
+                route_refusal = None
+                if op in images_ops:
+                    # An Images refusal is the route's own safety verdict on the
+                    # picture it just generated.  LiteLLM reads the class name
+                    # in this outcome as the walk's decision: with
+                    # ``ContentPolicyViolationError`` in it, the group ends at
+                    # the route that refused, and the healthy siblings of the
+                    # same order are never asked (live 2026-12-09 07:05: one
+                    # relay's content-policy 400 ended the turn while
+                    # ``flux-code`` stood healthy).  Hand the walk the refusal
+                    # as the route-scoped 400 it is; the exception, its row and
+                    # the message the caller finally gets stay untouched.
+                    route_refusal = (
+                        _routing_module._images_route_refusal_walk_classification(
+                            self.last_error,
+                            outcome,
+                            self._request,
+                            op,
+                        )
+                    )
+                if route_refusal is not None:
+                    _trace_module._request_route_trace(
+                        "images_route_refusal_failover_allowed",
+                        self._request,
+                        call_type=op,
+                        exception=_routing_module._trace_exception(self.last_error),
+                        walk_kind=route_refusal.get("kind"),
+                        failed_deployment_id=outcome.get("failed_deployment_id"),
+                    )
+                    return {**outcome, **route_refusal}
             return outcome
         except asyncio.CancelledError as cancellation:
             # LiteLLM releases its own reservation in `_routed_attempt`.
@@ -2907,8 +2942,20 @@ def _install_rust_dispatch_patch() -> None:
                         for row in wait["cooldown_deployments"]
                     ):
                         setattr(exc, _routing_module._NETWORK_CONNECTIVITY_MARKER_ATTR, True)
-                if not _routing_module._is_network_recovery_exception(exc):
-                    raise
+                # ``_should_return_route_recovery_stream`` is the authority on
+                # whether this stop may be waited out, and it already said yes.
+                # Re-raising every stop it did not call a *network* failure is
+                # what answered a pool in which every route was cooling with
+                # LiteLLM's own ``RouterRateLimitError`` -- HTTP 429 "no
+                # deployments available ... try again in 45 seconds" -- so the
+                # client retried on its own schedule and its five retries all
+                # met the same park (live 2026-12-10 13:26-13:29, deepseek-v4.1
+                # -flash: one route parked after a 402, its sibling still in
+                # cooldown, five 429s and "exceeded retry limit, last status: 429
+                # Too Many Requests").  The poll below waits out the earliest
+                # cooldown, reopens the whole pool and serves the turn on the
+                # connection the client already holds; a connectivity outage
+                # keeps its unbounded wait through the marker set above.
                 _trace_module._request_route_trace(
                     "route_recovery_stream_returned", routed_request,
                     exception=_routing_module._trace_exception(exc),
@@ -3232,116 +3279,115 @@ def _apply_reasoning_summary_to_response(iterator: Any, response: Any) -> None:
     _apply_reasoning_summary_to_output(output, texts)
 
 
-def reasoning_summary_chunks_for_delivery(
-    chunk: Any,
-    texts: dict[str, str],
-    seen: set[str],
-    done: Optional[set[str]] = None,
-    request_data: Optional[dict] = None,
-) -> list[Any]:
-    """Render streamed reasoning as the summary frames a Responses client reads.
+class ReasoningSummaryDelivery:
+    """Deliver one readable reasoning stream per item, in the client's summary channel.
 
-    A Responses upstream may stream its thinking as raw
-    ``response.reasoning_text.delta`` events rather than
-    ``response.reasoning_summary_text.delta``.  A client that asked for a
-    summary (``reasoning.summary``) renders the summary frames, so a raw delta
-    is mirrored into one as it arrives, and the raw frame itself is suppressed
-    by :func:`reasoning_summary_suppresses_chunk`.  A real summary delta from
-    the upstream wins over the raw shape.  If the upstream sent no delta for an
-    item, no summary is synthesized from its completed text: the reader sees
-    the thinking only when the route actually streamed it.  ``done`` keeps the
-    terminal frames from repeating.
+    A relay's empty summary part or a delta containing only a space is not
+    evidence of a readable summary. Wait for text before choosing the channel.
+    Native summary frames keep their indexes; raw chunks are mirrored as they
+    arrive. Once the client has seen text, sending the other channel too would
+    repeat it or change the summary it has already displayed.
     """
 
-    get = _web_search_native_module._response_item_get
-    chunk_type = get(chunk, "type")
-    finished = done if isinstance(done, set) else set()
-    if chunk_type == "response.reasoning_text.delta":
-        if not _web_search_native_module._public_reasoning_is_allowed(request_data):
+    def __init__(self, request_data: dict) -> None:
+        self.allowed = _web_search_native_module._public_reasoning_is_allowed(request_data)
+        self.pending_summary: dict[str, list[Any]] = {}
+        self.pending_raw: dict[str, str] = {}
+        self.native: set[str] = set()
+        self.texts: dict[str, str] = {}
+        self.closed: set[str] = set()
+
+    def _close(self, item_id: Any, output_index: Any) -> list[Any]:
+        if item_id not in self.texts or item_id in self.closed:
             return []
-        text = get(chunk, "delta")
-        item_id = get(chunk, "item_id")
-        output_index = get(chunk, "output_index")
-        if (
-            not isinstance(text, str)
-            or not text
-            or item_id is None
-            or item_id in seen
-            or item_id in finished
-        ):
-            return []
-        first = item_id not in texts
-        texts[item_id] = (texts.get(item_id) or "") + text
-        events = []
-        if first:
-            events.append(_reasoning_summary_part_added_event(item_id, output_index))
-        events.append(_reasoning_summary_text_event(item_id, output_index, "delta", text))
-        return events
-    if chunk_type == "response.reasoning_summary_text.delta":
-        item_id = get(chunk, "item_id")
-        if item_id is not None:
-            seen.add(item_id)
-        return []
-    if chunk_type == "response.output_item.added":
-        item = get(chunk, "item")
-        if get(item, "type") == "reasoning" and get(item, "summary") is None:
-            _set_item_field(item, "summary", [])
-        return []
-    if chunk_type == "response.content_part.done":
-        part = get(chunk, "part")
-        if get(part, "type") != "reasoning_text":
-            return []
-        text = get(part, "text")
-        item_id = get(chunk, "item_id")
-        output_index = get(chunk, "output_index")
-        if (
-            not isinstance(text, str)
-            or not text
-            or item_id is None
-            or item_id in finished
-        ):
-            return []
-        if item_id not in texts:
-            # Either the upstream sent no delta (do not invent a summary from
-            # the completed text) or its own summary frames own the terminal
-            # pair; only a raw-delta stream mirrored here needs this hook to
-            # close it.
-            return []
-        texts[item_id] = text
-        events = [
+        self.closed.add(item_id)
+        text = self.texts[item_id]
+        return [
             _reasoning_summary_text_event(item_id, output_index, "done", text),
             _reasoning_summary_part_done_event(item_id, output_index, text),
         ]
-        finished.add(item_id)
-        return events
-    if chunk_type == "response.output_item.done":
-        item = get(chunk, "item")
-        if get(item, "type") == "reasoning":
-            text = texts.get(get(item, "id"))
-            if isinstance(text, str) and text:
-                _set_item_field(item, "summary", [{"type": "summary_text", "text": text}])
-        return []
-    if chunk_type == "response.completed":
-        response = get(chunk, "response")
-        _apply_reasoning_summary_to_output(get(response, "output"), texts)
-        return []
-    return []
 
+    def _finish_item(self, item: Any) -> None:
+        get = _web_search_native_module._response_item_get
+        if get(item, "type") != "reasoning":
+            return
+        item_id = get(item, "id")
+        if item_id in self.texts:
+            _apply_reasoning_summary_to_output([item], self.texts)
+            return
+        summary = get(item, "summary")
+        if summary and any(str(get(part, "text") or "").strip() for part in summary):
+            return
+        # Some streams supply readable raw text only in the finished item.
+        # Keep it on the summary the UI reads; there was no live delta to send.
+        raw_parts = [
+            {"type": "summary_text", "text": get(part, "text")}
+            for part in get(item, "content") or []
+            if get(part, "type") == "reasoning_text"
+            and isinstance(get(part, "text"), str) and get(part, "text").strip()
+        ]
+        _set_item_field(item, "summary", raw_parts if item_id not in self.native else [])
 
-def reasoning_summary_suppresses_chunk(
-    chunk: Any,
-    request_data: Optional[dict] = None,
-) -> bool:
-    """Whether a raw reasoning frame was replaced by a summary frame.
+    def feed(self, chunk: Any) -> list[Any]:
+        get = _web_search_native_module._response_item_get
+        kind = get(chunk, "type")
+        item_id = get(chunk, "item_id")
+        output_index = get(chunk, "output_index")
 
-    The reader asked to see the thinking and the delivery loop converted this
-    delta into a public summary delta; sending the raw frame too would show the
-    same text twice in a client that renders both.
-    """
+        if kind == "response.reasoning_text.delta":
+            if (
+                not self.allowed or not isinstance(item_id, str)
+                or item_id in self.native or item_id in self.closed
+            ):
+                return []
+            text = get(chunk, "delta")
+            if not isinstance(text, str) or not text:
+                return []
+            opening = []
+            if item_id not in self.texts:
+                text = self.pending_raw.pop(item_id, "") + text
+                if not text.strip():
+                    self.pending_raw[item_id] = text
+                    return []
+                self.pending_summary.pop(item_id, None)
+                opening.append(_reasoning_summary_part_added_event(item_id, output_index))
+            self.texts[item_id] = self.texts.get(item_id, "") + text
+            return [*opening, _reasoning_summary_text_event(item_id, output_index, "delta", text)]
 
-    if _web_search_native_module._response_item_get(chunk, "type") != "response.reasoning_text.delta":
-        return False
-    return _web_search_native_module._public_reasoning_is_allowed(request_data)
+        if isinstance(kind, str) and kind.startswith("response.reasoning_summary_"):
+            if not self.allowed:
+                return []
+            if not isinstance(item_id, str) or item_id in self.native:
+                return [chunk]
+            if item_id in self.texts:
+                return []
+            text = get(chunk, "delta") if kind.endswith(".delta") else (
+                get(get(chunk, "part"), "text") if "_part." in kind else get(chunk, "text")
+            )
+            if isinstance(text, str) and text.strip():
+                self.native.add(item_id)
+                self.pending_raw.pop(item_id, None)
+                return [*self.pending_summary.pop(item_id, []), chunk]
+            self.pending_summary.setdefault(item_id, []).append(chunk)
+            return []
+
+        if kind in ("response.output_item.added", "response.output_item.done"):
+            item = get(chunk, "item")
+            if get(item, "type") == "reasoning":
+                if kind == "response.output_item.added":
+                    if get(item, "summary") is None:
+                        _set_item_field(item, "summary", [])
+                elif self.allowed:
+                    item_id = get(item, "id")
+                    self.pending_summary.pop(item_id, None)
+                    self.pending_raw.pop(item_id, None)
+                    self._finish_item(item)
+                    return [*self._close(item_id, output_index), chunk]
+
+        if kind in ("response.completed", "response.incomplete") and self.allowed:
+            for item in get(get(chunk, "response"), "output") or []:
+                self._finish_item(item)
+        return [chunk]
 
 
 def _open_reasoning_summary_items(

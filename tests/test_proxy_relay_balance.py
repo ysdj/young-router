@@ -43,6 +43,10 @@ providers:
             station_id: station
             account_id: account-positive
             resource_id: resource
+  wb:
+    x-young-router-provider-auth:
+      kind: workbuddy_login
+      credential_ref: wb-account
 """,
             encoding="utf-8",
         )
@@ -69,7 +73,15 @@ providers:
             else:
                 os.environ[key] = value
 
-    def _write_accounts(self, *, negative_observed: str | None, positive: float = 1.0) -> None:
+    def _write_accounts(
+        self,
+        *,
+        negative_observed: str | None,
+        positive: float = 1.0,
+        negative: float = -1.0,
+        resources: list[dict] | None = None,
+        groups: list[dict] | None = None,
+    ) -> None:
         self.accounts.write_text(
             json.dumps(
                 {
@@ -77,8 +89,10 @@ providers:
                     "accounts": [
                         {
                             "id": "account-negative",
-                            "balance": -1.0,
+                            "balance": negative,
                             "balance_observed_at": negative_observed,
+                            "resources": resources or [],
+                            "groups": groups or [],
                         },
                         {
                             "id": "account-positive",
@@ -92,14 +106,59 @@ providers:
         )
         relay_balance.clear_cache()
 
-    @staticmethod
-    def _deployment(key_id: str) -> dict:
-        return {
-            "model_info": {
-                "provider": "relay",
-                "x-young-router-provider-key-id": key_id,
-            }
+    def _write_credits(
+        self,
+        *,
+        observed_at: str | None,
+        total: float | None = 0.0,
+        unlimited: bool = False,
+        state: str = "signed-in",
+        rates: dict[str, float] | None = None,
+    ) -> None:
+        credits = {"unlimited": True} if unlimited else (
+            {"total": total} if total is not None else {"unavailable": True}
+        )
+        document = {
+            "version": 1,
+            "accounts": {
+                "workbuddy": {
+                    "auth_kind": "workbuddy_login",
+                    "state": state,
+                    "credits": credits,
+                    "credits_observed_at": observed_at or "",
+                    "rates": rates or {},
+                    "rates_observed_at": observed_at or "",
+                }
+            },
         }
+        self.accounts.with_name("account-credits.json").write_text(
+            json.dumps(document), encoding="utf-8"
+        )
+        relay_balance.clear_cache()
+
+    @staticmethod
+    def _fresh() -> str:
+        return (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _deployment(
+        key_id: str,
+        *,
+        provider: str = "relay",
+        model: str | None = None,
+        order_mode: str | None = None,
+        order: float | None = None,
+    ) -> dict:
+        params = {"model": model} if model is not None else {}
+        info = {
+            "provider": provider,
+            "x-young-router-provider-key-id": key_id,
+        }
+        if order_mode is not None:
+            info["x-young-router-order-mode"] = order_mode
+        if order is not None:
+            info["order"] = order
+        return {"litellm_params": params, "model_info": info}
 
     def test_only_fresh_negative_balance_is_filtered(self) -> None:
         observed = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
@@ -141,6 +200,84 @@ providers:
         relay_balance.clear_cache()
         negative = self._deployment("slot-negative")
         self.assertEqual([negative], relay_balance.filter_deployments([negative]))
+
+    def test_zero_balance_is_filtered(self) -> None:
+        self._write_accounts(negative_observed=self._fresh(), negative=0.0)
+        blocked = self._deployment("slot-negative")
+        positive = self._deployment("slot-positive")
+        self.assertEqual([positive], relay_balance.filter_deployments([blocked, positive]))
+
+    def test_zero_multiplier_relay_group_keeps_its_routes(self) -> None:
+        self._write_accounts(
+            negative_observed=self._fresh(),
+            resources=[{"id": "resource", "group_id": "free"}],
+            groups=[{"id": "free", "multiplier": 0.0}],
+        )
+        free = self._deployment("slot-negative")
+        self.assertEqual([free], relay_balance.filter_deployments([free]))
+
+    def test_a_route_following_a_zero_multiplier_is_kept(self) -> None:
+        self._write_accounts(negative_observed=self._fresh())
+        free = self._deployment("slot-negative", order_mode="relay_multiplier", order=0.0)
+        manual_zero = self._deployment("slot-negative")
+        self.assertEqual([free], relay_balance.filter_deployments([free, manual_zero]))
+
+    def test_managed_zero_credit_filters_only_priced_routes(self) -> None:
+        self._write_accounts(negative_observed=self._fresh())
+        self._write_credits(
+            observed_at=self._fresh(),
+            rates={"glm-5.4": 0.69, "free-model": 0.0},
+        )
+        priced = self._deployment("slot", provider="wb", model="openai/glm-5.4")
+        free = self._deployment("slot", provider="wb", model="openai/free-model")
+        unpriced = self._deployment("slot", provider="wb", model="openai/unlisted")
+        for index, row in enumerate((priced, free, unpriced)):
+            row["model_info"]["id"] = f"route-{index}"
+        self.assertEqual(
+            [free],
+            relay_balance.filter_deployments([priced, free, unpriced]),
+        )
+        self.assertEqual(
+            {"route-0", "route-2"},
+            relay_balance.blocked_deployment_ids(lambda: [priced, free, unpriced]),
+        )
+
+    def test_a_route_following_a_zero_rate_is_kept_without_a_catalog(self) -> None:
+        self._write_accounts(negative_observed=self._fresh())
+        self._write_credits(observed_at=self._fresh())
+        free = self._deployment(
+            "slot", provider="wb", model="openai/glm-5.4",
+            order_mode="relay_multiplier", order=0.0,
+        )
+        self.assertEqual([free], relay_balance.filter_deployments([free]))
+
+    def test_expired_managed_credit_keeps_routes_eligible(self) -> None:
+        expired = (datetime.now(timezone.utc) - timedelta(minutes=6)).isoformat().replace("+00:00", "Z")
+        self._write_accounts(negative_observed=self._fresh())
+        self._write_credits(observed_at=expired)
+        priced = self._deployment("slot", provider="wb", model="openai/glm-5.4")
+        self.assertEqual([priced], relay_balance.filter_deployments([priced]))
+
+    def test_an_unlimited_or_unstated_credit_never_blocks(self) -> None:
+        self._write_accounts(negative_observed=self._fresh())
+        priced = self._deployment("slot", provider="wb", model="openai/glm-5.4")
+        self._write_credits(observed_at=self._fresh(), unlimited=True)
+        self.assertEqual([priced], relay_balance.filter_deployments([priced]))
+        self._write_credits(observed_at=self._fresh(), total=None)
+        self.assertEqual([priced], relay_balance.filter_deployments([priced]))
+
+    def test_a_signed_out_account_never_blocks(self) -> None:
+        self._write_accounts(negative_observed=self._fresh())
+        self._write_credits(observed_at=self._fresh(), state="signed-out")
+        priced = self._deployment("slot", provider="wb", model="openai/glm-5.4")
+        self.assertEqual([priced], relay_balance.filter_deployments([priced]))
+
+    def test_unreadable_managed_credit_document_fails_open(self) -> None:
+        self._write_accounts(negative_observed=self._fresh())
+        self.accounts.with_name("account-credits.json").write_text("not-json", encoding="utf-8")
+        relay_balance.clear_cache()
+        priced = self._deployment("slot", provider="wb", model="openai/glm-5.4")
+        self.assertEqual([priced], relay_balance.filter_deployments([priced]))
 
     def test_real_router_excludes_negative_balance_before_tier_selection(self) -> None:
         self._write_accounts(negative_observed=datetime.now(timezone.utc).isoformat())

@@ -9,8 +9,8 @@
 # committed beside the code it came from.
 #
 # The page is code: it drives the IPC schema of the Core it is talking to.  A
-# host running 15ca916 once served the page built for 3153fa3 for an hour -- no
-# Qoder row, the tab title still reading `running` -- so building the page for
+# host running 15ca916 once served the page built for 3153fa3 for an hour -- a
+# stale pane whose tab title still read `running` -- so building the page for
 # a commit is part of landing a change that touches the page, not a follow-up.
 #
 # The page is built from a *clean checkout of the named commit* and never from

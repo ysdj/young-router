@@ -162,192 +162,80 @@ class ReasoningSummaryStreamTests(unittest.TestCase):
         )
         self.assertEqual([], response["output"][1].get("summary", []))
 
-
-
-    def test_content_part_done_without_a_streamed_summary_sends_nothing(self) -> None:
-        texts: dict[str, str] = {}
-        seen: set[str] = set()
-        done: set[str] = set()
-        chunk = _event(
-            {
-                "type": "response.content_part.done",
-                "item_id": "r1",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "reasoning_text", "text": "step one"},
-            }
-        )
-
-        events = patches.reasoning_summary_chunks_for_delivery(
-            chunk, texts, seen, done
-        )
-
-        self.assertEqual([], events)
-        self.assertEqual({}, texts)
-        self.assertNotIn("r1", seen)
-        self.assertNotIn("r1", done)
-
-    def test_output_item_done_and_completed_carry_the_summary(self) -> None:
-        texts = {"r1": "the whole thought"}
-        done_item = _event(
-            {
-                "type": "response.output_item.done",
-                "item": {"type": "reasoning", "id": "r1", "status": "completed", "summary": []},
-            }
-        )
-        patches.reasoning_summary_chunks_for_delivery(done_item, texts, set())
+class ResponsesReasoningDeliveryTests(unittest.TestCase):
+    def test_placeholder_summary_does_not_hide_live_raw_thinking(self) -> None:
+        delivery = patches.ReasoningSummaryDelivery({"reasoning": {"summary": "detailed"}})
+        fields = {"item_id": "r1", "output_index": 2}
+        placeholder = [{"type": "summary_text", "text": " "}]
+        events = [
+            {"type": "response.reasoning_summary_part.added", **fields, "summary_index": 0, "part": placeholder[0]},
+            {"type": "response.reasoning_summary_text.delta", **fields, "summary_index": 0, "delta": " "},
+            {"type": "response.reasoning_text.delta", **fields, "content_index": 0, "delta": "**Checking the inputs**\n"},
+        ]
+        live = [frame for event in events for frame in delivery.feed(_event(event))]
         self.assertEqual(
-            [{"type": "summary_text", "text": "the whole thought"}],
-            done_item["item"]["summary"],
+            ["response.reasoning_summary_part.added", "response.reasoning_summary_text.delta"],
+            [frame["type"] for frame in live],
         )
+        self.assertEqual("**Checking the inputs**\n", live[1]["delta"])
+        self.assertEqual(("r1", 2, 0), (live[1]["item_id"], live[1]["output_index"], live[1]["summary_index"]))
 
-        response = {
-            "output": [{"type": "reasoning", "id": "r1", "summary": [], "status": "completed"}]
-        }
-        completed = _event({"type": "response.completed", "response": response})
-        patches.reasoning_summary_chunks_for_delivery(completed, texts, set())
-        self.assertEqual(
-            [{"type": "summary_text", "text": "the whole thought"}],
-            response["output"][0]["summary"],
-        )
+        text = "**Checking the inputs**\nChecking complete."
+        content = [{"type": "reasoning_text", "text": text}]
+        item = _reasoning_item(status="completed", summary=placeholder, content=content, encrypted_content="opaque")
+        item_event = _event({"type": "response.output_item.done", "output_index": 2, "item": item})
+        tail = delivery.feed(_event({"type": "response.reasoning_text.delta", **fields, "content_index": 0, "delta": "Checking complete."}))
+        tail += delivery.feed(_event({"type": "response.reasoning_summary_text.done", **fields, "summary_index": 0, "text": " "}))
+        tail += delivery.feed(item_event)
+        tool = _event({"type": "response.output_item.added", "output_index": 3, "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1"}})
+        tail += delivery.feed(tool)
+        self.assertEqual([
+            "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+            "response.reasoning_summary_part.done", "response.output_item.done", "response.output_item.added",
+        ], [frame["type"] for frame in tail])
+        self.assertEqual(text, tail[1]["text"])
+        self.assertEqual([{"type": "summary_text", "text": text}], tail[3]["item"]["summary"])
+        self.assertEqual(content, tail[3]["item"]["content"])
+        self.assertEqual("opaque", tail[3]["item"]["encrypted_content"])
+        self.assertEqual(tail[-1], tool)
 
+        terminal = _event({"type": "response.completed", "response": {"output": [
+            _reasoning_item(status="completed", summary=placeholder),
+        ]}})
+        self.assertEqual(tail[3]["item"]["summary"], delivery.feed(terminal)[0]["response"]["output"][0]["summary"])
 
-    def test_raw_reasoning_deltas_stream_as_summary_text(self) -> None:
-        texts: dict[str, str] = {}
-        seen: set[str] = set()
-        done: set[str] = set()
-        request_data = {"reasoning": {"effort": "high", "summary": "auto"}}
-        first = _event(
-            {
-                "type": "response.reasoning_text.delta",
-                "item_id": "r1",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "We",
-            }
-        )
-        second = _event(
-            {
-                "type": "response.reasoning_text.delta",
-                "item_id": "r1",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": " need",
-            }
-        )
+    def test_native_summary_keeps_its_parts_and_does_not_repeat_raw_thinking(self) -> None:
+        delivery = patches.ReasoningSummaryDelivery({"reasoning": {"summary": "auto"}})
+        fields = {"item_id": "r1", "output_index": 0}
+        summary_events = [
+            _event({"type": "response.reasoning_summary_part.added", **fields, "summary_index": 0, "part": {"type": "summary_text", "text": ""}}),
+            _event({"type": "response.reasoning_summary_text.delta", **fields, "summary_index": 0, "delta": " "}),
+            _event({"type": "response.reasoning_summary_text.delta", **fields, "summary_index": 0, "delta": "First stage"}),
+            _event({"type": "response.reasoning_summary_part.added", **fields, "summary_index": 1, "part": {"type": "summary_text", "text": ""}}),
+            _event({"type": "response.reasoning_summary_text.delta", **fields, "summary_index": 1, "delta": "Second stage"}),
+        ]
+        raw = _event({"type": "response.reasoning_text.delta", **fields, "content_index": 0, "delta": "Raw thinking"})
+        actual = [frame for event in (*summary_events[:3], raw, *summary_events[3:]) for frame in delivery.feed(event)]
+        self.assertEqual(summary_events, actual)
 
-        first_events = patches.reasoning_summary_chunks_for_delivery(
-            first, texts, seen, done, request_data
-        )
-        self.assertEqual(
-            [
-                "response.reasoning_summary_part.added",
-                "response.reasoning_summary_text.delta",
-            ],
-            [event["type"] for event in first_events],
-        )
-        self.assertEqual("We", first_events[-1]["delta"])
-        self.assertTrue(
-            patches.reasoning_summary_suppresses_chunk(first, request_data)
-        )
-
-        second_events = patches.reasoning_summary_chunks_for_delivery(
-            second, texts, seen, done, request_data
-        )
-        self.assertEqual(
-            ["response.reasoning_summary_text.delta"],
-            [event["type"] for event in second_events],
-        )
-        self.assertEqual("We need", texts["r1"])
-
-        final = _event(
-            {
-                "type": "response.content_part.done",
-                "item_id": "r1",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "reasoning_text", "text": "We need"},
-            }
-        )
-        final_events = patches.reasoning_summary_chunks_for_delivery(
-            final, texts, seen, done, request_data
-        )
-        self.assertEqual(
-            [
-                "response.reasoning_summary_text.done",
-                "response.reasoning_summary_part.done",
-            ],
-            [event["type"] for event in final_events],
-        )
-
-        self.assertEqual(
-            [],
-            patches.reasoning_summary_chunks_for_delivery(
-                first, {}, set(), set(), {}
-            ),
-        )
-        self.assertFalse(patches.reasoning_summary_suppresses_chunk(first, {}))
-
-    def test_a_real_summary_delta_wins_over_a_raw_reasoning_delta(self) -> None:
-        raw = _event(
-            {
-                "type": "response.reasoning_text.delta",
-                "item_id": "r1",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": "raw",
-            }
-        )
-        texts: dict[str, str] = {}
-        seen = {"r1"}
-        self.assertEqual(
-            [],
-            patches.reasoning_summary_chunks_for_delivery(
-                raw,
-                texts,
-                seen,
-                set(),
-                {"reasoning": {"effort": "high", "summary": "auto"}},
-            ),
-        )
-
-
-    def test_a_streamed_summary_owns_its_terminal_frames(self) -> None:
-        texts: dict[str, str] = {}
-        seen: set[str] = set()
-        done: set[str] = set()
-        upstream = _event(
-            {
-                "type": "response.reasoning_summary_text.delta",
-                "item_id": "r1",
-                "output_index": 0,
-                "summary_index": 0,
-                "delta": "the upstream summary",
-            }
-        )
-        self.assertEqual(
-            [],
-            patches.reasoning_summary_chunks_for_delivery(
-                upstream, texts, seen, done
-            ),
-        )
-        self.assertIn("r1", seen)
-        final = _event(
-            {
-                "type": "response.content_part.done",
-                "item_id": "r1",
-                "output_index": 0,
-                "content_index": 0,
-                "part": {"type": "reasoning_text", "text": "the upstream summary"},
-            }
-        )
-        self.assertEqual(
-            [],
-            patches.reasoning_summary_chunks_for_delivery(
-                final, texts, seen, done
-            ),
-        )
-        self.assertEqual({}, texts)
+    def test_no_readable_delta_does_not_create_a_live_summary(self) -> None:
+        fields = {"item_id": "r1", "output_index": 0}
+        spacer = _event({"type": "response.reasoning_summary_text.delta", **fields, "summary_index": 0, "delta": " "})
+        for preference in ("auto", "none"):
+            for text in ("", "Actual text available only at completion"):
+                with self.subTest(preference=preference, has_text=bool(text)):
+                    delivery = patches.ReasoningSummaryDelivery({"reasoning": {"summary": preference}})
+                    self.assertEqual([], delivery.feed(spacer))
+                    item = _reasoning_item(
+                        status="completed", summary=[],
+                        content=[{"type": "reasoning_text", "text": text}] if text else [],
+                    )
+                    done = _event({"type": "response.output_item.done", "output_index": 0, "item": item})
+                    delivered, = delivery.feed(done)
+                    self.assertEqual("response.output_item.done", delivered["type"])
+                    self.assertEqual(item["content"], delivered["item"]["content"])
+                    expected = [{"type": "summary_text", "text": text}] if text and preference == "auto" else []
+                    self.assertEqual(expected, delivered["item"]["summary"])
 
 
 class ChatBridgeReasoningSummaryTests(unittest.IsolatedAsyncioTestCase):

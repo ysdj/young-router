@@ -37,8 +37,8 @@ class RelayCoordinatorHTTP:
     def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
         del origin, headers
         self.calls.append(("GET", path))
-        if path == "/api/user/models":
-            return {"data": list(self.model_names)}
+        if path == "/v1/models":
+            return {"data": [{"id": name} for name in self.model_names]}
         if path == "/api/user/self/groups":
             # A station renames a group in place: the group it used to offer is
             # simply absent from this answer, while the key that served it still
@@ -169,6 +169,7 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             origin="https://relay.example.test",
             username="person",
             cookie="session=fixture",
+            user_id="37",
         )
         refreshed = core.refresh_relay_resources(account_id, revision=core.revision)
         self.assertEqual("ready", refreshed["resource_status"])
@@ -365,6 +366,7 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             self.assertEqual(calls_before_fetch, http.calls)
             self.assertEqual(1, len(opener.requests))
             self.assertEqual("https://relay.example.test/v1/models", opener.requests[0].full_url)
+            self.assertEqual("37", opener.requests[0].get_header("New-api-user"))
             summary = fetched["revision"] and core.snapshot()["action_summaries"]["providers_models"]["operation_summary"]
             self.assertEqual("fetch_models", summary["operation"])
             self.assertEqual(["model-a"], summary["models"])
@@ -385,8 +387,8 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
         class RosterResponse:
             status = 200
 
-            def __init__(self, names: list[str]) -> None:
-                self._names = names
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self._payload = payload
 
             def __enter__(self) -> "RosterResponse":
                 return self
@@ -395,21 +397,19 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
                 return None
 
             def read(self, _size: int = -1) -> bytes:
-                return json.dumps(
-                    {"object": "list", "data": [{"id": name} for name in self._names]}
-                ).encode("utf-8")
+                return json.dumps(self._payload).encode("utf-8")
 
             def getcode(self) -> int:
                 return 200
 
         class RosterOpener:
-            def __init__(self, names: list[str]) -> None:
-                self.names = names
+            def __init__(self, payload: dict[str, Any]) -> None:
+                self.payload = payload
                 self.requests: list[Any] = []
 
             def open(self, request: Any, *, timeout: float) -> RosterResponse:
                 self.requests.append(request)
-                return RosterResponse(self.names)
+                return RosterResponse(self.payload)
 
         with tempfile.TemporaryDirectory() as directory:
             core, relay, _providers, http, account_id, resource_id = self._linked_core(Path(directory))
@@ -441,24 +441,22 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             self.assertTrue(core.apply(domain="providers_models", revision=core.revision)["applied"])
             calls_before_fetch = list(http.calls)
             revision_before = core.revision
-            opener = RosterOpener(["model-a", "model-b"])
+            listing_action = {
+                "domain": "providers_models",
+                "type": "provider.fetch_relay_resource_models",
+                "payload": {
+                    "provider_id": "provider-a",
+                    "station_id": relay.snapshot()["accounts"][0]["station_id"],
+                    "account_id": account_id,
+                    "resource_id": resource_id,
+                },
+            }
+            opener = RosterOpener({"object": "list", "data": [{"id": "model-a"}, {"id": "model-b"}]})
             with patch(
                 "young_router.core.domains.providers_models.isolated_http_opener",
                 return_value=opener,
             ):
-                fetched = core.dispatch(
-                    {
-                        "domain": "providers_models",
-                        "type": "provider.fetch_relay_resource_models",
-                        "payload": {
-                            "provider_id": "provider-a",
-                            "station_id": relay.snapshot()["accounts"][0]["station_id"],
-                            "account_id": account_id,
-                            "resource_id": resource_id,
-                        },
-                    },
-                    expected_revision=core.revision,
-                )
+                fetched = core.dispatch(listing_action, expected_revision=core.revision)
 
             # One listing, no station page behind it.
             self.assertEqual(1, len(opener.requests))
@@ -471,6 +469,18 @@ class RelayApplyCoordinatorIntegrationTests(unittest.TestCase):
             self.assertTrue(resource["models_observed_at"])
             self.assertGreater(fetched["revision"], revision_before)
             self.assertEqual(["model-a", "model-b"], fetched["action_summary"]["models"])
+
+            with patch("young_router.core.domains.providers_models.isolated_http_opener", return_value=opener):
+                for payload in ({"success": False, "data": []}, {"data": [{"detail": "non-model row"}]}):
+                    opener.payload = payload
+                    self.assertFalse(core.dispatch(listing_action)["action_summary"]["available"])
+                    self.assertEqual(resource, relay.snapshot()["accounts"][0]["resources"][0])
+                opener.payload = {"object": "list", "data": []}
+                self.assertTrue(core.dispatch(listing_action)["action_summary"]["available"])
+            account = relay.snapshot()["accounts"][0]
+            self.assertEqual([], account["resources"][0]["models"])
+            self.assertTrue(account["resources"][0]["models_observed_at"])
+            self.assertEqual("no_models", account["resource_error"])
 
     def test_one_press_is_one_listing_even_when_the_draft_moved_under_it(self) -> None:
         """A roster read carries no revision, so no rebase can list twice.
@@ -2269,7 +2279,7 @@ class LinkedEditResolvesFromTheKeyItAlreadyHolds(unittest.TestCase):
             self.assertTrue(result["applied"], result)
             # The key's own catalog read is the only station traffic this Apply
             # owes; reading the key list again is what made it slow.
-            gateway_reads = [call for call in http.calls if call[1] == "/api/user/models"]
+            gateway_reads = [call for call in http.calls if call[1] == "/v1/models"]
             self.assertEqual([], gateway_reads, http.calls)
 
     def test_a_reconciles_read_is_the_key_list_not_the_catalogs(self) -> None:
@@ -2316,7 +2326,7 @@ class LinkedEditResolvesFromTheKeyItAlreadyHolds(unittest.TestCase):
             # and did not pay for the catalogs, which answer a different
             # question and are what made a model add wait.
             self.assertIn(("GET", "/api/token/?p=1&size=100"), http.calls)
-            catalog_reads = [call for call in http.calls if call[1] == "/api/user/models"]
+            catalog_reads = [call for call in http.calls if call[1] == "/v1/models"]
             self.assertEqual([], catalog_reads, [c[1] for c in http.calls])
 
     def test_an_unfinished_draft_row_does_not_refuse_a_linked_apply(self) -> None:

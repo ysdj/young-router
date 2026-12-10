@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest import mock
+
 from hook_test_utils import *
 
 from young_router import runtime_store
@@ -1353,6 +1355,434 @@ class HookRoutingTests(HookTestCase):
             request_kwargs={},
         )
         self.assertEqual(filtered, [deployments[1]])
+
+    async def test_a_fallback_success_on_another_route_is_logged_as_success(
+        self,
+    ) -> None:
+        """The retry's close is a delivery; the failed attempt's verdict stays.
+
+        A fallback shares the turn's identifiers with the attempt that failed.
+        Treating every callback under those identifiers as that failure
+        suppressed the retry's success row (and its cooldown clear); treating
+        every one as success cleared the failed route's cooldown instead.  The
+        served route is what tells the two callbacks apart.
+        """
+
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        hooks._TERMINAL_FAILURE_REQUESTS.clear()
+        self.addCleanup(hooks._TERMINAL_FAILURE_REQUESTS.clear)
+        hook = hooks.YoungRouterHook()
+        failure = RuntimeError("upstream ended the turn without usable output")
+        failure.status_code = 503
+        failure.failed_deployment_id = "x-cheap"
+        setattr(failure, routing._FAILED_ATTEMPT_CALL_ID_ATTR, "call-failed")
+        turn_names = {
+            "model": "default-chat",
+            "litellm_trace_id": "turn-fallback-1",
+            "litellm_params": {"litellm_call_id": "call-failed"},
+        }
+        hooks._mark_terminal_failure_for_request(turn_names, failure)
+
+        def success(call_id: str, deployment_id: str) -> dict:
+            return {
+                "model": "default-chat",
+                "litellm_trace_id": "turn-fallback-1",
+                "litellm_params": {
+                    "model": f"openai/{deployment_id}",
+                    "litellm_call_id": call_id,
+                },
+                "model_info": {"id": deployment_id},
+                "stream": True,
+                "async_complete_streaming_response": True,
+            }
+
+        with mock.patch.object(
+            routing, "_record_deployment_success_for_cooldown"
+        ) as record:
+            await hook.async_log_success_event(
+                success("call-fallback-1", "x-pro"),
+                {"ok": True},
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
+            )
+            self.assertEqual(record.call_count, 1)
+            self.assertIs(
+                failure, hooks._peek_terminal_failure_for_request(turn_names)
+            )
+
+            # A retry of the same failed route is still a new call: its answer
+            # is a success and may clear the stale count.
+            record.reset_mock()
+            await hook.async_log_success_event(
+                success("call-retry-1", "x-cheap"),
+                {"ok": True},
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
+            )
+            self.assertEqual(record.call_count, 1)
+            self.assertIs(
+                failure, hooks._peek_terminal_failure_for_request(turn_names)
+            )
+
+            # The failed attempt's own close is not a delivery.  It consumes
+            # the verdict and leaves the cooldown it just earned in place.
+            record.reset_mock()
+            await hook.async_log_success_event(
+                success("call-failed", "x-cheap"),
+                {"ok": True},
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
+            )
+            self.assertEqual(record.call_count, 0)
+            self.assertIsNone(
+                hooks._peek_terminal_failure_for_request(turn_names)
+            )
+
+    async def test_a_delivered_answer_is_not_the_sibling_failure_it_raced(
+        self,
+    ) -> None:
+        """A hedge sibling's verdict must not turn the answer into a failure.
+
+        The sibling inherits the turn's request id and -- through the payload
+        metadata -- its call id, so an equal call id does not prove the verdict
+        belongs to this callback.  The route it names does.  Live 2026-12-10
+        10:49: the racing ``b1673a97`` sibling refused with 402 insufficient
+        balance at 10:48:35, the primary on ``54b5dd2c`` delivered 475k prompt
+        tokens at 10:49:40, and the delivered row was logged as the sibling's
+        402, so the youyangai account read as out of balance.
+        """
+
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        hooks._TERMINAL_FAILURE_REQUESTS.clear()
+        self.addCleanup(hooks._TERMINAL_FAILURE_REQUESTS.clear)
+        hook = hooks.YoungRouterHook()
+        sibling_failure = RuntimeError("insufficient balance")
+        sibling_failure.status_code = 402
+        sibling_failure.failed_deployment_id = "x-sibling"
+        setattr(
+            sibling_failure,
+            routing._FAILED_ATTEMPT_CALL_ID_ATTR,
+            "call-turn",
+        )
+        turn_names = {
+            "model": "default-chat",
+            "litellm_trace_id": "turn-hedged-1",
+            "litellm_params": {"litellm_call_id": "call-turn"},
+        }
+        hooks._mark_terminal_failure_for_request(turn_names, sibling_failure)
+
+        delivered = {
+            "model": "default-chat",
+            "litellm_trace_id": "turn-hedged-1",
+            "litellm_params": {
+                "model": "openai/x-main",
+                "litellm_call_id": "call-turn",
+            },
+            "model_info": {"id": "x-main"},
+            "stream": True,
+            "async_complete_streaming_response": True,
+        }
+        with mock.patch.object(
+            routing, "_record_deployment_success_for_cooldown"
+        ) as record:
+            await hook.async_log_success_event(
+                delivered,
+                {"ok": True},
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
+            )
+
+        # The answer is a delivery on its own route, and the sibling's verdict
+        # stays for the row that actually ended in it.
+        self.assertEqual(record.call_count, 1)
+        self.assertIs(
+            sibling_failure,
+            hooks._peek_terminal_failure_for_request(turn_names),
+        )
+
+    def test_a_racing_sibling_does_not_write_the_turn_terminal_failure(
+        self,
+    ) -> None:
+        """A sibling that dies before a head is not the turn's ending.
+
+        Its refusal is charged to its own route (the account really did answer
+        402) and closed on its own row by the dispatch that asked for it, but
+        the turn is still running on the attempt the client is reading.
+        """
+
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        hooks._TERMINAL_FAILURE_REQUESTS.clear()
+        self.addCleanup(hooks._TERMINAL_FAILURE_REQUESTS.clear)
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+            request = {
+                "model": "deepseek-v4.1-flash",
+                "request_id": "turn-hedged-sibling",
+                "litellm_trace_id": "turn-hedged-sibling",
+                "litellm_metadata": {"request_id": "turn-hedged-sibling"},
+                "litellm_params": {
+                    "model": "openai/deepseek-flash",
+                    "api_base": "https://api.deepseek.com/v1",
+                    "litellm_call_id": "call-turn",
+                },
+                "model_info": {"id": "x-sibling", "order": 1},
+                "stream": True,
+            }
+
+            def refusal() -> RuntimeError:
+                error = RuntimeError("insufficient balance")
+                error.status_code = 402
+                error.failed_deployment_id = "x-sibling"
+                error.failed_deployment_order = 1
+                return error
+
+            token = routing._CURRENT_HEAD_HEDGE_ATTEMPT.set(
+                {
+                    "request_id": "turn-hedged-sibling",
+                    "deployment_id": "x-main",
+                }
+            )
+            try:
+                routing._record_deployment_failure_for_cooldown(
+                    refusal(), request
+                )
+            finally:
+                routing._CURRENT_HEAD_HEDGE_ATTEMPT.reset(token)
+
+            # The sibling's route is still parked ...
+            self.assertEqual(
+                1, routing._DEPLOYMENT_COOLDOWNS["id:x-sibling"]["failures"]
+            )
+            # ... but the turn has not ended in the sibling's refusal.
+            self.assertIsNone(
+                hooks._peek_terminal_failure_for_request(request)
+            )
+
+            # A sibling that never selected a route has no row of its own to
+            # close; its refusal must not be filed on the turn's in-flight row
+            # either, or the attempt still on the client's stream would close
+            # with an error it never produced.
+            self.assertTrue(
+                hooks._track_recent_request(
+                    {
+                        "request_id": "turn-hedged-sibling",
+                        "status": "stream",
+                        "model": "deepseek-v4.1-flash",
+                    }
+                )
+            )
+            token = routing._CURRENT_HEAD_HEDGE_ATTEMPT.set(
+                {
+                    "request_id": "turn-hedged-sibling",
+                    "deployment_id": "x-main",
+                }
+            )
+            try:
+                self.assertFalse(
+                    routing._remember_failed_hop(refusal(), request)
+                )
+            finally:
+                routing._CURRENT_HEAD_HEDGE_ATTEMPT.reset(token)
+            self.assertFalse(
+                hooks._close_abandoned_recent_request("turn-hedged-sibling")
+            )
+            self.assertTrue(
+                hooks._settle_recent_request(
+                    "turn-hedged-sibling", "no_terminal_callback"
+                )
+            )
+
+            # The turn's own attempt does register its ending.
+            own_failure = refusal()
+            routing._record_deployment_failure_for_cooldown(
+                own_failure, request
+            )
+            self.assertIs(
+                own_failure,
+                hooks._peek_terminal_failure_for_request(request),
+            )
+
+            # A hedge that *won* the race is the turn from then on.  Its own
+            # later failure is read on the turn's context (the dispatch's
+            # context value is already reset) and must still register, even
+            # though the adopted request carries the hedge metadata flag.
+            adopted_failure = refusal()
+            routing._mark_terminal_failure_for_request(
+                {
+                    **request,
+                    "litellm_metadata": {
+                        **request["litellm_metadata"],
+                        hooks._streaming_module._HEAD_HEDGE_METADATA_KEY: True,
+                    },
+                },
+                adopted_failure,
+            )
+            self.assertIs(
+                adopted_failure,
+                hooks._peek_terminal_failure_for_request(request),
+            )
+
+    async def test_a_counted_route_failure_blocks_its_own_success_callback(
+        self,
+    ) -> None:
+        """The transport close after a fallback is not a delivery for that route.
+
+        ``upstream-stream-incomplete`` is recorded as a route failure, the proxy
+        starts a fallback, and the failed attempt's iterator closes normally.
+        LiteLLM's success callback then ran and cleared the failure 60 ms later
+        (live 2026-12-10 03:25, gemini-4-neon on the order-0 relay), so the next
+        turn selected the same route and waited again.  Recording the failure
+        must reserve that attempt's success callback as well.
+        """
+
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        hooks._TERMINAL_FAILURE_REQUESTS.clear()
+        self.addCleanup(hooks._TERMINAL_FAILURE_REQUESTS.clear)
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(routing._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+            request = {
+                "model": "default-chat",
+                "litellm_trace_id": "turn-counted-failure",
+                "litellm_params": {
+                    "model": "openai/x-cheap",
+                    "api_base": "https://cheap.example.test/v1",
+                    "litellm_call_id": "call-failed-counted",
+                },
+                "model_info": {"id": "x-cheap"},
+                "stream": True,
+            }
+            failure = RuntimeError(
+                "responses stream incomplete: response.completed without usable output"
+            )
+            failure.status_code = 500
+            failure.failed_deployment_id = "x-cheap"
+            failure.failed_deployment_order = 0
+
+            routing._record_deployment_failure_for_cooldown(failure, request)
+            self.assertIs(
+                failure, hooks._peek_terminal_failure_for_request(request)
+            )
+            self.assertEqual(
+                1, routing._DEPLOYMENT_COOLDOWNS["id:x-cheap"]["failures"]
+            )
+
+            hook = hooks.YoungRouterHook()
+            await hook.async_log_success_event(
+                {
+                    **request,
+                    "async_complete_streaming_response": True,
+                },
+                {"ok": True},
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
+            )
+
+            # The failed attempt's normal close did not clear the count.
+            self.assertEqual(
+                1, routing._DEPLOYMENT_COOLDOWNS["id:x-cheap"]["failures"]
+            )
+            self.assertIsNone(
+                hooks._peek_terminal_failure_for_request(request)
+            )
+
+    async def test_a_client_cancelled_attempt_does_not_clear_the_route_failure_count(
+        self,
+    ) -> None:
+        """A reader leaving is not a delivery, even though the socket closes.
+
+        The cancellation path settles the row as ``client_disconnect``; the
+        transport then closes normally and LiteLLM runs the success callback.
+        Treating that close as an answer logged a success and cleared the
+        failed route's count (live 2026-12-10 03:31 on the order-0 gemini
+        route), so the next turn selected it and waited again.
+        """
+
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        hooks._CLIENT_CANCELLED_REQUESTS.clear()
+        self.addCleanup(hooks._CLIENT_CANCELLED_REQUESTS.clear)
+        hooks._track_recent_request(
+            {
+                "request_id": "turn-client-stopped",
+                "status": "stream",
+                "model": "default-chat",
+            }
+        )
+        self.assertTrue(
+            hooks._settle_recent_request(
+                "turn-client-stopped", "client_disconnect"
+            )
+        )
+        self.assertTrue(
+            hooks._request_was_client_cancelled("turn-client-stopped")
+        )
+
+        hook = hooks.YoungRouterHook()
+        request = {
+            "model": "default-chat",
+            "request_id": "turn-client-stopped",
+            "litellm_params": {
+                "model": "openai/x-cheap",
+                "litellm_call_id": "call-stopped",
+            },
+            "model_info": {"id": "x-cheap"},
+            "stream": True,
+            "async_complete_streaming_response": True,
+        }
+        with mock.patch.object(
+            routing, "_record_deployment_success_for_cooldown"
+        ) as record:
+            await hook.async_log_success_event(
+                request,
+                {"ok": True},
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
+            )
+            self.assertEqual(0, record.call_count)
+
+    def test_only_a_client_stop_marks_an_attempt_cancelled(self) -> None:
+        hooks, _ = load_hook_module()
+        hooks._CLIENT_CANCELLED_REQUESTS.clear()
+        self.addCleanup(hooks._CLIENT_CANCELLED_REQUESTS.clear)
+        hooks._remember_client_cancelled_request("turn-expiring", now=100.0)
+        self.assertTrue(
+            hooks._request_was_client_cancelled("turn-expiring", now=160.0)
+        )
+        self.assertFalse(
+            hooks._request_was_client_cancelled("turn-expiring", now=1_001.0)
+        )
+
+        hooks._track_recent_request(
+            {
+                "request_id": "turn-reloaded",
+                "status": "stream",
+                "model": "default-chat",
+            }
+        )
+        self.assertTrue(
+            hooks._settle_recent_request("turn-reloaded", "worker_reload")
+        )
+        self.assertFalse(hooks._request_was_client_cancelled("turn-reloaded"))
 
     async def test_stream_start_does_not_clear_deployment_cooldown(self) -> None:
         hooks, _ = load_hook_module()
@@ -4126,6 +4556,129 @@ class HookRoutingTests(HookTestCase):
 
         self.assertTrue(hooks._is_image_parameter_or_capability_bad_request_error(exc))
 
+    def test_a_standalone_images_content_refusal_belongs_to_its_route(self) -> None:
+        """An Images refusal is that deployment's verdict on the picture it drew.
+
+        Live 2026-12-09 07:05: ``wawapii`` answered ``/v1/images/edits`` with a
+        content-policy 400 while ``flux-code`` of the same order stood healthy,
+        and the walk ended on the refusal ("No fallback was attempted") because
+        its exception class is the chat wire's terminal policy stop.  A chat or
+        Responses turn keeps that reading: there the refusal is about the prompt
+        the caller sent, and every route answers the same bytes.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+
+        # The installed litellm's own shape: the guard class subclasses the 400
+        # it is reported as, which is the ancestor the walk keeps.
+        class BadRequestError(RuntimeError):
+            status_code = 400
+
+        class ContentPolicyViolationError(BadRequestError):
+            pass
+
+        refusal = ContentPolicyViolationError(
+            "this request may violate our content policy, so we're unable to "
+            "generate a response at this time."
+        )
+        # The Images wire names the call type on the attempt, so the walk can
+        # tell the two readings apart.
+        self.assertTrue(
+            hooks._is_images_route_scoped_content_refusal(
+                refusal, {"model": "probe-image"}, "aimage_edit"
+            )
+        )
+        self.assertFalse(
+            hooks._is_images_route_scoped_content_refusal(
+                refusal, {"model": "probe-chat"}, "acompletion"
+            )
+        )
+
+        # A plain 400 on the same wire is not the guard's verdict: a parameter
+        # this route cannot take leaves the route-scoped reading alone.
+        bad_field = RuntimeError("invalid_request_error: unknown field 'quality'")
+        bad_field.status_code = 400
+        self.assertFalse(
+            hooks._is_images_route_scoped_content_refusal(
+                bad_field, {"model": "probe-image"}, "aimage_edit"
+            )
+        )
+
+        outcome = {
+            "ok": False,
+            "kind": "ContentPolicyViolationError",
+            "classes": [cls.__name__ for cls in type(refusal).__mro__],
+        }
+        # The walk reads this class list as the attempt's terminality.  The
+        # replacement keeps the exception's own 400 ancestor -- its retry policy
+        # is the operator's ``BadRequestErrorRetries`` -- and drops only the
+        # guard class, so the sibling is asked and the caller still receives
+        # this exception's own sentence once every candidate has answered.
+        self.assertEqual(
+            hooks._images_route_refusal_walk_classification(
+                refusal, outcome, {"model": "probe-image"}, "aimage_edit"
+            ),
+            {
+                "kind": "BadRequestError",
+                "classes": [
+                    name
+                    for name in outcome["classes"]
+                    if name not in ("ContentPolicyViolationError", "ModerationError")
+                ],
+            },
+        )
+        self.assertIsNone(
+            hooks._images_route_refusal_walk_classification(
+                refusal, outcome, {"model": "probe-chat"}, "acompletion"
+            )
+        )
+
+        # A guard class with no 400 ancestor reports a plain API error rather
+        # than inventing a retry policy the exception never had.
+        class ModerationError(RuntimeError):
+            status_code = 400
+
+        moderation = ModerationError("blocked")
+        self.assertEqual(
+            hooks._images_route_refusal_walk_classification(
+                moderation,
+                {"classes": [cls.__name__ for cls in type(moderation).__mro__]},
+                {"model": "probe-image"},
+                "aimage_edit",
+            ),
+            {
+                "kind": "APIError",
+                "classes": ["RuntimeError", "Exception", "BaseException", "object"],
+            },
+        )
+
+    def test_a_chinese_content_refusal_is_named_as_the_route_guard(self) -> None:
+        """The refusal language this LiteLLM build has no marker for.
+
+        Live 2026-12-09 08:50: sisct2 answered 400 "非常抱歉，生成的图片可能违反了
+        关于与第三方内容相似性的防护限制…" and the trace called it
+        ``image-parameter-or-capability-bad-request`` -- a label that sends the
+        reader to the request's ``size`` although the route had refused the
+        generated picture.  The sentence names neither a parameter nor a
+        capability, so it is read as the content guard it is.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+        exc = RuntimeError(
+            "litellm.BadRequestError: OpenAIException - 非常抱歉，生成的图片可能"
+            "违反了关于与第三方内容相似性的防护限制。如果你认为此判断有误，请重试"
+            "或修改提示语。 image invalid_request_error "
+            "{'code': 'upstream_text_reply', 'type': 'invalid_request_error'}"
+        )
+        exc.status_code = 400
+
+        self.assertTrue(hooks._is_content_safeguard_refusal_error(exc))
+        self.assertFalse(hooks._is_image_parameter_or_capability_bad_request_error(exc))
+        self.assertEqual(
+            hooks._trace_exception(exc)["reason"],
+            "terminal-prompt-or-policy",
+        )
+
     def test_responses_schema_bad_request_is_not_deployment_failover(self) -> None:
         hooks, _proxy_server = load_hook_module()
         exc = RuntimeError(
@@ -4148,6 +4701,195 @@ class HookRoutingTests(HookTestCase):
             hooks._trace_exception(exc)["reason"],
             "responses-schema-unsupported",
         )
+
+    def test_agent_message_handoff_refusal_is_repaired_as_a_user_message(
+        self,
+    ) -> None:
+        """A route refusing Codex's hand-off item gets the same text as a message.
+
+        Live 2026-12-10: ``hanbao`` answered 400 ``request field input must be
+        a string.`` to a Codex replay on its Responses wire.  A minimal probe
+        showed it accepts ordinary message lists, images and ``tool_search``;
+        the item it refused was ``agent_message``.  The repair keeps the same
+        route and wire and sends the visible envelope plus its plaintext task
+        as a standard user message.  OpenAI-minted ciphertext cannot be read
+        here and is dropped rather than sent as an opaque blob.
+        """
+
+        hooks, _ = load_hook_module()
+        request = {
+            "model": "deepseek-v4.1-flash",
+            "call_type": "aresponses",
+            "input": [
+                {
+                    "type": "agent_message",
+                    "id": "amsg_plain",
+                    "author": "/root",
+                    "recipient": "/root/child",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Message Type: NEW_TASK\nTask name: "
+                            "/root/child\nSender: /root\nPayload:\n",
+                        },
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": "Run the digest test.",
+                        },
+                    ],
+                },
+                {
+                    "type": "agent_message",
+                    "id": "amsg_ciphertext",
+                    "content": [
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": "gAAAAA-opaque-ciphertext",
+                        }
+                    ],
+                },
+                {"type": "message", "role": "user", "content": "hello"},
+            ],
+            "stream": True,
+            "litellm_params": {"api_base": "https://hanbao.party/v1"},
+            "model_info": {"id": "hanbao-route", "provider": "hanbao"},
+            "_young_router_upstream_url_surface": "openai/responses",
+        }
+        error = RuntimeError(
+            "litellm.BadRequestError: OpenAIException - request field input "
+            "must be a string. {'message': 'request field input must be a "
+            "string.', 'type': 'invalid_request_error'}"
+        )
+        error.status_code = 400
+
+        self.assertTrue(hooks._is_agent_message_item_refused_error(error))
+        # This is a hand-off item refusal, not a Responses schema verdict:
+        # the route keeps its wire instead of being switched to Chat.
+        self.assertFalse(hooks._is_responses_schema_unsupported_error(error))
+        self.assertFalse(
+            hooks._is_current_upstream_surface_incompatible_error(error, request)
+        )
+        self.assertTrue(hooks._is_deployment_compatible_bad_request_error(error))
+        self.assertEqual(
+            hooks._trace_exception(error)["reason"],
+            "upstream-compatible-bad-request",
+        )
+
+        self.assertTrue(hooks._strip_unsupported_agent_messages(request, error))
+        converted = request["input"][0]
+        self.assertEqual(converted["type"], "message")
+        self.assertEqual(converted["role"], "user")
+        self.assertEqual(converted["id"], "amsg_plain")
+        self.assertEqual(
+            [part["type"] for part in converted["content"]],
+            ["input_text", "input_text"],
+        )
+        self.assertIn("Task name: /root/child", json.dumps(converted))
+        self.assertIn("Run the digest test.", json.dumps(converted))
+        self.assertNotIn("agent_message", json.dumps(request["input"]))
+        self.assertNotIn("gAAAAA-opaque-ciphertext", json.dumps(request))
+        stats = request["litellm_metadata"][
+            hooks._AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY
+        ]
+        self.assertEqual(stats["converted"], 1)
+        self.assertEqual(stats["dropped_empty"], 1)
+        self.assertEqual(stats["dropped_encrypted_parts"], 1)
+        # The repair is per turn: a second refusal does not buy another resend.
+        self.assertFalse(hooks._strip_unsupported_agent_messages(request, error))
+
+    async def test_agent_message_refusal_retries_through_the_replay_wrapper(
+        self,
+    ) -> None:
+        """A refused hand-off is converted before the same call is replayed.
+
+        The pre-call hook covers the normal deployment path; this wrapper is
+        the backstop for a request that reached a provider without that hook
+        (an unknown host, a direct bridge).  It must convert in place and call
+        the same route again, not mark a surface failover.
+        """
+
+        hooks, _ = load_hook_module()
+        request = {
+            "model": "deepseek-v4.1-flash",
+            "call_type": "aresponses",
+            "input": [
+                {
+                    "type": "agent_message",
+                    "id": "amsg_1",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Message Type: NEW_TASK\nPayload:\n",
+                        },
+                        {
+                            "type": "encrypted_content",
+                            "encrypted_content": "Run the digest test.",
+                        },
+                    ],
+                }
+            ],
+            "litellm_params": {"api_base": "https://hanbao.party/v1"},
+            "model_info": {"id": "hanbao-route", "provider": "hanbao"},
+        }
+        seen = []
+
+        async def call():
+            seen.append(request["input"][0]["type"])
+            if len(seen) == 1:
+                error = RuntimeError(
+                    "litellm.BadRequestError: OpenAIException - request "
+                    "field input must be a string. {'message': 'request "
+                    "field input must be a string.', 'type': "
+                    "'invalid_request_error'}"
+                )
+                error.status_code = 400
+                raise error
+            return {"ok": True}
+
+        result = await hooks._reasoning_replay_module.call_with_replay_repair(
+            call,
+            request,
+        )
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(seen, ["agent_message", "message"])
+        self.assertNotIn("agent_message", json.dumps(request["input"]))
+        self.assertIn("Run the digest test.", json.dumps(request["input"]))
+
+    def test_message_content_string_refusal_is_not_a_responses_schema_error(
+        self,
+    ) -> None:
+        """A message's ``content`` refusal keeps its own reading.
+
+        A text-only DeepSeek route refuses an array ``content`` with ``input
+        content must be a string``.  That names the content field of one
+        message, not the Responses top-level ``input``; reading it as the
+        Responses schema would stop the generic compatibility failover from
+        advancing to a sibling that can answer the same conversation.
+        """
+
+        hooks, _ = load_hook_module()
+        exc = RuntimeError(
+            "litellm.BadRequestError: OpenAIException - input content must "
+            "be a string. {'message': 'input content must be a string.', "
+            "'type': 'invalid_request_error'}"
+        )
+        exc.status_code = 400
+
+        self.assertFalse(hooks._is_responses_schema_unsupported_error(exc))
+        self.assertTrue(hooks._is_deployment_compatible_bad_request_error(exc))
+        self.assertTrue(hooks._is_priority_deployment_failover_error(exc))
+        self.assertEqual(
+            hooks._trace_exception(exc)["reason"],
+            "upstream-compatible-bad-request",
+        )
+
+        bare = RuntimeError(
+            "InternalError.Algo.InvalidParameter: input content must be a "
+            "string."
+        )
+        bare.status_code = 400
+        self.assertFalse(hooks._is_responses_schema_unsupported_error(bare))
 
     def test_ssl_verification_error_is_fallback_eligible(self) -> None:
         hooks, _proxy_server = load_hook_module()
@@ -5383,9 +6125,9 @@ class HookRoutingTests(HookTestCase):
     def test_an_upstream_queue_is_not_a_rejected_session(self) -> None:
         """A queued model is a wait, not a refused credential.
 
-        Qoder's CN gateway answers ``HTTP 403`` with its own queue envelope
-        (``code 10605``, ``isQueued: true``, ``queueCount``,
-        ``retryAfterSeconds``) while the account and the key are fine.  Read by
+        A gateway can answer ``HTTP 403`` with its own queue envelope
+        (``isQueued: true``, ``queueCount``, ``retryAfterSeconds``) while the
+        account and the key are fine.  Read by
         the 403 marker this became ``upstream-session-rejected``: a healthy
         route was cooled down for the whole of its backlog, and every row of
         the turn said 上游会话被拒绝 while Codex showed 正在思考 and retried every
@@ -5396,7 +6138,7 @@ class HookRoutingTests(HookTestCase):
 
         envelope = (
             "litellm.BadGatewayError: OpenAIException - 上游信封错误: http 403 "
-            '{"code":"403","message":"{\\"code\\":\\"10605\\",'
+            '{"code":"403","message":"{\\"code\\":\\"429\\",'
             '\\"message\\":\\"{\\\\"isqueued\\\\":true,'
             '\\\\"modelkey\\\\":\\\\"hmodel\\\\",'
             '\\\\"queuecount\\\\":9031,\\\\"queuetype\\\\":\\\\"p3\\\\",'
@@ -5449,7 +6191,7 @@ class HookRoutingTests(HookTestCase):
         # The bundled adapter states the same fact in words once the body is
         # gone; the queue reading may not depend on the escaped JSON spelling.
         worker_sentence = RuntimeError(
-            "qoder upstream queued: (queuecount 9031); retry after 30s"
+            "upstream queued: (queuecount 9031); retry after 30s"
         )
         self.assertTrue(hooks._is_upstream_queue_wait_error(worker_sentence))
         self.assertEqual(30.0, hooks._upstream_queue_wait_seconds(worker_sentence))

@@ -25,7 +25,7 @@ class OurFreeModelPackagingTests(unittest.TestCase):
             "src/core/runtime.js",
             "src/o2a/assets/ofm-agent-context.txt",
             "vendor/channel-pack/pack.js",
-            "vendor/channel-pack/qoder-auth-wasm.wasm",
+            "vendor/channel-pack/runtime-auth-wasm.wasm",
             "node_modules/@deepseek-ai/dsh-llm/index.js",
         )
         with tempfile.TemporaryDirectory() as directory:

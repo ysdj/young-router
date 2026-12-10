@@ -27,59 +27,25 @@ if str(_SCRIPT_DIR) not in sys.path:
 from update_common import UpdateError, request_bytes
 
 
-REPOSITORY = "https://github.com/vahapogut/antigravity-add-model.git"
-DEFAULT_REF = "main"
+DEFAULT_REVISION = "c579d76d7c49159d2469b24eb4886970a3a060d8"
 DEFAULT_TIMEOUT_SECONDS = 300
 USER_AGENT = "Young-Router/antigravity-add-model-build"
 STAGED_MARKER = "young-router-staged-upstream.json"
 REVISION_ENV = "ANTIGRAVITY_ADD_MODEL_REVISION"
-REPOSITORY_ENV = "ANTIGRAVITY_ADD_MODEL_SOURCE_URL"
 ARCHIVE_ENV = "ANTIGRAVITY_ADD_MODEL_ARCHIVE_URL"
-REF_ENV = "ANTIGRAVITY_ADD_MODEL_REF"
 
 PICKER_SOURCE = _SCRIPT_DIR / "antigravity_proxy"
 
 REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 
 
-def _env(name: str, default: str) -> str:
-    value = os.environ.get(name, "").strip()
-    return value or default
+def upstream_revision() -> str:
+    """Build against the commit reviewed with the local protocol patch."""
 
-
-def latest_revision(repository: str = REPOSITORY, ref: str = DEFAULT_REF, *, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> str:
-    """Resolve the current commit of ``ref`` without using the GitHub API.
-
-    The API is rate limited per address; ``git ls-remote`` is the same remote
-    the stager downloads and has no such budget.  The answer is the commit,
-    not the branch name: a branch can move between the check and the download.
-    """
-
-    configured = os.environ.get(REVISION_ENV, "").strip()
-    if configured:
-        if not REVISION_PATTERN.fullmatch(configured):
-            raise UpdateError(f"{REVISION_ENV} is not a full git commit")
-        return configured
-    result = subprocess.run(
-        ["git", "ls-remote", "--heads", repository, f"refs/heads/{ref}"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip().splitlines()
-        raise UpdateError(
-            "Could not list the antigravity-add-model upstream: "
-            + (detail[-1] if detail else f"git exited {result.returncode}")
-        )
-    for line in result.stdout.splitlines():
-        revision, _, reference = line.partition("\t")
-        if reference.strip() == f"refs/heads/{ref}" and REVISION_PATTERN.fullmatch(revision.strip()):
-            return revision.strip()
-    raise UpdateError(f"antigravity-add-model has no commit on refs/heads/{ref}")
+    revision = os.environ.get(REVISION_ENV, "").strip() or DEFAULT_REVISION
+    if not REVISION_PATTERN.fullmatch(revision):
+        raise UpdateError(f"{REVISION_ENV} is not a full git commit")
+    return revision
 
 
 def _archive_url(revision: str) -> str:
@@ -182,7 +148,8 @@ def _build(source: Path, output: Path, *, timeout: int) -> None:
     with tempfile.TemporaryDirectory(prefix="compile-", dir=source) as temp:
         work = Path(temp)
         shutil.copytree(source / "src", work / "src")
-        shutil.copy2(PICKER_SOURCE / "nativePicker.ts", work / "src/proxy/nativePicker.ts")
+        for name in ("nativePicker.ts", "toolTranscript.ts", "planner.ts"):
+            shutil.copy2(PICKER_SOURCE / name, work / "src/proxy" / name)
         # Apply only to the temporary upstream proxy source, never to a client or a cache hit.
         _run(["git", "apply", str(PICKER_SOURCE / "upstream.diff")], work, timeout=timeout,
              env={**os.environ, "GIT_CEILING_DIRECTORIES": str(source)})
@@ -210,7 +177,7 @@ def stage(output: Path, *, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> int:
     cache = output.with_name(output.name + "-source")
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
-        revision = latest_revision(_env(REPOSITORY_ENV, REPOSITORY), _env(REF_ENV, DEFAULT_REF), timeout=timeout)
+        revision = upstream_revision()
         _prepare_source(cache, revision, timeout=timeout)
         _build(cache, output, timeout=timeout)
     except (UpdateError, OSError, subprocess.SubprocessError, tarfile.TarError) as exc:

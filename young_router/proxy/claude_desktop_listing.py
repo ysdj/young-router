@@ -538,6 +538,7 @@ def install_patch() -> None:
         models: Any,
         display_names: Mapping[str, str] | None = None,
         listed_ids: Mapping[str, str] | None = None,
+        **kwargs: Any,
     ) -> Any:
         if _GENERATION_FILTER_ACTIVE.get():
             models = [
@@ -545,7 +546,16 @@ def install_patch() -> None:
                 for row in models
                 if not _listing_row_serves_generation(row)
             ]
-        response = original(models, display_names or {}, listed_ids or {})
+        # LiteLLM 1.113.1 added ``descriptions=`` as a keyword-only argument to
+        # this builder (it forwards the admin-configured description map to
+        # ``_anthropic_model_entry``).  Forward whatever the caller passed so a
+        # listing request does not fail with a TypeError on either version --
+        # live 2026-12-10 09:36:44: every ``GET /v1/models`` answered 500 with
+        # "patched() got an unexpected keyword argument 'descriptions'" and the
+        # Antigravity/Claude apps lost their model picker.
+        response = original(
+            models, display_names or {}, listed_ids or {}, **kwargs
+        )
         if not isinstance(response, Mapping):
             return response
         response = with_published_windows(response)

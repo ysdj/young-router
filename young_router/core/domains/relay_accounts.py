@@ -83,6 +83,42 @@ MAX_PENDING_CLEANUPS = MAX_ACCOUNTS
 # one per account, with the same ceiling as the rows themselves.
 MAX_REMOVED_ROWS = MAX_ACCOUNTS + MAX_STATIONS
 MAX_PENDING_OPERATIONS = 512
+# How many remote API-key creates one Apply pass may send.
+#
+# A station mints keys under a budget of its own, and the budget is per account
+# and per hour: the upstream limit is 60, and a sub2api fork adds a create ban
+# once its own count is spent.  One pass used to send every staged create, so a
+# first automatic layout of twenty-four groups fired twenty-four POSTs in a
+# couple of seconds -- measured on ai.api-server.cc (2026-12-10) as ten keys in
+# fourteen seconds, then 429 ``API_KEY_CREATE_RATE_LIMITED``, then
+# ``API_KEY_CREATE_BANNED``.  This ceiling is a fraction of the hourly budget so
+# that a large first layout arrives over several passes instead of spending the
+# account's whole allowance at once; the creates a pass leaves behind stay
+# staged and the next Apply continues them.
+MAX_CREATES_PER_APPLY = 5
+#: How many times one journaled create may be reconciled before it is written
+#: off.  A lost response leaves a create that may or may not exist on the
+#: station: read the key list, and if the key is not there after this many
+#: reads, it never was.  Keeping it pending forever is not caution, it is a
+#: journal entry nothing can ever resolve -- measured on ai.api-server.cc
+#: (2026-12-10) as seventy-five entries that survived every later Apply.
+MAX_CREATE_RECONCILES = 3
+#: How many times one journaled operation may be *sent* before it is written
+#: off.  A send that raised without an answer may have landed, so the first few
+#: go on to reconciliation; a station that keeps refusing this one operation is
+#: not an unknown answer, it is a no, and the journal stops carrying it.
+MAX_OPERATION_SENDS = 3
+
+# How long one refused create keeps its batch from being sent again.
+#
+# A rate limit states its own window when it can, and that value wins.  When it
+# does not, this is the pause: the upstream budget refills over an hour, so
+# retrying inside minutes only spends more of it.  A ban is not a window -- it
+# lasts until an administrator lifts it -- so it is stamped far enough out that
+# the unattended alignment stops asking, and the pane's own Apply clears the
+# stamp once a person asks again.
+DEFAULT_CREATE_REFUSAL_SECONDS = 15 * 60
+CREATE_BANNED_SECONDS = 24 * 60 * 60
 MAX_MODELS = 512
 MAX_RESOURCES = 256
 MAX_RESOURCE_ID = 128
@@ -105,7 +141,7 @@ REQUEST_TIMEOUT_SECONDS = 12.0
 READ_ATTEMPT_SECONDS = (2.0, 3.0, 4.0)
 # Documentary reads — the balance, the session probe, the per-group rate
 # table that sits on top of the group list, and a single key's own gateway
-# catalog (the fallback for a group the station's channel page omits) — never
+# catalog — never
 # hold a refresh's round trip: one short attempt answers them, and a station
 # that stalls on one loses only that summary, never the key list the refresh is
 # for.
@@ -117,12 +153,7 @@ OPTIONAL_READ_PATHS = frozenset(
         "/api/v1/user/profile",
         "/api/v1/auth/me",
         "/api/v1/groups/rates",
-        # One group's own model list: the key list is the refresh's reason to
-        # run, and a station stalled on this companion read keeps the union
-        # catalog instead of losing the keys it belongs to.
-        "/api/user/models",
-        # A key's own catalog is optional by construction: a stalled read keeps
-        # the model list that key already has instead of failing the refresh.
+        # A stalled catalog does not fail the entire key refresh.
         "/v1/models",
     }
 )
@@ -130,17 +161,8 @@ OPTIONAL_READ_PATHS = frozenset(
 # slow account cannot create an unbounded number of sockets or overwhelm the
 # upstream dashboard while still finishing the common refresh in parallel.
 RESOURCE_REFRESH_MAX_WORKERS = 8
-# How long one key's own catalog answers for before a sub2api refresh asks that
-# key again.  The channel page is the cheap producer of a group's models, but a
-# deployment may answer it with no groups at all -- every sub2api station this
-# app has synced answers `{"code":0,"data":[]}` to `/api/v1/channels/available`
-# for an ordinary account -- and then a stored list was the only thing left and
-# was served forever.  分组管理 listed `kimi-k3.1-pro` for a key whose own
-# `/v1/models` no longer served it while 获取模型 on that key listed the eight it
-# did; the station refused the ninth with `model_not_found`, and an import from
-# the sheet's list wrote a route that could only fail.  A window keeps an
-# ordinary pane refresh at no extra reads while the catalog still ages out;
-# 刷新 (`force`) asks every key at once.
+# An ordinary refresh reuses a key's own answer within this window. 刷新
+# (`force`) asks again, even if the key already answered with an empty list.
 KEY_CATALOG_REUSE_SECONDS = 30 * 60
 DETECTION_RESPONSE_BYTES = 64 * 1024
 DETECTION_TIMEOUT_SECONDS = 3.0
@@ -193,6 +215,33 @@ class RelaySessionRejectedError(RelayAccountsError):
 
     def __init__(self) -> None:
         super().__init__("Relay login has expired")
+
+
+class RelayOperationRefusedError(RelayAccountsError):
+    """The station answered, and refused this one write.
+
+    A refusal is the station's own decision, not an ambiguous transport result:
+    a rate-limited create (429 ``API_KEY_CREATE_RATE_LIMITED``) and an account
+    the station has stopped minting keys for (403 ``API_KEY_CREATE_BANNED``,
+    "账号异常，请联系管理员解封") both answer with a reason.  Nothing about the
+    request changes by sending it again, so a batch that treats this like a
+    dropped connection re-sends every remaining create into the same wall --
+    which is what turned one refusal into 61 journaled creates and the ban that
+    followed them.
+
+    ``code`` is the station's own error code when it named one, and
+    ``retry_after`` is the pause the station asked for, in seconds, when it
+    stated one.
+    """
+
+    def __init__(self, code: str = "", retry_after: float = 0.0) -> None:
+        super().__init__("Relay refused the operation")
+        self.code = code
+        self.retry_after = retry_after
+
+    @property
+    def banned(self) -> bool:
+        return self.code == "API_KEY_CREATE_BANNED"
 
 
 class _RelayReadSuperseded(RelayAccountsError):
@@ -284,6 +333,18 @@ class RelayLoginCoordinationError(RelayLoginRefusedError):
 
 class RelayPasswordRejectedError(RelayAccountsError):
     """The station answered the login request and did not accept the credential."""
+
+
+class RelayLoginIdentityError(RelayAccountsError):
+    """The station refused the shape of the sign-in identity, not the password.
+
+    sub2api signs in by email and validates that field before it looks at
+    anything else, so an account name where an address belongs is answered 400
+    with a field-validation sentence.  The distinction matters to the caller: a
+    rejected password is a credential verdict worth backing off from, while this
+    is a request this app can fix by asking for the address, and the station
+    never judged the account at all.
+    """
 
 
 def _runtime_root(value: Path | str | None) -> Path:
@@ -646,6 +707,12 @@ def _station_user_id(value: object) -> str:
     if not result or len(result) > MAX_STATION_USER_ID or not result.isdigit():
         return ""
     return result
+
+
+def _station_account_headers(station_type: object, user_id: object) -> dict[str, str]:
+    if station_type == "newapi" and (resolved := _station_user_id(user_id)):
+        return {"New-Api-User": resolved}
+    return {}
 
 
 def _resource_id(value: object) -> str:
@@ -1109,6 +1176,12 @@ def _pending_operation(raw: Mapping[str, Any]) -> dict[str, Any]:
     remote_resource_id = raw.get("remote_resource_id")
     if remote_resource_id:
         result["remote_resource_id"] = _resource_id(remote_resource_id)
+    reconciles = raw.get("reconciles")
+    if type(reconciles) is int and reconciles > 0:
+        result["reconciles"] = min(reconciles, MAX_CREATE_RECONCILES)
+    sends = raw.get("sends")
+    if type(sends) is int and sends > 0:
+        result["sends"] = min(sends, MAX_OPERATION_SENDS)
     if raw.get("automatic_grouping") is True:
         result["automatic_grouping"] = True
     error = raw.get("error")
@@ -1145,23 +1218,50 @@ def _raise_login_refusal(exc: urllib.error.HTTPError) -> None:
     next step for the user, so the code the station sent is named when this app
     knows it, and the generic refusal covers everything else -- never "the
     password is wrong" when the station said otherwise.
+
+    One more answer belongs here because it is not a credential verdict: a
+    station that signs in by email answers a bare account name with 400 and a
+    field-validation sentence.  Reported as "the username or password is
+    invalid" it sends the person to retype a password the station never read.
     """
 
     code = ""
+    message = ""
     try:
         body = exc.read(MAX_RESPONSE_BYTES + 1)
         payload = json.loads(body.decode("utf-8"))
         if isinstance(payload, Mapping):
             code = str(payload.get("code", "")).strip().upper()
+            raw_message = payload.get("message")
+            message = raw_message if isinstance(raw_message, str) else ""
     except Exception:
         code = ""
     if code == "AUTH_SESSION_LIMIT":
         raise RelaySessionLimitError() from None
     if code in {"AUTH_2FA_REQUIRED", "AUTH_TOTP_REQUIRED"}:
         raise RelayPasswordRejectedError("Relay login requires verification") from None
+    if _login_refusal_names_the_email_field(exc, message):
+        raise RelayLoginIdentityError("Relay login needs an email address") from None
     if exc.code in {401, 403}:
         raise RelayPasswordRejectedError("Relay username or password is invalid") from None
     raise RelayAccountsError("Relay returned an unsuccessful login response") from None
+
+
+def _login_refusal_names_the_email_field(exc: urllib.error.HTTPError, message: str) -> bool:
+    """Whether the station refused the shape of the identity, not the password.
+
+    sub2api validates its login body with a struct tag, so a name where an
+    address belongs comes back as a 400 whose message names the ``email`` tag
+    (``Key: 'LoginRequest.Email' Error:Field validation for 'Email' failed on the
+    'email' tag``).  The test is deliberately about that sentence rather than
+    about every 400: a fork may refuse for other reasons, and only this one is
+    answered by typing an address.
+    """
+
+    if exc.code != 400 or not message:
+        return False
+    lowered = message.casefold()
+    return "email" in lowered and ("validation" in lowered or "tag" in lowered)
 
 
 # What a New API fork writes when the session it was shown is not accepted.
@@ -1216,7 +1316,7 @@ def _rejects_account_header(payload: Mapping[str, Any]) -> bool:
 
 def _reject_relay_response(error: urllib.error.HTTPError) -> None:
     payload = None
-    if error.code in {400, 401, 403}:
+    if error.code in {400, 401, 403, 429}:
         try:
             body = error.read(MAX_RESPONSE_BYTES + 1)
             payload = json.loads(body) if body else {}
@@ -1227,9 +1327,80 @@ def _reject_relay_response(error: urllib.error.HTTPError) -> None:
     if isinstance(payload, Mapping):
         if _rejects_account_header(payload):
             raise RelayAccountsError("Relay rejected the account header") from None
+        refusal = _payload_operation_refusal(error, payload)
+        if refusal is not None:
+            raise refusal
         if error.code == 401 or _payload_refuses_session(payload):
             raise RelaySessionRejectedError() from None
     raise RelayAccountsError("Relay request was rejected") from None
+
+
+#: The station's own codes for "not this write, and not now".  A fork adds these
+#: on top of the upstream rate limit: ``API_KEY_CREATE_RATE_LIMITED`` is a 429
+#: with a stated window, and ``API_KEY_CREATE_BANNED`` is a 403 the fork answers
+#: with "账号异常，请联系管理员解封" once its own create budget was spent.  Both
+#: are decisions, so neither is retried by the batch that met one.
+_OPERATION_REFUSAL_CODES = frozenset({"API_KEY_CREATE_RATE_LIMITED", "API_KEY_CREATE_BANNED"})
+
+
+def _payload_operation_refusal(
+    error: urllib.error.HTTPError, payload: Mapping[str, Any]
+) -> RelayOperationRefusedError | None:
+    """The station's refusal of this write, when the answer names one.
+
+    Read before the session verdict: a 403 that names the create ban is about
+    the key the batch was minting, not about the sign-in, and reporting it as
+    "login has expired" sent the user to sign in again over a session that was
+    working -- the same session the batch had used for every create before it.
+    """
+
+    code = payload.get("code")
+    named = str(code).strip().upper() if isinstance(code, (str, int)) and not isinstance(code, bool) else ""
+    if named in _OPERATION_REFUSAL_CODES:
+        return RelayOperationRefusedError(named, _retry_after_seconds(payload, error))
+    message = payload.get("message")
+    if error.code == 403 and isinstance(message, str) and "解封" in message:
+        # A fork that states the ban in prose only.  The sentence is the one
+        # its own console shows; the code beside it is this app's.
+        return RelayOperationRefusedError("API_KEY_CREATE_BANNED", _retry_after_seconds(payload, error))
+    return None
+
+
+def _retry_after_seconds(payload: Mapping[str, Any], error: urllib.error.HTTPError) -> float:
+    """How long the station asked this caller to wait, in seconds.
+
+    A 429 states it either as a header or inside its body; an absent or
+    unreadable value is zero, which the caller reads as "no stated window" and
+    answers with its own backoff.
+    """
+
+    candidates: list[object] = [
+        payload.get("retry_after"),
+        payload.get("retryAfter"),
+        payload.get("retry_after_seconds"),
+    ]
+    details = payload.get("details")
+    if isinstance(details, Mapping):
+        candidates.extend([details.get("retry_after"), details.get("retryAfter")])
+    try:
+        header = error.headers.get("Retry-After") if error.headers is not None else None
+    except Exception:
+        header = None
+    if header is not None:
+        candidates.append(header)
+    for candidate in candidates:
+        if isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, (int, float)) and candidate > 0:
+            return float(candidate)
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                value = float(candidate.strip())
+            except ValueError:
+                continue
+            if value > 0:
+                return value
+    return 0.0
 
 
 def _session_payload_succeeded(payload: object) -> bool:
@@ -1268,35 +1439,27 @@ def _catalog_confirmed_recently(observed: object) -> bool:
     return age is not None and age < KEY_CATALOG_REUSE_SECONDS
 
 
-def _stored_catalogs(resources: object) -> tuple[dict[str, list[str]], dict[str, str]]:
-    """Each stored key's own list, and when the station last answered for it.
+def _key_catalog_error(resources: Sequence[Mapping[str, Any]]) -> str:
+    enabled = [row for row in resources if row["enabled"]]
+    if enabled and all(not row["models"] and _catalog_confirmed_recently(row["models_observed_at"]) for row in enabled):
+        return "no_models"
+    return "none"
 
-    A row carries the models that key serves plus ``models_observed_at``, the
-    moment a read answered for it -- the channel page for its group, or the
-    key's own ``/v1/models``.  A row without a stamp is a memory of unknown age
-    (an older build's file, or a list inherited from the page's catalog); a
-    refresh may still paint it, but it is not the station's current answer and
-    it may not stand in for one.
-    """
 
-    lists: dict[str, list[str]] = {}
-    observed: dict[str, str] = {}
+def _stored_catalogs(resources: object) -> dict[tuple[str, str], tuple[list[str], str]]:
+    """Each key's last gateway answer, including an answered empty list."""
+
+    catalogs: dict[tuple[str, str], tuple[list[str], str]] = {}
     if not isinstance(resources, Sequence) or isinstance(resources, (str, bytes, bytearray)):
-        return lists, observed
+        return catalogs
     for resource in resources:
         if not isinstance(resource, Mapping):
             continue
-        try:
-            resource_id = _resource_id(resource.get("id"))
-        except RelayAccountsError:
-            continue
-        stored = resource.get("models")
-        if isinstance(stored, Sequence) and not isinstance(stored, (str, bytes, bytearray)):
-            lists[resource_id] = _model_names(stored)
-        stamp = _updated_at(resource.get("models_observed_at"))
-        if stamp:
-            observed[resource_id] = stamp
-    return lists, observed
+        observed = _updated_at(resource.get("models_observed_at"))
+        if observed and resource.get("enabled") is not False:
+            identity = (_resource_id(resource.get("id")), _group_id(resource.get("group_id")))
+            catalogs[identity] = (_model_names(resource.get("models", [])), observed)
+    return catalogs
 
 
 def _model_names(payload: object) -> list[str]:
@@ -1319,6 +1482,8 @@ def _answered_model_names(payload: object) -> list[str] | None:
     so an unrecognised body keeps the catalog it already has.
     """
 
+    if isinstance(payload, Mapping) and (payload.get("error") or not _session_payload_succeeded(payload)):
+        return None
     data = _json_data(payload)
     if isinstance(data, Mapping):
         if "models" in data:
@@ -1329,7 +1494,8 @@ def _answered_model_names(payload: object) -> list[str] | None:
             return None
     if not isinstance(data, Sequence) or isinstance(data, (str, bytes, bytearray)):
         return None
-    return _model_names_from(data)
+    names = _model_names_from(data)
+    return names if names or not data else None
 
 
 def _model_names_from(candidates: Sequence[object]) -> list[str]:
@@ -1356,63 +1522,6 @@ def _newapi_token_enabled(value: object) -> bool:
     if type(value) is int:
         return value == 1
     return isinstance(value, str) and value.strip().lower() in {"1", "active", "enabled"}
-
-
-def _sub2api_channel_models(payload: object) -> list[str]:
-    channels = _json_data(payload)
-    if not isinstance(channels, Sequence) or isinstance(channels, (str, bytes, bytearray)):
-        return []
-    flattened: list[object] = []
-    for channel in channels:
-        if not isinstance(channel, Mapping):
-            continue
-        platforms = channel.get("platforms", [])
-        if not isinstance(platforms, Sequence) or isinstance(platforms, (str, bytes, bytearray)):
-            continue
-        for platform in platforms:
-            if isinstance(platform, Mapping):
-                models = platform.get("supported_models", [])
-                if isinstance(models, Sequence) and not isinstance(models, (str, bytes, bytearray)):
-                    flattened.extend(models)
-    return _model_names(flattened)
-
-
-def _sub2api_group_models(payload: object) -> dict[str, list[str]]:
-    """Map each group to the models its channels serve.
-
-    The channel page names the group every platform belongs to alongside the
-    models it supports, so one read describes each group's own model list.  A
-    per-key catalog read is then only needed for a group this page omits.
-    """
-
-    channels = _json_data(payload)
-    if not isinstance(channels, Sequence) or isinstance(channels, (str, bytes, bytearray)):
-        return {}
-    mapping: dict[str, list[str]] = {}
-    for channel in channels:
-        if not isinstance(channel, Mapping):
-            continue
-        platforms = channel.get("platforms", [])
-        if not isinstance(platforms, Sequence) or isinstance(platforms, (str, bytes, bytearray)):
-            continue
-        for platform in platforms:
-            if not isinstance(platform, Mapping):
-                continue
-            models = _model_names(platform.get("supported_models", []))
-            groups = platform.get("groups", [])
-            if not models or not isinstance(groups, Sequence) or isinstance(groups, (str, bytes, bytearray)):
-                continue
-            for group in groups:
-                if not isinstance(group, Mapping):
-                    continue
-                group_id = _group_id(group.get("id"))
-                if not group_id:
-                    continue
-                selected = mapping.setdefault(group_id, [])
-                for model in models:
-                    if model not in selected:
-                        selected.append(model)
-    return mapping
 
 
 class RelayHTTPClient:
@@ -1575,12 +1684,83 @@ class RelayHTTPClient:
         }
 
     def refresh_sub2api_session(self, origin: str, *, session: Mapping[str, str]) -> dict[str, str] | None:
+        """Renew a sub2api session the way that station's own console does.
+
+        A sub2api fork renews through its *cookie*, not through a JSON body:
+        the console posts `{}` to `/api/v1/auth/refresh` with the whole jar
+        attached, and the station answers with a new `access_token` plus a
+        rotated `sub2_refresh` cookie.  Measured on ai.api-server.cc
+        (2026-12-09), that station accepts nothing else -- a body carrying
+        `refresh_token` answers `401 refresh session is missing`, and a jar
+        without the CSRF header answers `403 CSRF validation failed` while one
+        without `Origin` answers `403 request origin is not allowed`.
+
+        Rotation is the part that used to lose the session. The response
+        *replaces* `sub2_refresh`, so the cookie the answer carries has to be
+        kept with the new token: returning the old jar left the account holding
+        a refresh token the station had already spent, which is why a second
+        renewal answered `401 refresh token has been reused` and the only way
+        back in was a password.  The old body form is still tried for the
+        stations that state their refresh token there instead.
+        """
+
         refresh_token = session.get("refresh_token")
-        if not refresh_token:
+        refresh_value = refresh_token if isinstance(refresh_token, str) else ""
+        cookies = _response_cookie_values((str(session.get("cookie", "")),))
+        renewed_cookie = ""
+        if cookies.get("sub2_refresh") or "sub2_csrf" in cookies:
+            set_cookies: list[str] = []
+            headers = {
+                "Cookie": str(session.get("cookie", "")),
+                "Origin": _origin(origin),
+                "Referer": f"{_origin(origin)}/",
+                # The station checks this header against the `sub2_csrf` cookie
+                # it was handed at sign-in; without it the renewal is refused
+                # as a cross-site request.
+                "X-CSRF-Token": cookies.get("sub2_csrf", ""),
+                "X-User-UI-Request": "1",
+            }
+            try:
+                payload = self._request_json(
+                    origin, "/api/v1/auth/refresh", headers=headers, method="POST",
+                    body={}, set_cookies=set_cookies,
+                )
+            except RelaySessionRejectedError:
+                # The station answered about *this* session (a spent refresh
+                # token, a jar it no longer holds).  The body form asks the same
+                # station the same question, so it is not sent a second time.
+                raise
+            except RelayAccountsError:
+                # A request-shape refusal (a fork that wants the token in the
+                # body, or a missing CSRF cookie).  The old form is still worth
+                # one attempt, and it is the only one left.
+                payload = None
+            data = _json_data(payload) if payload is not None else None
+            token = data.get("access_token") if isinstance(data, Mapping) else None
+            if (
+                isinstance(token, str) and token.strip()
+                and payload is not None and _session_payload_succeeded(payload)
+            ):
+                cookies.update(_response_cookie_values(set_cookies))
+                renewed_cookie = "; ".join(
+                    f"{name}={value}" for name, value in sorted(cookies.items()) if value
+                )
+                rotated = data.get("refresh_token")
+                return {
+                    **session,
+                    "cookie": renewed_cookie,
+                    "access_token": token.strip(),
+                    "refresh_token": (
+                        rotated.strip()
+                        if isinstance(rotated, str) and rotated.strip()
+                        else refresh_value
+                    ),
+                }
+        if not refresh_value:
             return None
         payload = self.post(
             origin, "/api/v1/auth/refresh", headers={"X-User-UI-Request": "1"},
-            body={"refresh_token": refresh_token},
+            body={"refresh_token": refresh_value},
         )
         data = _json_data(payload)
         token = data.get("access_token") if isinstance(data, Mapping) else None
@@ -1589,8 +1769,9 @@ class RelayHTTPClient:
         rotated = data.get("refresh_token")
         return {
             **session,
+            **({"cookie": renewed_cookie} if renewed_cookie else {}),
             "access_token": token.strip(),
-            "refresh_token": rotated.strip() if isinstance(rotated, str) and rotated.strip() else refresh_token,
+            "refresh_token": rotated.strip() if isinstance(rotated, str) and rotated.strip() else refresh_value,
         }
 
     def password_login(
@@ -1605,6 +1786,16 @@ class RelayHTTPClient:
             fields = {"username": username, "password": password}
         elif account_type == "sub2api":
             path = "/api/v1/auth/login"
+            # sub2api signs in by email and nothing else: its own request type
+            # tags the field `email`, so a bare account name is refused before
+            # the password is ever read (measured on ai.api-server.cc,
+            # 2026-12-10: `{"email":"riveryang6"}` answered 400 "Field
+            # validation for 'Email' failed on the 'email' tag" while the same
+            # person's address signed in).  A station row may hold either, so the
+            # field is filled with an address when the value is one, and the
+            # caller's name is tried as written when it is not -- never silently
+            # rewritten into something the station would accept for somebody
+            # else.
             fields = {"email": username, "password": password}
         else:
             raise RelayAccountsError("Relay account type is invalid")
@@ -1830,6 +2021,12 @@ class RelayAccountsDomain:
         # unreachable earns a few fast checks, then the ordinary sweep, instead
         # of a request every minute for as long as the process lives.
         self._login_failure_at: dict[str, float] = {}
+        # When the station last refused to mint a key, per account, with the
+        # code it refused with.  A rate limit and a ban are both decisions, not
+        # ambiguous results, so the batch that met one stops; this stamp is what
+        # keeps the unattended alignment from walking back into the same refusal
+        # every thirty minutes until the station's own window has passed.
+        self._create_refusals: dict[str, tuple[float, str, float]] = {}
         # Accounts whose freshly minted session has not yet had a sync of its
         # own.  The WebDAV claim that protected the attempt is deleted only
         # after that sync has published the session, so a peer never sees the
@@ -2286,6 +2483,18 @@ class RelayAccountsDomain:
                 "binding_status": status[:64] if status else "independent",
             }
         self._binding_summary = parsed
+
+    def abandoned_operation_count(self) -> int:
+        """The operations this Core has written off, for the Apply that reports them.
+
+        A written-off operation is finished work with a reason attached, not
+        outstanding work.  The coordinator asks this so a station that refused
+        the same create three times does not refuse the Apply that has to clear
+        it: without it the journal could never drain, because the pass that would
+        finalize the failure raised before reaching the finalize.
+        """
+
+        return sum(1 for operation in self._pending_operations if operation.get("state") == "failed")
 
     def _pending_operation_summary(self) -> dict[str, int]:
         summary = {
@@ -3023,6 +3232,12 @@ class RelayAccountsDomain:
             if item.get("id") != resource_id:
                 continue
             candidate = dict(item)
+            if (
+                ("group_id" in changes and changes["group_id"] != item.get("group_id"))
+                or (changes.get("enabled") is True and item.get("enabled") is not True)
+            ):
+                candidate["models"] = []
+                candidate["models_observed_at"] = ""
             if "name" in changes:
                 candidate["name"] = changes["name"]
                 candidate["api_name"] = changes["name"]
@@ -3141,6 +3356,12 @@ class RelayAccountsDomain:
             "dependency_policy": policy,
             "resources": resources,
         }
+
+    def stage_provider_station_release(self, station_id: str) -> None:
+        """Stage the station half of a provider delete without publishing or saving it."""
+
+        self._last_action = self._remove_station_local(station_id, dependency_policy="detach")
+        self.revision += 1
 
     def _removal_preview(self, kind: str, data: Mapping[str, Any]) -> dict[str, Any]:
         if kind == "station":
@@ -3550,6 +3771,21 @@ class RelayAccountsDomain:
         )
         self._persist_journal()
 
+    def _mark_operation_failed(self, operation: dict[str, Any], reason: str) -> None:
+        """Record an operation the station refused or the account cannot run.
+
+        The distinction from `_mark_operation_uncertain` is the whole point: a
+        refusal is an answer, and an answer does not need reconciling.  Keeping
+        one as `local_pending` is what turned a single refused create into a
+        journal that never drained -- measured on ai.api-server.cc
+        (2026-12-10) as eighty entries that survived every later Apply and
+        refused unrelated edits.  Only a lost response leaves doubt to resolve;
+        everything else is finished, and finished work leaves the journal.
+        """
+
+        self._update_pending_operation(operation, state="failed", error=reason)
+        self._persist_journal()
+
     @staticmethod
     def _response_resource_id(account: Mapping[str, Any], payload: object) -> str | None:
         value = _json_data(payload)
@@ -3590,11 +3826,33 @@ class RelayAccountsDomain:
                 body=body,
             )
         else:
+            # A sub2api key states its group in the create request itself, and
+            # the station's own console does exactly that (`POST /keys` with
+            # `{name, group_id}`).  A create that named only the key left every
+            # key the automatic layout minted filed under 无分组: measured on
+            # ai.api-server.cc (2026-12-10), the layout created fourteen keys by
+            # their group names and the station listed all fourteen as 无分组,
+            # so the one-key-per-group layout was never actually reached and the
+            # key's own `/v1/models` answered with the station's union instead of
+            # its group's catalog.
+            #
+            # The group is written here, in the create, rather than by the
+            # metadata pass that follows it: that pass only re-groups a resource
+            # whose refreshed `group_id` disagrees, and a key the station filed
+            # under no group is exactly the row the automatic layout then reads
+            # as an orphan.
+            body: dict[str, Any] = {"name": key_name}
+            group_id = _group_id(changes.get("group_id"))
+            if group_id:
+                try:
+                    body["group_id"] = int(group_id)
+                except ValueError:
+                    raise RelayAccountsError("Relay API group is invalid") from None
             payload = self._api_key_request(
                 account,
                 method="post",
                 path="/api/v1/keys",
-                body={"name": key_name},
+                body=body,
             )
         updates: dict[str, Any] = {"state": "remote_applied"}
         # The station's key list changed: later passes must observe it.
@@ -3752,13 +4010,9 @@ class RelayAccountsDomain:
         * ``binding_materials`` needs each key's *catalog*, because a linked
           route is judged against what its key can call.
 
-        The key-only read exists because the full one also fetches the channel
-        catalog, the group list, the per-group rates, the balance, and one
-        gateway catalog per uncovered group — measured at 10.6s for the channel
-        page alone on a real account — and none of that can answer whether a
-        write landed.  All of it used to run inside Core's store lock, so a user
-        pressing ＋ in the model chooser waited for reads that could not change
-        the answer.
+        A full read also fetches groups, balance and each requested key's
+        gateway catalog. Reconciliation uses the key page and then reads only
+        the catalogs the confirmed writes changed.
 
         The memo is keyed by the *kind* of read, so a reconciliation can never
         be answered with a key list whose catalogs another caller fetched (or
@@ -3853,15 +4107,45 @@ class RelayAccountsDomain:
         completed = 0
         creates = [operation for operation in candidates if operation.get("kind") == "api_key_create"]
         others = [operation for operation in candidates if operation.get("kind") != "api_key_create"]
+        # How many creates one pass may send.
+        #
+        # A station mints keys under a budget of its own: the upstream rate
+        # limit is 60 per hour, and a fork adds a ban once its own create count
+        # is spent.  One pass used to send every staged create, so a first
+        # automatic layout of twenty-four groups fired twenty-four POSTs inside
+        # a couple of seconds -- measured on ai.api-server.cc (2026-12-10) as
+        # ten keys in fourteen seconds, then 429, then
+        # ``API_KEY_CREATE_BANNED``.  The pass is bounded well under the hourly
+        # budget instead, and the remaining creates stay staged for the next
+        # Apply, so a large layout arrives over several passes rather than
+        # spending a station's whole allowance at once.
+        create_budget = MAX_CREATES_PER_APPLY
+        refused: RelayOperationRefusedError | None = None
         for operation in [*creates, *others]:
             if not self._operation_is_current(operation, state="staged"):
                 continue
+            if operation.get("kind") == "api_key_create":
+                if create_budget <= 0:
+                    # Left staged on purpose: the next pass (or the scheduled
+                    # alignment) continues where this one stopped.
+                    continue
+                # An account the station just refused to mint for keeps its
+                # remaining creates staged until that window has passed.  A
+                # ban has no window, so only a person asking again clears it
+                # (see `clear_create_refusal`).
+                if self.create_refusal_seconds(operation.get("account_id")) > 0:
+                    continue
+                create_budget -= 1
             account_result = self._operation_account(operation)
             account_id = str(operation.get("account_id", ""))
             resource_id = str(operation.get("resource_id", ""))
             if account_result is None:
+                # The account this work belonged to is gone.  Nothing can ever
+                # complete it, so it is finished: report it once and let it
+                # leave the journal instead of blocking every later Apply.
                 issues.append(self._apply_issue("account_unavailable", account_id=account_id, resource_id=resource_id))
-                self._mark_operation_uncertain(operation)
+                self._update_pending_operation(operation, state="failed", error="Relay account is unavailable")
+                self._persist_journal()
                 continue
             _, account = account_result
             self._sending_operation = operation
@@ -3878,15 +4162,75 @@ class RelayAccountsDomain:
                         self._execute_create_operation(account, operation)
                 else:
                     self._execute_existing_operation(account, operation)
+            except RelayOperationRefusedError as error:
+                # The station answered, and said no.  Sending the rest of the
+                # batch is the one thing that must not happen: every remaining
+                # create meets the same refusal, and a fork counts those attempts
+                # against the account.  The batch stops here and the refusal is
+                # reported once.
+                #
+                # The operation itself is finished, not pending.  It used to keep
+                # `staged` so a later pass could send it after the window passed,
+                # which needed the journal to remember work the station had
+                # already answered about -- and that memory is what blocked
+                # unrelated edits for as long as the account stayed refused.  A
+                # refusal is an answer: the key was not created, the user is told,
+                # and nothing is left to reconcile.  A person who wants the key
+                # asks again, which is the only thing that can change the answer.
+                refused = error
+                issues.append(self._apply_issue(
+                    "relay_create_banned" if error.banned else "relay_create_rate_limited",
+                    account_id=account_id,
+                    resource_id=resource_id,
+                ))
+                self._note_create_refusal(account_id, error)
+                if self._operation_is_current(operation):
+                    self._update_pending_operation(
+                        operation,
+                        state="failed",
+                        error="The relay station refused to create this key",
+                    )
+                    self._persist_journal()
+                # The creates this batch never reached ask the same station the
+                # same question, so they get the same answer: refused.  Leaving
+                # them staged kept a journal entry per group alive for as long as
+                # the refusal lasted, and every later Apply had to walk past it.
+                for rest in creates:
+                    if not self._operation_is_current(rest, state="staged"):
+                        continue
+                    self._update_pending_operation(
+                        rest,
+                        state="failed",
+                        error="The relay station refused to create this key",
+                    )
+                self._persist_journal()
+                break
             except Exception:
+                # A transport failure is the one case where the answer is
+                # unknown: the request may have reached the station.  That is
+                # what reconciliation exists for -- but only for a while.  The
+                # same operation failing to send, over and over, is not an
+                # unknown answer; it is a station that will not take this work,
+                # and the count of attempts is what tells the two apart.
                 issues.append(self._apply_issue("remote_operation_failed", account_id=account_id, resource_id=resource_id))
                 if self._operation_is_current(operation):
-                    self._mark_operation_uncertain(operation)
+                    seen = int(operation.get("sends") or 0) + 1
+                    if seen >= MAX_OPERATION_SENDS:
+                        self._update_pending_operation(
+                            operation,
+                            sends=seen,
+                            state="failed",
+                            error="The relay station did not accept this operation",
+                        )
+                        self._persist_journal()
+                    else:
+                        self._update_pending_operation(operation, sends=seen)
+                        self._mark_operation_uncertain(operation)
                 continue
             finally:
                 self._sending_operation = None
             completed += 1
-        if phase == "non_destructive":
+        if phase == "non_destructive" and refused is None:
             for operation in creates:
                 if not self._operation_is_current(operation, state="remote_applied"):
                     continue
@@ -3894,7 +4238,8 @@ class RelayAccountsDomain:
                 account_id = str(operation.get("account_id", ""))
                 if account_result is None:
                     issues.append(self._apply_issue("account_unavailable", account_id=account_id))
-                    self._mark_operation_uncertain(operation)
+                    self._update_pending_operation(operation, state="failed", error="Relay account is unavailable")
+                    self._persist_journal()
                     continue
                 _, account = account_result
                 try:
@@ -4005,6 +4350,7 @@ class RelayAccountsDomain:
                 continue
             account_index, account = account_result
             del public
+            catalog_ids: set[str] = set()
             for operation in self._pending_operations:
                 if operation.get("account_id") != account_id or operation.get("kind") not in wanted_kinds:
                     continue
@@ -4012,17 +4358,38 @@ class RelayAccountsDomain:
                     continue
                 if operation.get("kind") == "api_key_create":
                     if not self._reconcile_created_resource(account, operation):
-                        issues.append(self._apply_issue("created_resource_unresolved", account_id=account_id, resource_id=str(operation.get("resource_id", ""))))
+                        # A lost create response may have allocated an unknown
+                        # key.  Without a stable remote ID (or a unique refreshed
+                        # match) replaying POST would risk creating a duplicate,
+                        # so the entry waits for another read -- but only so many
+                        # reads.  After that the key is not there, and a journal
+                        # entry that says otherwise is a promise this app cannot
+                        # keep: it kept the whole Apply blocked by work that will
+                        # never resolve.  The count is durable, so a restart does
+                        # not start the waiting over.
+                        seen = int(operation.get("reconciles") or 0) + 1
+                        written_off = seen >= MAX_CREATE_RECONCILES
+                        if not written_off:
+                            # Only a read that is still waiting for an answer is
+                            # an issue.  A written-off entry is finished: it was
+                            # reported, nothing can change it, and raising here
+                            # would abort the Apply that has to clear it.
+                            issues.append(self._apply_issue(
+                                "created_resource_unresolved",
+                                account_id=account_id,
+                                resource_id=str(operation.get("resource_id", "")),
+                            ))
                         self._update_pending_operation(
                             operation,
-                            # A lost create response may have allocated an
-                            # unknown key.  Without a stable remote ID (or a
-                            # unique refreshed match) replaying POST would
-                            # risk creating a duplicate, so keep it pending
-                            # for another read instead of guessing.
-                            state="local_pending",
-                            error="Created relay API key requires reconciliation",
+                            reconciles=seen,
+                            state="failed" if written_off else "local_pending",
+                            error=(
+                                "The relay API key this operation promised was never found"
+                                if written_off
+                                else "Created relay API key requires reconciliation"
+                            ),
                         )
+                        self._persist_journal()
                         continue
                     resource_id = str(operation.get("resource_id", ""))
                     resource = self._selected_resource(account, resource_id)
@@ -4083,6 +4450,14 @@ class RelayAccountsDomain:
                         operation.get("changes", {}),
                     )
                 self._update_pending_operation(operation, state="local_pending", error="")
+                if (
+                    operation["kind"] in {"api_key_create", "api_key_set_group"}
+                    or (operation["kind"] == "api_key_set_enabled" and operation["changes"].get("enabled") is True)
+                ):
+                    # A reconciled create always has the station's id here.
+                    catalog_ids.add(operation["resource_id"])
+            if catalog_ids:
+                self._read_applied_key_catalogs(account_index, catalog_ids)
         self._persist_journal()
         return {
             "status": "partial" if issues else "applied",
@@ -4090,6 +4465,43 @@ class RelayAccountsDomain:
             "pending_operations": len(self._pending_operations),
             "issues": issues,
         }
+
+    def _read_applied_key_catalogs(self, index: int, resource_ids: set[str]) -> None:
+        """Fill confirmed keys before commit using the key list already read."""
+
+        account = self._accounts[index]
+        targets = [
+            row for row in account["resources"]
+            if row["id"] in resource_ids and row["enabled"]
+            and not _catalog_confirmed_recently(row["models_observed_at"])
+        ]
+        if not targets:
+            return
+        keys = {row["id"]: self._stored_resource_key(account, row) for row in targets}
+        missing_tokens = [
+            int(resource_id.removeprefix("newapi-")) for resource_id, key in keys.items()
+            if not key and account["type"] == "newapi"
+        ]
+        headers = self._headers(account) if missing_tokens and self._has_session_credentials(account) else None
+        with self._io_gate():
+            if headers is not None:
+                values = self._newapi_key_values(account, missing_tokens, headers)
+                keys.update((f"newapi-{token_id}", key) for token_id, key in values.items())
+            catalogs = self._gateway_catalogs(account, keys)
+        current = self._operation_account({"account_id": account["id"], "station_id": account["station_id"]})
+        if current is None or current[1] is not account:
+            return
+        for row in targets:
+            resource_id = row["id"]
+            if key := keys[resource_id]:
+                account["resource_keys"][resource_id] = key
+                self._resource_secret_cache[self._resource_cache_key(account["id"], resource_id)] = key
+                row["key_hint"] = self._key_hint(key)
+            if resource_id in catalogs:
+                row["models"] = catalogs[resource_id]
+                row["models_observed_at"] = _utc_now_iso()
+        if account["resource_status"] == "ready":
+            account["resource_error"] = _key_catalog_error(account["resources"])
 
     def commit_apply(self, payload: object | None = None) -> dict[str, Any]:
         """Commit only local relay state after the coordinator materializes keys."""
@@ -4101,8 +4513,7 @@ class RelayAccountsDomain:
         self._auto_grouping_draft_baselines.clear()
         self._import_staged = False
         self._draft_staged = any(
-            operation.get("state") in {"staged", "failed"}
-            for operation in self._pending_operations
+            operation.get("state") == "staged" for operation in self._pending_operations
         )
         self.revision += 1
         return {
@@ -4118,14 +4529,21 @@ class RelayAccountsDomain:
         del payload
         retained: list[dict[str, Any]] = []
         completed = 0
-        has_completed = False
         for operation in self._pending_operations:
             if operation.get("state") == "local_pending" and not operation.get("error"):
                 completed += 1
-                has_completed = True
+                continue
+            # A failed operation is finished.  Its reason was reported by the
+            # pass that found it, and nothing about it can be resolved by
+            # running it again: the station refused it, or the account it
+            # belonged to is gone.  Retaining it kept the journal -- and the
+            # Apply that reads the journal -- blocked by work nobody could
+            # complete; measured on ai.api-server.cc (2026-12-10) as eighty
+            # entries that outlived every later Apply.
+            if operation.get("state") == "failed":
                 continue
             retained.append(operation)
-        if has_completed:
+        if completed:
             if self._read_storage_bytes() != self._baseline_bytes:
                 raise RelayAccountsError("Relay accounts changed on disk; reload and try again")
             self._persist(force=True)
@@ -4153,10 +4571,16 @@ class RelayAccountsDomain:
         delete_reconciled = self.reconcile_apply(prepared, phase="destructive")
         finalized = self.finalize_apply()
         issues = [
-            *([] if not reconciled["issues"] else first["issues"]),
+            # The execute pass's own findings always survive: a station that
+            # refused to mint a key is the reason this Apply stopped, and it is
+            # the one thing the pane has to state.  It used to be dropped
+            # whenever the reconcile pass found nothing to say -- which is
+            # exactly the case a refusal leaves behind, since a refused create
+            # never reached the station and so has nothing to reconcile.
+            *first["issues"],
             *reconciled["issues"],
             *committed["issues"],
-            *([] if not delete_reconciled["issues"] else deleted["issues"]),
+            *deleted["issues"],
             *delete_reconciled["issues"],
             *finalized["issues"],
         ]
@@ -5333,9 +5757,8 @@ class RelayAccountsDomain:
             headers["Cookie"] = cookie
         if isinstance(token, str) and token:
             headers["Authorization"] = f"Bearer {token}"
-        resolved_user_id = _station_user_id(user_id)
-        if headers and resolved_user_id and station_type == "newapi":
-            headers["New-Api-User"] = resolved_user_id
+        if headers:
+            headers.update(_station_account_headers(station_type, user_id))
         return headers
 
     def _has_session_credentials(self, account: Mapping[str, Any]) -> bool:
@@ -5669,50 +6092,6 @@ class RelayAccountsDomain:
                     values[token_id] = value
         return values
 
-    def _newapi_group_models(self, account: Mapping[str, Any], group_id: str, headers: Mapping[str, str]) -> list[str] | None:
-        """Return the models one New API group actually serves.
-
-        The bare ``/api/user/models`` answer is a *union* over every group the
-        account may use — New API builds it by collecting each usable group's
-        models into one list — so handing it to every key made each key report
-        the whole station's catalog.  Opening any key in the group manager then
-        showed the same list, and a linked route could offer a model the key's
-        own group does not serve.  The endpoint takes ``?group=``, which answers
-        that group alone, so a key's list is read from the group it names.
-
-        ``None`` and ``[]`` are different answers and the caller must not merge
-        them.  ``[]`` is the station stating that this group serves nothing (its
-        own ``/v1/models`` for the key agrees: 0 models, and a request is refused
-        with ``No available channel for model ... under group ...``).  ``None``
-        is this read learning nothing — a dropped connection, a rejected
-        session, or a fork that refuses the parameter — which is no evidence
-        about the group's catalog.  Collapsing the two made a group that serves
-        nothing keep reporting the whole station's union, so 分组管理 listed the
-        models while 获取模型 on the same key answered 供应商未返回模型: two panes
-        reading two different answers the same read had produced.
-
-        The read is documentary: the group list is the key list's companion, and
-        a stall on it must not lose the keys themselves.
-        """
-
-        if not group_id:
-            return None
-        try:
-            payload = self._http.json(
-                account["origin"],
-                f"/api/user/models?group={urllib.parse.quote(group_id, safe='')}",
-                headers=headers,
-            )
-        except Exception:
-            # An older or slimmer fork that rejects the parameter keeps the
-            # union list the caller already read, so this stays an improvement
-            # rather than a new way to lose a catalog.
-            return None
-        try:
-            return _answered_model_names(payload)
-        except RelayAccountsError:
-            return None
-
     def _newapi_resources(
         self,
         account: Mapping[str, Any],
@@ -5720,142 +6099,61 @@ class RelayAccountsDomain:
         *,
         keys_only: bool = False,
         only_resources: frozenset[str] | None = None,
+        refresh_catalogs: bool = False,
     ) -> list[dict[str, Any]]:
-        """The token page, plus each group's catalog unless only the keys are asked.
-
-        ``keys_only`` is what a journal reconciliation needs: which tokens
-        exist, what they are called, and whether they are enabled.  It skips the
-        account-wide model list, one catalog read per group, and the per-token
-        value reads — all of which describe what a key *serves* rather than
-        whether it exists.
-        """
+        """Read each New API key's own model catalog, with bounded reuse."""
 
         headers = dict(headers or self._headers(account))
-        values: dict[int, str] = {}
-        if keys_only:
-            tokens = _json_data(
-                self._http.json(
-                    account["origin"],
-                    "/api/token/?p=1&size=100",
-                    headers=headers,
-                )
-            )
-            models: list[str] = []
-            groups: dict[str, list[str]] = {}
-        else:
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                models_future = executor.submit(
-                    self._http.json,
-                    account["origin"],
-                    "/api/user/models",
-                    headers=headers,
-                )
-                tokens_future = executor.submit(
-                    self._http.json,
-                    account["origin"],
-                    "/api/token/?p=1&size=100",
-                    headers=headers,
-                )
-                models = _model_names(models_future.result())
-                tokens = _json_data(tokens_future.result())
+        tokens = _json_data(
+            self._http.json(account["origin"], "/api/token/?p=1&size=100", headers=headers)
+        )
         if isinstance(tokens, Mapping):
             tokens = tokens.get("items", [])
         if not isinstance(tokens, Sequence) or isinstance(tokens, (str, bytes, bytearray)):
             raise RelayAccountsError("Relay API key list is invalid")
-        # One read per distinct group, never one per key: the keys in a group
-        # share its catalog, so a station with ten keys across ten groups costs
-        # ten reads and not one per key.  A caller that names the resources it
-        # is resolving (an Apply) pays for those groups only: one new binding
-        # on an eleven-group account used to read all eleven catalogs for a key
-        # that lives in one of them.
-        if not keys_only:
-            groups = {}
-            for index, item in enumerate(tokens):
-                if not isinstance(item, Mapping):
-                    continue
-                if only_resources is not None and self._resource_label(item, index, prefix="newapi")[0] not in only_resources:
-                    continue
-                group_id = _group_id(item.get("group"))
-                if group_id and group_id not in groups:
-                    groups[group_id] = []
-        if groups:
-            # One pool for every read this key list still needs: the group
-            # catalogs and the key values New API does not carry in the list
-            # itself.  They are independent requests on the same station, so
-            # the refresh waits once instead of once per concern.  A caller
-            # that names the resources it is resolving reads the values of
-            # those keys only: an Apply for one new binding used to read the
-            # credentials of every key on the account to find one.
-            value_ids = [
-                item.get("id")
-                for index, item in enumerate(tokens)
-                if isinstance(item, Mapping)
-                and (
-                    only_resources is None
-                    or self._resource_label(item, index, prefix="newapi")[0] in only_resources
-                )
-            ]
-            with ThreadPoolExecutor(max_workers=RESOURCE_REFRESH_MAX_WORKERS) as executor:
-                values_future = executor.submit(
-                    self._newapi_key_values,
-                    account,
-                    value_ids,
-                    headers,
-                )
-                for group_id, group_models in zip(
-                    list(groups),
-                    executor.map(lambda value: self._newapi_group_models(account, value, headers), list(groups)),
-                ):
-                    groups[group_id] = group_models
-                values = values_future.result()
-        # What each key reported last time, so a group read that learned nothing
-        # keeps that key's own catalog instead of widening it to the union.
-        previous_models: dict[str, list[str]] = {}
-        stored_resources = account.get("resources")
-        if isinstance(stored_resources, Sequence) and not isinstance(stored_resources, (str, bytes, bytearray)):
-            for stored in stored_resources:
-                if not isinstance(stored, Mapping):
-                    continue
-                names = _model_names(stored.get("models", []))
-                if names:
-                    previous_models[_resource_id(stored.get("id"))] = names
+
+        indexed_tokens = [
+            (item, index, *self._resource_label(item, index, prefix="newapi"))
+            for index, item in enumerate(tokens)
+            if isinstance(item, Mapping) and type(item.get("id")) is int
+        ]
+        catalog_scope = frozenset(only_resources) if only_resources is not None else None
+        previous = _stored_catalogs(account.get("resources"))
+        targets = [
+            item for item, _index, resource_id, _name in indexed_tokens
+            if not keys_only
+            and _newapi_token_enabled(item.get("status"))
+            and (catalog_scope is None or resource_id in catalog_scope)
+            and (
+                catalog_scope is not None
+                or refresh_catalogs
+                or not _catalog_confirmed_recently(previous.get((resource_id, _group_id(item.get("group"))), ([], ""))[1])
+            )
+        ]
+        values = self._newapi_key_values(account, [item["id"] for item in targets], headers) if targets else {}
+        catalogs = self._gateway_catalogs(account, values)
+
         resources: list[dict[str, Any]] = []
-        for index, item in enumerate(tokens):
-            if not isinstance(item, Mapping):
-                continue
+        for item, _index, resource_id, name in indexed_tokens:
             token_id = item.get("id")
-            if type(token_id) is not int:
-                continue
-            resource_id, name = self._resource_label(item, index, prefix="newapi")
             group_id = _group_id(item.get("group"))
-            # The group's own answer decides the key's catalog.  Only a read that
-            # learned nothing (``None``) moves on: to the list this key reported
-            # before, then to the union.  An empty answer is the station saying
-            # this group serves nothing, and it is projected as such —
-            # substituting the union there is what let a key report models its
-            # group refuses, while the very same key's own 获取模型 read
-            # (``/v1/models``) answered none.
-            group_list = groups.get(group_id) if group_id else None
-            stored_list = previous_models.get(resource_id)
-            catalog_fresh = False
-            for candidate in (group_list, stored_list, models):
-                if candidate is not None:
-                    resource_models = list(candidate)
-                    # Only the group read is this key's own fresh answer; the
-                    # stored list and the account-wide union are not, and a
-                    # resolution seeing one must ask the key itself.
-                    catalog_fresh = candidate is group_list
-                    break
-            else:
-                resource_models = []
+            enabled = _newapi_token_enabled(item.get("status"))
+            models, observed = previous.get((resource_id, group_id), ([], ""))
+            if not enabled or not _catalog_confirmed_recently(observed):
+                models, observed = [], ""
+            catalog_fresh = token_id in catalogs
+            if catalog_fresh:
+                models = catalogs[token_id]
+                observed = _utc_now_iso()
             resources.append(
                 {
                     "id": resource_id,
                     "name": name,
                     "api_base": f"{account['origin'].rstrip('/')}/v1",
                     "key_hint": self._key_hint(item.get("key")),
-                    "enabled": _newapi_token_enabled(item.get("status")),
-                    "models": resource_models,
+                    "enabled": enabled,
+                    "models": list(models),
+                    "models_observed_at": observed,
                     "group_id": group_id,
                     "group_name": group_id,
                     "_token_id": token_id,
@@ -5875,61 +6173,16 @@ class RelayAccountsDomain:
         only_resources: frozenset[str] | None = None,
         refresh_catalogs: bool = False,
     ) -> list[dict[str, Any]]:
-        """Load the key list and each group's models.
+        """Load keys and each key's own `/v1/models` catalog.
 
-        The channel page answers for every group it describes, so the
-        ordinary read costs one page per concern.  A group it omits keeps the
-        list that key read earlier; an Apply-time read (``for_apply``) still
-        re-reads that key so materialization never uses a stale catalog, and an
-        ordinary refresh re-reads it once ``KEY_CATALOG_REUSE_SECONDS`` have
-        passed, or immediately when the caller pressed 刷新
-        (``refresh_catalogs``).
-
-        ``keys_only`` reads the key page alone: a reconciliation needs to know
-        which keys exist and what they are called, not what each one serves.
-        The channel page this skips is the single slowest request this station
-        answers (measured at 10.6s), so asking for it to learn a key's name is
-        what made a model add wait.
+        The dashboard's channel list describes station configuration and cannot
+        answer which models an individual key serves.
         """
 
         headers = dict(headers or self._headers(account))
-        if keys_only:
-            keys = _json_data(
-                self._http.json(
-                    account["origin"],
-                    "/api/v1/keys?page=1&page_size=100",
-                    headers=headers,
-                )
-            )
-            group_models: dict[str, list[str]] = {}
-            models: list[str] = []
-        else:
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                keys_future = executor.submit(
-                    self._http.json,
-                    account["origin"],
-                    "/api/v1/keys?page=1&page_size=100",
-                    headers=headers,
-                )
-                channels_future = executor.submit(
-                    self._http.json,
-                    account["origin"],
-                    "/api/v1/channels/available",
-                    headers=headers,
-                )
-                keys = _json_data(keys_future.result())
-                try:
-                    channels = channels_future.result()
-                    group_models = _sub2api_group_models(channels)
-                    models = _sub2api_channel_models(channels)
-                except RelayAccountsError:
-                    # The key list above is the dashboard-session authentication
-                    # check. A deployment may protect, omit, or disable this
-                    # dashboard-only channel catalog while its OpenAI-compatible
-                    # gateway remains usable; discover models from each active key
-                    # below instead of falsely expiring the account.
-                    group_models = {}
-                    models = []
+        keys = _json_data(self._http.json(
+            account["origin"], "/api/v1/keys?page=1&page_size=100", headers=headers,
+        ))
         if isinstance(keys, Mapping):
             keys = keys.get("items", [])
         if not isinstance(keys, Sequence) or isinstance(keys, (str, bytes, bytearray)):
@@ -5948,92 +6201,36 @@ class RelayAccountsDomain:
             group_name = _resource_name(group.get("name"), group_id) if isinstance(group, Mapping) and group_id else group_id
             key_items.append((index, key.strip(), enabled, resource_id, name, group_id, group_name))
 
-        gateway_models: dict[int, list[str]] = {}
-        # Each group's models come from the channel page above.  A key whose
-        # group that page omits keeps the list its own catalog returned before
-        # (or the page's catalog while it has none), and that stored list is
-        # re-read once its confirmation ages out: the page is the cheap
-        # producer, but a deployment that answers it with no groups at all
-        # would otherwise leave every key's catalog frozen at the first read.
-        stored_lists, stored_observations = _stored_catalogs(account.get("resources"))
-        # Which keys' catalogs this read has to ask the gateway for.  Three
-        # different questions share this one read, and the answer is the keys
-        # the caller is about:
-        #
-        # * a caller naming resources (an Apply) reads exactly those, because
-        #   it is judging those keys and may not use a stored list; an Apply
-        #   that names none re-reads every key it would otherwise remember;
-        # * a pane refresh lets a recently confirmed catalog stand, so opening
-        #   the group manager is not one gateway request per key (19 of them on
-        #   a 19-key account) -- but only while the confirmation is younger
-        #   than ``KEY_CATALOG_REUSE_SECONDS``.  Without that bound a station
-        #   whose page describes no group (the ordinary sub2api answer) kept the
-        #   first catalog it ever read, and 分组管理 listed models the key's own
-        #   ``/v1/models`` no longer served;
-        # * a key whose group the page described keeps the page's answer;
-        # * 刷新 (``refresh_catalogs``) is the person asking the station again,
-        #   so it asks every key.
+        stored_catalogs = _stored_catalogs(account.get("resources"))
+        # Apply reads the named keys. Ordinary pane reads reuse recent answers,
+        # and an explicit refresh asks every enabled key again.
         if keys_only:
             gateway_items = []
         else:
             named = frozenset(only_resources or ())
             gateway_items = [
                 entry for entry in key_items
-                if entry[2] and entry[5] not in group_models
-                and (
-                    (only_resources is not None and entry[3] in named)
-                    or (only_resources is None and (
+                if entry[2]
+                and ((only_resources is not None and entry[3] in named) or (
+                    only_resources is None and (
                         for_apply
                         or refresh_catalogs
-                        or not _catalog_confirmed_recently(stored_observations.get(entry[3]))
-                    ))
-                )
+                        or not _catalog_confirmed_recently(stored_catalogs.get((entry[3], entry[5]), ([], ""))[1])
+                    )
+                ))
             ]
-        if gateway_items:
-            def fetch_gateway_models(entry: tuple[int, str, bool, str, str, str, str]) -> tuple[int, list[str] | None]:
-                index, key, _enabled, _resource_id, _name, _group_id_value, _group_name = entry
-                return index, self._gateway_catalog(account, key)
-
-            worker_count = min(RESOURCE_REFRESH_MAX_WORKERS, len(gateway_items))
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                for index, resource_models in executor.map(fetch_gateway_models, gateway_items):
-                    gateway_models[index] = resource_models
+        gateway_models = self._gateway_catalogs(account, {entry[0]: entry[1] for entry in gateway_items})
 
         resources: list[dict[str, Any]] = []
-        # A page that describes no group at all is not this key's catalog; only
-        # a non-empty page list may stand in for one the caller has not read.
-        page_catalog = list(models) if models else None
         for index, key, enabled, resource_id, name, group_id, group_name in key_items:
-            group_list = group_models.get(group_id)
             gateway_list = gateway_models.get(index)
-            stored_list = stored_lists.get(resource_id)
-            observed = stored_observations.get(resource_id, "")
-            # Every rung here reads an *answer* before it reads a memory.  A
-            # group the page described answers for its own keys, including the
-            # answer "nothing"; a key the page omitted was read once, and only
-            # a read that learned nothing (``None``) lets an older list stand
-            # in.  ``or`` collapsed those two, so a group the station serves
-            # nothing for reported the deployment's whole catalog — 分组管理
-            # listed models that 获取模型 on the same key could not fetch, and a
-            # linked route was offered a model its key refuses.  The same
-            # distinction keeps a key that answered "nothing" from inheriting
-            # the page's catalog on the next refresh.
-            catalog_fresh = False
-            for candidate in (
-                group_list,
-                gateway_list,
-                *((page_catalog, stored_list) if for_apply else (stored_list, page_catalog)),
-            ):
-                if candidate is not None:
-                    resource_models = list(candidate)
-                    # The page's own answer and this key's own gateway read are
-                    # both answers from this read; a stored list is not, and a
-                    # resolution that sees it must ask the key itself rather
-                    # than trust a catalog nobody just confirmed.
-                    catalog_fresh = candidate is group_list or candidate is gateway_list
-                    break
-            else:
-                resource_models = []
+            resource_models, observed = stored_catalogs.get((resource_id, group_id), ([], ""))
+            if not enabled or not _catalog_confirmed_recently(observed):
+                resource_models, observed = [], ""
+            catalog_fresh = gateway_list is not None
+            if catalog_fresh:
+                resource_models = list(gateway_list)
+                observed = _utc_now_iso()
             resources.append(
                 {
                     "id": resource_id,
@@ -6046,7 +6243,7 @@ class RelayAccountsDomain:
                     # to fall back to the stored list leaves the age where it
                     # was, so the next one asks the key again instead of
                     # buying this memory another window.
-                    "models_observed_at": _utc_now_iso() if catalog_fresh else observed,
+                    "models_observed_at": observed,
                     "group_id": group_id,
                     "group_name": group_name,
                     "_key": key.strip(),
@@ -6344,6 +6541,50 @@ class RelayAccountsDomain:
             account["session_limit_at"] = _session_event_stamp()
             self._persist_login_fields(account, ("session_limit_at",))
 
+    def _note_create_refusal(self, account_id: str, error: RelayOperationRefusedError) -> None:
+        """Remember how long this account must not mint keys again.
+
+        The station's own window wins when it stated one; a ban has no window,
+        because only an administrator lifts it, so it is stamped far enough out
+        that the thirty-minute alignment stops asking.  A person asking again
+        through the pane clears the stamp (see ``clear_create_refusal``): a ban
+        that was lifted by hand must not keep waiting out a guess this app made.
+        """
+
+        if error.banned:
+            seconds = CREATE_BANNED_SECONDS
+        elif error.retry_after > 0:
+            seconds = max(error.retry_after, 1.0)
+        else:
+            seconds = DEFAULT_CREATE_REFUSAL_SECONDS
+        self._create_refusals[str(account_id)] = (time.monotonic() + seconds, error.code, seconds)
+
+    def create_refusal_seconds(self, account_id: object) -> float:
+        """How long this account still must wait before minting a key, if any."""
+
+        entry = self._create_refusals.get(str(account_id or ""))
+        if entry is None:
+            return 0.0
+        expires_at = entry[0]
+        remaining = expires_at - time.monotonic()
+        if remaining <= 0:
+            self._create_refusals.pop(str(account_id), None)
+            return 0.0
+        return remaining
+
+    def create_refusal(self, account_id: object) -> dict[str, Any]:
+        """The station's last refusal to mint a key, for a pane that reports it."""
+
+        entry = self._create_refusals.get(str(account_id or ""))
+        if entry is None or self.create_refusal_seconds(account_id) <= 0:
+            return {}
+        return {"code": entry[1], "seconds": math.ceil(entry[2])}
+
+    def clear_create_refusal(self, account_id: object) -> None:
+        """Forget a create refusal because a person asked again, or one landed."""
+
+        self._create_refusals.pop(str(account_id or ""), None)
+
     def clear_login_refusal(self, account_id: str) -> None:
         """Forget a refusal because the login itself succeeded."""
 
@@ -6528,11 +6769,6 @@ class RelayAccountsDomain:
         catalog_scope = frozenset(only_resources) if only_resources is not None else None
         previous_resources = copy.deepcopy(account.get("resources", []))
         previous_groups = copy.deepcopy(account.get("groups", []))
-        carried_models = {
-            str(resource.get("id", "")): list(resource.get("models") or [])
-            for resource in previous_resources
-            if isinstance(resource, Mapping)
-        }
         # The group catalog is independent of the key list.  It is also what
         # 自动分组 needs when the account currently holds no keys: alignment
         # creates one key per current group, so discarding the group answer on
@@ -6562,10 +6798,6 @@ class RelayAccountsDomain:
                         else self._sub2api_resources(account, headers, keys_only=True)
                     )
                 resources = _safe_resources(private_resources)
-                for resource in resources:
-                    models = carried_models.get(str(resource.get("id", "")))
-                    if models and not resource.get("models"):
-                        resource["models"] = list(models)
                 groups = previous_groups
                 if not resources:
                     raise RelayAccountsError("Relay has no API keys")
@@ -6582,7 +6814,10 @@ class RelayAccountsDomain:
                         headers,
                     )
                     resources_future = executor.submit(
-                        lambda: self._newapi_resources(account, headers, only_resources=catalog_scope)
+                        lambda: self._newapi_resources(
+                            account, headers, only_resources=catalog_scope,
+                            refresh_catalogs=force or _for_apply,
+                        )
                         if account["type"] == "newapi"
                         else self._sub2api_resources(
                             account, headers, for_apply=_for_apply, only_resources=catalog_scope,
@@ -6614,9 +6849,6 @@ class RelayAccountsDomain:
                 resources = _safe_resources(private_resources)
                 if not resources:
                     raise RelayAccountsError("Relay has no API keys")
-                enabled_resources = [resource for resource in resources if resource["enabled"]]
-                if enabled_resources and not any(resource["models"] for resource in enabled_resources):
-                    raise RelayAccountsError("Relay API keys have no available models")
         except RelayAccountsError as exc:
             failure = exc
         else:
@@ -6658,33 +6890,18 @@ class RelayAccountsDomain:
                 resource_error = "login_expired" if account["login_status"] == "expired" else "unavailable"
             elif "no api keys" in message:
                 resource_error = "no_api_keys"
-            elif "no available models" in message:
-                resource_error = "no_models"
             else:
                 resource_error = "unavailable"
-            # The read answered; only these two answers mean there is nothing
-            # to show.  Calling them ``unavailable`` made every pane state
-            # "API resources could not be loaded" over a station that had
-            # simply reported zero keys, and a fresh sign-in was then told it
-            # failed although it had succeeded.
-            account["resource_status"] = "ready" if resource_error in ("no_api_keys", "no_models") else "unavailable"
+            # An answered empty key list is still valid account metadata.
+            account["resource_status"] = "ready" if resource_error == "no_api_keys" else "unavailable"
             account["last_updated_at"] = _utc_now_iso()
             account["resource_error"] = resource_error
             if resource_error == "no_api_keys":
                 account["resources"] = []
-            elif resource_error == "no_models" and "resources" in locals():
-                account["resources"] = resources
             else:
                 account["resources"] = previous_resources
-            # no_api_keys and no_models are answers, not failed reads: the
-            # station answered the key question and the group read beside it is
-            # just as usable.  Keep the groups it stated so automatic grouping
-            # can create its one-key-per-group layout from an empty key list.
-            account["groups"] = (
-                groups
-                if resource_error in ("no_api_keys", "no_models")
-                else previous_groups
-            )
+            # Grouping still needs the groups when there are no keys yet.
+            account["groups"] = groups if resource_error == "no_api_keys" else previous_groups
             self._accounts[index] = _private_account(account)
             if not _for_apply:
                 # An answered error can replace the rows, so the staged edits
@@ -6715,7 +6932,7 @@ class RelayAccountsDomain:
         account["login_observed_at"] = _utc_now_iso()
         account["resource_status"] = "ready"
         account["last_updated_at"] = _utc_now_iso()
-        account["resource_error"] = "none"
+        account["resource_error"] = _key_catalog_error(resources)
         self._accounts[index] = _private_account(account)
         self._confirm_session(account_id)
         # A read reports the station's own state, and a staged edit has not
@@ -6752,7 +6969,7 @@ class RelayAccountsDomain:
             account_id = account["id"]
             stamp = relay_balance_observation_epoch(account["balance_observed_at"])
             balance = account["balance"]
-            if balance is not None and balance < 0 and negative_seconds > 0:
+            if balance is not None and balance <= 0 and negative_seconds > 0:
                 negative[account_id] = stamp
             elif account["login_status"] == "signed_in" and signed_in_seconds > 0:
                 signed_in[account_id] = stamp
@@ -6885,11 +7102,23 @@ class RelayAccountsDomain:
             payload = self._key_management_io(account, request, path, **({} if body is None else {"body": body}))
             if operation is not None and not self._operation_is_current(operation):
                 raise _RelayReadSuperseded()
+        except RelayOperationRefusedError:
+            # A refusal is the station's answer that it did *not* perform this
+            # write, so the operation is not ambiguous and must not stay marked
+            # as possibly-created: it goes back to staged, where the next pass
+            # (after the station's window) sends it once.
+            if operation is not None and self._operation_is_current(operation):
+                self._update_pending_operation(operation, state="staged", error="")
+                self._persist_journal()
+            raise
         except RelayAccountsError:
             raise
         except Exception:
             raise RelayAccountsError("Relay API key operation was rejected") from None
         self._api_key_mutation_succeeded(payload)
+        # The station answered this write, so whatever window an earlier refusal
+        # put this account in is over: the next create belongs to this pass.
+        self.clear_create_refusal(account.get("id"))
         return payload
 
     def _key_management_io(self, account: Mapping[str, Any], request: Callable[..., object], path: str, **kwargs: object) -> object:
@@ -7349,6 +7578,24 @@ class RelayAccountsDomain:
             and operation.get("account_id") == account.get("id")
             and operation.get("state") != "completed"
         } - {""}
+        # A group whose key this layout already staged a create for is not an
+        # empty group either.  That create is not a remote row yet, so no
+        # refresh can report it, and every pass that ran before its Apply
+        # therefore read the group as still unowned and minted *another* key for
+        # it.  Measured on ai.api-server.cc (2026-12-10), one sign-in with
+        # 自动分组 on left sixty-one journal rows for twenty-four groups: fourteen
+        # groups had four pending creates each, because the alignment interval
+        # and every refresh re-ran against a station whose creates had not been
+        # applied yet.  The pending create is the whole of the work this pass
+        # would add, so wait for Apply exactly as a retirement already makes it
+        # wait.
+        staged_create_group_ids = {
+            str(operation.get("changes", {}).get("group_id", ""))
+            for operation in self._pending_operations
+            if operation.get("kind") == "api_key_create"
+            and operation.get("account_id") == account.get("id")
+            and operation.get("state") != "completed"
+        } - {""}
         # Every remote deletion this pass stages, with the policy that governs
         # it.  A retirement is not one call site: a group's duplicates are
         # retired inside the layout loop, and the keys no group adopted are
@@ -7405,9 +7652,10 @@ class RelayAccountsDomain:
                 if str(resource.get("group_id", "")) == group_id
             ]
             if not matching:
-                if group_id in retiring_group_ids:
-                    # The group's key is on its way out; filling the group now
-                    # would put a second key beside the one Apply is removing.
+                if group_id in retiring_group_ids or group_id in staged_create_group_ids:
+                    # The group's key is on its way out, or one this pass already
+                    # staged is on its way in.  Filling the group now would put a
+                    # second key beside it.
                     continue
                 # Re-home an orphan before minting a key: the orphan already
                 # holds the credential this group's routes were answered with,
@@ -7990,6 +8238,15 @@ class RelayAccountsDomain:
             raise RelayAccountsError("Enable the relay API key before importing it")
         return self._relay_source(account, resource)
 
+    def key_catalog_account_headers(self, source: Mapping[str, Any]) -> dict[str, str]:
+        """Resolve the account header for an explicit listing with this key."""
+
+        resolved = self._operation_account(source)
+        if resolved is None:
+            raise RelayAccountsError("Relay account is unavailable")
+        _, account = resolved
+        return _station_account_headers(account["type"], account["user_id"])
+
     def record_key_catalog(self, source: object, models: object) -> bool:
         """Record one key's own model answer as the key's catalog.
 
@@ -8044,6 +8301,8 @@ class RelayAccountsDomain:
             updated["models"] = names
             updated["models_observed_at"] = _utc_now_iso()
             rows[position] = updated
+            if account["resource_status"] == "ready":
+                account["resource_error"] = _key_catalog_error(rows)
             self._accounts[index] = _private_account(account)
             self._persist()
             if changed:
@@ -8213,19 +8472,13 @@ class RelayAccountsDomain:
     def _gateway_catalog(self, account: Mapping[str, Any], api_key: object) -> list[str] | None:
         """Return the model list one relay key can actually call.
 
-        The station's channel page describes each group, but its
-        ``supported_models`` list is one channel's own view and can be narrower
-        than what the gateway serves for the same key: a group page listing six
-        Claude models answered a key whose own ``/v1/models`` catalog named
-        fifteen, and a linked route for the seventh could never apply.  The
-        key's own read is consequently the authority wherever it can be made;
-        it stays off the refresh's critical path (``OPTIONAL_READ_PATHS``), so a
-        station that stalls this read keeps the catalog the app already has.
+        The key's own endpoint is the only catalog source. New API forks may
+        also require the station user id alongside the key; without that header
+        a valid key is refused and every newly grouped row appears empty.
 
         ``None`` means this read learned nothing (no credential, a rejected or
         dropped request), while ``[]`` is the gateway stating that this key can
-        call nothing.  The two are kept apart for the same reason the New API
-        group read keeps them apart: only an answer may empty a row, and a
+        call nothing. Only an answer may empty a row, and a
         failure that silently became an empty list also used to be able to take
         a working catalog with it.
         """
@@ -8237,17 +8490,24 @@ class RelayAccountsDomain:
             payload = self._http.json(
                 account["origin"],
                 "/v1/models",
-                headers={"Authorization": f"Bearer {key}"},
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    **_station_account_headers(account.get("type"), account.get("user_id")),
+                },
             )
-        except Exception:
-            # One key's catalog is optional: a station that breaks this probe
-            # still reports its keys, and the dashboard catalog covers the
-            # models for them.
-            return None
-        try:
-            return _answered_model_names(payload)
         except RelayAccountsError:
+            # A failed key listing says nothing about which models it serves.
             return None
+        return _answered_model_names(payload)
+
+    def _gateway_catalogs(self, account: Mapping[str, Any], keys: Mapping[Any, str]) -> dict[Any, list[str]]:
+        """Read the selected keys in parallel and keep only actual answers."""
+
+        if not keys:
+            return {}
+        with ThreadPoolExecutor(max_workers=min(RESOURCE_REFRESH_MAX_WORKERS, len(keys))) as executor:
+            answers = executor.map(lambda key: self._gateway_catalog(account, key), keys.values())
+            return {key_id: catalog for key_id, catalog in zip(keys, answers) if catalog is not None}
 
     def _cached_source_keys(self, raw_sources: Sequence[object]) -> dict[tuple[str, str], str]:
         """Snapshot the key values this Core already holds for these sources.
@@ -8554,33 +8814,20 @@ class RelayAccountsDomain:
                     continue
                 material = self._relay_source(account, resource)
                 material["api_key"] = stored
-            # The linked model is judged against what this key can call, so the
-            # key's own catalog joins the group page's list here.  The page's
-            # narrower list stays the fallback when that read cannot be made,
-            # and the union keeps every model the page already allowed.  A key
-            # this call's own station read already answered for needs no second
-            # request, and a caller that wants the credential alone (a listing)
-            # says so with ``catalogs=False`` -- its one read is the listing
-            # itself.
+            # A key this round already answered for needs no second request.
+            # A credential-only caller makes its own listing request.
             catalog = (
                 None
                 if not catalogs or just_read or not reads_allowed
                 else self._gateway_catalog(account, material.get("api_key", ""))
             )
-            # Whether this resolution could judge what the key may call, which is
-            # whether the station was consulted about this key at all.  A
-            # slot-only resolution read nothing — it exists so a local model
-            # edit stays off the station — so an absent model there is not
-            # evidence and must not refuse the write.  A resolution that did
-            # consult the station keeps judging against its answer, and that
-            # answer includes the page's catalog when the key's own extra read
-            # could not be made: the page is still the station speaking.
-            material["catalog_authoritative"] = reads_allowed and catalogs
-            if catalog:
-                listed = _model_names(material.get("models", []))
-                merged = [*listed, *(model for model in catalog if model not in listed)]
-                material["models"] = merged
-                material["source_models"] = list(merged)
+            material["catalog_authoritative"] = reads_allowed and catalogs and (
+                catalog is not None or _catalog_confirmed_recently(resource.get("models_observed_at"))
+            )
+            if catalog is not None:
+                material["models"] = list(catalog)
+                material["source_models"] = list(catalog)
+                self.record_key_catalog(material, catalog)
             materials.append(material)
             resolved.add((account_id, resource_id))
             if material["enabled"] is not True:

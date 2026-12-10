@@ -60,7 +60,6 @@ $NodeRuntime = Join-Path $StagingCache "node-runtime"
 $ModelPrintWork = Join-Path $StagingCache "modelprint"
 $LlmFingerprintWork = Join-Path $StagingCache "llm-fingerprint-detector"
 $ConnectWorkBuddyWork = Join-Path $StagingCache "connect-workbuddy"
-$ConnectQoderWork = Join-Path $StagingCache "connect-qoder"
 $OurFreeModelWork = Join-Path $StagingCache "our-free-model"
 $DshVisionRouterWork = Join-Path $StagingCache "dsh-vision-router"
 $AntigravityProxyWork = Join-Path $StagingCache "antigravity-proxy"
@@ -126,11 +125,6 @@ try {
   $ConnectWorkBuddyUpdater = Join-Path $ProjectRoot "scripts\update_connect_workbuddy.py"
   & uv run --no-project --python 3.12 $ConnectWorkBuddyUpdater --output $ConnectWorkBuddyWork
   if ($LASTEXITCODE -ne 0) { throw "Could not update the bundled dsh-connect-workbuddy package." }
-  # Qoder access is driven through the published third-party package, so every
-  # artifact build re-resolves its latest release too.
-  $ConnectQoderUpdater = Join-Path $ProjectRoot "scripts\update_connect_qoder.py"
-  & uv run --no-project --python 3.12 $ConnectQoderUpdater --output $ConnectQoderWork
-  if ($LASTEXITCODE -ne 0) { throw "Could not update the bundled dsh-connect-qoder package." }
   # The Our Free Model lane stages the upstream package's sources.
   $OurFreeModelUpdater = Join-Path $ProjectRoot "scripts\update_our_free_model.py"
   & uv run --no-project --python 3.12 $OurFreeModelUpdater --output $OurFreeModelWork
@@ -196,7 +190,6 @@ try {
   Copy-CoreSource $ModelPrintWork (Join-Path $Core "young_router\adapters\modelprint")
   Copy-CoreSource $LlmFingerprintWork (Join-Path $Core "young_router\adapters\llm-fingerprint-detector")
   Copy-CoreSource $ConnectWorkBuddyWork (Join-Path $Core "young_router\adapters\connect-workbuddy")
-  Copy-CoreSource $ConnectQoderWork (Join-Path $Core "young_router\adapters\connect-qoder")
   Copy-CoreSource $OurFreeModelWork (Join-Path $Core "young_router\adapters\our-free-model")
   Copy-CoreSource $DshVisionRouterWork (Join-Path $Core "young_router\adapters\dsh-vision-router")
   Copy-CoreSource $AntigravityProxyWork (Join-Path $Core "young_router\adapters\antigravity-proxy")
@@ -348,19 +341,9 @@ print('young-router-modelprint-tables-ok')
   if (-not (Test-Path (Join-Path $Core "young_router\adapters\connect-workbuddy\lib\index.js"))) {
     throw "The bundled dsh-connect-workbuddy package is missing."
   }
-  if (-not (Test-Path (Join-Path $Core "young_router\adapters\connect-qoder\lib\index.js"))) {
-    throw "The bundled dsh-connect-qoder package is missing."
-  }
   $WorkBuddySurface = & (Join-Path $RuntimeBin "node.exe") (Join-Path $ProjectRoot "scripts\verify_connect_workbuddy.mjs") (Join-Path $Core "young_router\adapters\connect-workbuddy\lib\index.js") 2>&1
   if ($LASTEXITCODE -ne 0) {
     throw "The bundled dsh-connect-workbuddy package no longer offers the surface the worker uses: $WorkBuddySurface"
-  }
-  if (-not (Test-Path (Join-Path $Core "young_router\adapters\qoder_worker.mjs"))) {
-    throw "The Windows build output does not contain young_router/adapters/qoder_worker.mjs."
-  }
-  $QoderSurface = & (Join-Path $RuntimeBin "node.exe") (Join-Path $ProjectRoot "scripts\verify_connect_qoder.mjs") (Join-Path $Core "young_router\adapters\connect-qoder\lib\index.js") 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    throw "The bundled dsh-connect-qoder package no longer exports the surface the worker uses: $QoderSurface"
   }
   if (-not (Test-Path (Join-Path $Core "young_router\adapters\our_free_model_worker.mjs"))) {
     throw "The Windows build output does not contain young_router/adapters/our_free_model_worker.mjs."

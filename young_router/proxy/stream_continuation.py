@@ -427,6 +427,30 @@ def _continuation_is_decided_by_the_engine(
     return _stopped_at_the_routes_own_ceiling(request_data, output_tokens)
 
 
+def _resume_without_answer_text_exception(
+    request_data: dict,
+    *,
+    buffered_chunks: int,
+) -> Exception:
+    """The stop a route earns by answering the resume with no answer text.
+
+    The route closed its own call, so nothing was cut and no terminal is
+    missing -- but the reader was shown nothing either, which makes the answer
+    unfinished in the only sense that matters to them.  The cause is stated as
+    an incomplete answer so the wire carries a retryable code, while
+    ``empty_completion`` keeps it off the route's health record: a call spent
+    thinking is a fact about the request's budget, not a broken deployment.
+    """
+
+    from . import streaming as _streaming_module
+
+    return _streaming_module._native_stream_incomplete_exception(
+        request_data,
+        buffered_chunks=buffered_chunks,
+        empty_completion=True,
+    )
+
+
 def _continuation_request_payload(
     request_data: dict,
     delivered_text: str,
@@ -777,8 +801,80 @@ async def _stream_native_continuation_rounds(
         remember_error(fallback_exception)
         return None, payload, False
 
+    async def resume_on_a_sibling_route(
+        active_payload: dict,
+        exception: Exception,
+        *,
+        delivered_text: str,
+        round_number: int,
+    ) -> tuple[Any, dict, bool]:
+        """Hand this answer's resume to the next ordered route.
+
+        The resume prompt carries everything the client has already read, so a
+        sibling that serves it replays nothing: this is the one hop an answer
+        can still make once part of it was delivered, and the only one a reader
+        who was shown nothing at all can be served by.  Route selection, the
+        exclusion of the route that just failed and the dispatch budget stay
+        with ``_streaming_error_fallback_response``, so a group with no sibling
+        left ends the turn with the cause it was handed instead of dispatching
+        the same bytes at the route that just refused them.
+        """
+
+        _routing_module._mark_same_deployment_retry_exhausted(exception)
+        _routing_module._apply_current_selected_deployment_to_request(
+            active_payload
+        )
+        # The pin names the route this round was handed to, and that route is
+        # the one that just answered without finishing the answer.  The hop has
+        # to reach a different route whether or not a router callback named it
+        # (the selected-deployment marker is only set by a dispatch, so an
+        # unpinned round would otherwise ask the same route again).
+        verified_ids = _responses_request_module._request_verified_fallback_deployment_ids(
+            active_payload
+        )
+        if verified_ids:
+            excluded_ids = _responses_request_module._request_excluded_deployment_ids(
+                active_payload
+            )
+            excluded_ids.update(verified_ids)
+            active_payload["_excluded_deployment_ids"] = sorted(excluded_ids)
+        if not _streaming_module._another_candidate_route_is_configured(
+            active_payload
+        ):
+            # Every route this group configures has already answered this turn.
+            # Handing the same resume back to one of them is the unbounded
+            # replay a single-route group must never get.
+            remember_error(exception)
+            return None, active_payload, False
+        resume_payload = _continuation_request_payload(
+            request_data,
+            delivered_text,
+            require_visible_text=require_visible_text,
+        )
+        if resume_payload is None:
+            # Nothing to resume with: the shape this round was built from can no
+            # longer carry the answer.  The turn ends on this cause instead of
+            # replaying the same route with no request.
+            remember_error(exception)
+            return None, active_payload, False
+        fallback_source = active_payload.copy()
+        fallback_source["messages"] = resume_payload["messages"]
+        fallback_source["stream"] = True
+        fallback_source["stream_idle_timeout_seconds"] = stream_idle_timeout_seconds
+        return await fallback_or_recover(
+            fallback_source,
+            exception,
+            round_number=round_number,
+        )
+
     routing_request = request_data
     max_rounds = _max_continuation_rounds()
+    # A route that answers the resume without answer text does not own the
+    # answer, so the round hands the same resume to the next ordered route.  A
+    # group that keeps answering that way must still end: each hop is a full
+    # upstream call, so the answer's own round budget bounds them -- the same
+    # bound a ceiling continuation has.
+    hops_used = 0
     for round_number in range(1, max_rounds + 1):
         payload = _continuation_request_payload(
             request_data,
@@ -878,12 +974,44 @@ async def _stream_native_continuation_rounds(
             if attempt_state["unsupported_tool_activity"]:
                 remember_error(RuntimeError("The continuation emitted an unexpected tool call."))
                 return
-            if final_terminal is not None and require_visible_text and not visible_text_seen:
-                remember_error(
-                    RuntimeError(
-                        "The continuation reached a terminal stop without visible text."
-                    )
+            # A resume that added no answer text leaves the reader where they
+            # were: a route can answer the turn it was given and still close it
+            # without a single word of answer (it spends the whole call
+            # thinking, then emits its own ``stop`` -- or its ceiling again).
+            # Nothing from this attempt reached the client, so the next ordered
+            # route can still serve the same resume, while ending the turn here
+            # told the reader the stream "ended before it reported the response
+            # as finished" -- a stop the route never made -- and left them with
+            # a message to resend onto the route that had just failed to add
+            # anything (live 2026-12-10: `gemini-4-neon` answered thinking only
+            # at its ceiling and again on the resume, and the turn died with 0
+            # tokens while nine routes were configured).
+            if (
+                require_visible_text
+                and not visible_text_seen
+                and (final_terminal is not None or round_ceiling_hit)
+            ):
+                exception = _resume_without_answer_text_exception(
+                    payload,
+                    buffered_chunks=attempt_state["chunk_count"],
                 )
+                # A route-recovery poll owns its own window: the round it hands
+                # back is what the wait was for, so the turn ends on this cause
+                # instead of starting another dispatch behind the poll's back.
+                if not attempt_state["route_recovery_poll"] and hops_used < max_rounds:
+                    hops_used += 1
+                    response, payload, route_recovery_poll = (
+                        await resume_on_a_sibling_route(
+                            payload,
+                            exception,
+                            delivered_text=f"{seen_text}{round_text}",
+                            round_number=round_number,
+                        )
+                    )
+                    if response is not None:
+                        routing_request = payload
+                        continue
+                remember_error(exception)
                 return
             if final_terminal is not None or round_ceiling_hit:
                 _routing_module._apply_current_selected_deployment_to_request(payload)
@@ -906,22 +1034,10 @@ async def _stream_native_continuation_rounds(
                 remember_error(exception)
                 return
             _routing_module._mark_same_deployment_retry_exhausted(exception)
-            _routing_module._apply_current_selected_deployment_to_request(payload)
-            resume_payload = _continuation_request_payload(
-                request_data,
-                f"{seen_text}{round_text}",
-                require_visible_text=require_visible_text,
-            )
-            if resume_payload is None:
-                remember_error(exception)
-                return
-            fallback_source = payload.copy()
-            fallback_source["messages"] = resume_payload["messages"]
-            fallback_source["stream"] = True
-            fallback_source["stream_idle_timeout_seconds"] = stream_idle_timeout_seconds
-            response, payload, route_recovery_poll = await fallback_or_recover(
-                fallback_source,
+            response, payload, route_recovery_poll = await resume_on_a_sibling_route(
+                payload,
                 exception,
+                delivered_text=f"{seen_text}{round_text}",
                 round_number=round_number,
             )
             if response is None:

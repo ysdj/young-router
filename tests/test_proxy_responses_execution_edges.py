@@ -88,6 +88,64 @@ class ResponsesExecutionEdgeTests(HookTestCase):
         )
         self.assertTrue(event.kwargs["concurrency_all_candidates"])
 
+    def test_an_images_content_refusal_still_offers_the_ordered_peer(self) -> None:
+        """The Python walk gives an Images refusal the same route-scoped reading.
+
+        LiteLLM's Rust Images path decides on the attempt outcome (see
+        ``test_proxy_rust_dispatch``), but a chat-shaped Images turn can also
+        reach this ordered-entry helper.  Both must agree that one relay's guard
+        refused the picture it drew, not the caller's prompt.
+        """
+
+        hooks, _ = load_hook_module()
+        deployments = [_deployment("route-a"), _deployment("route-b")]
+        refusal = RuntimeError(
+            "litellm.BadRequestError: litellm.ContentPolicyViolationError: "
+            "ContentPolicyViolationError: OpenAIException - 本次请求可能违反我们的"
+            "内容政策，因此暂时无法生成结果，请调整内容后重新尝试。"
+        )
+        refusal.status_code = 400
+        refusal.failed_deployment_id = "route-a"
+        refusal.failed_deployment_order = 1
+
+        image_request = _request("new", "route-a")
+        image_request["call_type"] = "aimage_edit"
+        image_request["proxy_server_request"] = {"path": "/v1/images/edits"}
+
+        with mock.patch.object(
+            hooks._responses_execution_module._trace_module,
+            "_request_route_trace",
+        ):
+            entry = hooks._ordered_deployment_fallback_entry(
+                _Router(deployments),
+                refusal,
+                image_request,
+            )
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["_target_order"], 1)
+        # The refusing route is what the entry leaves out; the peer it names is
+        # the sibling that has not drawn anything yet.
+        self.assertIn("route-a", entry.get("_excluded_deployment_ids", []))
+        self.assertIn(
+            "route-b",
+            entry.get("_young_router_verified_fallback_deployment_ids", []),
+        )
+
+        # The same refusal on a chat turn is the prompt's own stop: no peer is
+        # offered, because every route would answer the same bytes the same way.
+        chat_request = _request("new", "route-a")
+        with mock.patch.object(
+            hooks._responses_execution_module._trace_module,
+            "_request_route_trace",
+        ):
+            self.assertIsNone(
+                hooks._ordered_deployment_fallback_entry(
+                    _Router(deployments),
+                    refusal,
+                    chat_request,
+                )
+            )
+
     async def test_the_image_sanitizer_keeps_the_selected_deployment_marker(self) -> None:
         hooks, _ = load_hook_module()
         marker = {"deployment_id": "route-a"}

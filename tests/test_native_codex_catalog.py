@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from young_router.core import native_codex_catalog
 from young_router.core.native_codex_catalog import (
@@ -69,6 +70,22 @@ class NativeCodexCatalogTests(unittest.TestCase):
             self.assertEqual(package / "bin" / "codex", codex_app_cli_candidates(resources)[1])
             manifest.write_text(json.dumps({"entrypoint": "../../escape"}), encoding="utf-8")
             self.assertEqual(package / "bin" / "codex", codex_app_cli_candidates(resources)[1])
+
+    def test_macos_prefers_the_desktop_catalog_to_the_standalone_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            desktop, standalone = root / "desktop", root / "standalone"
+            for binary in (desktop, standalone):
+                binary.touch(mode=0o700)
+            with (
+                mock.patch.object(native_codex_catalog.sys, "platform", "darwin"),
+                mock.patch.dict(native_codex_catalog.os.environ, {"YOUNG_ROUTER_CODEX_EXECUTABLE": ""}),
+                mock.patch.object(native_codex_catalog, "codex_app_cli_candidates", return_value=(desktop,)),
+                mock.patch.object(native_codex_catalog.shutil, "which", side_effect=[standalone, None]),
+            ):
+                self.assertEqual(
+                    (desktop, standalone), native_codex_catalog.native_codex_executable_candidates()
+                )
 
     def test_load_native_catalog_reads_the_package_layout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

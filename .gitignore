@@ -31,7 +31,6 @@ output/
 # the adapters resolve these directory names beside themselves.
 young_router/adapters/veridrop/
 young_router/adapters/connect-workbuddy/
-young_router/adapters/connect-qoder/
 young_router/adapters/dsh-vision-router/
 young_router/adapters/our-free-model/
 # Persistent third-party staging cache for scripts/build-and-install-macos.sh.

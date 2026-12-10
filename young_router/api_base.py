@@ -42,6 +42,17 @@ _DOCUMENTED_ANTHROPIC_ROOTS = {
     "api.deepseek.com": "anthropic",
 }
 
+#: Path segments a service uses to name the wire it mounts under that prefix.
+#:
+#: A provider published at ``https://host/anthropic`` (MiniMax, DeepSeek) and
+#: one published at ``https://host/openai`` state where their API root is; the
+#: ``/v1`` belongs to the surface the route uses, not to the base.  Appending it
+#: here changed the address the user typed, and an Anthropic root then reached
+#: the wire as ``/anthropic/v1/v1/messages`` on every path that also appended a
+#: version.  The surface helper below adds the version once where the selected
+#: protocol needs it.
+_WIRE_ROOT_SEGMENTS = frozenset({"anthropic", "openai"})
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(
@@ -186,6 +197,38 @@ def _documented_anthropic_root(parsed: Any, root_parts: list[str]) -> Optional[s
     return segment
 
 
+def infer_api_surface(value: Any) -> Optional[str]:
+    """The wire a base URL names structurally, when it names one.
+
+    A path ending in ``/anthropic`` (or ``/anthropic/v1``, ``/v1/messages``)
+    is the Messages wire regardless of the model names served under it: MiniMax
+    publishes ``MiniMax-M4`` on ``https://api.minimax.cn/anthropic``, and the
+    model-name heuristic would otherwise send its routes to Chat Completions.
+    ``/responses`` is the Responses wire for the same reason.  A bare host or
+    a generic ``/v1`` states no wire, so the caller keeps its model-name
+    inference for those.
+    """
+
+    split = _split_api_url(value)
+    if split is None:
+        return None
+    _, parts = split
+    lowered = [part.lower() for part in parts]
+    if not lowered:
+        return None
+    if lowered[-1] == "messages":
+        return "anthropic"
+    if lowered[-1] == "anthropic":
+        return "anthropic"
+    if len(lowered) >= 2 and lowered[-2] == "anthropic" and lowered[-1] in {"v1", "models"}:
+        return "anthropic"
+    if len(lowered) >= 3 and lowered[-3:] == ["anthropic", "v1", "models"]:
+        return "anthropic"
+    if lowered[-1] == "responses":
+        return "openai/responses"
+    return None
+
+
 def normalize_configured_api_base(value: Any) -> str:
     text = str(value or "").strip()
     if text.startswith("os.environ/"):
@@ -200,6 +243,10 @@ def normalize_configured_api_base(value: Any) -> str:
     if _matched_endpoint_suffix(parts) is not None:
         # An explicit endpoint records whether its server is versioned. Keep
         # that distinction until the selected protocol maps it to a request.
+        return _url_with_path(parsed, parts).rstrip("/")
+    if parts and parts[-1].lower() in _WIRE_ROOT_SEGMENTS:
+        # The service named the wire root it mounts.  A version belongs to the
+        # selected surface's address, not to the base the user pointed at.
         return _url_with_path(parsed, parts).rstrip("/")
     if not parts or parts[-1].lower() != "v1":
         parts.append("v1")

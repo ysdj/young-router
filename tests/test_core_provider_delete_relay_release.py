@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 from pathlib import Path
 
+from young_router.config import api as config_api
 from young_router.core.domains.providers_models import ProvidersModelsDomain
 from young_router.core.domains.relay_accounts import RelayAccountsDomain
-from young_router.core.service import CoreStore
+from young_router.core.service import CoreError, CoreStore
 
 
 class ProviderDeleteRelayReleaseTests(unittest.TestCase):
@@ -84,22 +88,26 @@ class ProviderDeleteRelayReleaseTests(unittest.TestCase):
             provider_id = self._provider(core, providers, name="wawapii", api_base="wawapii.com")
             self.assertEqual("custom", providers.snapshot()["providers"][0]["provider_type"])
 
-            core.dispatch(
+            deleted = core.dispatch(
                 {
                     "domain": "providers_models",
                     "type": "provider.delete",
                     "payload": {"provider_id": provider_id},
                 }
             )
+            self.assertTrue(deleted["action_summary"]["applied"])
 
             snapshot = relay.snapshot()
             self.assertEqual([], snapshot["stations"])
             self.assertEqual([], snapshot["accounts"])
-            # The removal is staged in the relay draft, which is what the Apply
-            # that follows writes: a station deleted in memory but never marked
-            # dirty would come back on the next read.
+            # Dispatch acknowledges only after both documents have committed.
             staged = core.commit_plan(["relay_accounts", "providers_models"])
-            self.assertTrue(staged["drafts"]["relay_accounts"]["dirty"])
+            self.assertFalse(staged["drafts"]["providers_models"]["dirty"])
+            self.assertFalse(staged["drafts"]["relay_accounts"]["dirty"])
+            stored = json.loads(relay.storage_path.read_text(encoding="utf-8"))
+            self.assertEqual([], stored["stations"])
+            self.assertEqual([], stored["accounts"])
+            self.assertIn(station_id, {row["id"] for row in stored["removed_stations"]})
             # The credential tombstone travels in the snapshot, because only the
             # native host can erase the keychain entry.  The storage key names a
             # credential; the wire name may not, or the snapshot redacts the
@@ -110,9 +118,210 @@ class ProviderDeleteRelayReleaseTests(unittest.TestCase):
             )
             self.assertNotEqual("", station_id)
             self.assertNotEqual("", account_id)
-            core.apply(domains=["relay_accounts", "providers_models"], revision=core.revision)
             self.assertEqual([], relay.snapshot()["stations"])
             self.assertEqual([], relay.snapshot()["accounts"])
+
+    def test_provider_delete_snapshot_never_leads_disk(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
+            core, _, providers = self._core(Path(directory))
+            provider_id = self._provider(core, providers, name="test-provider", api_base="https://example.test/v1")
+            core.apply("providers_models")
+            before = core.snapshot()
+            before_mtime = providers.config_path.stat().st_mtime_ns
+            entered, release = threading.Event(), threading.Event()
+            commit = config_api._commit_rendered
+
+            def pause_before_write(path, rendered):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test did not release the write")
+                return commit(path, rendered)
+
+            action = {"domain": "providers_models", "type": "provider.delete", "payload": {"provider_id": provider_id}}
+            with mock.patch.object(config_api, "_commit_rendered", side_effect=pause_before_write):
+                deleting = pool.submit(core.dispatch, action, expected_revision=before["revision"])
+                try:
+                    if entered.wait(1):
+                        self.assertEqual(before_mtime, providers.config_path.stat().st_mtime_ns)
+                        self.assertEqual(["test-provider"], [row["name"] for row in core.snapshot()["domains"]["providers_models"]["providers"]])
+                        self.assertFalse(deleting.done())
+                finally:
+                    release.set()
+                receipt = deleting.result(5)
+
+            disk = ProvidersModelsDomain(providers.config_path).snapshot()["providers"]
+            projected = core.snapshot()["domains"]["providers_models"]["providers"]
+            self.assertEqual([row["name"] for row in disk], [row["name"] for row in projected], "dispatch projected a delete that never reached disk")
+            self.assertEqual([], disk)
+            self.assertGreater(providers.config_path.stat().st_mtime_ns, before_mtime)
+            self.assertTrue(receipt["action_summary"]["applied"])
+
+    def test_a_relay_write_failure_rolls_back_the_already_written_provider_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, relay, providers = self._core(root)
+            self._signed_in_station(core, relay, "https://wawapii.com")
+            provider_id = self._provider(core, providers, name="wawapii", api_base="wawapii.com")
+            core.apply(domains=["providers_models"], revision=core.revision)
+            before_config = providers.config_path.read_bytes()
+            before_relay = relay.storage_path.read_bytes()
+            before = core.snapshot()
+
+            def fail_relay_write():
+                self.assertNotEqual(before_config, providers.config_path.read_bytes())
+                raise OSError("relay storage is read-only")
+
+            with mock.patch.object(relay, "commit_apply", side_effect=fail_relay_write):
+                with self.assertRaisesRegex(CoreError, "relay storage is read-only") as error:
+                    core.dispatch(
+                        {
+                            "domain": "providers_models",
+                            "type": "provider.delete",
+                            "payload": {"provider_id": provider_id},
+                        },
+                        expected_revision=core.revision,
+                    )
+            self.assertEqual("apply_failed", error.exception.code)
+
+            after = core.snapshot()
+            self.assertEqual(before["revision"], after["revision"])
+            self.assertEqual(before["drafts"], after["drafts"])
+            self.assertEqual(before_config, providers.config_path.read_bytes())
+            self.assertEqual(before_relay, relay.storage_path.read_bytes())
+            self.assertEqual(before["disk"], after["disk"])
+            self.assertEqual(before["domains"]["providers_models"], after["domains"]["providers_models"])
+            self.assertEqual(before["domains"]["relay_accounts"], after["domains"]["relay_accounts"])
+
+    def test_the_delete_is_written_when_the_station_still_has_a_backlog(self) -> None:
+        """A released station is written even if the relay journal is not empty.
+
+        The Apply after a delete used to treat the journal as its own work.  An
+        account the station had refused keys for leaves staged creates behind,
+        and running them could only fail, so the Apply raised and rolled back
+        both halves: the provider row disappeared from the document while the
+        station it released stayed on disk, and the next relay read re-homed it.
+        Measured on ai.api-server.cc (2026-12-10) as a delete that appeared to do
+        nothing.  A release staged no journal work, so it commits; the backlog
+        stays exactly where the user left it, retryable from the relay surface.
+        """
+
+        from tests.test_core_relay_accounts import FakeRelayHTTPClient
+
+        responses = {
+            "/api/user/models": {"success": True, "data": ["chat-a"]},
+            "/api/token/?p=1&size=100": {
+                "success": True,
+                "data": {"items": [{"id": 7, "name": "Cursor", "status": 1, "key": "sk-cursor"}]},
+            },
+            "/api/token/7/key": {"success": True, "data": {"key": "sk-cursor"}},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            client = FakeRelayHTTPClient(responses)
+            relay = RelayAccountsDomain(root, http_client=client)
+            providers = ProvidersModelsDomain(root / "config.yaml")
+            core = CoreStore(domains=[relay, providers])
+            core.dispatch(
+                {
+                    "domain": "relay_accounts",
+                    "type": "account.add",
+                    "payload": {"type": "newapi", "label": "wawapii", "origin": "https://wawapii.com"},
+                }
+            )
+            core.apply(domains=["relay_accounts"], revision=core.revision)
+            account = relay.snapshot()["accounts"][0]
+            account_id = account["id"]
+            relay.accept_login_result(
+                account_id, username="station-user@example.com", cookie="session=live", remember_password=True
+            )
+            relay.refresh_resources(account_id, force=True)
+            resource = relay.snapshot()["accounts"][0]["resources"][0]
+            source = {
+                "station_id": account["station_id"],
+                "account_id": account_id,
+                "resource_id": resource["id"],
+                "api_key_name": resource["name"],
+                "resource_name": resource["name"],
+                "provider_name": "wawapii",
+                "models": list(resource["models"])[:1],
+                "multiplier": 1.0,
+                "api_base": "https://wawapii.com",
+            }
+            providers.stage_relay_import([source])
+            providers.materialize_relay_bindings(
+                {"resources": [{**source, "api_key": "sk-cursor"}]}
+            )
+            core.apply(domains=["providers_models"], revision=core.revision)
+            provider_id = providers.snapshot()["providers"][0]["editor_id"]
+
+            # A backlog the delete must not be asked to clear: the station
+            # refused a key create earlier, so the journal keeps it staged and
+            # `prepare_apply` reports work this Apply never staged.
+            relay._pending_operations.append(
+                {
+                    "id": "op-refused-create",
+                    "account_id": account_id,
+                    "kind": "api_key_create",
+                    "state": "staged",
+                    "changes": {"name": "refused-key", "group_id": 0},
+                    "resource_id": "",
+                    "error": "",
+                }
+            )
+            self.assertEqual(1, len(relay._pending_operations))
+            relay._persist_journal()
+
+            # A second, unrelated station with its own backlog.  This is the
+            # live shape exactly: deleting sisct2 met eighty journaled creates
+            # that belonged to the api-server account, and the Apply after the
+            # delete tried to finish them.  They are not this delete's work.
+            core.dispatch(
+                {
+                    "domain": "relay_accounts",
+                    "type": "account.add",
+                    "payload": {"type": "newapi", "label": "other", "origin": "https://other.example.test"},
+                }
+            )
+            core.apply(domains=["relay_accounts"], revision=core.revision)
+            other = next(a for a in relay.snapshot()["accounts"] if a["label"] == "other")
+            relay._pending_operations.append(
+                {
+                    "id": "op-unrelated-create",
+                    "account_id": other["id"],
+                    "kind": "api_key_create",
+                    "state": "staged",
+                    "changes": {"name": "unrelated-key", "group_id": 0},
+                    "resource_id": "",
+                    "error": "",
+                }
+            )
+            relay._persist_journal()
+            journal_before = relay.journal_path.read_bytes()
+            journal_mtime_before = relay.journal_path.stat().st_mtime_ns
+            core.dispatch(
+                {
+                    "domain": "providers_models",
+                    "type": "provider.delete",
+                    "payload": {"provider_id": provider_id},
+                }
+            )
+            self.assertEqual(1, len(relay._pending_operations))
+            self.assertEqual(journal_before, relay.journal_path.read_bytes())
+            self.assertEqual(journal_mtime_before, relay.journal_path.stat().st_mtime_ns)
+            # The release reaches disk in the same dispatch; the unrelated
+            # account's backlog stays pending without a network replay.
+            disk = json.loads((root / ".litellm-runtime" / "relay-accounts.json").read_text())
+            # The released station is gone from disk; the unrelated one the
+            # backlog belongs to is untouched, because it was never this
+            # delete's to remove.
+            self.assertEqual(["https://other.example.test"], [s["origin"] for s in disk["stations"]])
+            self.assertEqual(["other"], [a["label"] for a in disk["accounts"]])
+            self.assertEqual(
+                ["https://other.example.test"], [s["origin"] for s in relay.snapshot()["stations"]]
+            )
+            # The backlog was never sent: the station's own create endpoint was
+            # not asked about the key this Apply did not stage.
+            self.assertEqual([], [call for call in client.post_requests if "keys" in call[1]])
 
     def test_deleting_an_account_leaves_an_apply_that_still_passes(self) -> None:
         """The delete is only done when the Apply after it succeeds.
@@ -331,7 +540,6 @@ class ProviderDeleteRelayReleaseTests(unittest.TestCase):
                     "payload": {"provider_id": provider_id},
                 }
             )
-            core.apply(domains=["relay_accounts", "providers_models"], revision=core.revision)
 
             stored = json.loads(relay.storage_path.read_text(encoding="utf-8"))
             self.assertEqual([station_id], [row["id"] for row in stored["removed_stations"]])

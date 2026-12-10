@@ -268,8 +268,6 @@ export type ProviderAuthKind =
   | "openai_login"
   | "workbuddy_login"
   | "workbuddy_global_login"
-  | "qoder_login"
-  | "qoder_global_login"
   | "our_free_model_login";
 
 export type ProviderAuthStatus = "signed_out" | "authorizing" | "signed_in" | "expired" | "error" | "unsupported";
@@ -940,6 +938,10 @@ export interface NativeLocalization {
   relaySignInRejected?: string;
   relaySignInUnreachable?: string;
   relaySignInLimit?: string;
+  /** The station signs in by email, and the form was given a bare name. */
+  relaySignInEmailRequired?: string;
+  /** The account field of a station that signs in by email. */
+  relaySignInEmail?: string;
   /** The window case's action that raises a sign-in window again. */
   relayBrowserShow?: string;
   /** What the wait says while Core holds the station's window open. */

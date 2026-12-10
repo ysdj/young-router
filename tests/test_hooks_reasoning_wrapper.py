@@ -294,14 +294,7 @@ class HookReasoningWrapperTests(HookTestCase):
             chunk, asked_for_summary
         )
         self.assertEqual(chunk, sanitized)
-        self.assertTrue(
-            hooks._patches_module.reasoning_summary_suppresses_chunk(
-                sanitized, asked_for_summary
-            )
-        )
-        mirrored = hooks._patches_module.reasoning_summary_chunks_for_delivery(
-            sanitized, {}, set(), set(), asked_for_summary
-        )
+        mirrored = hooks._patches_module.ReasoningSummaryDelivery(asked_for_summary).feed(sanitized)
         self.assertEqual(
             [
                 "response.reasoning_summary_part.added",

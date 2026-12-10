@@ -13,6 +13,7 @@ from typing import Callable
 from . import codex_fast_tier as _codex_fast_tier_module
 from . import codex_contract as _codex_contract_module
 from . import codex_edit_replay as _edit_replay_module
+from . import antigravity as _antigravity_module
 from . import anthropic_dsml as _anthropic_dsml_module
 from . import anthropic_sse as _anthropic_sse_module
 from . import image_generation as _image_generation_module
@@ -61,6 +62,7 @@ from .base import (
     _STREAM_START_TIMEOUT_METADATA_KEY,
     _STREAM_START_TIMEOUT_DISPATCH_PHASE,
     _STREAM_START_TIMEOUT_FIRST_FRAME_PHASE,
+    _STREAM_START_TIMEOUT_HEDGE_ABANDONED_PHASE,
     _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE,
     _STREAM_START_TIMEOUT_PHASE_ATTR,
     _START_TIMEOUT_OBSERVED_KEY,
@@ -1564,6 +1566,47 @@ def _complete_incomplete_response_statuses(value: Any) -> None:
         for nested in value:
             _complete_incomplete_response_statuses(nested)
 
+def _response_carries_client_output(response: Any) -> bool:
+    """Whether a response carries output the client can act on.
+
+    ``_response_text`` reads the whole payload, so a reasoning summary or a
+    ``reasoning_text`` content block comes back as "text" too.  That is right
+    for the identity question it answers, and wrong for every caller asking
+    "did this turn deliver anything": a turn whose whole output budget went to
+    thinking delivered no answer, and reading its reasoning as one dressed an
+    empty stop up as a completion the reader could not see.
+
+    Answer text and structured tool activity count; reasoning items and a
+    whitespace-only message do not.
+    """
+
+    payload = _jsonable(response)
+    if isinstance(payload, list):
+        return any(_response_carries_client_output(item) for item in payload)
+    if not isinstance(payload, dict):
+        return bool(_responses_output_module._response_text(response).strip())
+    for container_key in ("response", "item", "message"):
+        nested = payload.get(container_key)
+        if isinstance(nested, (dict, list)):
+            return _response_carries_client_output(nested)
+    if _responses_output_module._payload_has_tool_activity(payload):
+        return True
+    output_text = payload.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return True
+    output = payload.get("output")
+    if isinstance(output, list):
+        return any(
+            isinstance(item, dict) and _response_item_has_assistant_text(item)
+            for item in output
+        )
+    name = payload.get("type")
+    if name == "output_text" and isinstance(payload.get("text"), str):
+        return bool(payload["text"].strip())
+    if name == "message":
+        return _response_item_has_assistant_text(payload)
+    return False
+
 def _responses_output_limit_incomplete_as_completed_chunk(
     chunk: Any,
     request_data: Optional[dict],
@@ -1584,7 +1627,12 @@ def _responses_output_limit_incomplete_as_completed_chunk(
     response = event.get("response")
     if not isinstance(response, dict):
         return None
-    if _responses_output_module._response_is_effectively_empty(response):
+    if not _response_carries_client_output(response):
+        # A budget spent entirely on thinking ends with no answer.  Reasoning
+        # is not one: completing this terminal hands the client a turn that
+        # produced nothing, which reads as "the thread stopped for no reason".
+        # Leave the terminal alone so the delivery path fails it and the turn
+        # is resent on a route that can finish.
         return None
 
     completed_event = copy.deepcopy(event)
@@ -1619,7 +1667,7 @@ def _responses_output_limit_terminal_state_as_completed_chunk(
         # truncation instead of dressing it as a normal completion.
         return None
     completed_response = completion_state.completed_payload(request_data)
-    if _responses_output_module._response_is_effectively_empty(completed_response):
+    if not _response_carries_client_output(completed_response):
         return None
     completed_event = {"type": "response.completed", "response": completed_response}
     _normalize_response_completed_event_usage(completed_event)
@@ -2575,8 +2623,8 @@ def _synthesized_failed_response_event(
         )
         message = (
             f"{model_group} closed the response before finishing it, so the "
-            "stream ended without a terminal response event. The route has "
-            "been parked; send the message again and another route will answer."
+            "stream ended without a terminal response event. Send the message "
+            "again; the router will retry it on a route that can finish."
         )
         error_type = "server_error"
         error_code = "upstream_stream_truncated"
@@ -3176,6 +3224,21 @@ def _native_stream_error_message(
             "All configured deployments for this model rejected the "
             "image_generation tool."
         )
+    if getattr(exception, "empty_completion", False):
+        # The route reported its own end -- nothing was cut -- but it added no
+        # answer text, so telling the reader the stream "ended before it
+        # reported the response as finished" describes a stop this route never
+        # made.  The cause is named instead, and the retry phrase stays for the
+        # same reason as below: the next attempt is a different sample.
+        model_group = (
+            _responses_execution_module._request_model_group(request_data)
+            or request_data.get("model")
+            or "the requested model"
+        )
+        return (
+            f"{model_group} ended this answer without adding any text. Send the "
+            "message again or choose another model route."
+        )
     if getattr(exception, "stream_incomplete", False):
         # Keeps the phrase the chat-completions terminal test pins, and adds the
         # one the client's retry classifier needs.  This stop is transient -- the
@@ -3194,8 +3257,8 @@ def _native_stream_error_message(
         )
         return (
             f"{model_group} closed the response before finishing it, so the "
-            "stream ended without a terminal response event. The route has "
-            "been parked; send the message again and another route will answer."
+            "stream ended without a terminal response event. Send the message "
+            "again; the router will retry it on a route that can finish."
         )
     if not _routing_module._stop_cause_is_named(exception):
         # The same stop, in the same words as the Responses event: one nobody can
@@ -3484,6 +3547,15 @@ def _response_has_tool_call_activity(response: Any) -> bool:
     return walk(response)
 
 def _stream_chunk_has_visible_text_output(chunk: Any) -> bool:
+    # Only an item the client renders as the answer counts.  ``_response_text``
+    # also returns reasoning summaries and ``reasoning_text`` blocks, so asking
+    # it made a thinking-only completion look like an answer: the terminal was
+    # kept as a success with no visible text, and a turn whose whole budget
+    # went to thinking ended as if the model had answered nothing on purpose.
+    # The predicate it replaced tried to subtract reasoning by type name and
+    # still counted an empty assistant message beside it.
+    if _response_carries_client_output(chunk):
+        return True
     text = _responses_output_module._response_text(chunk)
     # A relay that finishes a turn early can emit a whitespace-only output
     # text.  That is not usable output: treat it the same as an empty
@@ -3492,9 +3564,7 @@ def _stream_chunk_has_visible_text_output(chunk: Any) -> bool:
     if not text or not text.strip():
         return False
     types = [item_type.lower() for item_type in _responses_output_module._response_types(chunk)]
-    if not any("reasoning" in item_type for item_type in types):
-        return True
-    return any("output_text" in item_type for item_type in types)
+    return not any("reasoning" in item_type for item_type in types)
 
 def _stream_chunk_has_visible_output(chunk: Any) -> bool:
     """Whether any frame in this chunk carries output the client can read.
@@ -4045,8 +4115,12 @@ async def _dispatch_stream_hedge(
     request_data: dict,
     *,
     stage: str = "first_frame",
-) -> Optional[tuple[Any, dict]]:
+) -> Any:
     """Start the same turn on a sibling route, keeping the first attempt alive.
+
+    Returns ``(response, payload)`` when a sibling answered with a head,
+    ``_SIBLING_DIED`` when one was dispatched and then failed before a head,
+    and ``None`` when nothing was dispatched at all.
 
     This is the hedge the first-frame wait uses: a route that has sent nothing
     looks exactly like a route that is thinking, so the answer is to *also* ask
@@ -4186,7 +4260,11 @@ async def _dispatch_stream_hedge(
             stage=stage,
             exception=_routing_module._trace_exception(exc),
         )
-        return None
+        # This sibling died without a head, so it is not the turn's answer and
+        # the claim that stopped other layers from racing must not outlive it:
+        # the caller re-arms one replacement with that slot.
+        _release_head_hedge_race(request_data)
+        return _SIBLING_DIED
     finally:
         # Whatever this hedge's dispatch did, its route goes back to the turn:
         # the reservation exists only while another attempt could still select
@@ -4472,10 +4550,40 @@ def _repair_heavy_replay_request(
 # answer one.  The claim is keyed by the turn's identifiers rather than by a
 # context value because each layer runs in a child task whose context is a
 # copy; the dict is the one thing all of them share.
-_HEAD_HEDGED_REQUESTS: dict[str, float] = {}
+#
+# A claim records ``[marked_at, dispatched, active]``: how many siblings this
+# turn has bought, and whether one is in flight right now.  Both numbers are
+# needed because they answer different questions.  ``active`` is the
+# anti-fan-out invariant (one sibling at a time, whatever the layer stack).
+# ``dispatched`` is the budget: a sibling that ends without a head gives its
+# slot back, and without a cap the turn would keep buying prefills from a
+# group that has none to sell.
+_HEAD_HEDGED_REQUESTS: dict[str, list] = {}
 _HEAD_HEDGED_REQUESTS_LOCK = threading.Lock()
 _HEAD_HEDGED_REQUEST_TTL_SECONDS = 6 * 60 * 60.0
 _HEAD_HEDGED_REQUEST_LIMIT = 4096
+#: Returned by a sibling dispatch that was started and then ended without a
+#: response head.  ``None`` alone cannot say this: it is also what a hedge
+#: returns when there was nothing to dispatch at all (no payload, no other
+#: route, the claim already taken), and those must not buy a replacement.  A
+#: dead sibling's race slot has been given back by the time this is returned.
+_SIBLING_DIED = object()
+
+# How many siblings one turn may dispatch: the head race, one replacement for a
+# head race that died, and the first-frame race that runs later on a route that
+# did produce a head.  A sibling that ends without a head did not answer, and
+# the turn is still the primary's to win or lose -- but the replacement is what
+# keeps a dead sibling from costing the turn the rest of its budget.  Live
+# 2026-12-09 07:23 (gemini-4-neon): the head hedge went to the order-1 relay at
+# 07:23:42, that relay answered "all available accounts exhausted" (502) at
+# 07:24:22, and no sibling was asked again -- the silent order-0 primary ran its
+# full 120 s dispatch budget to 07:25:28, the walk then re-picked the route that
+# had just refused (another 160 s), and the client saw its first token at 181 s.
+# Three is the design: a group where a third sibling also dies has no healthy
+# route left to race, and that is the walk's own failover to handle.
+_HEAD_HEDGE_MAX_SIBLINGS = 3
+#: How many of those the head stage may spend: the race and its replacement.
+_HEAD_HEDGE_MAX_HEAD_SIBLINGS = 2
 
 
 # The route a live head hedge is prefilling, keyed by the turn's own request
@@ -4580,8 +4688,30 @@ def _live_head_hedge_deployment_ids(request_kwargs: Optional[dict]) -> set[str]:
     return reserved
 
 
+def _release_head_hedge_race(request_kwargs: Optional[dict]) -> None:
+    """Give this turn's race slot back after a sibling ended without a head.
+
+    The claim exists so a turn runs one sibling *at a time*, not one sibling
+    *ever*.  A dispatch that failed produced no head and no row of its own, so
+    nothing about the turn is served by keeping the slot: only the next race --
+    the replacement for the sibling that just died -- is blocked by it.  The
+    turn's ``dispatched`` count is kept, so giving the slot back cannot buy an
+    unbounded number of prefills.  A sibling that *won* keeps its claim; the
+    turn is answered and no further prefill should be bought.
+    """
+
+    names = _routing_module._lease_identifier_candidates(request_kwargs)
+    if not names:
+        return
+    with _HEAD_HEDGED_REQUESTS_LOCK:
+        for name in names:
+            entry = _HEAD_HEDGED_REQUESTS.get(name)
+            if entry is not None:
+                entry[2] = False
+
+
 def _claim_head_hedge_race(request_kwargs: Optional[dict]) -> bool:
-    """Claim this turn's one sibling race; False when another layer has it.
+    """Claim this turn's sibling slot; False when a race already holds it.
 
     The identifiers are the same set the concurrency slots use: a request
     reaches these layers in copies that drop different fields, so a claim that
@@ -4593,18 +4723,24 @@ def _claim_head_hedge_race(request_kwargs: Optional[dict]) -> bool:
         return True
     now = time.time()
     with _HEAD_HEDGED_REQUESTS_LOCK:
-        for name, marked_at in list(_HEAD_HEDGED_REQUESTS.items()):
-            if now - marked_at > _HEAD_HEDGED_REQUEST_TTL_SECONDS:
+        for name, entry in list(_HEAD_HEDGED_REQUESTS.items()):
+            if now - entry[0] > _HEAD_HEDGED_REQUEST_TTL_SECONDS:
                 _HEAD_HEDGED_REQUESTS.pop(name, None)
-        if any(name in _HEAD_HEDGED_REQUESTS for name in names):
+        entries = [_HEAD_HEDGED_REQUESTS.get(name) for name in names]
+        if any(entry is not None and entry[2] for entry in entries):
+            return False
+        dispatched = max(
+            (entry[1] for entry in entries if entry is not None), default=0
+        )
+        if dispatched >= _HEAD_HEDGE_MAX_SIBLINGS:
             return False
         for name in names:
-            _HEAD_HEDGED_REQUESTS[name] = now
+            _HEAD_HEDGED_REQUESTS[name] = [now, dispatched + 1, True]
         if len(_HEAD_HEDGED_REQUESTS) > _HEAD_HEDGED_REQUEST_LIMIT:
             oldest = sorted(
-                _HEAD_HEDGED_REQUESTS.items(), key=lambda item: item[1]
+                _HEAD_HEDGED_REQUESTS.items(), key=lambda item: item[1][0]
             )
-            for name, _marked_at in oldest[
+            for name, _entry in oldest[
                 : len(_HEAD_HEDGED_REQUESTS) - _HEAD_HEDGED_REQUEST_LIMIT
             ]:
                 _HEAD_HEDGED_REQUESTS.pop(name, None)
@@ -4647,7 +4783,7 @@ def _stream_hedge_eligible(request_data: dict) -> bool:
     return _routing_module._request_group_deployment_count(request_data) != 1
 
 
-async def _head_hedge(request_data: dict) -> Optional[tuple[Any, dict]]:
+async def _head_hedge(request_data: dict) -> Any:
     primary_request = request_data.copy()
     _routing_module._apply_current_selected_deployment_to_request(primary_request)
     return await _dispatch_stream_hedge(primary_request, stage="head")
@@ -4728,8 +4864,14 @@ async def _await_upstream_dispatch_with_head_hedge(
         _CURRENT_SELECTED_DEPLOYMENT_BOX.set(primary_box)
     primary = asyncio.ensure_future(awaitable)
     hedge = None
+    #: Every sibling this turn dispatched, in dispatch order.  ``hedge`` is only
+    #: the one still in flight; the losers list below must cover the ones that
+    #: already ended without a head as well, or their rows and slots leak.
+    siblings: list = []
     winner = None
     primary_lost_without_a_head = False
+    hedge_started = False
+    client_abandoned = False
     try:
         async with asyncio.timeout(None if per_attempt_budget or budget_seconds <= 0 else budget_seconds) as timeout:
             done, _ = await asyncio.wait({primary}, timeout=delay)
@@ -4738,6 +4880,9 @@ async def _await_upstream_dispatch_with_head_hedge(
                 winner = primary
                 return result
             hedge = asyncio.create_task(_head_hedge(request_data))
+            siblings.append(hedge)
+            siblings_started = 1
+            hedge_started = True
             pending = {primary, hedge}
             while pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -4745,14 +4890,39 @@ async def _await_upstream_dispatch_with_head_hedge(
                     if not primary.cancelled() and primary.exception() is None:
                         winner = primary
                         return primary.result()
-                if hedge in done and not hedge.cancelled():
+                if hedge is not None and hedge in done and not hedge.cancelled():
                     hedge_result = hedge.result()
-                    if hedge_result is not None:
+                    if hedge_result is not None and hedge_result is not _SIBLING_DIED:
                         winner = hedge
                         primary_lost_without_a_head = not primary.done()
                         return hedge_result[0]
-                if primary.done() and hedge.done():
-                    return primary.result()
+                    # The sibling ended without a head -- it failed, or there
+                    # was no other route to ask -- and it took its claim with
+                    # it.  A failed sibling says nothing about the primary, so
+                    # the primary keeps running; but leaving it alone until its
+                    # whole budget expires is what a dead sibling used to cost
+                    # (see ``_HEAD_HEDGE_MAX_SIBLINGS``).  One replacement race
+                    # is asked for while the budget still has room.
+                    sibling_died = hedge_result is _SIBLING_DIED
+                    hedge = None
+                    if (
+                        sibling_died
+                        and siblings_started < _HEAD_HEDGE_MAX_HEAD_SIBLINGS
+                        and not primary.done()
+                    ):
+                        hedge = asyncio.create_task(_head_hedge(request_data))
+                        siblings.append(hedge)
+                        siblings_started += 1
+                        pending.add(hedge)
+            return primary.result()
+    except asyncio.CancelledError:
+        # A reader closing the turn cancels this await.  The hedge already
+        # started, so this attempt had already missed the head-hedge trigger;
+        # if it still has no head, that is the same slow-route evidence a lost
+        # race gives, only without a winner.  Do not read a worker retirement
+        # as the reader leaving: that ending belongs to the restart path.
+        client_abandoned = not _routing_module._proxy_shutdown_in_progress()
+        raise
     except TimeoutError:
         if timeout.expired():
             raise _stream_start_timeout_exception(
@@ -4764,9 +4934,14 @@ async def _await_upstream_dispatch_with_head_hedge(
             ) from None
         raise
     finally:
-        losers = [task for task in (primary, hedge) if task is not None and task is not winner]
+        primary_pending_at_cancel = not primary.done()
+        losers = [
+            task
+            for task in [primary, *siblings]
+            if task is not None and task is not winner
+        ]
         for task in losers:
-            if task is hedge and winner is not None:
+            if task is not primary and winner is not None:
                 # The race ended here, not with a client leaving: this hedge
                 # never produced a head and will get no terminal callback.
                 setattr(task, "_young_router_hedge_lost", True)
@@ -4776,18 +4951,18 @@ async def _await_upstream_dispatch_with_head_hedge(
             if task is primary:
                 if not isinstance(result, BaseException):
                     await _close_async_iterator_safely(result)
-                if winner is None or winner is hedge:
+                if winner is None or winner is not primary:
                     primary_request = request_data.copy()
                     if _routing_module._apply_current_selected_deployment_to_request(
                         primary_request, selected_box=primary_box
                     ) or _routing_module._deployment_id_from_request(primary_request):
                         _routing_module._release_request_concurrency_slots(primary_request, deployment_only=True)
-                if winner is hedge and (
+                if winner is not None and winner is not primary and (
                     isinstance(result, asyncio.CancelledError)
                     or not isinstance(result, BaseException)
                 ):
                     _settle_head_hedge_row(primary_box.get("marker"))
-            elif result is not None and not isinstance(result, BaseException):
+            elif result is not None and result is not _SIBLING_DIED and not isinstance(result, BaseException):
                 response, payload = result
                 marker = _routing_module._selected_deployment_marker_from_response(response)
                 if winner is not None:
@@ -4799,12 +4974,34 @@ async def _await_upstream_dispatch_with_head_hedge(
                 _routing_module._apply_selected_deployment_marker_to_request(payload, marker)
                 if _routing_module._deployment_id_from_request(payload):
                     _routing_module._release_request_concurrency_slots(payload, deployment_only=True)
-        if hedge is not None and winner is hedge:
+        if winner is not None and winner is not primary:
             if primary_lost_without_a_head:
                 _charge_lost_head_race(
                     request_data, primary_box, delay_seconds=delay
                 )
-            _adopt_head_hedge_winner(request_data, *hedge.result())
+            _adopt_head_hedge_winner(request_data, *winner.result())
+        elif (
+            winner is None
+            and client_abandoned
+            and hedge_started
+            and primary_pending_at_cancel
+        ):
+            # The reader left while this route still had no head, after the
+            # hedge's trigger had already passed.  The row keeps its
+            # ``client_disconnect`` ending; the route gets the ordinary
+            # head-race charge so two abandoned turns park it instead of
+            # selecting it first forever (live 2026-12-10 03:31: the order-0
+            # gemini route held 39 s without a head, then the client left).
+            _charge_lost_head_race(
+                request_data,
+                primary_box,
+                delay_seconds=delay,
+                message=(
+                    "young router head race abandoned after "
+                    f"{delay:g}s without a response head"
+                ),
+                phase=_STREAM_START_TIMEOUT_HEDGE_ABANDONED_PHASE,
+            )
 
 
 def _charge_lost_head_race(
@@ -4812,6 +5009,8 @@ def _charge_lost_head_race(
     primary_box: dict,
     *,
     delay_seconds: float,
+    message: Optional[str] = None,
+    phase: str = _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE,
 ) -> None:
     """Charge a route that produced no head while a sibling's head won.
 
@@ -4829,7 +5028,8 @@ def _charge_lost_head_race(
     ) and not _routing_module._deployment_id_from_request(primary_request):
         return
     exception = TimeoutError(
-        f"young router head race lost after {delay_seconds:g}s without a response head"
+        message
+        or f"young router head race lost after {delay_seconds:g}s without a response head"
     )
     try:
         exception.status_code = 504  # type: ignore[attr-defined]
@@ -4843,7 +5043,7 @@ def _charge_lost_head_race(
         setattr(
             exception,
             _STREAM_START_TIMEOUT_PHASE_ATTR,
-            _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE,
+            phase,
         )
     except Exception:
         pass
@@ -4986,9 +5186,11 @@ async def _hedged_first_chunk(
                 primary_task.result()
                 return iterator, primary_frames, None
         pending: set = {primary_task}
+        siblings_started = 0
         budget = remaining()
         if budget is None or budget > 0:
             hedge_dispatch_task = asyncio.create_task(_dispatch_stream_hedge(request_data))
+            siblings_started = 1
             pending.add(hedge_dispatch_task)
         while True:
             budget = remaining()
@@ -5005,7 +5207,7 @@ async def _hedged_first_chunk(
                 primary_task.result()
                 hedge_lost_race = True
                 return iterator, primary_frames, None
-            if hedge_dispatch_task in done:
+            if hedge_dispatch_task is not None and hedge_dispatch_task in done:
                 pending.discard(hedge_dispatch_task)
                 hedge = None
                 try:
@@ -5016,9 +5218,23 @@ async def _hedged_first_chunk(
                         exception=_routing_module._trace_exception(exc),
                     )
                 hedge_dispatch_consumed = True
-                if hedge is None:
+                sibling_died = hedge is _SIBLING_DIED
+                if hedge is None or sibling_died:
                     # Nothing to race with; the first attempt still owns the
-                    # turn and its remaining budget is unchanged.
+                    # turn and its remaining budget is unchanged.  A sibling
+                    # that died on the way to a response gave its slot back
+                    # (see ``_release_head_hedge_race``), so the turn asks one
+                    # replacement rather than waiting out its budget on a
+                    # route that may never answer.
+                    if sibling_died and siblings_started < _HEAD_HEDGE_MAX_SIBLINGS:
+                        budget = remaining()
+                        if budget is None or budget > 0:
+                            hedge_dispatch_task = asyncio.create_task(
+                                _dispatch_stream_hedge(request_data)
+                            )
+                            siblings_started += 1
+                            hedge_dispatch_consumed = False
+                            pending.add(hedge_dispatch_task)
                     continue
                 hedge_response, hedge_payload = hedge
                 hedge_iterator = hedge_response.__aiter__()
@@ -5068,6 +5284,20 @@ async def _hedged_first_chunk(
                     exception=_routing_module._trace_exception(hedge_error),
                 )
                 await abandon_hedge()
+                # It answered with a head and then died before a frame: the
+                # route produced nothing for this turn, so its race slot is
+                # free again (``_release_head_hedge_race``) and the turn asks
+                # one replacement instead of waiting out its budget.
+                _release_head_hedge_race(request_data)
+                if siblings_started < _HEAD_HEDGE_MAX_SIBLINGS:
+                    budget = remaining()
+                    if budget is None or budget > 0:
+                        hedge_dispatch_task = asyncio.create_task(
+                            _dispatch_stream_hedge(request_data)
+                        )
+                        siblings_started += 1
+                        hedge_dispatch_consumed = False
+                        pending.add(hedge_dispatch_task)
                 continue
         raise _stream_start_timeout_exception(
             request_data,
@@ -6236,10 +6466,12 @@ async def _stream_streaming_error_fallback_round(
     # keep its route parked).
     if isinstance(request_data, dict):
         failed_attempt = request_data.pop(_TERMINAL_FAILURE_REQUEST_KEY, None)
-        if failed_attempt is None:
-            # The previous attempt may have logged its verdict through the
-            # shared registry instead of this dict; a new round starts clean.
-            _routing_module._take_terminal_failure_for_request(request_data)
+        # The shared registry entry deliberately stays: the failed attempt's own
+        # success callback still has to find it, or the transport's normal close
+        # (the proxy turned that failure into this fallback) is logged as a
+        # delivered answer and clears the cooldown the failure just earned.  The
+        # retry's callback compares its served route with the verdict and logs
+        # its own success; see ``hook.async_log_success_event``.
         if failed_attempt is not None and request_data.get("exception") is failed_attempt:
             request_data.pop("exception", None)
         if _routing_module._is_local_stream_start_timeout_error(exception):
@@ -7033,6 +7265,7 @@ async def _non_streaming_response_as_stream(
 ) -> AsyncIterator[Any]:
     _raise_if_synthetic_timeout_notice(response, request_data)
     _raise_if_leaked_tool_call_markup(response, request_data)
+    _validate_antigravity_completion([response], request_data)
     if _request_is_responses_stream(request_data):
         dumped = _stream_chunk_dump(response)
         clean = _historical_note_module.clean_response(dumped)
@@ -9314,6 +9547,33 @@ async def _yield_guarded_original_stream(
             request_data=request_data,
         )
 
+def _another_candidate_route_is_configured(request_data: dict) -> bool:
+    """Whether a sibling route is left for a resumed attempt.
+
+    An empty enumeration means this process cannot list the group's deployments
+    (a harness router, or a router that answers no list), not that the group has
+    none: the dispatch itself is what refuses in that case, so the answer stays
+    permissive exactly where the enumeration says nothing.  A group this process
+    *can* enumerate and whose every route is excluded answers ``False``, and the
+    caller ends the turn instead of asking the same route again -- the same
+    reading as a fallback round that has no sibling left.
+    """
+
+    try:
+        from litellm.proxy.proxy_server import llm_router
+    except Exception:
+        return True
+    if llm_router is None:
+        return True
+    configured = _configured_deployment_ids(llm_router, request_data)
+    if not configured:
+        return True
+    excluded = set(
+        _responses_request_module._request_excluded_deployment_ids(request_data)
+    )
+    return bool(configured - excluded)
+
+
 async def _yield_streaming_error_fallback_or_raise(
     request_data: dict,
     exception: Exception,
@@ -9603,6 +9863,51 @@ async def _yield_streaming_error_fallback_or_raise(
         )
     raise exception
 
+async def _yield_antigravity_tool_followup(
+    response: Any,
+    request_data: dict,
+) -> AsyncIterator[Any]:
+    # The native client stores any delivered prose as a completed planner step
+    # when a stream-level error arrives after it. Validate the whole sample
+    # before handing it over, as we already do for native fallback attempts.
+    try:
+        async with aclosing(_yield_native_stream_after_terminal(response, request_data)) as stream:
+            async for chunk in stream:
+                yield chunk
+        return
+    except Exception as exception:
+        if not _routing_module._is_streaming_error_fallback_eligible(exception, request_data):
+            raise
+
+        from litellm.proxy.proxy_server import llm_router
+
+        failed_id = (
+            _responses_execution_module._failed_deployment_id(exception)
+            or _routing_module._deployment_id_from_request(request_data)
+        )
+        if llm_router is None or not failed_id:
+            raise
+        excluded = _responses_request_module._request_excluded_deployment_ids(request_data) | {failed_id}
+        if not _configured_deployment_ids(llm_router, request_data) - excluded:
+            raise
+
+        # A stalled sample has spent this deployment's attempt. Try the
+        # remaining routes without reopening the failed one in recovery polls.
+        _routing_module._mark_same_deployment_retry_exhausted(exception)
+        _routing_module._sync_failed_deployment_exclusions(request_data, exception, deployment_id=failed_id)
+        delivered = False
+        try:
+            async with aclosing(_stream_streaming_error_fallback(request_data, exception)) as fallback:
+                async for chunk in fallback:
+                    delivered = True
+                    yield chunk
+        except Exception as fallback_error:
+            if delivered or not _routing_module._is_no_deployments_available_error(fallback_error):
+                raise
+        if not delivered:
+            raise
+
+
 async def _yield_start_buffered_stream_with_error_fallback(
     response: Any,
     request_data: dict,
@@ -9625,6 +9930,15 @@ async def _yield_start_buffered_stream_with_error_fallback(
     if _routing_module._is_failed_responses_stream_response(response):
         async for chunk in response:
             yield chunk
+        return
+    if (
+        _request_uses_native_event_stream(request_data)
+        and not _request_is_anthropic_messages_stream(request_data)
+        and (_antigravity_module.requires_bridge_call(request_data) or _antigravity_module.is_bridge_tool_followup(request_data))
+    ):
+        async with aclosing(_yield_antigravity_tool_followup(response, request_data)) as stream:
+            async for chunk in stream:
+                yield chunk
         return
     if _responses_request_module._request_has_structured_codex_compaction(
         request_data
@@ -10026,6 +10340,7 @@ from .streaming_recovery import (  # noqa: E402
     _stream_route_recovery_poll,
     _stream_route_recovery_poll_attempt,
     _stream_streaming_error_fallback,
+    _validate_antigravity_completion,
     _yield_downstream_keepalive_stream,
     _yield_native_stream_after_terminal,
 )

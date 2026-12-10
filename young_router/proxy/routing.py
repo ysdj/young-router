@@ -10,6 +10,7 @@ import sqlite3
 
 from . import responses_output as _responses_output_module
 from . import image_inputs as _image_inputs_module
+from . import agent_message as _agent_message_module
 from . import responses_request as _responses_request_module
 from . import request_context as _request_context_module
 from .. import api_base as _api_base_module
@@ -31,6 +32,7 @@ from .base import (
     Mapping,
     _ATTEMPT_LEASE_ID_KEY,
     Optional,
+    _AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY,
     _CHAT_TOOL_NAME_PATTERN,
     _ATTEMPTED_UPSTREAM_URL_SURFACES_KEY,
     _CODEX_COMPACTION_STREAM_START_TIMEOUT_DEFAULT_SECONDS,
@@ -156,9 +158,12 @@ from .base import (
     _STREAM_NO_PROGRESS_SECONDS_ENV,
     _STREAM_START_TIMEOUT_DEFAULT_SECONDS,
     _STREAM_START_TIMEOUT_DISPATCH_PHASE,
+    _STREAM_START_TIMEOUT_HEDGE_ABANDONED_PHASE,
     _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE,
     _STREAM_START_TIMEOUT_PHASE_ATTR,
     _STREAM_START_TIMEOUT_SECONDS_ENV,
+    _HEAD_HEDGE_ABANDONED_FAILURES_DEFAULT,
+    _HEAD_HEDGE_ABANDONED_FAILURES_ENV,
     _HEAD_HEDGE_DELAY_DEFAULT_SECONDS,
     _UPSTREAM_DISPATCH_FLOOR_BYTES_PER_SECOND,
     _HEAVY_REPLAY_STREAM_START_TIMEOUT_DEFAULT_SECONDS,
@@ -474,7 +479,16 @@ def _remember_failed_hop(
         return False
     request_id = _pending_request_log_id_from_marker(
         _selected_deployment_marker_from_box()
-    ) or _trace_request_id(request_kwargs)
+    )
+    if request_id is None:
+        if _CURRENT_HEAD_HEDGE_ATTEMPT.get() is not None:
+            # A head-race sibling that never selected a route ("no deployments
+            # available", a concurrency refusal) has no row of its own to
+            # close.  Falling back to the request id would be the turn's row:
+            # filing the sibling's refusal there closes the attempt the client
+            # is still reading with an error that attempt never produced.
+            return False
+        request_id = _trace_request_id(request_kwargs)
     if not request_id:
         return False
     error = _request_log_error_summary({"exception": exception}, None)
@@ -1998,6 +2012,34 @@ def _should_return_failed_responses_stream(
 # minutes cannot finish them, while a cap an hour old says nothing about now.
 _ITEM_CAP_COOLDOWN_WINDOW_SECONDS = 300.0
 
+# How far back a lost head race still counts against a route.  A lost race on
+# its own is weak evidence -- this group's healthy turns prefill for 15-94 s and
+# the hedge fires at 10-20 s, so a working route can lose one -- which is why it
+# is charged to the configured threshold rather than parked outright.  But the
+# tally cannot be cleared by a success, or "keeps losing" is never observable:
+# live 2026-12-09, the order-0 relay was overtaken four times in one session and
+# every success in between erased the count (``deployment_cooldown_cleared
+# failures=1``), so it was never parked and every slow turn paid it first again.
+# Two losses inside this window park it; an older loss says nothing about now.
+_HEDGE_LOSS_COOLDOWN_WINDOW_SECONDS = 300.0
+
+# How far apart two routes' cut bodies may be and still describe one fault on
+# this machine's path to the network.  A body the upstream cut mid-stream is
+# charged to the route on the first occurrence (a route that cuts a turn will
+# cut the next one too), but that inference only holds while the route is the
+# only thing that failed.  When two unrelated hosts cut a streaming body inside
+# this window, the one thing they share is this machine's egress, not their
+# channels: live 2026-12-10 00:16 (+08) sisct2 cut two Responses bodies at
+# :01 and :06, youyangai cut three at :11-:14 and tken lost one at :39 -- four
+# providers in 38 s while youyangai had answered a fresh turn at :04.  The
+# youyangai route was then parked for 300 s off three failures that were one
+# local transport outage, and every request in that window lost the route the
+# user was actually using.  The window is shorter than the cooldown it
+# suppresses: an outage that old cannot explain a cut now.
+_TRANSPORT_CUT_CORRELATION_WINDOW_SECONDS = 120.0
+# Evidence only needs to outlive the window above, not the whole process.
+_TRANSPORT_CUT_STRIKES_MAX = 16
+
 
 def _deployment_cooldown_failure_threshold() -> int:
     value = os.getenv(_DEPLOYMENT_COOLDOWN_FAILURES_ENV, "").strip()
@@ -2007,6 +2049,25 @@ def _deployment_cooldown_failure_threshold() -> int:
         parsed = int(value)
     except ValueError:
         return _DEPLOYMENT_COOLDOWN_DEFAULT_FAILURES
+    return max(0, parsed)
+
+
+def _head_hedge_abandoned_cooldown_failure_threshold() -> int:
+    """Strikes an abandoned head race gets before its route is skipped.
+
+    This is deliberately separate from the ordinary threshold.  A reader gave
+    up after the route had already missed the head-hedge trigger, so one such
+    turn is enough; a lost race (a sibling actually answered) still uses the
+    ordinary threshold, and so does every other failure shape.
+    """
+
+    value = os.getenv(_HEAD_HEDGE_ABANDONED_FAILURES_ENV, "").strip()
+    if not value:
+        return _HEAD_HEDGE_ABANDONED_FAILURES_DEFAULT
+    try:
+        parsed = int(value)
+    except ValueError:
+        return _HEAD_HEDGE_ABANDONED_FAILURES_DEFAULT
     return max(0, parsed)
 
 
@@ -2126,6 +2187,28 @@ def _deployment_cooldown_state_map(payload: dict[str, Any]) -> dict[str, Any]:
     return cooldowns
 
 
+def _recent_transport_cut_strikes(state: Any, now: float) -> list[float]:
+    """The times this state's route has had a body cut by the transport.
+
+    The stamps are shared state because selection, the success callback and the
+    failure recorder all run in different workers.  A stamp older than
+    ``_TRANSPORT_CUT_CORRELATION_WINDOW_SECONDS`` cannot describe a cut now and
+    is dropped here, so callers only ever see current evidence.
+    """
+
+    if not isinstance(state, dict):
+        return []
+    recent: list[float] = []
+    for stamp in state.get("stream_cut_strikes") or []:
+        try:
+            value = float(stamp)
+        except (TypeError, ValueError):
+            continue
+        if now - value <= _TRANSPORT_CUT_CORRELATION_WINDOW_SECONDS:
+            recent.append(value)
+    return recent
+
+
 def _clean_deployment_cooldown_state(
     state: Any,
     *,
@@ -2134,11 +2217,28 @@ def _clean_deployment_cooldown_state(
     if not isinstance(state, dict):
         return None
     cleaned = dict(state)
+    reference = now if now is not None else time.time()
     try:
         cooldown_until = float(cleaned.get("cooldown_until") or 0.0)
     except (TypeError, ValueError):
         cooldown_until = 0.0
     if cooldown_until > 0 and now is not None and cooldown_until <= now:
+        return None
+    strikes = _recent_transport_cut_strikes(cleaned, reference)
+    if strikes:
+        cleaned["stream_cut_strikes"] = strikes
+    else:
+        cleaned.pop("stream_cut_strikes", None)
+    if (
+        cleaned.get("correlated_transport_cut")
+        and cooldown_until <= reference
+        and not strikes
+        and not cleaned.get("item_cap_cut")
+        and not cleaned.get("hedge_loss")
+    ):
+        # A correlation marker is evidence, not a cooldown.  Once its last cut
+        # is older than the window it teaches nothing and is dropped instead of
+        # living in the shared document forever.
         return None
     try:
         failures = int(cleaned.get("failures") or 0)
@@ -5505,6 +5605,33 @@ def _litellm_request_identifier(request_kwargs: Optional[dict]) -> Optional[str]
     return None
 
 
+def _litellm_call_id(request_kwargs: Optional[dict]) -> Optional[str]:
+    """The identifier LiteLLM gives one deployment call, not the turn.
+
+    ``_litellm_request_identifier`` prefers ``litellm_trace_id``, which is the
+    turn: a fallback and the attempt that failed share it.  A retry allocates a
+    new ``litellm_call_id``, so that is the field that can tell the two success
+    callbacks apart.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    containers = [request_kwargs]
+    for key in ("litellm_params", "litellm_metadata", "metadata"):
+        nested = request_kwargs.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+            for inner in ("litellm_metadata", "metadata"):
+                deeper = nested.get(inner)
+                if isinstance(deeper, dict):
+                    containers.append(deeper)
+    for container in containers:
+        value = container.get("litellm_call_id")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _attempt_lease_id(request_kwargs: Optional[dict]) -> Optional[str]:
     """The one identifier that names this turn, shared by every hop of it.
 
@@ -5736,6 +5863,11 @@ def _remembered_attempt_route(request_kwargs: Optional[dict]) -> Optional[dict]:
 # uses, and consumed by whichever callback logs the outcome.
 _TERMINAL_FAILURE_REQUESTS: dict[str, tuple[float, BaseException]] = {}
 _TERMINAL_FAILURE_REQUESTS_LOCK = threading.Lock()
+#: The LiteLLM call id of the attempt that failed.  A retry -- on the same
+#: deployment or a sibling -- is a new call, so its success callback can be told
+#: apart from the failed attempt's callback even though both share the turn's
+#: request ids.
+_FAILED_ATTEMPT_CALL_ID_ATTR = "_young_router_failed_attempt_call_id"
 _TERMINAL_FAILURE_REQUEST_TTL_SECONDS = 6 * 60 * 60.0
 _TERMINAL_FAILURE_REQUEST_LIMIT = 4096
 
@@ -6061,9 +6193,25 @@ def _mark_terminal_failure_for_request(
 
     Written on every name the turn is known by, because the copy that logs the
     outcome may carry only one of them.
+
+    A head race's sibling is not the turn.  It is a second dispatch of the same
+    bytes beside an attempt that is still on the client's stream, and its own
+    refusal is closed on the sibling's row by the dispatch that asked for it
+    (``_dispatch_stream_hedge`` -> ``_settle_failed_attempt``).  Filed as the
+    turn's verdict it is adopted by the attempt that *did* answer: the sibling
+    inherits the turn's request id and, through the payload metadata, its call
+    id, so neither comparison in ``hook.async_log_success_event`` can tell the
+    two attempts apart.  Live 2026-12-10 10:49: a youyangai answer that
+    delivered 475k prompt tokens on 54b5dd2c was logged as
+    api.deepseek.com's 402 "insufficient balance" from the sibling the turn
+    had raced two minutes earlier.  The context value covers exactly that
+    sibling's dispatch -- a hedge that won the race and fails mid-stream is
+    read on the turn's own context and still registers here.
     """
 
     if exception is None:
+        return
+    if _CURRENT_HEAD_HEDGE_ATTEMPT.get() is not None:
         return
     names = _lease_identifier_candidates(request_kwargs)
     if not names:
@@ -6073,6 +6221,31 @@ def _mark_terminal_failure_for_request(
         _prune_terminal_failure_requests(now)
         for name in names:
             _TERMINAL_FAILURE_REQUESTS[name] = (now, exception)
+
+
+def _peek_terminal_failure_for_request(
+    request_kwargs: Optional[dict],
+) -> Optional[BaseException]:
+    """Read this turn's recorded terminal failure without consuming it.
+
+    A fallback attempt shares the turn's identifiers with the attempt that
+    failed, so a callback can only decide whether the verdict belongs to it by
+    comparing the route it served.  Peeking lets the fallback's success leave
+    the verdict for the failed attempt's own callback instead of erasing the
+    cooldown it just earned.
+    """
+
+    names = _lease_identifier_candidates(request_kwargs)
+    if not names:
+        return None
+    now = time.time()
+    with _TERMINAL_FAILURE_REQUESTS_LOCK:
+        _prune_terminal_failure_requests(now)
+        for name in names:
+            entry = _TERMINAL_FAILURE_REQUESTS.get(name)
+            if entry is not None:
+                return entry[1]
+    return None
 
 
 def _take_terminal_failure_for_request(
@@ -7163,7 +7336,12 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         reason = "model-concurrency-limit"
     elif type(exception).__name__ == "ProxyModelNotFoundError":
         reason = "model-not-configured"
-    elif _is_terminal_prompt_or_policy_error(exception):
+    elif _is_content_safeguard_refusal_error(exception):
+        # Reads the refusal wording this LiteLLM build has no marker for as well
+        # as its English list: a relay's Chinese "违反了…防护限制" sentence used
+        # to fall through to the branch below and be traced as an image
+        # parameter/capability rejection, which is what sent triage to the
+        # request's ``size`` while the route had refused the generated picture.
         reason = "terminal-prompt-or-policy"
     elif _is_upstream_relay_capacity_error(exception):
         # A relay whose channel pool is empty answers like nothing else here, and
@@ -8299,6 +8477,55 @@ def _is_terminal_prompt_or_policy_error(exception: Exception) -> bool:
     }
 
 
+# The refusal sentences this proxy's upstreams write in Chinese.  They say the
+# same thing as the English markers above -- the route's own content guard
+# rejected this generation -- but none of those spellings appear in them.  Live
+# 2026-12-09 08:50: two relays answered 400 "非常抱歉，生成的图片可能违反了关于与
+# 第三方内容相似性的防护限制", and because this proxy could only read them with
+# the English list, one was traced as an image-parameter refusal
+# (``image-parameter-or-capability-bad-request``) and the other stopped the
+# image walk as an unclassified policy stop.  The list is deliberately narrow:
+# every marker names a content/safety verdict, never a parameter.
+#
+# ``image_generation._response_is_image_generation_policy_refusal`` keeps its own
+# list for the *answer text* of a hosted image-generation tool: that one decides
+# whether a completed response counts as the tool's refusal, and it must not
+# inherit words this error-side reader needs.
+_CONTENT_SAFEGUARD_REFUSAL_TEXT_MARKERS = (
+    "内容政策",
+    "内容安全",
+    "安全策略",
+    "相似性",
+    "防护限制",
+    "违反政策",
+    "不符合政策",
+    "违规内容",
+)
+
+
+def _is_content_safeguard_refusal_error(exception: Exception) -> bool:
+    """Whether the route's own content/safety guard is what refused the request.
+
+    This answers *what the route said*, which is the question a trace reason
+    answers.  It is not the walk's ``_is_terminal_prompt_or_policy_error``: that
+    one decides whether the same bytes must stop the turn, and adding wording to
+    it would silently change failover for every chat turn.  Here the extra
+    markers only name the refusal language this build of LiteLLM does not know.
+    """
+
+    if _is_terminal_prompt_or_policy_error(exception):
+        return True
+    status_code = _exception_status_code(exception)
+    if status_code is not None and status_code < 400:
+        return False
+    text = _exception_text(exception)
+    if not text:
+        return False
+    return any(
+        marker in text for marker in _CONTENT_SAFEGUARD_REFUSAL_TEXT_MARKERS
+    )
+
+
 def _is_upstream_request_unprocessable_error(exception: Exception) -> bool:
     """Whether the upstream said it could not process the request it was sent.
 
@@ -8324,7 +8551,11 @@ def _is_upstream_request_unprocessable_error(exception: Exception) -> bool:
 def _is_image_parameter_or_capability_bad_request_error(exception: Exception) -> bool:
     if _exception_status_code(exception) not in (400, 422):
         return False
-    if _is_terminal_prompt_or_policy_error(exception):
+    if _is_content_safeguard_refusal_error(exception):
+        # A route's content guard is a verdict on what it produced, not on a
+        # field of the request: reading its "违反了…防护限制" sentence as an
+        # image parameter refusal is how one relay's similarity stop was traced
+        # as an unsupported ``size``/capability (live 2026-12-09 08:50).
         return False
     if _is_responses_schema_unsupported_error(exception):
         return False
@@ -8408,6 +8639,108 @@ def _is_image_parameter_or_capability_bad_request_error(exception: Exception) ->
             "allowed values",
         )
     )
+
+
+#: The exception classes a route's own content guard raises through LiteLLM's
+#: mapping.  ``ContentPolicyViolationError`` is the one a relay's
+#: ``content_policy_violation`` body maps to; ``ModerationError`` is the spelling
+#: other builds of the same mapper use.
+_IMAGES_ROUTE_REFUSAL_CLASS_NAMES = frozenset(
+    {
+        "ContentPolicyViolationError",
+        "ModerationError",
+    }
+)
+
+#: The class the images walk reports such a refusal as.  It is the exception's
+#: own nearest ancestor (``ContentPolicyViolationError`` subclasses
+#: ``BadRequestError``), so the attempt keeps its real 400 and the group's
+#: ``BadRequestErrorRetries`` policy -- never a retry of the deployment that
+#: just refused the image it generated.
+_IMAGES_ROUTE_REFUSAL_WALK_KIND = "BadRequestError"
+
+
+def _is_images_route_scoped_content_refusal(
+    exception: Exception,
+    request_kwargs: Optional[dict] = None,
+    function_name: Any = None,
+) -> bool:
+    """Whether a standalone Images attempt ended on that route's own content guard.
+
+    The OpenAI Images API is not a chat surface: every deployment generates its
+    own image, so a safety verdict belongs to the picture *that* route produced,
+    not to the prompt the caller sent.  One relay refusing a generation for
+    "similarity to third-party content" says nothing about the sibling that has
+    not drawn anything yet, and the live incident of 2026-12-09 07:05 is exactly
+    that shape: ``wawapii`` refused the edit under its content policy while
+    ``flux-code`` of the same group stood healthy and was never asked.
+
+    Only a standalone Images call qualifies.  On a chat or Responses wire the
+    same exception still means the prompt itself was refused, which is the
+    terminal stop ``_is_terminal_prompt_or_policy_error`` names.
+    """
+
+    if not isinstance(exception, Exception):
+        return False
+    if not _request_is_standalone_image_generation(request_kwargs or {}, function_name):
+        return False
+    status_code = _exception_status_code(exception)
+    # A 5xx is the route failing, not its guard answering; the ordinary
+    # transport and status handling already owns those.
+    if status_code is not None and status_code >= 500:
+        return False
+    names = {cls.__name__ for cls in type(exception).__mro__}
+    # A relay that maps its guard to the plain 400 carries the verdict only in
+    # its sentence; the class check keeps the mapped exception independent of
+    # wording, the text check keeps a relay's own mapping from escaping.
+    if names & _IMAGES_ROUTE_REFUSAL_CLASS_NAMES:
+        return True
+    return _is_content_safeguard_refusal_error(exception)
+
+
+def _images_route_refusal_walk_classification(
+    exception: Exception,
+    outcome: dict,
+    request_kwargs: Optional[dict] = None,
+    function_name: Any = None,
+) -> Optional[dict]:
+    """The attempt outcome the images walk needs to pass a route's refusal on.
+
+    LiteLLM's Rust core derives a failed attempt's terminality from the class
+    names in this outcome: ``ContentPolicyViolationError`` in the list ends the
+    walk at that deployment (``FailureKind``), so no sibling of the same order
+    is ever asked -- the client sees 400 and "No fallback was attempted" while
+    the rest of the group is healthy.  The outcome is the router's *decision
+    input*, not the record of the stop: the exception, the request row and the
+    trace keep the upstream's own class and sentence, and the caller still
+    receives the route's refusal once every candidate has answered.
+
+    The replacement kind is the exception's nearest ancestor that LiteLLM
+    already knows, and the list drops exactly the guard's own class names, so
+    the attempt keeps its 400 and its retry policy while the walk may reach the
+    next deployment.  Who may be asked is still the pool's and the group's own
+    policy: this changes terminality alone, and the retry budget stays whatever
+    ``BadRequestErrorRetries`` says (0 in this installation, so one attempt per
+    deployment).
+    """
+
+    if not _is_images_route_scoped_content_refusal(
+        exception,
+        request_kwargs,
+        function_name,
+    ):
+        return None
+    classes = [
+        str(name)
+        for name in (outcome.get("classes") or ())
+        if name not in _IMAGES_ROUTE_REFUSAL_CLASS_NAMES
+    ]
+    if _IMAGES_ROUTE_REFUSAL_WALK_KIND not in classes:
+        # No ancestor says 400: an unclassified guard class.  Reporting it as a
+        # plain API error still lets the walk advance without inventing a
+        # retry policy the exception never had.
+        return {"kind": "APIError", "classes": classes}
+    return {"kind": _IMAGES_ROUTE_REFUSAL_WALK_KIND, "classes": classes}
 
 
 def _request_contains_hosted_web_search_tool(request_kwargs: Optional[dict]) -> bool:
@@ -9550,6 +9883,23 @@ def _record_deployment_failure_for_cooldown(
         )
         return
 
+    if deployment_id and not getattr(exception, "failed_deployment_id", None):
+        try:
+            setattr(exception, "failed_deployment_id", deployment_id)
+        except Exception:
+            pass
+    # A counted route failure must stop this attempt's own success callback from
+    # clearing it: the transport closes normally when the proxy replaces the
+    # body with a fallback.  The callback compares its call id with this one, so
+    # a retry on the same route is still allowed to clear the count.
+    failed_call_id = _litellm_call_id(request_kwargs)
+    if failed_call_id:
+        try:
+            setattr(exception, _FAILED_ATTEMPT_CALL_ID_ATTR, failed_call_id)
+        except Exception:
+            pass
+    _mark_terminal_failure_for_request(request_kwargs, exception)
+
     try:
         setattr(exception, _DEPLOYMENT_COOLDOWN_FAILURE_RECORDED_ATTR, True)
     except Exception:
@@ -9593,30 +9943,103 @@ def _record_deployment_failure_for_cooldown(
         getattr(exception, _STREAM_START_TIMEOUT_PHASE_ATTR, "")
         == _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE
     )
+    hedge_abandoned = start_timeout and (
+        getattr(exception, _STREAM_START_TIMEOUT_PHASE_ATTR, "")
+        == _STREAM_START_TIMEOUT_HEDGE_ABANDONED_PHASE
+    )
     heavy_start_timeout = start_timeout and _request_is_heavy_replay(request_kwargs)
     item_cap_cut = bool(getattr(exception, "item_cap_cut", False))
-    threshold = (
-        _deployment_cooldown_failure_threshold()
-        if item_cap_cut
-        else 1
-        if _is_route_cut_stream_error(exception)
-        or (
-            start_timeout
-            and not hedge_loss
-            and (not dispatch_timeout or heavy_start_timeout)
-        )
-        else _deployment_cooldown_failure_threshold()
-    )
+    if item_cap_cut:
+        threshold = _deployment_cooldown_failure_threshold()
+    elif hedge_abandoned:
+        # The reader gave up after this route had already missed the hedge
+        # trigger; it gets its own count (default one) rather than the ordinary
+        # two.  The row keeps its client_disconnect ending; this is the route
+        # health charge, not a second turn failure.
+        threshold = _head_hedge_abandoned_cooldown_failure_threshold()
+    elif _is_route_cut_stream_error(exception) or (
+        start_timeout
+        and not hedge_loss
+        and (not dispatch_timeout or heavy_start_timeout)
+    ):
+        threshold = 1
+    else:
+        threshold = _deployment_cooldown_failure_threshold()
     cooldown_seconds = (
         _stream_start_timeout_cooldown_seconds()
-        if heavy_start_timeout and not hedge_loss
+        if heavy_start_timeout and not hedge_loss and not hedge_abandoned
         else _deployment_cooldown_seconds()
     )
     request_log = _request_log_record("cooldown", request_kwargs)
     network_failure = _is_network_recovery_exception(exception)
+    transport_cut = _is_route_cut_stream_error(exception)
+    failure_reason = _trace_exception(exception).get("reason") or "other"
+    request_host = str(request_log.get("api_base_host") or "")
+    cleared_by_correlation: dict[str, dict[str, Any]] = {}
+    correlated_with: Optional[str] = None
+
+    def stamp_state(state: dict[str, Any]) -> None:
+        state["network_failure"] = network_failure
+        state["deployment_id"] = deployment_id
+        state["route_key"] = route_key
+        for key in (
+            "model_group",
+            "provider",
+            "upstream_model",
+            "api_base_host",
+            "deployment_order",
+        ):
+            value = request_log.get(key)
+            if value not in (None, ""):
+                state[key] = value
 
     def record(cooldowns: dict[str, Any], now: float) -> list[tuple[str, int, float]]:
+        nonlocal correlated_with
         started: list[tuple[str, int, float]] = []
+
+        if transport_cut and request_host:
+            # Ask whether another *host* cut a body in the same window.  Two
+            # routes on one station failing together is the station's own
+            # fault and still parks them; two different hosts failing together
+            # is the path they share, which no cooldown can repair.
+            for other_key, other in list(cooldowns.items()):
+                if other_key in cooldown_keys or not isinstance(other, dict):
+                    continue
+                strikes = _recent_transport_cut_strikes(other, now)
+                if not strikes:
+                    other.pop("stream_cut_strikes", None)
+                    continue
+                other["stream_cut_strikes"] = strikes
+                other_host = str(other.get("api_base_host") or "")
+                if other_host and other_host != request_host:
+                    correlated_with = correlated_with or other_host
+
+            if correlated_with:
+                # The route that reported the outage first is already parked.
+                # It is the same outage, not a second verdict: withdraw the
+                # cooldown the first cut earned and keep a marker so later cuts
+                # in this window correlate too.  A cooldown another reason
+                # started (a balance refusal, a 401) keeps its verdict.
+                for other_key, other in list(cooldowns.items()):
+                    if not isinstance(other, dict):
+                        continue
+                    if (
+                        str(other.get("last_failure_reason") or "")
+                        != "upstream-truncated-stream"
+                    ):
+                        continue
+                    if float(other.get("cooldown_until") or 0.0) <= now:
+                        continue
+                    if not _recent_transport_cut_strikes(other, now):
+                        continue
+                    snapshot = dict(other)
+                    snapshot["cooldown_key"] = other_key
+                    cleared_by_correlation[other_key] = snapshot
+                    other["failures"] = 0
+                    other["cooldown_until"] = 0.0
+                    other["correlated_transport_cut"] = True
+                    other["correlated_with"] = request_host
+
         for cooldown_key in cooldown_keys:
             state = cooldowns.get(cooldown_key)
             if not isinstance(state, dict):
@@ -9627,6 +10050,30 @@ def _record_deployment_failure_for_cooldown(
                 if existing_cooldown_until > 0 and existing_cooldown_until <= now:
                     state["failures"] = 0
                     state["cooldown_until"] = 0.0
+
+            if transport_cut:
+                strikes = _recent_transport_cut_strikes(state, now)
+                strikes.append(now)
+                state["stream_cut_strikes"] = strikes[-_TRANSPORT_CUT_STRIKES_MAX:]
+
+            if transport_cut and correlated_with:
+                # This cut is evidence of the outage, not of this route.  Do
+                # not add a failure or extend a cooldown, but keep the stamp so
+                # the next host's cut is recognised as the same event.  A
+                # failure another reason had already counted (a 502 below the
+                # threshold) keeps its tally: this cut says nothing about it.
+                if float(state.get("cooldown_until") or 0.0) <= now:
+                    if str(state.get("last_failure_reason") or "") in (
+                        "",
+                        "upstream-truncated-stream",
+                    ):
+                        state["failures"] = 0
+                        state["last_failure_at"] = now
+                        state["last_failure_reason"] = failure_reason
+                        state["correlated_transport_cut"] = True
+                        state["correlated_with"] = correlated_with
+                stamp_state(state)
+                continue
 
             if item_cap_cut:
                 # The rule is a rate, not a tally: two turns cut by the route's
@@ -9645,23 +10092,29 @@ def _record_deployment_failure_for_cooldown(
                 state["item_cap_strikes"] = strikes
                 state["item_cap_cut"] = True
                 failures = len(strikes)
+            elif hedge_loss:
+                # Same shape, different evidence: a route that produced no head
+                # while a sibling did, twice inside the window, is too slow for
+                # this group.  The timestamps stay in the shared entry and, like
+                # ``item_cap_strikes``, they outlive the success callback that
+                # erases ``failures`` -- the losing attempt is cancelled, never
+                # successful, so nothing here would otherwise survive the next
+                # turn that answers.
+                strikes = [
+                    float(stamp)
+                    for stamp in (state.get("hedge_loss_strikes") or [])
+                    if now - float(stamp) <= _HEDGE_LOSS_COOLDOWN_WINDOW_SECONDS
+                ]
+                strikes.append(now)
+                state["hedge_loss_strikes"] = strikes
+                state["hedge_loss"] = True
+                failures = len(strikes)
             else:
                 failures = int(state.get("failures") or 0) + 1
             state["failures"] = failures
             state["last_failure_at"] = now
-            state["network_failure"] = network_failure
-            state["deployment_id"] = deployment_id
-            state["route_key"] = route_key
-            for key in (
-                "model_group",
-                "provider",
-                "upstream_model",
-                "api_base_host",
-                "deployment_order",
-            ):
-                value = request_log.get(key)
-                if value not in (None, ""):
-                    state[key] = value
+            state["last_failure_reason"] = failure_reason
+            stamp_state(state)
 
             if failures >= threshold:
                 cooldown_until = now + cooldown_seconds
@@ -9697,6 +10150,32 @@ def _record_deployment_failure_for_cooldown(
             cooldown_seconds=cooldown_seconds,
             cooldown_remaining_seconds=round(max(0.0, first_cooldown_until - now), 3),
             exception=_trace_exception(exception),
+        )
+
+    if cleared_by_correlation:
+        cleared_keys = list(cleared_by_correlation)
+        for cleared_key, cleared_state in cleared_by_correlation.items():
+            _trace_module._route_trace(
+                "deployment_cooldown_cleared",
+                request_id=_trace_request_id(request_kwargs),
+                session=_trace_session_context(request_kwargs),
+                model_group=_responses_execution_module._request_model_group(
+                    request_kwargs
+                ),
+                deployment_id=cleared_state.get("deployment_id") or deployment_id,
+                route_key=cleared_state.get("route_key") or route_key,
+                cooldown_key=cleared_key,
+                cooldown_keys=cleared_keys,
+                failures=cleared_state.get("failures"),
+                reason="correlated_transport_cut",
+                correlated_with=request_host,
+            )
+
+    if correlated_with:
+        _cooldown_failure_declined(
+            exception,
+            request_kwargs,
+            f"correlated_transport_cut:{correlated_with}",
         )
 
 
@@ -9778,22 +10257,45 @@ def _record_deployment_success_for_cooldown(request_kwargs: Optional[dict]) -> N
         cleared: list[dict[str, Any]] = []
         for cooldown_key in cooldown_keys:
             existing = cooldowns.get(cooldown_key)
-            if isinstance(existing, dict) and existing.get("item_cap_cut"):
-                # The route's own item budget is why this entry exists.  The
-                # capped attempt's body closing "normally" is not evidence it
-                # can finish a long turn: keep the Cooldown it may have earned,
-                # and keep the strike timestamps that decide the next one.
-                strikes = [
-                    float(stamp)
-                    for stamp in (existing.get("item_cap_strikes") or [])
-                    if _now - float(stamp) <= _ITEM_CAP_COOLDOWN_WINDOW_SECONDS
-                ]
-                existing["item_cap_strikes"] = strikes
-                if strikes or float(existing.get("cooldown_until") or 0.0) > _now:
+            if not isinstance(existing, dict):
+                cooldowns.pop(cooldown_key, None)
+                continue
+            # Two tallies here are rates, not a count of the latest failure: the
+            # route's own item budget (``item_cap_cut``) and a head race it lost
+            # (``hedge_loss``).  A success is not evidence against either, and
+            # neither attempt can reach this callback to balance it -- the
+            # capped body closes "normally" 0.4 s later, and the race's loser is
+            # cancelled.  Keep the strikes this window still holds and the
+            # cooldown they earned; drop the entry only when both are gone.
+            if existing.get("item_cap_cut") or existing.get("hedge_loss"):
+                in_window = 0
+                for strikes_key, window in (
+                    ("item_cap_strikes", _ITEM_CAP_COOLDOWN_WINDOW_SECONDS),
+                    ("hedge_loss_strikes", _HEDGE_LOSS_COOLDOWN_WINDOW_SECONDS),
+                ):
+                    strikes = [
+                        float(stamp)
+                        for stamp in (existing.get(strikes_key) or [])
+                        if _now - float(stamp) <= window
+                    ]
+                    if strikes:
+                        existing[strikes_key] = strikes
+                        in_window = max(in_window, len(strikes))
+                    else:
+                        existing.pop(strikes_key, None)
+                if in_window or float(existing.get("cooldown_until") or 0.0) > _now:
                     existing["failures"] = max(
-                        int(existing.get("failures") or 0), len(strikes)
+                        int(existing.get("failures") or 0), in_window
                     )
                     continue
+                cooldowns.pop(cooldown_key, None)
+                continue
+            if (
+                existing.get("correlated_transport_cut")
+                and float(existing.get("cooldown_until") or 0.0) <= _now
+            ):
+                # A correlation marker is not a cooldown the success withdrew;
+                # dropping it silently keeps the cleared trace for real parks.
                 cooldowns.pop(cooldown_key, None)
                 continue
             state = cooldowns.pop(cooldown_key, None)
@@ -9944,9 +10446,10 @@ def _with_active_deployment_cooldowns(
     *,
     request_kwargs: Optional[dict] = None,
 ) -> tuple[List[dict], list[dict[str, Any]], bool]:
-    # Balance observations are shared by every worker and every recovery hop.
-    # Apply this before cooldown state so a negative relay account cannot be
-    # selected again by a fallback path that bypasses the normal hook.
+    # Balance and credit observations are shared by every worker and every
+    # recovery hop.  Apply this before cooldown state so an account that cannot
+    # pay for a priced route cannot be selected again by a fallback path that
+    # bypasses the normal hook; a route the upstream prices at nothing stays.
     deployments = _relay_balance_module.filter_deployments(deployments)
     if not deployments or not _deployment_cooldown_enabled():
         return deployments, [], False
@@ -10276,9 +10779,9 @@ def _is_upstream_session_rejected_error(exception: Exception) -> bool:
 def _is_upstream_queue_wait_error(exception: Exception) -> bool:
     """Whether the upstream queued this model instead of refusing the account.
 
-    ``http 403`` is the status Qoder's CN gateway answers with while the model
-    sits in its own queue (business code 10605, ``isQueued: true``,
-    ``queueCount``, ``retryAfterSeconds``).  The envelope names the queue and the
+    ``http 403`` is one status an upstream gateway answers with while the model
+    sits in its own queue (``isQueued: true``, ``queueCount``,
+    ``retryAfterSeconds``).  The envelope names the queue and the
     wait, so the account is not the problem: the route's credential is intact and
     the upstream is asking for a later attempt.  Read by the 403 marker it became
     a rejected session, which parked a healthy route and wrote 上游会话被拒绝 into
@@ -11707,6 +12210,92 @@ def _strip_unreadable_encrypted_replay(
         dropped_items=sum(dropped.values()),
         dropped_by_type=dropped,
         repaired_items=repaired,
+        exception=_trace_exception(exception),
+    )
+    return True
+
+
+def _is_agent_message_item_refused_error(exception: Exception) -> bool:
+    """Whether a route refused Codex's OpenAI-only hand-off item.
+
+    Third-party Responses implementations answer the ``agent_message`` item
+    type with a shape error that names the top-level ``input`` field: hanbao
+    returns ``request field input must be a string`` even though it accepts an
+    ordinary item list, images and ``tool_search``.  A few spellings quote the
+    field; all of them are the same verdict, and none of them is a message
+    *content* refusal (DeepSeek's chat wire says ``input content must be a
+    string`` for that, which keeps its own failover reading).
+    """
+
+    if _exception_status_code(exception) not in (400, 422):
+        return False
+    text = _exception_text(exception)
+    return any(
+        marker in text
+        for marker in (
+            "request field input must be a string",
+            "`input` must be a string",
+            '"input" must be a string',
+            "'input' must be a string",
+        )
+    )
+
+
+def _strip_unsupported_agent_messages(
+    request_kwargs: Optional[dict],
+    exception: Exception,
+) -> bool:
+    """Answer a hand-off-item refusal with a portable user message.
+
+    Codex's Multi-Agent V2 sends a sub-agent task as ``agent_message``, an
+    OpenAI Beta item.  A third-party Responses endpoint may reject the item
+    type while accepting the same text as an ordinary message.  The visible
+    envelope and any plaintext payload are kept, so the child still receives
+    its task; OpenAI-minted ciphertext cannot be read here and is dropped.
+
+    The repair is per turn: it edits the ``input`` list in place, because every
+    hop of this attempt derives its kwargs from it, and a second refusal would
+    otherwise buy a third identical replay.  The marker also lets the pre-call
+    conversion and this refusal path share one body instead of converting it
+    twice.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return False
+    if not _is_agent_message_item_refused_error(exception):
+        return False
+    if not _responses_request_module._request_has_responses_shape(request_kwargs):
+        return False
+    metadata = _request_context_module._request_metadata_dict(
+        request_kwargs,
+        "litellm_metadata",
+    ) or {}
+    if _AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY in metadata:
+        return False
+    items = request_kwargs.get("input")
+    if not isinstance(items, list) or not items:
+        return False
+    updated_items, stats, changed = (
+        _agent_message_module.agent_messages_as_user_messages(items)
+    )
+    if not changed:
+        return False
+
+    items[:] = updated_items
+    updated_metadata = metadata.copy()
+    updated_metadata[_AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY] = stats
+    request_kwargs["litellm_metadata"] = updated_metadata
+    _trace_module._route_trace(
+        "agent_message_items_bridged",
+        request_id=_trace_request_id(request_kwargs),
+        session=_trace_session_context(request_kwargs),
+        model_group=_responses_execution_module._request_model_group(request_kwargs),
+        deployment_id=_deployment_id_from_request(request_kwargs),
+        route_key=_deployment_route_key_from_request(request_kwargs),
+        source="refusal",
+        converted=stats.get("converted", 0),
+        dropped_empty=stats.get("dropped_empty", 0),
+        dropped_encrypted_parts=stats.get("dropped_encrypted_parts", 0),
         exception=_trace_exception(exception),
     )
     return True

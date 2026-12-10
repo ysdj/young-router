@@ -104,7 +104,7 @@ done
 # `--delete`, into deleting working adapters mid-sync.
 CORE_SYNC_EXCLUDES=(
   --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo'
-  --exclude 'modelprint' --exclude 'llm-fingerprint-detector' --exclude 'connect-workbuddy' --exclude 'connect-qoder'
+  --exclude 'modelprint' --exclude 'llm-fingerprint-detector' --exclude 'connect-workbuddy'
   --exclude 'dsh-vision-router' --exclude 'our-free-model' --exclude 'antigravity-proxy'
 )
 

@@ -12,9 +12,9 @@ terminal or in the desktop app.
 Three things can make a generated file out of date, and each has its own
 trigger:
 
-* **An edit in this app.**  Saving a provider rewrites the router's document and
-  reloads the proxy, and every reload regenerates the lists.  That path is
-  immediate and carries nothing extra -- the reload is already happening.
+* **An edit in this app.** Core already decides whether a provider commit
+  needs a proxy reload. A reload regenerates the lists, and a commit that
+  leaves the served configuration alone does not change the lists.
 * **An edit nobody told this process about.**  A document restored from a
   backup, a model toggled by another tool, a file replaced while the app was
   closed.  This loop covers it by watching the document's own timestamp, so the
@@ -46,6 +46,7 @@ pass that lands.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 import pathlib
 import threading
 import time
@@ -87,10 +88,12 @@ class ClientModelSyncScheduler:
         settle_seconds: Iterable[float] = SETTLE_SECONDS,
         fallback_seconds: float = FALLBACK_SECONDS,
         on_change: Callable[[], None] | None = None,
+        change_scope: Callable[[], AbstractContextManager[Any]] = nullcontext,
         tasks: ScheduledTasks | None = None,
     ):
         self._refresh = refresh
         self._on_change = on_change
+        self._change_scope = change_scope
         self._tasks = tasks
         self._paths = tuple(pathlib.Path(path).expanduser() for path in watch_paths)
         self._poll = max(0.05, float(poll_seconds))
@@ -98,7 +101,7 @@ class ClientModelSyncScheduler:
         self._fallback = max(0.0, float(fallback_seconds))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._last_signature: tuple[tuple[Any, ...], ...] | None = None
+        self._last_signature: tuple[tuple[int, int] | None, ...] | None = None
 
     def start(self) -> None:
         if self._thread is not None:
@@ -113,32 +116,44 @@ class ClientModelSyncScheduler:
     def stop(self) -> None:
         self._stop.set()
 
-    def _observe(self) -> tuple[tuple[Any, ...], ...]:
+    def note_local_write(self, path: pathlib.Path, *, is_current: Callable[[], bool]) -> None:
+        """Acknowledge one document while Core still holds its writer."""
+
+        baseline = self._last_signature
+        if baseline is None or path not in self._paths:
+            return
+        index = self._paths.index(path)
+        observed = _signature(path)
+        # Read the identity first. If another writer replaces the file after
+        # the check, the watcher will still see the newer identity.
+        if observed is not None and is_current():
+            self._last_signature = (*baseline[:index], observed, *baseline[index + 1:])
+
+    def _observe(self) -> tuple[tuple[int, int] | None, ...]:
         return tuple(_signature(path) for path in self._paths)
 
     def _run(self) -> None:
         # One pass at start: an installation whose document never moves still
         # reconciles a list an older release left behind, and a document that
         # moved while this process was not watching is adopted once.
+        with self._change_scope():
+            self._last_signature = self._observe()
         self._refresh_quietly(adopt=self._change_quietly)
-        self._last_signature = self._observe()
         next_fallback = time.monotonic() + self._fallback
         pending: list[float] = []
         change_error = None
         self._plan(pending, next_fallback)
         while not self._stop.wait(self._poll):
-            if self._paths:
-                observed = self._observe()
-                if observed != self._last_signature:
-                    self._last_signature = observed
-                    # A document that moved is reloaded once, on the pass that
-                    # noticed it.  The settle ladder and the fallback below are
-                    # waiting for the router to catch up with a reload already
-                    # queued; asking for another on each of them replaced its
-                    # workers again for a change they were already serving.
-                    change_error = self._change_quietly()
-                    now = time.monotonic()
-                    pending = [now + offset for offset in self._settle]
+            if self._paths and self._observe() != self._last_signature:
+                # Wait for the writer only after detecting a move. A Core
+                # transaction may still be deciding whether it owes a reload.
+                with self._change_scope():
+                    observed = self._observe()
+                    if observed != self._last_signature:
+                        self._last_signature = observed
+                        change_error = self._change_quietly()
+                        now = time.monotonic()
+                        pending = [now + offset for offset in self._settle]
             now = time.monotonic()
             due = [at for at in pending if at <= now]
             if due:
@@ -191,7 +206,9 @@ class ClientModelSyncScheduler:
 
 
 def attach(
-    core: Any, watch_paths: Iterable[Any] = (), *, tasks: ScheduledTasks | None = None,
+    core: Any, watch_paths: Iterable[Any] = (), *,
+    change_scope: Callable[[], AbstractContextManager[Any]] = nullcontext,
+    tasks: ScheduledTasks | None = None,
 ) -> ClientModelSyncScheduler:
     """Wire the loop to one Core store and the documents its routes live in."""
 
@@ -205,13 +222,11 @@ def attach(
     def change() -> None:
         # A change this process did not make is also invisible to the running
         # proxy: reloading is what makes ``/v1/models`` answer the new document,
-        # and that reload regenerates the client lists by itself.  A change made
-        # in this app already reloaded, so asking again is a no-op that coalesces
-        # into the reload already queued.
+        # and that reload regenerates the client lists by itself.
         if callable(adopt):
             adopt()
 
-    return ClientModelSyncScheduler(refresh=refresh, on_change=change, watch_paths=watch_paths, tasks=tasks)
+    return ClientModelSyncScheduler(refresh=refresh, on_change=change, watch_paths=watch_paths, change_scope=change_scope, tasks=tasks)
 
 
 __all__ = [

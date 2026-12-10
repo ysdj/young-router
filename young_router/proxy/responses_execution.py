@@ -2174,9 +2174,18 @@ def _ordered_deployment_fallback_entry(
     exception: Exception,
     request_kwargs: dict,
 ) -> Optional[dict]:
-    if (
+    # A standalone Images call draws one picture per deployment, so the route's
+    # own content guard judges that route's output: the refusal is route-scoped
+    # and the walk may ask a sibling (see
+    # ``routing._is_images_route_scoped_content_refusal``).  A chat or Responses
+    # turn keeps the terminal stop -- there every route answers the same bytes.
+    images_route_refusal = _routing_module._is_images_route_scoped_content_refusal(
+        exception,
+        request_kwargs,
+    )
+    if _routing_module._is_tool_history_terminal(exception) or (
         _routing_module._is_terminal_prompt_or_policy_error(exception)
-        or _routing_module._is_tool_history_terminal(exception)
+        and not images_route_refusal
     ):
         _trace_module._request_route_trace(
             "terminal_error_fallback_suppressed", request_kwargs,

@@ -4,7 +4,15 @@ import json
 import tempfile
 import unittest
 
-from young_router.core.domains.relay_accounts import RelayAccountsDomain, RelayAccountsError
+from young_router.core.domains.relay_accounts import (
+    CREATE_BANNED_SECONDS,
+    MAX_CREATES_PER_APPLY,
+    MAX_CREATE_RECONCILES,
+    MAX_OPERATION_SENDS,
+    RelayAccountsDomain,
+    RelayAccountsError,
+    RelayOperationRefusedError,
+)
 from young_router.core.service import CoreStore
 
 
@@ -14,6 +22,8 @@ class RelayMutationHTTPClient:
         self.calls: list[tuple[str, str, str, dict[str, str], dict[str, object] | None]] = []
 
     def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+        if path == "/v1/models" and path not in self.responses:
+            raise RelayAccountsError("Fixture has no gateway catalog")
         if path not in self.responses:
             raise AssertionError(f"unexpected relay path: {path}")
         return self.responses[path]
@@ -46,6 +56,145 @@ class RelayMutationHTTPClient:
 
 
 class RelayApiKeyDomainTests(unittest.TestCase):
+    def test_auto_group_apply_persists_each_new_key_catalog_and_refreshes_after_edits(self) -> None:
+        """A grouped key is usable immediately and after Core restarts."""
+
+        class CatalogStation(RelayMutationHTTPClient):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.groups = [
+                    {"id": 7, "name": "Alpha", "rate_multiplier": 1.0},
+                    {"id": 8, "name": "Beta", "rate_multiplier": 1.0},
+                ]
+                self.keys: list[dict[str, object]] = []
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                self.calls.append(("GET", path, origin, dict(headers), None))
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": [dict(item) for item in self.keys]}}
+                if path == "/api/v1/groups/available":
+                    return {"data": [dict(group) for group in self.groups]}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/v1/models":
+                    key = headers.get("Authorization", "").removeprefix("Bearer ")
+                    current = next((item for item in self.keys if item.get("key") == key), None)
+                    group_id = current.get("group_id") if current else None
+                    return {
+                        "object": "list",
+                        "data": [{"id": f"model-{group_id}"}] if group_id else [],
+                    }
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(
+                self,
+                origin: str,
+                path: str,
+                *,
+                headers: dict[str, str],
+                body: dict[str, object] | None = None,
+            ) -> object:
+                self.calls.append(("POST", path, origin, dict(headers), dict(body) if body is not None else None))
+                if path != "/api/v1/keys":
+                    raise AssertionError(f"unexpected relay path: {path}")
+                body = dict(body or {})
+                key_id = f"key-{len(self.keys) + 7}"
+                group_id = body.get("group_id")
+                self.keys.append(
+                    {
+                        "id": key_id,
+                        "name": body.get("name", key_id),
+                        "status": "active",
+                        "key": f"sk-{key_id}",
+                        "group_id": group_id,
+                        "group": {"name": str(group_id)},
+                    }
+                )
+                return {"data": {"id": key_id}}
+
+            def put(
+                self,
+                origin: str,
+                path: str,
+                *,
+                headers: dict[str, str],
+                body: dict[str, object] | None = None,
+            ) -> object:
+                self.calls.append(("PUT", path, origin, dict(headers), dict(body) if body is not None else None))
+                key_id = path.rsplit("/", 1)[-1]
+                current = next(item for item in self.keys if str(item.get("id")) == key_id)
+                for field in ("name", "group_id", "status"):
+                    if body and field in body:
+                        current[field] = body[field]
+                if body and "group_id" in body:
+                    current["group"] = {"name": str(body["group_id"])}
+                return {"success": True}
+
+        client = CatalogStation()
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+
+            applied = domain.apply()
+            self.assertEqual("applied", applied["status"], applied["issues"])
+            resources = domain.snapshot()["accounts"][0]["resources"]
+            self.assertEqual(
+                {"Alpha": ["model-7"], "Beta": ["model-8"]},
+                {resource["name"]: resource["models"] for resource in resources},
+            )
+            self.assertTrue(all(resource["models_observed_at"] for resource in resources))
+            self.assertEqual(2, len([call for call in client.calls if call[1] == "/v1/models"]))
+
+            reopened = RelayAccountsDomain(directory, http_client=client)
+            persisted = reopened.snapshot()["accounts"][0]["resources"]
+            self.assertEqual(
+                {"Alpha": ["model-7"], "Beta": ["model-8"]},
+                {resource["name"]: resource["models"] for resource in persisted},
+            )
+            account_id = reopened.snapshot()["accounts"][0]["id"]
+
+            reopened.dispatch("api_key.set_auto_grouping", {"account_id": account_id, "enabled": False})
+            reopened.dispatch(
+                "api_key.set_group",
+                {"account_id": account_id, "resource_id": "sub2api-key-7", "group_id": "8"},
+            )
+            reopened.apply()
+            moved = next(
+                resource for resource in reopened.snapshot()["accounts"][0]["resources"]
+                if resource["id"] == "sub2api-key-7"
+            )
+            self.assertEqual(["model-8"], moved["models"])
+            self.assertTrue(moved["models_observed_at"])
+
+            reopened.dispatch(
+                "api_key.set_enabled",
+                {"account_id": account_id, "resource_id": "sub2api-key-7", "enabled": False},
+            )
+            reopened.apply()
+            reopened.dispatch(
+                "api_key.set_enabled",
+                {"account_id": account_id, "resource_id": "sub2api-key-7", "enabled": True},
+            )
+            before_enable = len([call for call in client.calls if call[1] == "/v1/models"])
+            reopened.apply()
+            after_enable = next(
+                resource for resource in reopened.snapshot()["accounts"][0]["resources"]
+                if resource["id"] == "sub2api-key-7"
+            )
+            self.assertEqual(["model-8"], after_enable["models"])
+            self.assertGreater(
+                len([call for call in client.calls if call[1] == "/v1/models"]),
+                before_enable,
+            )
+
     def test_newapi_key_crud_is_authenticated_and_secret_free(self) -> None:
         token = {
             "id": 7,
@@ -514,9 +663,7 @@ class RelayApiKeyDomainTests(unittest.TestCase):
                     return {"data": [dict(item) for item in self.groups]}
                 if path == "/api/v1/groups/rates":
                     return {"data": {}}
-                if path == "/api/v1/channels/available":
-                    return {"data": [{"platforms": [{"supported_models": ["model-test"]}]}]}
-                raise AssertionError(f"unexpected relay path: {path}")
+                return super().json(origin, path, headers=headers)
 
             def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
                 payload = super().post(origin, path, headers=headers, body=body)
@@ -596,8 +743,13 @@ class RelayApiKeyDomainTests(unittest.TestCase):
                 ("DELETE", "/api/v1/keys/key-dead", "https://relay.example.test", {"Cookie": "session=fixture"}, None),
                 client.calls,
             )
+            # The create states the group it is minted for.  A sub2api create
+            # that named only the key left every automatically-grouped key filed
+            # under 无分组 on the station (measured on ai.api-server.cc,
+            # 2026-12-10: fourteen creates, fourteen ungrouped keys), so the
+            # one-key-per-group layout was never reached.
             self.assertIn(
-                ("POST", "/api/v1/keys", "https://relay.example.test", {"Cookie": "session=fixture"}, {"name": "NewGroup"}),
+                ("POST", "/api/v1/keys", "https://relay.example.test", {"Cookie": "session=fixture"}, {"name": "NewGroup", "group_id": 9}),
                 client.calls,
             )
 
@@ -809,9 +961,7 @@ class RelayApiKeyDomainTests(unittest.TestCase):
                     return {"data": [dict(item) for item in self.groups]}
                 if path == "/api/v1/groups/rates":
                     return {"data": {}}
-                if path == "/api/v1/channels/available":
-                    return {"data": [{"platforms": [{"supported_models": ["model-test"]}]}]}
-                raise AssertionError(f"unexpected relay path: {path}")
+                return super().json(origin, path, headers=headers)
 
             def post(
                 self,
@@ -930,6 +1080,461 @@ class RelayApiKeyDomainTests(unittest.TestCase):
                 sorted(resource["name"] for resource in refilled["resources"]),
             )
 
+
+
+    def test_a_create_names_the_group_it_is_minted_for(self) -> None:
+        """A sub2api create states its group, because the layout is made of it.
+
+        The station's own console posts `{name, group_id}` to `/api/v1/keys`.
+        A create that named only the key left every key 自动分组 minted filed
+        under 无分组: measured on ai.api-server.cc (2026-12-10), the layout
+        created fourteen keys named after their groups and the station listed
+        all fourteen as ungrouped, so the one-key-per-group layout was never
+        reached and each key's own `/v1/models` answered with the station's
+        union instead of its group's catalog.
+        """
+
+        client = RelayMutationHTTPClient(
+            {
+                "/api/v1/user/profile": {"data": {"balance": 4.5}},
+                "/api/v1/keys?page=1&page_size=100": {"data": {"items": []}},
+                "/api/v1/groups/available": {"data": [{"id": 7, "name": "kimi", "rate_multiplier": 0.43}]},
+                "/api/v1/groups/rates": {"data": {}},
+                "/api/v1/channels/available": {"data": [{"platforms": []}]},
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch(
+                "api_key.set_auto_grouping",
+                {"account_id": account["id"], "enabled": True},
+            )
+            domain.apply()
+            posts = [call for call in client.calls if call[0] == "POST" and call[1] == "/api/v1/keys"]
+            self.assertEqual(1, len(posts))
+            self.assertEqual({"name": "kimi", "group_id": 7}, posts[0][4])
+
+    def test_a_refused_create_is_not_minted_again_on_every_pass(self) -> None:
+        """One refusal is one journal row, not one new key per pass.
+
+        A station that is rate limiting (ai.api-server.cc answers
+        `429 API_KEY_CREATE_RATE_LIMITED` / `403 API_KEY_CREATE_BANNED` once an
+        account has made too many) turns the staged create into a row awaiting
+        reconciliation.  Every later alignment pass reads the group as still
+        unowned — the publish never landed, so the station reports nothing —
+        and used to mint another key for it.  Measured on that station
+        (2026-12-10), one sign-in with 自动分组 on left sixty-one journal rows
+        for twenty-four groups, fourteen of them holding four pending creates
+        for the same group.
+        """
+
+        class Station(RelayMutationHTTPClient):
+            """Two groups, no keys, and a create endpoint that refuses."""
+
+            def __init__(self) -> None:
+                super().__init__({})
+                self.posts = 0
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": []}}
+                if path == "/api/v1/groups/available":
+                    return {"data": [
+                        {"id": 1, "name": "One", "rate_multiplier": 1.0},
+                        {"id": 2, "name": "Two", "rate_multiplier": 2.0},
+                    ]}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/api/v1/channels/available":
+                    return {"data": [{"platforms": []}]}
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
+                self.posts += 1
+                raise RelayAccountsError("Relay request was rejected")
+
+        client = Station()
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch(
+                "api_key.set_auto_grouping",
+                {"account_id": account["id"], "enabled": True},
+            )
+
+            def creates() -> list[str]:
+                return sorted(
+                    operation["changes"]["name"]
+                    for operation in domain._pending_operations
+                    if operation["kind"] == "api_key_create"
+                )
+
+            self.assertEqual(["One", "Two"], creates())
+            # The station refuses, so its key list still reports nothing; the
+            # read the pane pays for, the interval's alignment, and the switch
+            # being saved again must not answer that with a second key per group.
+            for _ in range(3):
+                domain.apply()
+                domain.refresh_resources(account["id"])
+                domain.dispatch("api_key.auto_group_align", {"account_id": account["id"]})
+                domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+                self.assertEqual(["One", "Two"], creates())
+
+    def test_one_pass_does_not_spend_the_stations_whole_create_budget(self) -> None:
+        """A first layout is bounded per Apply, not one POST per group at once.
+
+        A station mints keys under a budget of its own: the upstream limit is 60
+        per hour, and a sub2api fork bans the account once its own count is
+        spent.  One pass used to send every staged create, so a first automatic
+        layout of twenty-four groups fired twenty-four POSTs in a couple of
+        seconds — measured on ai.api-server.cc (2026-12-10) as ten keys in
+        fourteen seconds, then 429 `API_KEY_CREATE_RATE_LIMITED`, then
+        `API_KEY_CREATE_BANNED`.  The pass is bounded under that budget and the
+        remaining creates stay staged, so a large layout arrives over several
+        passes instead of spending the account's whole allowance at once.
+        """
+
+        group_count = MAX_CREATES_PER_APPLY * 3
+        groups = [{"id": index + 1, "name": f"G{index + 1}", "rate_multiplier": 1.0} for index in range(group_count)]
+
+        class Station(RelayMutationHTTPClient):
+            """Every group exists, none has a key, and creates are counted."""
+
+            def __init__(self) -> None:
+                super().__init__({})
+                self.created: list[str] = []
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": []}}
+                if path == "/api/v1/groups/available":
+                    return {"data": groups}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/api/v1/channels/available":
+                    return {"data": [{"platforms": []}]}
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
+                if path == "/api/v1/keys":
+                    self.created.append(str((body or {}).get("name", "")))
+                    return {"data": {"id": 1000 + len(self.created)}}
+                return {"success": True}
+
+        client = Station()
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+            domain.dispatch("api_key.auto_group_align", {"account_id": account["id"]})
+
+            domain.apply()
+            # One pass sends the ceiling and no more; the rest stay staged.
+            self.assertEqual(MAX_CREATES_PER_APPLY, len(client.created), client.created)
+            staged = [
+                operation for operation in domain._pending_operations
+                if operation["kind"] == "api_key_create" and operation["state"] == "staged"
+            ]
+            self.assertEqual(group_count - MAX_CREATES_PER_APPLY, len(staged))
+
+    def test_a_create_the_station_refuses_stops_the_batch(self) -> None:
+        """A rate limit or a ban ends the pass instead of spending the budget.
+
+        The station answered, and said no.  Sending the remaining creates meets
+        the same refusal, and a fork counts every one of those attempts against
+        the account — which is how one refusal became 61 journaled creates and
+        the ban that followed.  The batch therefore stops at the first refusal,
+        keeps the rest staged, and reports the station's own reason.
+        """
+
+        groups = [{"id": index + 1, "name": f"G{index + 1}", "rate_multiplier": 1.0} for index in range(4)]
+
+        class Station(RelayMutationHTTPClient):
+            """A station whose create endpoint answers 429, then a ban."""
+
+            def __init__(self, code: str) -> None:
+                super().__init__({})
+                self.code = code
+                self.attempts = 0
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": []}}
+                if path == "/api/v1/groups/available":
+                    return {"data": groups}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/api/v1/channels/available":
+                    return {"data": [{"platforms": []}]}
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
+                if path == "/api/v1/keys":
+                    self.attempts += 1
+                    raise RelayOperationRefusedError(self.code, retry_after=30.0 if self.code.endswith("RATE_LIMITED") else 0.0)
+                return {"success": True}
+
+        for code, issue_code in (
+            ("API_KEY_CREATE_RATE_LIMITED", "relay_create_rate_limited"),
+            ("API_KEY_CREATE_BANNED", "relay_create_banned"),
+        ):
+            client = Station(code)
+            with tempfile.TemporaryDirectory() as directory:
+                domain = RelayAccountsDomain(directory, http_client=client)
+                account = domain.dispatch(
+                    "account.add",
+                    {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+                )["accounts"][0]
+                domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+                domain.refresh_resources(account["id"])
+                domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+                domain.dispatch("api_key.auto_group_align", {"account_id": account["id"]})
+
+                result = domain.apply()
+                # Exactly one POST: the refusal ended the batch.
+                self.assertEqual(1, client.attempts, f"{code} kept sending")
+                self.assertIn(issue_code, [issue["code"] for issue in result.get("issues", [])])
+                # Nothing was created.  The creates the batch never reached are
+                # still staged, because the pass stopped before them; the one
+                # the station refused is finished, because a refusal is an
+                # answer and there is nothing about it left to reconcile.
+                # Neither is `local_pending`: that state means "the station may
+                # have made it", and the station said it did not.
+                staged = [
+                    operation for operation in domain._pending_operations
+                    if operation["kind"] == "api_key_create" and operation["state"] == "staged"
+                ]
+                refused_entry = [
+                    operation for operation in domain._pending_operations
+                    if operation["kind"] == "api_key_create" and operation["state"] == "failed"
+                ]
+                # Every create this batch owned is finished, not just the one
+                # that met the refusal: the rest ask the same station the same
+                # question and would get the same answer.  They have already
+                # left the journal, because `apply()` finalizes a failed
+                # operation -- which is the whole point of calling it failed.
+                self.assertEqual([], staged, f"{code} kept creates staged after a refusal")
+                self.assertEqual([], refused_entry, f"{code} kept a refusal in the journal")
+                self.assertEqual(
+                    [],
+                    [operation for operation in domain._pending_operations
+                     if operation["kind"] == "api_key_create"
+                     and operation["state"] not in {"staged", "failed"}],
+                    f"{code} left a create marked as possibly-created",
+                )
+                # The account now waits, so the next unattended pass does not
+                # walk back into the same refusal.
+                self.assertGreater(domain.create_refusal_seconds(account["id"]), 0)
+                # A ban has no window, so it is stamped far past a rate limit.
+                expected = CREATE_BANNED_SECONDS if code.endswith("BANNED") else 30.0
+                self.assertAlmostEqual(expected, domain.create_refusal_seconds(account["id"]), delta=5.0)
+
+    def test_a_second_pass_respects_the_stations_refusal_window(self) -> None:
+        """The unattended alignment does not re-ask inside the stated window."""
+
+        groups = [{"id": index + 1, "name": f"G{index + 1}", "rate_multiplier": 1.0} for index in range(3)]
+
+        class Station(RelayMutationHTTPClient):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.attempts = 0
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": []}}
+                if path == "/api/v1/groups/available":
+                    return {"data": groups}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/api/v1/channels/available":
+                    return {"data": [{"platforms": []}]}
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
+                if path == "/api/v1/keys":
+                    self.attempts += 1
+                    raise RelayOperationRefusedError("API_KEY_CREATE_RATE_LIMITED", retry_after=600.0)
+                return {"success": True}
+
+        client = Station()
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+            domain.dispatch("api_key.auto_group_align", {"account_id": account["id"]})
+
+            domain.apply()
+            self.assertEqual(1, client.attempts)
+            # The thirty-minute alignment runs again inside the stated window.
+            domain.dispatch("api_key.auto_group_align", {"account_id": account["id"]})
+            domain.apply()
+            self.assertEqual(1, client.attempts, "the refusal window was ignored")
+            # A person asking again clears the wait, so a lifted ban is not
+            # waited out on a guess this app made.
+            domain.clear_create_refusal(account["id"])
+            self.assertEqual(0.0, domain.create_refusal_seconds(account["id"]))
+
+    def test_a_create_the_station_never_takes_is_given_up_on(self) -> None:
+        """A journal that never drains is not caution, it is a stuck app.
+
+        A create whose response was lost may have landed, so it waits for a read
+        to say.  A station that refuses to accept the same create again and
+        again is a different answer, and this one has an end: after a few sends
+        the operation is finished, reported once, and leaves the journal.
+        Measured on ai.api-server.cc (2026-12-10) as eighty entries that
+        survived every later Apply and blocked unrelated edits.
+        """
+
+        class Station(RelayMutationHTTPClient):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.attempts = 0
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": []}}
+                if path == "/api/v1/groups/available":
+                    return {"data": [{"id": 1, "name": "One", "rate_multiplier": 1.0}]}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/api/v1/channels/available":
+                    return {"data": [{"platforms": []}]}
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
+                if path == "/api/v1/keys":
+                    self.attempts += 1
+                    raise RelayAccountsError("Relay request was rejected")
+                return {"success": True}
+
+        client = Station()
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+
+            entries = [
+                operation for operation in domain._pending_operations
+                if operation["kind"] == "api_key_create"
+            ]
+            self.assertEqual(1, len(entries))
+
+            # Each pass may try; the journal must never grow, and it must end.
+            for _ in range(MAX_OPERATION_SENDS + 2):
+                domain.apply()
+                self.assertLessEqual(
+                    len([o for o in domain._pending_operations if o["kind"] == "api_key_create"]),
+                    1,
+                    "one group's create became more than one entry",
+                )
+
+            # The station refused it repeatedly, so it is finished and gone.
+            self.assertEqual(
+                [],
+                [o for o in domain._pending_operations if o["kind"] == "api_key_create"],
+                "a create the station never accepted stayed in the journal",
+            )
+            # And the station was not asked forever: the pass stopped trying.
+            self.assertLessEqual(client.attempts, MAX_OPERATION_SENDS + MAX_CREATE_RECONCILES)
+
+    def test_the_journal_drains_after_the_station_refuses(self) -> None:
+        """A refused batch leaves no entry behind once it has been reported.
+
+        The whole point of writing an operation off is that it stops taking up
+        room.  A pass that reports a failure but never reaches its own finalize
+        is a journal that grows and can never shrink: measured on
+        ai.api-server.cc (2026-12-10), eighty entries survived six consecutive
+        Applies because each one raised before the finalize that would have
+        removed them.
+        """
+
+        groups = [{"id": index + 1, "name": f"G{index + 1}", "rate_multiplier": 1.0} for index in range(3)]
+
+        class Station(RelayMutationHTTPClient):
+            def __init__(self) -> None:
+                super().__init__({})
+                self.posts = 0
+
+            def json(self, origin: str, path: str, *, headers: dict[str, str]) -> object:
+                if path == "/api/v1/user/profile":
+                    return {"data": {"balance": 4.5}}
+                if path.startswith("/api/v1/keys"):
+                    return {"data": {"items": []}}
+                if path == "/api/v1/groups/available":
+                    return {"data": groups}
+                if path == "/api/v1/groups/rates":
+                    return {"data": {}}
+                if path == "/api/v1/channels/available":
+                    return {"data": [{"platforms": []}]}
+                raise AssertionError(f"unexpected relay path: {path}")
+
+            def post(self, origin: str, path: str, *, headers: dict[str, str], body: dict[str, object] | None = None) -> object:
+                if path == "/api/v1/keys":
+                    self.posts += 1
+                    raise RelayOperationRefusedError("API_KEY_CREATE_BANNED")
+                return {"success": True}
+
+        client = Station()
+        with tempfile.TemporaryDirectory() as directory:
+            domain = RelayAccountsDomain(directory, http_client=client)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "sub2api", "label": "Relay", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person@example.test", cookie="session=fixture")
+            domain.refresh_resources(account["id"])
+            domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
+
+            stored = [o for o in domain._pending_operations if o["kind"] == "api_key_create"]
+            self.assertEqual(3, len(stored))
+
+            # Every pass reports the refusal; none of them may leave new work.
+            domain.apply()
+            first = len(domain._pending_operations)
+            self.assertLess(first, 3, "the refusal was retained instead of reported")
+            for _ in range(3):
+                domain.apply()
+                self.assertLessEqual(
+                    len(domain._pending_operations), first, "the journal grew across passes"
+                )
+            # And it can reach zero: nothing here can ever be completed.
+            self.assertEqual([], list(domain._pending_operations), "the journal never drained")
 
 if __name__ == "__main__":
     unittest.main()

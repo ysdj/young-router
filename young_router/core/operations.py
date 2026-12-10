@@ -396,8 +396,6 @@ class CoreServiceController:
         # Set by ``attach_workbuddy`` when Core owns a WorkBuddy worker; a
         # bare controller (tests, CLI probes) simply has none.
         self._workbuddy: object | None = None
-        # Set by ``attach_qoder`` when Core owns a Qoder worker.
-        self._qoder: object | None = None
         # Set by ``attach_our_free_model`` when Core owns the Our Free Model
         # worker; a bare controller (tests, CLI probes) simply has none.
         self._our_free_model: object | None = None
@@ -411,11 +409,6 @@ class CoreServiceController:
         """Share the Core-owned WorkBuddy worker with this controller."""
 
         self._workbuddy = runtime
-
-    def attach_qoder(self, runtime: object | None) -> None:
-        """Share the Core-owned Qoder worker with this controller."""
-
-        self._qoder = runtime
 
     def set_web_endpoint(self, address: str, port: int) -> None:
         """State where the page and its API are answered.
@@ -441,7 +434,7 @@ class CoreServiceController:
         reference Core publishes for its worker, so the reference itself — not
         the product — is what a config is asked about.  Asking for *one*
         module's references is what keeps a WorkBuddy-only config from starting
-        the Qoder worker (and handing the proxy a port nothing routes to).
+        another worker (and handing the proxy a port nothing routes to).
         """
 
         names = getattr(module, "API_BASE_ENV", None)
@@ -487,28 +480,6 @@ class CoreServiceController:
             # WorkBuddy routes unusable; every other provider must still start.
             return {}
 
-    def _qoder_environment(self, *, autostart: bool) -> dict[str, str]:
-        """The Qoder worker's loopback base URLs and bearer."""
-
-        runtime = self._qoder
-        if runtime is None:
-            return {}
-        try:
-            if autostart:
-                from ..adapters import qoder as qoder_module
-
-                if self._runtime_config_references(qoder_module):
-                    return runtime.environment(autostart=True)
-                # Removing every Qoder route releases the worker instead of
-                # leaving a PAT-holding process behind an unused port.
-                runtime.stop()
-                return {}
-            return runtime.environment_values()
-        except Exception:
-            # A missing Node runtime or an unstaged package leaves the Qoder
-            # routes unusable; every other provider must still start.
-            return {}
-
     def _our_free_model_environment(self, *, autostart: bool) -> dict[str, str]:
         """The Our Free Model worker's loopback base URL and bearer."""
 
@@ -549,14 +520,12 @@ class CoreServiceController:
 
         workers = (
             self._workbuddy_environment,
-            self._qoder_environment,
             self._our_free_model_environment,
         )
         if not autostart:
             # Nothing waits on this path: each fragment is a recorded value or
             # empty, so the threads would only add overhead to a status read.
             environment = self._workbuddy_environment(autostart=False)
-            environment.update(self._qoder_environment(autostart=False))
             environment.update(self._our_free_model_environment(autostart=False))
             return environment
 
@@ -1570,12 +1539,9 @@ class CoreServiceController:
     def stage_runtime_config(self, _operation: object = None) -> dict[str, Any]:
         """Restage the runtime document and answer what the proxy would read.
 
-        The answer is a digest of the runtime config after staging, which is how
-        a caller decides whether a commit is one the proxy can see at all.  A
-        source edit that only touches parked rows, editor ids, or a relay slot's
-        materialized credential rewrites ``config.yaml`` while leaving this file
-        byte-identical; restarting for one of those spent the whole drain budget
-        to reload a document the proxy already had.
+        The answer compares the served settings after staging. The desktop can
+        use the same file for both the editor and the proxy, so a parked row can
+        change its bytes without changing any of the proxy's deployments.
 
         ``_operation`` is accepted because every service handler is invoked with
         its own name; this one stages a document and never touches the child.
@@ -1599,12 +1565,29 @@ class CoreServiceController:
         }
 
     def runtime_fingerprint(self) -> str | None:
-        """A digest of the exact bytes the managed proxy loads at startup."""
+        """Compare served settings without counting providers that serve no route."""
+
+        import yaml
+
+        from ..config.dump import _YAML_DUMPER
+        from ..config.schema import _load_yaml
 
         try:
-            return hashlib.sha256(self.paths.runtime_config.read_bytes()).hexdigest()
-        except OSError:
+            document = _load_yaml(self.paths.runtime_config)
+        except (OSError, ValueError):
             return None
+        # model_list contains the deployed routes with their YAML aliases
+        # resolved. Keep those providers' settings and every other section.
+        # If a deployment has no explicit owner, keep the full provider map.
+        owners = [entry["model_info"].get("provider") for entry in document["model_list"]]
+        if all(isinstance(owner, str) and owner for owner in owners):
+            served = set(owners)
+            providers = document.pop("providers", {})
+            active = {name: provider for name, provider in providers.items() if name in served}
+            if active:
+                document["providers"] = active
+        payload = yaml.dump(document, Dumper=_YAML_DUMPER, sort_keys=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def reset_transient_routing_state(self) -> None:
         """Remove recovery/cooldown/affinity data at the start of a new app/proxy run."""
