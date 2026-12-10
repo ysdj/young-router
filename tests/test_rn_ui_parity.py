@@ -1730,6 +1730,46 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("中转站不会单独成行", zh)
         self.assertIn("station is never a row of its own", en)
 
+    def test_a_wizard_finish_binds_the_station_its_credential_names(self) -> None:
+        """The selected key's station is the binding, even before the list catches up.
+
+        A sign-in creates the station and the account before the wizard's own
+        snapshot lists the station.  The finish used to look the station up in
+        ``relayStations`` alone and treat a miss as “nothing to bind”, so the
+        create landed as a plain custom provider: no key imported and an empty
+        中转站关联.  The provided choice and the selected account both carry the
+        station id, which is the fact the bind action needs.
+        """
+
+        wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
+        self.assertIn("const wizardRelayStationID = selectedProvidedChoice?.stationID", wizard)
+        self.assertIn("|| selectedStationAccount?.stationID", wizard)
+        self.assertIn("|| stationForProvider?.id", wizard)
+        self.assertIn("station_id: wizardRelayStationID,", wizard)
+        # A login-path finish that cannot name its station refuses before the
+        # create, rather than writing a provider nobody associated.
+        finish_without = wizard.split("const finishWithoutModels = async (): Promise<void> => {", 1)[1].split("const finishProviderOnly", 1)[0]
+        self.assertIn("if (usingProvidedKeyPath(keyPath) && !wizardRelayStationID) {", finish_without)
+        self.assertIn("if (usingProvidedKey && !wizardRelayStationID) {", wizard)
+
+    def test_a_committed_address_is_stored_with_its_scheme(self) -> None:
+        """A bare host the user pasted gains ``https://`` where it is committed.
+
+        The wizard's and the provider editor's address fields accept
+        ``ai.api-server.cc``.  Core's config dump adds the scheme only when the
+        document is written, so the draft row kept the bare host — the pane
+        showed a provider with no protocol until a station bind replaced it.
+        One helper normalizes both surfaces, and the wizard's field redraws it
+        on blur.
+        """
+
+        self.assert_ui_has("const baseURL = withURLScheme(serviceBaseURL);")
+        self.assert_ui_has("const endpoint = withURLScheme(rawEndpoint);")
+        self.assert_ui_has("onBaseUrlDraftChange?.(endpoint);")
+        self.assert_ui_has("onBlur={() => setProviderBaseURL((current) => withURLScheme(current))}")
+        relay_origin = RELAY_ORIGIN.read_text(encoding="utf-8")
+        self.assertIn("export function withURLScheme(value: string): string {", relay_origin)
+
     def test_a_self_grouped_account_finishes_without_asking_for_a_key(self) -> None:
         """保存密码 + 自动分组 is an answered key step, not an unasked question.
 

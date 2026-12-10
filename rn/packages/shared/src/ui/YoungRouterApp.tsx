@@ -43,7 +43,7 @@ import {
   type RelayWorkspaceBridge,
   type StationDraft,
 } from "./RelayAccountManager";
-import { relayLoginLandedAccount, stationSurfacePath, suggestedProviderName, suggestedRelayStationName } from "./relayOrigin";
+import { relayLoginLandedAccount, stationSurfacePath, suggestedProviderName, suggestedRelayStationName, withURLScheme } from "./relayOrigin";
 import { multiplierSpelling, rateNumber, rateSpelling } from "./rateSpelling";
 import { applyPatch, mergeSnapshot, snapshotProjectionRevision } from "../applyPatch";
 import { postActionRefreshNeeded, publishSnapshot, type EventChannelState } from "./snapshotStore";
@@ -6174,13 +6174,22 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     }
     return { id, name };
   };
-  const wizardRelayStation = stationForProvider
-    ?? relayStations.find((candidate) => candidate.id === (selectedProvidedChoice?.stationID ?? selectedStationAccount?.stationID));
+  // The station this finish will bind.  The id is the durable fact: a station
+  // that the wizard's own snapshot has not listed yet — the one a sign-in just
+  // created — is still named by the account the step selected, and the create
+  // must bind it instead of leaving a provider nobody associated.  Looking the
+  // station up in `relayStations` alone made the bind a silent no-op, and the
+  // pane then showed the new row with an empty 中转站关联.
+  const wizardRelayStationID = selectedProvidedChoice?.stationID
+    || selectedStationAccount?.stationID
+    || stationForProvider?.id
+    || relayStations.find((candidate) => stationOriginKey(candidate.baseURL) === stationOriginKey(serviceBaseURL))?.id
+    || "";
   const bindWizardStation = async (targetProviderID: string): Promise<boolean> => {
-    if (!wizardRelayStation) return true;
+    if (!wizardRelayStationID) return true;
     const bound = await stageWithOutcome("provider.select_relay_station", {
       provider_id: targetProviderID,
-      station_id: wizardRelayStation.id,
+      station_id: wizardRelayStationID,
     }, "providers_models", false, setValidation);
     return bound !== undefined;
   };
@@ -6280,7 +6289,10 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       focusProviderAfterWizard(createdServiceID);
       return createdServiceID;
     }
-    const baseURL = serviceBaseURL.trim();
+    // A bare host is the address people paste.  Core adds the scheme only when
+    // the document is written, so the draft row would otherwise read
+    // `ai.api-server.cc` until a station bind replaced it.
+    const baseURL = withURLScheme(serviceBaseURL);
     if (!baseURL) {
       setValidation(translate("providers.wizard.required"));
       return undefined;
@@ -6953,6 +6965,14 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       setValidation(translate("providers.wizard.selectAtLeastOneModel"));
       return;
     }
+    // A key taken from a station is also the statement that this provider
+    // belongs to that station.  Without its id the create below would make a
+    // keyless row whose 中转站关联 is empty, so the finish stops where the
+    // missing fact is instead of writing the half of it it has.
+    if (usingProvidedKey && !wizardRelayStationID) {
+      setValidation(translate("providers.wizard.loginFirstHint"));
+      return;
+    }
     setProcessing(true);
     try {
       // The wizard's create lands here, with everything its steps staged: the
@@ -6995,6 +7015,13 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   const finishWithoutModels = async (): Promise<void> => {
     if (!finishingProvider) return;
     if (processing || advanceInFlight.current || stepRef.current !== step) return;
+    if (usingProvidedKeyPath(keyPath) && !wizardRelayStationID) {
+      // A sign-in produced an account but this window cannot name its station:
+      // creating the row here would list a provider with no key and no
+      // 中转站关联, and no later step would add them.
+      setValidation(translate("providers.wizard.loginFirstHint"));
+      return;
+    }
     advanceInFlight.current = true;
     setValidation("");
     setProcessing(true);
@@ -7036,7 +7063,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     if (!finishingProvider) return;
     if (processing || advanceInFlight.current || stepRef.current !== step) return;
     if (step !== "keys" || keyPath !== "login") return;
-    if (!wizardRelayStation) {
+    if (!wizardRelayStationID) {
       setValidation(translate("providers.wizard.loginFirstHint"));
       return;
     }
@@ -7115,7 +7142,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
           </NativeFormRow> : null}
           {providerMode === "existing" ? <NativeFormRow required label={translate("providers.wizard.selectProvider")}><NativePicker labels={providerPickerLabels} selectedValue={selectedProviderPickerLabel} disabled={wizardBusy || providerPickerLabels.length === 0} accessibilityLabel={translate("providers.wizard.selectProvider")} onChange={({ nativeEvent }) => { const option = providerOptions[nativeEvent.index]; if (option) chooseExistingProvider(option.value); }} style={styles.providerWizardPicker} /></NativeFormRow> : null}
           {providerMode === "new" ? <>
-            {wizardEditsBaseURL ? <NativeFormRow required label={translate("providers.wizard.baseUrl")}><NativeTextField value={serviceBaseURL} placeholder={translate("providers.wizard.baseUrlPlaceholder")} editable={providerType === "api" && !wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={updateProviderBaseURL} accessibilityLabel={translate("providers.wizard.baseUrl")} style={styles.providerWizardInput} /></NativeFormRow> : null}
+            {wizardEditsBaseURL ? <NativeFormRow required label={translate("providers.wizard.baseUrl")}><NativeTextField value={serviceBaseURL} placeholder={translate("providers.wizard.baseUrlPlaceholder")} editable={providerType === "api" && !wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={updateProviderBaseURL} onBlur={() => setProviderBaseURL((current) => withURLScheme(current))} accessibilityLabel={translate("providers.wizard.baseUrl")} style={styles.providerWizardInput} /></NativeFormRow> : null}
             <NativeFormRow required label={translate("providers.wizard.providerName")}><NativeTextField value={providerName} placeholder={translate("providers.wizard.providerNamePlaceholder")} editable={!wizardBusy} autoCapitalize="none" autoCorrect={false} onChangeText={updateProviderName} accessibilityLabel={translate("providers.wizard.providerName")} style={styles.providerWizardInput} /></NativeFormRow>
           </> : null}
           {providerMode === "new" && wizardEditsBaseURL && providerType !== "api" ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.serviceUrlFixed")}</Text> : null}
@@ -10661,8 +10688,18 @@ function ProviderIdentityFields({ provider, providerID, relayStations, station, 
   const providerAddressIsReference = providerBaseURL.trim().startsWith("os.environ/");
   const showBaseURL = Boolean(providerBaseURL.trim()) && !providerAddressIsReference;
   const providerTypeText = providerKindLabel(kind, translate);
-  const commitBaseURL = (endpoint: string): void | Promise<unknown> => {
+  const commitBaseURL = (rawEndpoint: string): void | Promise<unknown> => {
     if (station) return undefined;
+    // The field accepts a bare host, so the stored address gets the scheme the
+    // reader has to see.  A station bind replaces it with the station's own
+    // origin; a custom provider keeps this value, and Core's dump would only
+    // add the scheme later, leaving the editor on `ai.api-server.cc`.
+    const endpoint = withURLScheme(rawEndpoint);
+    // The field's draft was the raw keystrokes.  Replacing it with the value
+    // this commit stores is what lets the prune effect retire it when the
+    // provider catches up; leaving the bare host here kept the field on the
+    // unnormalized spelling after Core had already accepted the scheme.
+    onBaseUrlDraftChange?.(endpoint);
     const nextStation = relayStationForBaseUrl(endpoint, relayStations);
     if (nextStation) {
       if (providerNameExists(drafts?.providers ?? [], nextStation.name, providerID)) {

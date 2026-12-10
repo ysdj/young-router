@@ -1,10 +1,20 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
-import { normalizeRelayOrigin, relayLoginLandedAccount, stationOriginKey, stationSurfaceAddress, stationSurfacePath, suggestedProviderName, suggestedRelayStationName } from "../rn/packages/shared/src/ui/relayOrigin.ts";
+import { normalizeRelayOrigin, relayLoginLandedAccount, stationOriginKey, stationSurfaceAddress, stationSurfacePath, suggestedProviderName, suggestedRelayStationName, withURLScheme } from "../rn/packages/shared/src/ui/relayOrigin.ts";
 
 assert.equal(normalizeRelayOrigin("aaa.com/"), "https://aaa.com");
 assert.equal(normalizeRelayOrigin("https://x.bbb.com/login"), "https://x.bbb.com");
 assert.equal(normalizeRelayOrigin("https://www.tken.fun"), "https://tken.fun");
+
+// A committed address keeps the path it was typed with; only the missing
+// scheme is filled in.  An explicit scheme and Core's `os.environ/` reference
+// already state their own destination and are left alone.
+assert.equal(withURLScheme("ai.api-server.cc"), "https://ai.api-server.cc");
+assert.equal(withURLScheme("  ai.api-server.cc/v1  "), "https://ai.api-server.cc/v1");
+assert.equal(withURLScheme("http://localhost:4000/v1"), "http://localhost:4000/v1");
+assert.equal(withURLScheme("https://ai.api-server.cc/v1"), "https://ai.api-server.cc/v1");
+assert.equal(withURLScheme("os.environ/YOUNG_ROUTER_WORKBUDDY_BASE"), "os.environ/YOUNG_ROUTER_WORKBUDDY_BASE");
+assert.equal(withURLScheme("   "), "");
 
 assert.equal(suggestedRelayStationName("aaa.com"), "aaa");
 assert.equal(suggestedRelayStationName("x.bbb.com"), "bbb");
@@ -77,4 +87,4 @@ assert.equal(stationSurfaceAddress("https://example.test", "/login/"), "https://
 // No path is the origin itself, never a guessed leaf.
 assert.equal(stationSurfaceAddress("https://example.test", ""), "https://example.test");
 
-console.log("RN relay origin regression tests OK (normalization, station identity, station surface paths, sign-in landing, station-name and provider-name suggestion)");
+console.log("RN relay origin regression tests OK (normalization, station identity, station surface paths, sign-in landing, station-name and provider-name suggestion, committed address scheme)");

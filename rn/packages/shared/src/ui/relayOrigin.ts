@@ -1,3 +1,20 @@
+/**
+ * A user-typed address with the scheme it needs.
+ *
+ * The wizard and the provider editor accept a bare host (`ai.api-server.cc`),
+ * and the field redraws whatever was committed.  Core's config dump adds the
+ * scheme only when the document is written, so every surface in between
+ * showed the host alone until the row was bound to a station — which is how a
+ * provider row read `ai.api-server.cc` with no protocol.  Only a value that
+ * states its own scheme (or an `os.environ/` reference) is left alone.
+ */
+export function withURLScheme(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("os.environ/")) return trimmed;
+  if (/^[a-z][a-z\d+.-]*:\/\//iu.test(trimmed)) return trimmed;
+  return `https://${trimmed.replace(/^\/+/, "")}`;
+}
+
 export function normalizeRelayOrigin(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";
