@@ -5998,7 +5998,7 @@ class CodexDesktopMessagePhaseTests(HookTestCase):
     async def test_progress_starts_streaming_before_the_tool_and_closes_as_commentary(self):
         hooks, _ = load_hook_module()
         hook = hooks.YoungRouterHook()
-        progress = {
+        unlabelled = {
             "type": "message", "id": "msg-progress", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": "Checking the sample status."}],
         }
@@ -6012,65 +6012,78 @@ class CodexDesktopMessagePhaseTests(HookTestCase):
             "proxy_server_request": {"path": "/v1/responses", "headers": {"Originator": "Codex Desktop"}},
             "tools": [{"type": "function", "name": "check"}],
         }
-        release_tool = asyncio.Event()
-        stream = hook.async_post_call_streaming_iterator_hook(None, self._stream(progress, call, release_tool), request)
-        try:
-            frames = []
-            while not frames or frames[-1]["type"] != "response.output_text.delta":
-                frames.append(jsonable_stream_chunk(await asyncio.wait_for(anext(stream), timeout=2)))
-            started = next(f for f in frames if f["type"] == "response.output_item.added")
-            self.assertEqual("commentary", started["item"]["phase"])
-            self.assertEqual(progress["id"], frames[-1]["item_id"])
-            release_tool.set()
-            frames.extend([jsonable_stream_chunk(frame) async for frame in stream])
-        finally:
-            await stream.aclose()
+        # An upstream can label the note as the answer before the call that
+        # follows it (hanbao's native deepseek Responses stream did). Codex
+        # Desktop folds each labelled note as a finished answer, which leaves a
+        # blank band between notes, so it closes as commentary either way.
+        for labelled in ({}, {"phase": "final_answer"}):
+            release_tool = asyncio.Event()
+            progress = {**unlabelled, **labelled}
+            stream = hook.async_post_call_streaming_iterator_hook(None, self._stream(progress, call, release_tool), request)
+            try:
+                frames = []
+                while not frames or frames[-1]["type"] != "response.output_text.delta":
+                    frames.append(jsonable_stream_chunk(await asyncio.wait_for(anext(stream), timeout=2)))
+                started = next(f for f in frames if f["type"] == "response.output_item.added")
+                self.assertEqual("commentary", started["item"]["phase"])
+                self.assertEqual(progress["id"], frames[-1]["item_id"])
+                release_tool.set()
+                frames.extend([jsonable_stream_chunk(frame) async for frame in stream])
+            finally:
+                await stream.aclose()
 
-        self.assertEqual(progress["content"][0]["text"], "".join(
-            f["delta"] for f in frames if f["type"] == "response.output_text.delta"
-        ))
-        commentary = {**progress, "phase": "commentary"}
-        closes = [f["item"] for f in frames if f["type"] == "response.output_item.done"]
-        self.assertEqual([commentary, call], closes)
-        self.assertEqual("response.completed", frames[-1]["type"])
-        self.assertEqual(closes, frames[-1]["response"]["output"])
+            self.assertEqual(progress["content"][0]["text"], "".join(
+                f["delta"] for f in frames if f["type"] == "response.output_text.delta"
+            ))
+            commentary = {**unlabelled, "phase": "commentary"}
+            closes = [f["item"] for f in frames if f["type"] == "response.output_item.done"]
+            self.assertEqual([commentary, call], closes)
+            self.assertEqual("response.completed", frames[-1]["type"])
+            self.assertEqual(closes, frames[-1]["response"]["output"])
+            if not labelled:
+                # The history the answer below continues from.
+                turn = closes
 
         # Some providers open the call before closing the preceding text.
         # The phase follows the output indexes; frame order still follows SSE.
+        release_tool = asyncio.Event()
+        release_tool.set()
         interleaved = [jsonable_stream_chunk(frame) async for frame in hook.async_post_call_streaming_iterator_hook(
-            None, self._stream(progress, call, release_tool, interleaved=True), request.copy(),
+            None, self._stream(unlabelled, call, release_tool, interleaved=True), request.copy(),
         )]
         self.assertEqual([
-            ("response.output_item.added", progress["id"], "commentary"),
+            ("response.output_item.added", unlabelled["id"], "commentary"),
             ("response.output_item.added", call["id"], None),
-            ("response.output_item.done", progress["id"], "commentary"),
+            ("response.output_item.done", unlabelled["id"], "commentary"),
             ("response.output_item.done", call["id"], None),
         ], [(f["type"], f["item"]["id"], f["item"].get("phase")) for f in interleaved if "item" in f])
-        self.assertEqual(closes, interleaved[-1]["response"]["output"])
+        self.assertEqual([{**unlabelled, "phase": "commentary"}, call], interleaved[-1]["response"]["output"])
 
         # A new sample in the same turn returns its final answer after the call.
-        # Its deltas keep the activity open, but its completed item retains
-        # the upstream phase (including an absent phase).
+        # Its deltas keep the activity open: the opening frame is commentary
+        # for every phase, because a label cannot tell a note before a call
+        # from the answer. The completed item retains the upstream phase
+        # (including an absent phase).
         reply_request = {**request, "input": [
-            *request["input"], *closes,
+            *request["input"], *turn,
             {"type": "function_call_output", "call_id": call["call_id"], "output": "Ready."},
         ]}
         for phase in ({}, {"phase": "final_answer"}):
-            answer = {**progress, "id": "msg-answer", "content": [{"type": "output_text", "text": "The sample is ready."}], **phase}
+            answer = {**unlabelled, "id": "msg-answer", "content": [{"type": "output_text", "text": "The sample is ready."}], **phase}
             reply = [jsonable_stream_chunk(frame) async for frame in hook.async_post_call_streaming_iterator_hook(
                 None, self._stream(answer, None, release_tool), reply_request.copy(),
             )]
             opened = next(f["item"] for f in reply if f["type"] == "response.output_item.added")
-            self.assertEqual(phase.get("phase", "commentary"), opened["phase"])
+            self.assertEqual("commentary", opened["phase"])
             self.assertEqual(answer, next(f["item"] for f in reply if f["type"] == "response.output_item.done"))
             self.assertEqual([answer], reply[-1]["response"]["output"])
 
         generic = {**request, "proxy_server_request": {"path": "/v1/responses"}}
         generic_frames = [jsonable_stream_chunk(frame) async for frame in hook.async_post_call_streaming_iterator_hook(
-            None, self._stream(progress, call, release_tool), generic,
+            None, self._stream(unlabelled, call, release_tool), generic,
         )]
         self.assertNotIn("phase", next(f["item"] for f in generic_frames if f["type"] == "response.output_item.added"))
-        self.assertEqual([progress, call], generic_frames[-1]["response"]["output"])
+        self.assertEqual([unlabelled, call], generic_frames[-1]["response"]["output"])
 
 
 class CodexRepeatedToolLoopResponseBoundaryTests(HookTestCase):
