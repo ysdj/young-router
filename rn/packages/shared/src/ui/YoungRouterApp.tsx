@@ -12663,10 +12663,6 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
   // name it), so the field shows that number and does not accept another: a
   // stored value could not move the listener those two already point at.
   const portStated = booleanValue(portItem?.host_stated);
-  // A gateway keeps its proxy key in the file that host states, so the field
-  // shows that key -- the shared document's line belongs to another machine --
-  // and states that replacing it here restarts the proxy.
-  const masterKeyHostStated = booleanValue(domainState(snapshot, "runtime").master_key_host_stated);
   // The page's own key.  It is a Runtime secret, read over the same plaintext
   // lease the API key uses and drawn in the clear for the same reason: it is a
   // lock somebody reads and types into another browser, and dots cannot be
@@ -13030,7 +13026,6 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
                 lease rather than through a Core snapshot. */}
             <View style={SETTINGS_FIELD_CELL_WIDE}>{masterKeyField}</View>
           </View>
-          {masterKeyHostStated ? <View style={SETTINGS_FIELD_HELP_SLOT}><Text style={SETTINGS_FIELD_HELP_TEXT}>{translate("general.apiKeyHostStated")}</Text></View> : null}
         </View>
       </View>
     </View>

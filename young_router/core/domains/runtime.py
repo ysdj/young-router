@@ -387,7 +387,6 @@ class RuntimeSettingsDomain:
         # not in the shared document: the pane reads and replaces that file, so
         # a key shown here is the one this proxy actually accepts.
         self._master_key_host_path: Path | None = None
-        self._master_key_host_stated = False
         # Read by Core right after this domain's Apply: the proxy authenticates
         # with that key, so a commit that changed it needs a replaced process
         # rather than the rolling reload a document change takes.
@@ -460,7 +459,6 @@ class RuntimeSettingsDomain:
         self._master_key = key
         self._master_key_bytes = key_baseline
         self._master_key_host_path = host_path
-        self._master_key_host_stated = host_path is not None
         return specs, values, baseline
 
     @staticmethod
@@ -566,9 +564,6 @@ class RuntimeSettingsDomain:
             "settings": fields,
             "values": values,
             "raw_editor_available": True,
-            # The pane says whose key the field states.  A host that states one
-            # owns it; the shared document's line cannot replace it.
-            "master_key_host_stated": self._master_key_host_stated,
         }
 
     def draft_state(self) -> object:
@@ -611,7 +606,6 @@ class RuntimeSettingsDomain:
             "master_key_bytes": self._master_key_bytes,
             "master_key_draft": self._master_key_draft,
             "master_key_host_path": str(self._master_key_host_path) if self._master_key_host_path is not None else None,
-            "master_key_host_stated": self._master_key_host_stated,
             "last_apply_master_key_changed": self._last_apply_master_key_changed,
             "revision": self.revision,
         }
@@ -628,7 +622,6 @@ class RuntimeSettingsDomain:
         self._master_key_draft = str(checkpoint["master_key_draft"])
         host_path = checkpoint.get("master_key_host_path")
         self._master_key_host_path = Path(str(host_path)) if isinstance(host_path, str) and host_path else None
-        self._master_key_host_stated = bool(checkpoint.get("master_key_host_stated", False))
         self._last_apply_master_key_changed = bool(checkpoint["last_apply_master_key_changed"])
         self.revision = int(checkpoint["revision"])  # type: ignore[arg-type]
 

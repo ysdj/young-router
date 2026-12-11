@@ -270,8 +270,8 @@ class GeneralApiKeyHostProfileTests(unittest.TestCase):
             "sk-lv-stated",
         )
         snapshot = self.domain.snapshot()
-        self.assertIs(True, snapshot["master_key_host_stated"])
-        # The status is not the credential: no snapshot carries either key.
+        # The key is not the pane's business beyond this field: no snapshot
+        # carries either key, and nothing else is stated about it.
         self.assertNotIn("sk-lv-stated", repr(snapshot))
         self.assertNotIn("sk-young-router", repr(snapshot))
 

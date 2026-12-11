@@ -502,7 +502,6 @@ export const en: Record<TranslationKey, string> = {
   "general.portHostStated": "This host states the port its reverse proxy and health probe name; change the port where that service is configured.",
   "general.apiKey": "API key",
   "general.apiKeyPlaceholder": "Enter the proxy API key",
-  "general.apiKeyHostStated": "This host states its own proxy key; replacing it here restarts the proxy, and connected clients must present the new key.",
   "general.webPage": "Web page",
   "general.webPageHint": "Open this address in a browser on this machine and sign in with the key. The page needs no separate install.",
   "general.webKey": "Web key",
