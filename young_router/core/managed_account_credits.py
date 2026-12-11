@@ -27,7 +27,7 @@ MIN_INTERVAL_SECONDS = 60.0
 
 
 class ManagedAccountCreditRefresh:
-    """Run one managed-account credit read, then wait for the next window."""
+    """Read a managed account's credit, wait out the window, read again."""
 
     def __init__(
         self,
@@ -83,10 +83,11 @@ class ManagedAccountCreditRefresh:
                 note("managed account credits could not be read")
             if self._stop.is_set():
                 break
-            delay = self._delay()
-            if self._wake.wait(delay):
-                continue
-            break
+            # A closed window is the next read, not the end of the loop: the
+            # document this publishes is what the gate's freshness window
+            # reads, so stopping here would let a zero-balance observation age
+            # out while the account still says it cannot pay.
+            self._wake.wait(self._delay())
 
 
 __all__ = ["MIN_INTERVAL_SECONDS", "ManagedAccountCreditRefresh"]

@@ -227,24 +227,28 @@ model_list: []
 
 
 class ManagedAccountCreditLoopTests(unittest.TestCase):
-    def test_the_loop_reads_once_and_stops(self) -> None:
-        called = threading.Event()
-        stop = threading.Event()
+    def test_a_closed_window_reads_again(self) -> None:
+        calls: list[float] = []
+        second = threading.Event()
 
         def refresh() -> None:
-            called.set()
-            stop.wait(2.0)
+            calls.append(time.monotonic())
+            if len(calls) >= 2:
+                second.set()
 
         loop = managed_account_credits.ManagedAccountCreditRefresh(
             refresh=refresh,
             interval=lambda: 3600.0,
         )
+        # The production floor is a minute; this drive only needs to see the
+        # window close and the loop continue instead of ending.
+        loop._delay = lambda: 0.05  # type: ignore[method-assign]
         loop.start()
         try:
-            self.assertTrue(called.wait(2.0), "the first read did not run")
+            self.assertTrue(second.wait(2.0), "the loop stopped after one window")
         finally:
-            stop.set()
             loop.stop()
+        self.assertGreaterEqual(len(calls), 2)
 
     def test_kick_requests_another_read(self) -> None:
         calls: list[float] = []
