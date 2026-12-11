@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import os
 import signal
 import types
 import unittest
@@ -388,6 +389,49 @@ class UvicornShutdownMarkerTests(unittest.TestCase):
 
         self.assertFalse(streaming.transport.aborted)
 
+
+
+class RollingReloadHealthcheckTests(unittest.TestCase):
+    def test_the_launcher_gives_a_replacement_worker_the_boot_budget(self) -> None:
+        from young_router.proxy import macos_proxy
+
+        for configured, expected in (
+            (None, macos_proxy.WORKER_HEALTHCHECK_DEFAULT_SECONDS),
+            ("240", 240),
+            ("5", macos_proxy.WORKER_HEALTHCHECK_MIN_SECONDS),
+            ("9999", macos_proxy.WORKER_HEALTHCHECK_MAX_SECONDS),
+            ("not-a-number", macos_proxy.WORKER_HEALTHCHECK_DEFAULT_SECONDS),
+        ):
+            with self.subTest(configured=configured):
+                previous = os.environ.get("LITELLM_HEALTH_WAIT_SECONDS")
+                try:
+                    if configured is None:
+                        os.environ.pop("LITELLM_HEALTH_WAIT_SECONDS", None)
+                    else:
+                        os.environ["LITELLM_HEALTH_WAIT_SECONDS"] = configured
+                    self.assertEqual(
+                        int(expected),
+                        macos_proxy.worker_healthcheck_seconds(),
+                    )
+                finally:
+                    if previous is None:
+                        os.environ.pop("LITELLM_HEALTH_WAIT_SECONDS", None)
+                    else:
+                        os.environ["LITELLM_HEALTH_WAIT_SECONDS"] = previous
+
+    def test_liveness_keeps_its_own_short_ping_bound(self) -> None:
+        proxy_idle.install_proxy_idle_patches()
+        process = uvicorn_multiprocess.Process.__new__(uvicorn_multiprocess.Process)
+        process.config = types.SimpleNamespace(timeout_worker_healthcheck=120)
+        process.process = mock.Mock(is_alive=mock.Mock(return_value=True))
+        process.ping = mock.Mock(return_value=True)
+
+        self.assertTrue(process.is_alive(timeout=120))
+
+        self.assertEqual(
+            proxy_idle.SUPERVISOR_HEALTHCHECK_TIMEOUT_SECONDS,
+            process.ping.call_args.args[0],
+        )
 
 if __name__ == "__main__":
     unittest.main()

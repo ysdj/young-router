@@ -23,23 +23,38 @@ _KNOWN_API_ENDPOINT_SUFFIXES = (
 )
 
 
-#: Services that mount the Anthropic Messages wire on a documented sibling
-#: path instead of the OpenAI base most clients are configured with.
+#: Services that publish the same models on two documented roots: an OpenAI
+#: one and a sibling Messages one.
 #:
-#: DeepSeek publishes the same API at two documented bases: the OpenAI one
-#: (``https://api.deepseek.com``, or its ``/v1`` compatibility spelling) and
-#: the Anthropic one (``https://api.deepseek.com/anthropic``), whose Messages
-#: endpoint is ``/anthropic/v1/messages``
-#: (https://api-docs.deepseek.com/guides/anthropic_api).  LiteLLM's Anthropic
-#: adapter appends ``/v1/messages`` to whatever base it is handed, so deriving
-#: the Messages address from the OpenAI base sent every DeepSeek route to
-#: ``https://api.deepseek.com/v1/messages`` — a path the service does not
-#: mount.  The sibling path is a property of the service, so the table is keyed
-#: by exact host: a lookalike host (``api.deepseek.com.example.test``) is a
-#: different service, and a base that already names a service path (the
-#: Anthropic root, a gateway prefix) is left exactly as configured.
+#: DeepSeek documents ``https://api.deepseek.com`` (or its ``/v1``
+#: compatibility spelling) for the OpenAI wires and
+#: ``https://api.deepseek.com/anthropic`` for Messages
+#: (https://api-docs.deepseek.com/guides/anthropic_api).  MiniMax documents the
+#: same split on every station: ``https://api.minimax.io/v1`` and
+#: ``https://api.minimax.io/anthropic`` (global), ``https://api.minimax.cn``
+#: (the China station; https://platform.minimax.cn) and
+#: ``https://api.minimaxi.com`` (the host LiteLLM's own MiniMax adapter names).
+#:
+#: LiteLLM's adapters append the wire's own path to whatever base they are
+#: handed, so deriving one wire's address from the other base sent requests to
+#: paths neither service mounts.  Measured live (2026-12-11): DeepSeek and
+#: MiniMax answer ``/v1/messages`` with 404; MiniMax also answers
+#: ``/anthropic/v1/chat/completions`` with 404, while
+#: ``/v1/chat/completions``, ``/v1/responses`` and ``/anthropic/v1/messages``
+#: all exist.  Whichever official base a route is configured with must reach
+#: all three wires, so both directions are resolved from this table.
+#:
+#: The sibling path is a property of the service, so the table is keyed by
+#: exact host: a lookalike host (``api.minimax.cn.example.test``) is a
+#: different service, and a base that names a path of its own (a gateway
+#: prefix, a beta channel) is left exactly as configured.  ``api.minimax.chat``
+#: is a legacy MiniMax host that serves the OpenAI base but not ``/anthropic``,
+#: so it never states both roots and is not listed.
 _DOCUMENTED_ANTHROPIC_ROOTS = {
     "api.deepseek.com": "anthropic",
+    "api.minimax.io": "anthropic",
+    "api.minimax.cn": "anthropic",
+    "api.minimaxi.com": "anthropic",
 }
 
 #: Path segments a service uses to name the wire it mounts under that prefix.
@@ -178,23 +193,27 @@ def _url_with_path(parsed: Any, parts: list[str]) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
-def _documented_anthropic_root(parsed: Any, root_parts: list[str]) -> Optional[str]:
-    """The sibling Messages root for a documented service, if this base lacks a path.
+def _documented_wire_roots(parsed: Any, root_parts: list[str]) -> Optional[tuple[str, str]]:
+    """The ``(OpenAI base, Messages endpoint)`` a documented service publishes.
 
-    Only the service's OpenAI base spellings count: its bare root and the
-    ``/v1`` compatibility root that is still just a path segment (a complete
-    endpoint's version segment has already been stripped).  A configured path
-    is the user's statement about where that service is mounted (a gateway
-    prefix, the Anthropic root itself, or its full endpoint), so it is never
+    Only the service's own base spellings count: its OpenAI root (the bare
+    host or the ``/v1`` compatibility spelling) and its Messages root
+    (``/anthropic`` or ``/anthropic/v1``).  A configured path is the user's
+    statement about where the service is mounted (a gateway prefix, a beta
+    channel, a full endpoint already reduced to its root), so it is never
     rewritten from the table.
     """
 
     segment = _DOCUMENTED_ANTHROPIC_ROOTS.get((parsed.hostname or "").lower())
     if segment is None:
         return None
-    if [part.lower() for part in root_parts] not in ([], ["v1"]):
+    lowered = [part.lower() for part in root_parts]
+    if lowered not in ([], ["v1"], [segment], [segment, "v1"]):
         return None
-    return segment
+    return (
+        _url_with_path(parsed, ["v1"]).rstrip("/"),
+        _url_with_path(parsed, [segment, "v1", "messages"]).rstrip("/"),
+    )
 
 
 def infer_api_surface(value: Any) -> Optional[str]:
@@ -264,6 +283,7 @@ def api_base_for_surface(value: Any, surface: Any) -> str:
         return str(value or "").strip().rstrip("/")
     parsed, root_parts, endpoint_was_versioned = root
     surface_text = str(surface or "").strip().lower()
+    documented = _documented_wire_roots(parsed, root_parts)
 
     if root_parts and root_parts[-1].lower() == "v1":
         versioned_parts = root_parts
@@ -276,14 +296,12 @@ def api_base_for_surface(value: Any, surface: Any) -> str:
         # LiteLLM's Anthropic client appends `/v1/messages` unless that complete
         # endpoint is already present. Supplying the final endpoint prevents a
         # configured `/v1` base from becoming `/v1/v1/messages`.
-        documented_root = _documented_anthropic_root(parsed, root_parts)
-        if documented_root is not None:
+        if documented is not None:
             # The service documents its Messages wire under a sibling path, so
-            # the OpenAI base is not the root to append to (DeepSeek answers
-            # `/v1/messages` with 404 and serves `/anthropic/v1/messages`).
-            return _url_with_path(
-                parsed, [documented_root, "v1", "messages"]
-            ).rstrip("/")
+            # the OpenAI base is not the root to append to (DeepSeek and
+            # MiniMax answer `/v1/messages` with 404 and serve
+            # `/anthropic/v1/messages`).
+            return documented[1]
         anthropic_parts = [*versioned_parts]
         if endpoint_was_versioned is not False and (
             not anthropic_parts or anthropic_parts[-1].lower() != "v1"
@@ -292,6 +310,11 @@ def api_base_for_surface(value: Any, surface: Any) -> str:
         anthropic_parts.append("messages")
         return _url_with_path(parsed, anthropic_parts).rstrip("/")
     if surface_text in {"openai/chat", "openai/responses"}:
+        if documented is not None:
+            # The reverse holds too: a route configured with the Messages root
+            # must not send Chat/Responses under it (MiniMax answers
+            # `/anthropic/v1/chat/completions` with 404).
+            return documented[0]
         return _url_with_path(parsed, versioned_parts).rstrip("/")
     return normalize_configured_api_base(value)
 
@@ -328,3 +351,4 @@ def apply_surface_api_base(request_kwargs: dict, surface: Any) -> bool:
         request_kwargs["litellm_metadata"] = updated_metadata
         changed = changed or metadata.get("api_base") != normalized
     return changed
+

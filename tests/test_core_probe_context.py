@@ -263,6 +263,37 @@ class ContextLadderLayerTests(unittest.TestCase):
             ceiling.call_args.kwargs["endpoint"],
         )
 
+    def test_a_messages_root_reaches_the_chat_ladder_on_the_openai_root(self) -> None:
+        """MiniMax serves Chat under `/v1`, not under its Messages root.
+
+        Measured live against ``api.minimax.cn``: ``/anthropic/v1/chat/completions``
+        is 404 while ``/v1/chat/completions`` exists.  The ladder reads the same
+        resolver the request adapter does, so a route configured with either
+        official base is measured at the wire's own address.
+        """
+
+        domain = make_domain(
+            PROVIDER_CONFIG.replace(
+                "https://example.test/v1", "https://api.minimax.cn/anthropic"
+            )
+        )
+        provider = domain.snapshot()["providers"][0]
+        with mock.patch.object(
+            modelprint, "context_ceiling", return_value=MEASURED
+        ) as ceiling:
+            domain.probe(
+                {
+                    "kind": "context",
+                    "provider_id": provider["id"],
+                    "model_id": provider["models"][0]["editor_id"],
+                }
+            )
+
+        self.assertEqual(
+            "https://api.minimax.cn/v1/chat/completions",
+            ceiling.call_args.kwargs["endpoint"],
+        )
+
     def test_the_press_does_not_run_the_availability_matrix(self) -> None:
         """No wire probe rides along: the ladder is the only request."""
 

@@ -134,9 +134,9 @@ try {
   $DshVisionRouterUpdater = Join-Path $ProjectRoot "scripts\update_dsh_vision_router.py"
   & uv run --no-project --python 3.12 $DshVisionRouterUpdater --output $DshVisionRouterWork
   if ($LASTEXITCODE -ne 0) { throw "Could not update the bundled dsh-vision-router package." }
-  $AntigravityProxyBuilder = Join-Path $ProjectRoot "scripts\stage_antigravity_proxy.py"
-  & uv run --no-project --python 3.12 $AntigravityProxyBuilder --output $AntigravityProxyWork
-  if ($LASTEXITCODE -ne 0) { throw "Could not build the Antigravity standalone proxy." }
+  $AntigravityProxyBuilder = Join-Path $ProjectRoot "scripts\antigravity_bridge\build.mjs"
+  & node $AntigravityProxyBuilder --output $AntigravityProxyWork
+  if ($LASTEXITCODE -ne 0) { throw "Could not build the Antigravity bridge." }
   # The image-context pass copies Context Attachment Manager's placeholder wording
   # and reads its selection file, so every build re-checks that release.
   $ContextAttachmentManagerUpdater = Join-Path $ProjectRoot "scripts\update_context_attachment_manager.py"

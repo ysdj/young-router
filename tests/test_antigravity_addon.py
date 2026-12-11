@@ -151,7 +151,6 @@ class EnvInstallTests(unittest.TestCase):
         (self.root / "dist").mkdir()
         (self.root / "scripts" / "desktop-service.mjs").write_text("", encoding="utf-8")
         (self.root / "dist" / "standaloneService.js").write_text("", encoding="utf-8")
-        (self.root / "dist" / "proxy.js").write_text("", encoding="utf-8")
         self.app = self.directory / "Antigravity.app"
         self.data = self.directory / "data"
         self.profile = self.directory / ".zshrc"
@@ -360,8 +359,8 @@ class BridgeStateTests(unittest.TestCase):
 
 
 
-class StagedFilesTests(unittest.TestCase):
-    def test_available_requires_the_built_preload(self) -> None:
+class BridgeFilesTests(unittest.TestCase):
+    def test_available_requires_the_built_service(self) -> None:
         root = Path(tempfile.mkdtemp(prefix="young-router-addon-root-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
         (root / "scripts").mkdir()
@@ -369,7 +368,6 @@ class StagedFilesTests(unittest.TestCase):
         self.assertFalse(antigravity_addon.available(root))
         (root / "dist").mkdir()
         (root / "dist" / "standaloneService.js").write_text("", encoding="utf-8")
-        (root / "dist" / "proxy.js").write_text("", encoding="utf-8")
         (root / "scripts" / "desktop-service.mjs").write_text("", encoding="utf-8")
         self.assertTrue(antigravity_addon.available(root))
 

@@ -234,7 +234,7 @@ class BridgeTests(_IsolatedAntigravityTestCase):
 
             with (
                 mock.patch.object(antigravity_addon, "official_app", return_value=source),
-                mock.patch.object(antigravity_addon, "staged_root", return_value=root),
+                mock.patch.object(antigravity_addon, "bridge_root", return_value=root),
                 mock.patch.object(antigravity_addon, "available", return_value=True),
                 mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
                 mock.patch.object(antigravity_addon, "_profile_path", return_value=profile),
@@ -296,7 +296,7 @@ class BridgeTests(_IsolatedAntigravityTestCase):
             (data / "native_catalog.on").write_text("1\n")
             with (
                 mock.patch.object(antigravity_addon, "official_app", return_value=None),
-                mock.patch.object(antigravity_addon, "staged_root", return_value=root),
+                mock.patch.object(antigravity_addon, "bridge_root", return_value=root),
                 mock.patch.object(antigravity_addon, "available", return_value=True),
                 mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
                 mock.patch.object(antigravity_addon, "remove_env") as remove,
@@ -427,7 +427,7 @@ class BridgeSupervisionTests(_IsolatedAntigravityTestCase):
                 mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
                 mock.patch.object(antigravity_addon, "_has_env_block", return_value=True),
                 mock.patch.object(antigravity_addon, "official_app", return_value=root / "Antigravity.app"),
-                mock.patch.object(antigravity_addon, "staged_root", return_value=root),
+                mock.patch.object(antigravity_addon, "bridge_root", return_value=root),
                 mock.patch.object(antigravity_addon, "available", return_value=True),
                 mock.patch.object(
                     antigravity_addon, "ensure_service", return_value={"status": "running", "started": True},
@@ -456,7 +456,7 @@ class BridgeSupervisionTests(_IsolatedAntigravityTestCase):
                 mock.patch.object(antigravity_addon, "DEFAULT_DATA_DIR", data),
                 mock.patch.object(antigravity_addon, "_has_env_block", return_value=True),
                 mock.patch.object(antigravity_addon, "official_app", return_value=root / "Antigravity.app"),
-                mock.patch.object(antigravity_addon, "staged_root", return_value=root),
+                mock.patch.object(antigravity_addon, "bridge_root", return_value=root),
                 mock.patch.object(antigravity_addon, "available", return_value=True),
                 mock.patch.object(
                     antigravity_addon, "ensure_service", side_effect=antigravity_addon.AddonError("no service"),

@@ -2647,7 +2647,14 @@ class ProvidersModelsDomain:
                 "messages": [{"role": "user", "content": "Reply with OK."}],
             }
         elif surface == "openai/chat":
-            endpoint = f"{root}/v1/chat/completions" if isinstance(root, str) and root else ""
+            # Resolve the wire the same way the request adapter does.  A service
+            # that publishes its two wires on sibling roots (MiniMax's
+            # `/anthropic` base) does not answer Chat under the Messages root,
+            # and the OpenAI base is the only address the service documents.
+            chat_root = (
+                api_base_for_surface(root, surface) if isinstance(root, str) and root else ""
+            )
+            endpoint = f"{chat_root}/chat/completions" if chat_root else ""
             headers["Authorization"] = f"Bearer {credential}"
             payload = {
                 "model": model_name,
@@ -2669,12 +2676,15 @@ class ProvidersModelsDomain:
                 "size": "1024x1024",
             }
         else:
+            responses_root = (
+                api_base_for_surface(root, surface) if isinstance(root, str) and root else ""
+            )
             endpoint = (
                 # The account door has no `/v1` segment: its base already ends
                 # at the resource root the adapter appends `responses` to.
                 f"{root}/responses"
                 if account_backed and isinstance(root, str) and root
-                else f"{root}/v1/responses" if isinstance(root, str) and root else ""
+                else f"{responses_root}/responses" if responses_root else ""
             )
             headers["Authorization"] = f"Bearer {credential}"
             payload = (
@@ -3230,7 +3240,7 @@ class ProvidersModelsDomain:
                 "messages": [{"role": "user", "content": cls._SPEED_TEST_PROMPT}],
             }
         elif protocol == "openai/chat":
-            endpoint = f"{root}/v1/chat/completions"
+            endpoint = f"{api_base_for_surface(root, protocol)}/chat/completions"
             headers["Authorization"] = f"Bearer {credential}"
             payload = {
                 "model": model_name,
@@ -3244,7 +3254,10 @@ class ProvidersModelsDomain:
         else:
             # The account door has no ``/v1`` segment: its base already ends at
             # the resource root the adapter appends ``responses`` to.
-            endpoint = f"{root}/responses" if account_backed else f"{root}/v1/responses"
+            responses_root = api_base_for_surface(root, protocol)
+            endpoint = (
+                f"{root}/responses" if account_backed else f"{responses_root}/responses"
+            )
             headers["Authorization"] = f"Bearer {credential}"
             payload = (
                 {
@@ -3670,13 +3683,13 @@ class ProvidersModelsDomain:
             return result
         # The ladder speaks the wire its protocol names: the chat endpoint for
         # an OpenAI-shaped route, the Messages endpoint (with the documented
-        # sibling path for services like DeepSeek) for an Anthropic one.  The
-        # resolver is the same one the request adapter and the matrix use, so
-        # the press and the traffic it measures agree on the address.
+        # sibling path for services like DeepSeek and MiniMax) for an Anthropic
+        # one.  The resolver is the same one the request adapter and the matrix
+        # use, so the press and the traffic it measures agree on the address.
         endpoint = (
             api_base_for_surface(api_base, "anthropic")
             if surface == "anthropic"
-            else f"{root}/v1/chat/completions"
+            else f"{api_base_for_surface(api_base, 'openai/chat')}/chat/completions"
         )
         if not endpoint:
             result["status"] = "invalid_config"
@@ -6089,6 +6102,107 @@ class ProvidersModelsDomain:
             for key, value in record.items()
             if key != _MANAGED_OBSERVED_STAMP
         }
+
+    #: How often a headless Core refreshes a managed account's credit and
+    #: catalog.  A status refresh is not free: the worker re-reads both regions'
+    #: catalogs before it answers.  Four minutes keeps the gate's default
+    #: five-minute freshness window armed with one read to spare, while the
+    #: pane's own 60-second recheck window still governs a second entry.
+    MANAGED_ACCOUNT_CREDIT_INTERVAL_SECONDS = 240.0
+
+    def managed_account_credit_refresh_interval_seconds(self) -> float:
+        """How often a headless Core re-reads its managed accounts.
+
+        The pane's recheck window is a different statement: it says how long a
+        *second entry* may reuse the observation.  This loop is the only reader
+        on a host with no pane, and its read is the expensive one, so it runs
+        slower than the pane's window and inside the proxy gate's freshness
+        interval.
+        """
+
+        return self.MANAGED_ACCOUNT_CREDIT_INTERVAL_SECONDS
+
+    def refresh_managed_account_credits(self, *, io_gate: Any = None) -> bool:
+        """Publish what every configured managed account currently states.
+
+        The proxy's balance gate reads ``account-credits.json``; Core is the
+        only process that owns the worker that can answer the credit question.
+        Nothing on a gateway opens the provider pane, so without this read the
+        document never existed and a zero-balance account stayed eligible for
+        every priced route.  The read is a background act, never a projection:
+        snapshots still answer from the last observation.
+
+        Returns whether a fact changed.  A fresh timestamp alone is not a
+        change: emitting for it redrew every window once per interval for a
+        number that had not moved.
+        """
+
+        module = None
+        for provider in self._draft.get("providers", []):
+            if not isinstance(provider, Mapping) or provider.get("enabled") is False:
+                continue
+            kind = str(self._provider_auth_state(provider).get("kind", ""))
+            if not kind:
+                continue
+            candidate = self._managed_account_module({"kind": kind})
+            if candidate is not None:
+                module = candidate
+                break
+        if module is None:
+            return False
+        gate = io_gate if callable(io_gate) else nullcontext
+        runtime = self._managed_account_runtime(module)
+        before = self._managed_observation_facts_signature()
+        rates_needed = {
+            provider_id
+            for provider_id in module.AUTH_KIND_TO_PROVIDER.values()
+            if not isinstance(self._published_rates.get(provider_id), Mapping)
+        }
+        try:
+            with gate():
+                # ``refresh`` is what re-reads the credit.  The worker's plain
+                # status answer is its last observation, so a non-refreshing
+                # loop would publish the same number forever.
+                document = runtime.status(refresh=True)
+        except Exception:
+            return False
+        if not isinstance(document, Mapping) or document.get("available") is not True:
+            return False
+        self._managed_account_remember(document)
+        providers = document.get("providers")
+        for provider_id, entry in providers.items() if isinstance(providers, Mapping) else ():
+            if not isinstance(entry, Mapping) or str(entry.get("state", "")) != "signed-in":
+                continue
+            if provider_id not in rates_needed:
+                # The catalog is what says which routes are free, not what the
+                # credit is.  A process that already holds it (a pane read or
+                # an earlier pass) does not pay for a second upstream read on
+                # every credit interval.
+                continue
+            try:
+                with gate():
+                    catalog = runtime.models(provider_id, refresh=False)
+            except Exception:
+                continue
+            if isinstance(catalog, Mapping):
+                self._remember_published_rates(provider_id, catalog.get("models"))
+        return self._managed_observation_facts_signature() != before
+
+    def _managed_observation_facts_signature(self) -> dict[str, tuple[Any, ...]]:
+        """The account facts a background read can change, without its clock."""
+
+        signature: dict[str, tuple[Any, ...]] = {}
+        for provider_id, row in self._managed_accounts_observed.items():
+            if not isinstance(row, Mapping):
+                continue
+            credits = row.get("credits")
+            signature[provider_id] = (
+                str(row.get("state", "")),
+                json.dumps(credits, sort_keys=True, default=str) if isinstance(credits, Mapping) else "",
+                str(row.get("nickname", "")),
+                str(row.get("domain", "")),
+            )
+        return signature
 
     def _managed_account_observe(self, auth: Mapping[str, Any], entry: Mapping[str, Any]) -> None:
         """Remember what a live managed-account read just reported."""

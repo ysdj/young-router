@@ -1326,6 +1326,99 @@ class HookPatchTests(HookTestCase):
         self.assertEqual(attempts, ["openai/responses", "openai/chat"])
         self.assertFalse(hooks._DEPLOYMENT_COOLDOWNS)
 
+    def test_a_streamed_messages_404_falls_back_to_the_route_declared_wire(self) -> None:
+        """The Messages wire's 404 is the endpoint, not the route.
+
+        MiniMax serves Chat at ``/v1/chat/completions`` and answers
+        ``/v1/messages`` with a plain 404.  A client speaking Anthropic is tried
+        on Messages first (fallback mode) and the error arrives while the
+        client iterates the returned stream, after the generic helper has
+        returned.  The failure must still name the surface so the same
+        deployment -- not the next order tier -- is asked on its declared wire.
+        """
+
+        hooks, _ = load_hook_module()
+        deployment = {
+            "model_name": "minimax-m4",
+            "litellm_params": {"model": "openai/MiniMax-M4", "order": 0},
+            "model_info": {
+                "id": "minimax-route",
+                "model_group": "minimax-m4",
+                "order": 0,
+                "upstream_url_surface": "openai/chat",
+                "upstream_protocol_mode": "fallback",
+            },
+        }
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [deployment] if model_name == "minimax-m4" else []
+
+        class NotFoundError(Exception):
+            status_code = 404
+
+        request = {
+            "model": "anthropic/minimax-m4",
+            hooks._CURRENT_UPSTREAM_URL_SURFACE_KEY: "anthropic",
+            "model_info": deployment["model_info"],
+            "litellm_metadata": {
+                "deployment_model_name": "minimax-m4",
+                "model_info": deployment["model_info"],
+            },
+            "call_type": "anthropic_messages",
+        }
+        exception = NotFoundError("404 page not found")
+        exception.failed_deployment_id = "minimax-route"
+        exception.failed_deployment_surface = "anthropic"
+
+        self.assertEqual(
+            ("openai/chat", "minimax-route"),
+            hooks._next_upstream_surface_for_failed_deployment(
+                Router(),
+                exception,
+                request,
+            ),
+        )
+        hooks._mark_exception_for_deployment_failover(exception, request)
+
+        self.assertTrue(getattr(exception, "upstream_surface_unsupported", False))
+        self.assertEqual(
+            hooks._request_current_upstream_surface(request),
+            "anthropic",
+        )
+        self.assertEqual(
+            ("openai/chat", "minimax-route"),
+            hooks._next_upstream_surface_for_failed_deployment(
+                Router(),
+                exception,
+                request,
+            ),
+        )
+
+    def test_an_endpoint_404_on_a_fixed_route_is_not_a_surface_fallback(self) -> None:
+        hooks, _ = load_hook_module()
+
+        class NotFoundError(Exception):
+            status_code = 404
+
+        request = {
+            "model": "openai/vendor-model",
+            hooks._CURRENT_UPSTREAM_URL_SURFACE_KEY: "anthropic",
+            "model_info": {
+                "id": "fixed-route",
+                "model_group": "default-chat",
+                "upstream_url_surface": "openai/chat",
+                "upstream_protocol_mode": "fixed",
+            },
+        }
+        exception = NotFoundError("404 page not found")
+        exception.failed_deployment_id = "fixed-route"
+        exception.failed_deployment_surface = "anthropic"
+
+        hooks._mark_exception_for_deployment_failover(exception, request)
+
+        self.assertFalse(getattr(exception, "upstream_surface_unsupported", False))
+
     async def test_generic_callback_reapplies_surface_endpoint_after_router_merge(self) -> None:
         hooks, _ = load_hook_module()
         router_module = types.ModuleType("litellm.router")

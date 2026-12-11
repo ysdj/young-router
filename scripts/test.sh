@@ -15,6 +15,13 @@ if command -v node >/dev/null 2>&1 && [[ -f rn/scripts/check-contract.mjs ]]; th
   node rn/scripts/check-contract.mjs
 fi
 
+# The Antigravity bridge is in-repo source; when a build has produced it, run
+# the managed catalog/streaming contract against that exact output.
+if command -v node >/dev/null 2>&1 \
+  && [[ -f young_router/adapters/antigravity-proxy/dist/standaloneService.js ]]; then
+  node tests/test_antigravity_native_picker.mjs
+fi
+
 TEST_COMMAND=()
 if [[ -n "${LITELLM_TEST_PYTHON:-}" ]]; then
   TEST_COMMAND=("$LITELLM_TEST_PYTHON")

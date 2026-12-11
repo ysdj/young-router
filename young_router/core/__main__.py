@@ -223,6 +223,15 @@ def run(argv: list[str] | None = None) -> int:
     # and interval, so a machine nobody is looking at still syncs.
     webdav_scheduler = core.webdav_scheduler()
     relay_balance_scheduler = core.relay_balance_scheduler()
+    # The proxy's managed-account gate reads a document only a live account
+    # read can produce.  A gateway serves routes with no provider pane open, so
+    # this loop is the reader that keeps a zero-balance account out of the pool.
+    # Optional for the same reason as the client-model loop below: a store that
+    # predates it (or a test double) runs without it.
+    managed_account_credit_refresh = getattr(core, "managed_account_credit_refresh", None)
+    managed_account_credit_refresh = (
+        managed_account_credit_refresh() if callable(managed_account_credit_refresh) else None
+    )
     relay_maintenance = core.relay_maintenance()
     # The generated client model lists follow the router with no window open:
     # a provider Apply regenerates them through the proxy reload, and this loop
@@ -327,6 +336,8 @@ def run(argv: list[str] | None = None) -> int:
             print(server.web_host_url, flush=True)
         webdav_scheduler.start()
         relay_balance_scheduler.start()
+        if managed_account_credit_refresh is not None:
+            managed_account_credit_refresh.start()
         relay_maintenance.start()
         if client_model_sync is not None:
             client_model_sync.start()
@@ -356,6 +367,11 @@ def run(argv: list[str] | None = None) -> int:
             pass
         try:
             relay_balance_scheduler.stop()
+        except Exception:
+            pass
+        try:
+            if managed_account_credit_refresh is not None:
+                managed_account_credit_refresh.stop()
         except Exception:
             pass
         try:

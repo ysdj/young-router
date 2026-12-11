@@ -12197,7 +12197,12 @@ function AssistantSettingsWorkspace({ initialClient, busy, native, standaloneSea
         : count > 0 ? translate("antigravity.gatewayOverLimit", { count }) : translate("antigravity.gatewayHint");
       const serviceMissing = antigravityApiMode === "native" && antigravityState.bridge_service === "stopped"
         ? translate("antigravity.nativeServiceDown") : undefined;
-      return [configured, serviceMissing, clientMissing].filter((part) => part !== undefined).join(" ");
+      // A personal Gemini API key outranks both the gateway and the native
+      // catalog for local conversations, so neither route is used while the
+      // key is active. The pane cannot read the keychain, so the hint is the
+      // only place a configured route can name that precedence.
+      return [configured, serviceMissing, translate("antigravity.personalKeyHint"), clientMissing]
+        .filter((part) => part !== undefined).join(" ");
     }
     return antigravityClientAvailable === true ? translate("antigravity.offHint") : clientMissing ?? translate("common.loading");
   };

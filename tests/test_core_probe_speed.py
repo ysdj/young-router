@@ -817,5 +817,56 @@ class NonFlashRouteTests(unittest.TestCase):
             self.assertEqual({"openai/responses", "openai/chat", "anthropic"}, set(asked))
 
 
+class DocumentedDualRootSpeedTests(unittest.TestCase):
+    def test_each_wire_is_measured_at_the_root_the_service_documents(self) -> None:
+        """Either MiniMax base is a starting point, not the wire's address.
+
+        Measured live against ``api.minimax.cn`` (2026-12-11): ``/v1/messages``
+        and ``/anthropic/v1/chat/completions`` answer 404, while
+        ``/v1/chat/completions``, ``/v1/responses`` and
+        ``/anthropic/v1/messages`` exist.  A speed press on either official
+        base must ask the wire's own root; the pane otherwise reports the
+        service as too slow on a route it refuses to answer at all.
+        """
+
+        cases = (
+            (
+                "anthropic",
+                "https://api.minimax.cn",
+                "https://api.minimax.cn/anthropic/v1/messages",
+                "x-api-key",
+            ),
+            (
+                "anthropic",
+                "https://api.minimax.cn/v1",
+                "https://api.minimax.cn/anthropic/v1/messages",
+                "x-api-key",
+            ),
+            (
+                "openai/chat",
+                "https://api.minimax.cn/anthropic",
+                "https://api.minimax.cn/v1/chat/completions",
+                "Authorization",
+            ),
+            (
+                "openai/responses",
+                "https://api.minimax.cn/anthropic/v1",
+                "https://api.minimax.cn/v1/responses",
+                "Authorization",
+            ),
+        )
+        for protocol, root, expected, header in cases:
+            with self.subTest(protocol=protocol, root=root):
+                request = ProvidersModelsDomain._speed_test_request(
+                    protocol=protocol,
+                    root=root,
+                    credential="replace-me-secret",
+                    model_name="MiniMax-M4",
+                )
+
+                self.assertEqual(expected, request["url"])
+                self.assertIn(header, request["headers"])
+
+
 if __name__ == "__main__":
     unittest.main()

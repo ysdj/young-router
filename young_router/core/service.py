@@ -1642,6 +1642,10 @@ class CoreStore:
         # Relay balance observations have their own small interval loop.  It
         # never performs WebDAV or resource/catalog refreshes.
         self._relay_balance_scheduler: Any | None = None
+        # Managed-account credits are another observation the proxy's balance
+        # gate reads.  Core owns the worker that can answer it, so a headless
+        # gateway needs its own reader (see managed_account_credits).
+        self._managed_account_credit_refresh: Any | None = None
         # When a user action last reached this store. The WebDAV timer uses it
         # to give edits a chance to reach disk before taking its local copy.
         self._last_activity = time.monotonic()
@@ -2375,6 +2379,7 @@ class CoreStore:
 
         self._stop_webdav_scheduler()
         self._stop_relay_balance_scheduler()
+        self._stop_managed_account_credit_refresh()
         if self._relay_maintenance is not None:
             self._relay_maintenance.stop()
         self._stop_image_context_sweeper()
@@ -6163,6 +6168,52 @@ class CoreStore:
         scheduler = self._relay_balance_scheduler
         if scheduler is not None:
             scheduler.stop()
+
+    def managed_account_credit_refresh(self) -> Any:
+        """The interval loop for the proxy's managed-account credit gate."""
+
+        if self._managed_account_credit_refresh is None:
+            from .managed_account_credits import ManagedAccountCreditRefresh
+
+            self._managed_account_credit_refresh = ManagedAccountCreditRefresh(
+                refresh=self.run_automatic_managed_account_credit_refresh,
+                interval=self._managed_account_credit_interval,
+            )
+        return self._managed_account_credit_refresh
+
+    def _managed_account_credit_interval(self) -> float:
+        domain = self._domains.get("providers_models")
+        getter = getattr(domain, "managed_account_credit_refresh_interval_seconds", None)
+        if not callable(getter):
+            return 60.0
+        try:
+            return float(getter())
+        except (TypeError, ValueError):
+            return 60.0
+
+    def run_automatic_managed_account_credit_refresh(self) -> bool:
+        """Read configured managed accounts and publish their stated credit."""
+
+        domain = self._domains.get("providers_models")
+        refresher = getattr(domain, "refresh_managed_account_credits", None)
+        if not callable(refresher):
+            return False
+        with self._domain_scope("providers_models"):
+            changed = bool(refresher(io_gate=self._release_lane_for_io))
+        if not changed:
+            return False
+        # An observation is not a draft edit: the projection revision moves so
+        # a window drawing the balance sees the new number, while no Apply
+        # treats it as work it has to write.
+        self._advance_projection_revision()
+        self._persist_metadata()
+        self._request_emit()
+        return True
+
+    def _stop_managed_account_credit_refresh(self) -> None:
+        refresher = self._managed_account_credit_refresh
+        if refresher is not None:
+            refresher.stop()
 
     # -- proxy supervision -------------------------------------------------
     def client_model_sync(self) -> Any:

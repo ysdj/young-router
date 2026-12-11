@@ -42,16 +42,34 @@ class IntegerOrderTierTests(HookTestCase):
             ],
         )
 
-    def test_a_manual_order_keeps_its_number_beside_the_rank(self) -> None:
+    def test_an_integer_order_is_already_the_tier(self) -> None:
         hooks, _ = load_hook_module()
         hooks._install_integer_order_tiers_patch()
 
         route = self._deployment("manual", 50)
         hooks._with_integer_order_tiers([route])
 
-        # One route, one tier; the number the user set stays readable.
-        self.assertEqual(0, route["litellm_params"]["order"])
-        self.assertEqual(50, route["model_info"]["order"])
+        # A document this build wrote already states the tier LiteLLM compares.
+        # Re-ranking it would compact a ladder the editor and the request's
+        # ``_target_order`` already agree on, so an integer is left alone.
+        self.assertEqual(50, route["litellm_params"]["order"])
+        self.assertNotIn("order", route["model_info"])
+
+    def test_an_already_tiered_ladder_is_not_compacted(self) -> None:
+        hooks, _ = load_hook_module()
+        hooks._install_integer_order_tiers_patch()
+
+        routes = [
+            self._deployment("first", 0),
+            self._deployment("third", 2),
+            self._deployment("fourth", 3),
+        ]
+        hooks._with_integer_order_tiers(routes)
+
+        self.assertEqual(
+            [0, 2, 3],
+            [route["litellm_params"]["order"] for route in routes],
+        )
 
     @staticmethod
     def _deployment(deployment_id: str, order) -> dict:

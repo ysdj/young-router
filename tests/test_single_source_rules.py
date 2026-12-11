@@ -83,23 +83,18 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
         ),
         Producer(
             "the Antigravity picker ID used by both catalog and generation",
-            ROOT / "scripts/antigravity_proxy/nativePicker.ts",
-            r"function nativeCatalogId\(",
+            ROOT / "scripts/antigravity_bridge/src/catalog.js",
+            r"function catalogModelSlug\(",
         ),
         Producer(
             "Antigravity's early checkpoint threshold for a managed model",
-            ROOT / "scripts/antigravity_proxy/upstream.diff",
-            r"config\.tokenThreshold = NATIVE_DEFAULT_CHECKPOINT_THRESHOLD",
+            ROOT / "scripts/antigravity_bridge/src/catalog.js",
+            r"function checkpoint\(",
         ),
         Producer(
             "the Chat positions of Antigravity tool screenshots",
-            ROOT / "scripts/antigravity_proxy/upstream.diff",
-            r"toolMediaIndexes\?\.push\(messages\.length\)",
-        ),
-        Producer(
-            "the state of Antigravity's last acknowledged checklist in the current turn",
-            ROOT / "scripts/antigravity_proxy/planner.ts",
-            r"function plannerState\(",
+            ROOT / "scripts/antigravity_bridge/src/translate.js",
+            r"toolMediaIndexes\.push\(messages\.length\)",
         ),
         Producer(
             "the route's provider reasoning ladder",
@@ -335,20 +330,18 @@ class AntigravityOutputLimitTests(unittest.TestCase):
         # its output cap.  Antigravity only continues or warns on Gemini's
         # ``MAX_TOKENS``; collapsing it into ``STOP`` makes a truncated
         # article look complete and ends the agent turn.
-        patch = (ROOT / "scripts/antigravity_proxy/upstream.diff").read_text(encoding="utf-8")
+        source = (ROOT / "scripts/antigravity_bridge/src/translate.js").read_text(
+            encoding="utf-8"
+        )
         # A filtered answer is the other way a route reports that what it
         # produced is not the answer, so it keeps its own terminal too.
-        self.assertIn(
-            "const finishReason = choice?.finish_reason === 'stop' ? 'STOP'\n"
-            "+    : choice?.finish_reason === 'length' ? 'MAX_TOKENS'\n"
-            "+    : choice?.finish_reason === 'content_filter' ? 'SAFETY' : 'OTHER';",
-            patch,
-        )
-        self.assertIn(
-            "const terminalFinish = finishReason === 'length' ? 'MAX_TOKENS' : finishReason === 'content_filter' ? 'SAFETY' : 'STOP';",
-            patch,
-        )
-        self.assertIn("if (pendingToolCalls.length > 0 && finishReason === 'stop') {", patch)
+        self.assertIn("case 'stop':", source)
+        self.assertIn("case 'tool_calls':", source)
+        self.assertIn("return 'STOP';", source)
+        self.assertIn("case 'length':", source)
+        self.assertIn("return 'MAX_TOKENS';", source)
+        self.assertIn("case 'content_filter':", source)
+        self.assertIn("return 'SAFETY';", source)
 
 
 if __name__ == "__main__":

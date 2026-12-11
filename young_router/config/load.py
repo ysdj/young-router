@@ -347,6 +347,11 @@ def _model_to_editor(
             MENU_RELAY_SOURCE_MODEL_KEY,
             MENU_ORDER_MODE_KEY,
             MENU_MANUAL_ORDER_KEY,
+            # The stated order has its own fields above.  Leaving it in the
+            # extras bucket let an older value ride through a save untouched,
+            # so ``model_info.order`` and the manual order (what the router's
+            # tier is derived from) could disagree forever.
+            "order",
             "supports_responses_image_generation_tool",
             UPSTREAM_PROTOCOL_MODE_KEY,
             UPSTREAM_URL_SURFACE_KEY,

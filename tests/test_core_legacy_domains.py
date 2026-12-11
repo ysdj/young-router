@@ -1600,6 +1600,104 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         self.assertTrue(result["available"])
         self.assertEqual("ok", result["status"])
 
+    def test_model_probe_reaches_each_minimax_wire_from_either_official_base(self) -> None:
+        """MiniMax's two roots are siblings, not interchangeable prefixes.
+
+        MiniMax documents the OpenAI wires on ``/v1`` and Messages on
+        ``/anthropic`` (``https://api.minimax.cn`` here; ``api.minimax.io`` and
+        ``api.minimaxi.com`` split the same way).  Measured live on 2026-12-11,
+        ``/v1/messages`` and ``/anthropic/v1/chat/completions`` answer 404
+        while the three documented endpoints exist.  The availability matrix is
+        where the pane learns which protocols a route serves, so asking the
+        typed base for each wire would report two working protocols as
+        unreachable.
+        """
+
+        requested: list[tuple[str, str]] = []
+
+        class Response:
+            status = 200
+
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self, _limit: int) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, _type: object, _value: object, _traceback: object) -> bool:
+                return False
+
+        class Opener:
+            def open(self, request: object, *, timeout: float) -> Response:
+                url = str(getattr(request, "full_url", ""))
+                get_header = getattr(request, "get_header", None)
+                credential = ""
+                if callable(get_header):
+                    credential = str(
+                        get_header("X-api-key") or get_header("Authorization") or ""
+                    )
+                requested.append((url, credential))
+                if url.endswith("/messages"):
+                    return Response(b'{"content":[{"type":"text","text":"OK"}]}')
+                if url.endswith("/chat/completions"):
+                    return Response(b'{"choices":[{"message":{"content":"OK"}}]}')
+                return Response(b'{"id":"resp","output":[]}')
+
+        cases = (
+            (
+                "anthropic",
+                "https://api.minimax.cn",
+                "https://api.minimax.cn/anthropic/v1/messages",
+            ),
+            (
+                "anthropic",
+                "https://api.minimax.cn/v1",
+                "https://api.minimax.cn/anthropic/v1/messages",
+            ),
+            (
+                "openai/chat",
+                "https://api.minimax.cn/anthropic",
+                "https://api.minimax.cn/v1/chat/completions",
+            ),
+            (
+                "openai/responses",
+                "https://api.minimax.cn/anthropic/v1",
+                "https://api.minimax.cn/v1/responses",
+            ),
+        )
+        with mock.patch(
+            "young_router.core.domains.providers_models.isolated_http_opener",
+            return_value=Opener(),
+        ):
+            for surface, api_base, expected in cases:
+                with self.subTest(surface=surface, api_base=api_base):
+                    result = ProvidersModelsDomain._surface_probe(
+                        surface=surface,
+                        api_base=api_base,
+                        credential="sk-synthetic-minimax",
+                        model_name="MiniMax-M4",
+                        timeout=5.0,
+                    )
+
+                    self.assertTrue(result["available"], result)
+                    self.assertEqual(expected, requested[-1][0])
+
+        self.assertEqual(
+            [
+                ("https://api.minimax.cn/anthropic/v1/messages", "sk-synthetic-minimax"),
+                ("https://api.minimax.cn/anthropic/v1/messages", "sk-synthetic-minimax"),
+                (
+                    "https://api.minimax.cn/v1/chat/completions",
+                    "Bearer sk-synthetic-minimax",
+                ),
+                ("https://api.minimax.cn/v1/responses", "Bearer sk-synthetic-minimax"),
+            ],
+            requested,
+        )
+
     def test_a_probed_gpt_route_recommends_chat_when_responses_is_refused(self) -> None:
         """A GPT route starts pinned to Responses; the probe is how that moves.
 

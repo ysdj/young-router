@@ -1073,6 +1073,17 @@ def _with_integer_order_tiers(model_list: Any) -> Any:
         except (TypeError, ValueError):
             continue
         orders.setdefault(str(entry.get("model_name") or ""), set()).add(ordered)
+    # A document this build wrote already states every order as an integer
+    # tier.  Re-ranking those integers would compact a ladder the editor and
+    # the request's ``_target_order`` already agree on -- a group whose middle
+    # tiers are disabled would silently renumber the survivors.  Only a file
+    # that still carries a fractional order needs the ladder.
+    if not any(
+        not value.is_integer()
+        for values in orders.values()
+        for value in values
+    ):
+        return model_list
     ranks = {
         (name, value): rank
         for name, values in orders.items()

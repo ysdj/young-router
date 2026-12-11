@@ -2222,6 +2222,56 @@ class ConfigEditorProviderKeyTests(unittest.TestCase):
             [entry["model_info"]["route_key"] for entry in saved],
         )
 
+    def test_a_stale_model_info_order_does_not_survive_a_save(self) -> None:
+        """The number the pane shows must be the number the router ranks.
+
+        ``model_info.order`` used to be copied through the entry's leftover
+        fields, and the dumper only rewrote it when the integer tier differed
+        from the stated order.  A route whose manual order was set back to 0
+        therefore kept displaying its old 0.35 while LiteLLM ranked it at the
+        same tier as every other 0 -- two routes the user had separated looked
+        tied, and the one they put first was selected at random.
+        """
+
+        path = self.write_config(
+            """
+            providers:
+              compat_provider:
+                api_base: "https://example.com/v1"
+                api_keys:
+                  - name: default
+                    value: "sk-test"
+            model_list:
+              - model_name: default-chat
+                litellm_params:
+                  model: openai/vendor-model
+                  api_base: "https://example.com/v1"
+                  api_key: "sk-test"
+                  order: 0
+                model_info:
+                  id: "0000000d"
+                  provider: compat_provider
+                  order: 0.35
+                  x-young-router-manual-order: 0
+                  x-young-router-order-mode: manual
+                  upstream_url_surface: openai/responses
+                  supported_upstream_url_surfaces: [openai/responses]
+            """
+        )
+
+        payload = config_load.load_config(path)
+        model = payload["providers"][0]["models"][0]
+        self.assertNotIn("order", model["model_info_extra"])
+
+        config_api.save_config(payload["providers"], path)
+        saved = config_schema._load_yaml(path)["model_list"][0]
+        self.assertEqual(0, saved["litellm_params"]["order"])
+        self.assertEqual(0, saved["model_info"]["order"])
+
+        # And the editor reads that same number back, not the stale one.
+        reread = config_load.load_config(path)["providers"][0]["models"][0]
+        self.assertEqual(0, reread["effective_order"])
+
     def test_negative_and_fractional_orders_round_trip_as_numbers(self) -> None:
         path = self.write_config(
             """

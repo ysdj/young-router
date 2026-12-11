@@ -492,9 +492,10 @@ MODELPRINT_WORK="$STAGING_CACHE/modelprint"
 LLM_FINGERPRINT_WORK="$STAGING_CACHE/llm-fingerprint-detector"
 OUR_FREE_MODEL_WORK="$STAGING_CACHE/our-free-model"
 DSH_VISION_ROUTER_WORK="$STAGING_CACHE/dsh-vision-router"
-# The native-model addon lets Antigravity list more routes than the Enterprise
-# Gateway's 32-placeholder ring.  Its own default branch is the shipping line;
-# every build asks it for the current commit before the staging job starts.
+# The native-model bridge lets Antigravity list more routes than the Enterprise
+# Gateway's 32-placeholder ring.  It is built from the in-repo source snapshot,
+# so a build has no upstream checkout to resolve and no protocol patch to
+# rebase; a dependency change is reviewed as a source change.
 ANTIGRAVITY_PROXY_WORK="$STAGING_CACHE/antigravity-proxy"
 # The image-context pass copies Context Attachment Manager's placeholder wording
 # and reads its selection file, so every build re-checks that release: a release
@@ -537,9 +538,6 @@ fi
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_llm_fingerprint.py" \
   --output "$LLM_FINGERPRINT_WORK" &
 STAGING_PIDS+=("$!")
-"${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/stage_antigravity_proxy.py" \
-  --output "$ANTIGRAVITY_PROXY_WORK" &
-STAGING_PIDS+=("$!")
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_dsh_vision_router.py" \
   --output "$DSH_VISION_ROUTER_WORK" &
 STAGING_PIDS+=("$!")
@@ -560,6 +558,11 @@ STAGING_PIDS+=("$!")
 STAGING_PIDS+=("$!")
 
 pnpm install --frozen-lockfile
+
+# The bridge is plain JavaScript; its builder copies the in-repo source.
+node "$PROJECT_ROOT/scripts/antigravity_bridge/build.mjs" \
+  --output "$ANTIGRAVITY_PROXY_WORK" &
+STAGING_PIDS+=("$!")
 
 LITELLM_UV_BIN="$UV_BIN" "$PROJECT_ROOT/scripts/update-litellm.sh" --sync-venv
 LITELLM_VERSION="$(tr -d '[:space:]' < "$PROJECT_ROOT/LITELLM_VERSION")"

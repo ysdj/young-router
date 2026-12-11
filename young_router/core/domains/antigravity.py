@@ -1,4 +1,4 @@
-"""Antigravity App and CLI settings staged as an external client.
+"""Antigravity App and CLI settings exposed as an external client.
 
 Antigravity reads its Enterprise Gateway from ``~/.gemini/config/config.json``.
 This domain writes that file's gateway block and keeps every other key exactly
@@ -85,7 +85,7 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _staged_text(value: object) -> str:
+def _editor_text(value: object) -> str:
     if not isinstance(value, str):
         raise DomainError("Antigravity editor text must be text")
     return value
@@ -108,7 +108,7 @@ def _same_url(left: object, right: str) -> bool:
 
 
 class AntigravitySettingsDomain:
-    """Staged ``gateway``/``models`` settings for the Antigravity App and CLI."""
+    """Draft ``gateway``/``models`` settings for the Antigravity App and CLI."""
 
     name = DOMAIN_NAME
     documents = frozenset(_DOCUMENTS)
@@ -323,7 +323,7 @@ class AntigravitySettingsDomain:
             raise DomainError("Apply or discard the Antigravity settings before switching the API")
 
     def _install_bridge(self, entries: Sequence[Mapping[str, object]]) -> None:
-        root = antigravity_addon.staged_root()
+        root = antigravity_addon.bridge_root()
         if root is None or not antigravity_addon.available(root):
             raise DomainError("The Antigravity bridge is not bundled with this build")
         source = antigravity_addon.official_app()
@@ -341,7 +341,7 @@ class AntigravitySettingsDomain:
         data = self.native_data_dir
         if not antigravity_addon.env_present(data):
             return
-        root = antigravity_addon.staged_root()
+        root = antigravity_addon.bridge_root()
         if root is None or not antigravity_addon.available(root):
             raise DomainError("The Antigravity bridge is not bundled with this build")
         antigravity_addon.remove_env(root, data)
@@ -451,7 +451,7 @@ class AntigravitySettingsDomain:
             # The App that reads the catalog is gone; the pane already reports
             # that, and starting a proxy nothing can use would only hide it.
             return BRIDGE_SERVICE_UNKNOWN
-        root = antigravity_addon.staged_root()
+        root = antigravity_addon.bridge_root()
         if root is None or not antigravity_addon.available(root):
             return BRIDGE_SERVICE_STOPPED
         try:
@@ -639,7 +639,7 @@ class AntigravitySettingsDomain:
         if name in {"set_raw", "setraw"}:
             document = self._document_for_name(data.get("document"))
             text = data.get("text", data.get("raw_json", ""))
-            self._draft[f"{document}_text"] = _staged_text(text)
+            self._draft[f"{document}_text"] = _editor_text(text)
             self._draft[f"{document}_delete"] = False
         elif name == "antigravity_api_set":
             enabled = data.get("enabled")
@@ -680,7 +680,7 @@ class AntigravitySettingsDomain:
             for document in _DOCUMENTS:
                 field = f"{document}_text"
                 if field in data:
-                    self._draft[field] = _staged_text(data[field])
+                    self._draft[field] = _editor_text(data[field])
         validation = self.validate()
         if not validation["valid"]:
             raise DomainError(validation["issues"][0]["message"])

@@ -481,6 +481,7 @@ export type TranslationKey =
   | "antigravity.gatewayOverLimit"
   | "antigravity.nativeHint"
   | "antigravity.nativeServiceDown"
+  | "antigravity.personalKeyHint"
   | "antigravity.clientUnavailable"
   | "antigravity.settingsUnavailable"
   | "antigravity.savedRestart"

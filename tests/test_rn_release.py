@@ -939,10 +939,15 @@ class ReactNativeReleaseTests(unittest.TestCase):
             "update_modelprint.py",
             "update_llm_fingerprint.py",
             "update_dsh_vision_router.py",
-            "stage_antigravity_proxy.py",
         ):
             self.assertIn(updater, macos)
             self.assertIn(updater, windows)
+
+        # The Antigravity bridge is in-repo source, so both builds run the same
+        # local builder instead of an updater or a network checkout.
+        for script in (macos, windows):
+            self.assertIn("antigravity_bridge", script)
+            self.assertIn("build.mjs", script)
 
         # The deep test's fingerprint tables are versioned with the values they
         # produced, so a release built from a stale pair reports differences

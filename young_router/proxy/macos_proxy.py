@@ -57,6 +57,39 @@ _FORKSERVER_GONE_ERRORS = (
     "forkserver process has died",
 )
 _STOP_SIGNALS = ("SIGTERM", "SIGINT")
+#: How long uvicorn's rolling reload waits for one replacement worker to report
+#: itself serving.  The forkserver preloads the app, so this is the worker's own
+#: server startup (config load, router build, lifespan), not the LiteLLM import.
+#: uvicorn's own default is five seconds, which a full LiteLLM router startup
+#: regularly exceeds; the supervisor then kills the replacement and aborts the
+#: roll, leaving every other worker on the document the user just replaced.
+WORKER_HEALTHCHECK_DEFAULT_SECONDS = 180.0
+WORKER_HEALTHCHECK_MIN_SECONDS = 30.0
+WORKER_HEALTHCHECK_MAX_SECONDS = 600.0
+
+
+def worker_healthcheck_seconds() -> int:
+    """How long one rolling reload waits for its replacement to serve.
+
+    The service's own boot budget (``LITELLM_HEALTH_WAIT_SECONDS``) is the
+    number that already covers this host's import and startup time; a rolling
+    replacement gets the same allowance, bounded so a wedged worker cannot hold
+    an apply open indefinitely.  A value below the floor is not a shorter roll:
+    it is the abort that leaves the old document serving behind the new one.
+    """
+
+    try:
+        configured = float(os.environ.get("LITELLM_HEALTH_WAIT_SECONDS", ""))
+    except ValueError:
+        configured = WORKER_HEALTHCHECK_DEFAULT_SECONDS
+    if not configured > 0:
+        configured = WORKER_HEALTHCHECK_DEFAULT_SECONDS
+    return int(
+        min(
+            max(configured, WORKER_HEALTHCHECK_MIN_SECONDS),
+            WORKER_HEALTHCHECK_MAX_SECONDS,
+        )
+    )
 
 
 def _bounded_port(value: str) -> int:
@@ -360,6 +393,11 @@ def run(argv: list[str] | None = None) -> int:
             # restart or an install never waits here, it kills this process with the
             # rest of the captured tree (``scripts/app-processes.sh stop``).
             timeout_graceful_shutdown=proxy_drain_grace_seconds(),
+            # The rolling reload's readiness budget.  The supervisor's own
+            # default is five seconds; the replacement worker's router startup
+            # is routinely longer, and a timeout there aborts the roll while
+            # the old workers keep serving the previous document.
+            timeout_worker_healthcheck=worker_healthcheck_seconds(),
             # Codex sends each Responses turn request -- including the immutable
             # replay prefix with signed image bytes -- as one WebSocket text
             # frame; uvicorn's 16 MiB default closes those with code 1009 before

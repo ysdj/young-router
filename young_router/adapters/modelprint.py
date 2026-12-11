@@ -48,6 +48,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -237,6 +238,10 @@ def texts_verified() -> bool:
     return True
 
 
+_BASELINES_LOCK = threading.Lock()
+_BASELINES_CACHE: tuple[tuple[Any, ...], dict[str, dict[str, Any]]] | None = None
+
+
 def baselines() -> dict[str, dict[str, Any]]:
     """Every baseline this build can compare against, staged first.
 
@@ -245,8 +250,20 @@ def baselines() -> dict[str, dict[str, Any]]:
     :func:`_comparable_baselines` (an official entry wins).  A captured entry
     whose stem already exists keeps the staged document and adds itself under a
     ``-captured`` suffix, so nothing is silently dropped.
+
+    The two directories are read-only artifacts of this build, but the
+    provider projection asks this question once per route per redraw.  Reading
+    every document each time measured ~1.2 s for one 12-provider snapshot, so
+    the parsed map is kept against the directories' own identity and mtimes.
+    A rebuild replaces the directory (new inode or mtime) and is read again.
     """
 
+    global _BASELINES_CACHE
+    signature = _baseline_signature()
+    with _BASELINES_LOCK:
+        cached = _BASELINES_CACHE
+        if cached is not None and cached[0] == signature:
+            return dict(cached[1])
     entries: dict[str, dict[str, Any]] = {}
     for root in (staged_root() / "baselines", captured_root()):
         try:
@@ -264,7 +281,30 @@ def baselines() -> dict[str, dict[str, Any]]:
             if stem in entries:
                 stem = f"{stem}-captured"
             entries[stem] = document
-    return entries
+    with _BASELINES_LOCK:
+        _BASELINES_CACHE = (signature, entries)
+    return dict(entries)
+
+
+def _baseline_signature() -> tuple[Any, ...]:
+    """The identity of the two directories the parsed baselines came from."""
+
+    parts: list[Any] = []
+    for root in (staged_root() / "baselines", captured_root()):
+        try:
+            info = root.stat()
+            parts.append((str(root), info.st_mtime_ns, info.st_ino))
+        except OSError:
+            parts.append((str(root), None, None))
+    return tuple(parts)
+
+
+def clear_baseline_cache() -> None:
+    """Forget the parsed baselines (a caller that rewrote the directory)."""
+
+    global _BASELINES_CACHE
+    with _BASELINES_LOCK:
+        _BASELINES_CACHE = None
 
 
 def captured_baselines() -> dict[str, dict[str, Any]]:
@@ -1759,6 +1799,7 @@ __all__ = [
     "baseline_rows",
     "baselines",
     "capture",
+    "clear_baseline_cache",
     "captured_baselines",
     "captured_root",
     "compare",

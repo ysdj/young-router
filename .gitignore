@@ -33,6 +33,7 @@ young_router/adapters/veridrop/
 young_router/adapters/connect-workbuddy/
 young_router/adapters/dsh-vision-router/
 young_router/adapters/our-free-model/
+young_router/adapters/antigravity-proxy/
 # Persistent third-party staging cache for scripts/build-and-install-macos.sh.
 # A build reuses a staged release only when its own upstream lookup resolves
 # that exact release; deleting this directory is always safe.

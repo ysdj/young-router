@@ -1837,6 +1837,32 @@ class HookTraceLoggingTests(HookTestCase):
             hooks._is_local_gateway_auth_rejection_error(provider_failure)
         )
 
+    def test_a_payment_required_refusal_is_balance_not_temporary(self) -> None:
+        """402 is the upstream's statement about the account, not a timeout.
+
+        LiteLLM raises ``APIError`` for it, and the temporary class branch made
+        the row read 上游临时不可用 for an account whose balance was already
+        zero.  The trace, the failover predicate and the cooldown policy must
+        all agree on what the status says.
+        """
+
+        hooks, _ = load_hook_module()
+
+        class APIError(Exception):
+            status_code = 402
+
+        exception = APIError("upstream refused: insufficient balance")
+
+        self.assertEqual(
+            hooks._trace_exception(exception)["reason"],
+            "upstream-auth-or-balance",
+        )
+        self.assertTrue(hooks._is_upstream_deployment_failover_error(exception))
+        self.assertEqual(
+            hooks._recovery_policy_for_exception(exception),
+            hooks._RECOVERY_POLICY_COOLDOWN,
+        )
+
     async def test_a_control_plane_read_never_becomes_a_request_row(self) -> None:
         """A listing or health read is not a turn, even when it was refused.
 

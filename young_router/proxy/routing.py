@@ -6949,6 +6949,36 @@ def _apply_surface_adapter_to_request(
     _strip_image_generation_internal_request_keys(request_kwargs, function_name)
 
 
+def _failed_deployment_model_groups(request_kwargs: Optional[dict]) -> list[str]:
+    """The public group(s) the failed attempt could have been selected from.
+
+    The request's ``model`` is rewritten to the wire's model id before the
+    upstream call (``anthropic/minimax-m4`` or ``openai/MiniMax-M4``), so it
+    no longer names the router's model group.  The selected deployment's own
+    ``model_group`` and the metadata copy survive that rewrite; asking them
+    first is what lets the same-deployment wire fallback find the route it
+    just failed on.
+    """
+
+    groups: list[str] = []
+    model_info = _request_context_module._request_model_info(request_kwargs)
+    if isinstance(model_info, dict):
+        groups.append(str(model_info.get("model_group") or ""))
+    for metadata_key in ("litellm_metadata", "metadata"):
+        metadata = _request_context_module._request_metadata_dict(
+            request_kwargs,
+            metadata_key,
+        )
+        if not isinstance(metadata, dict):
+            continue
+        groups.append(str(metadata.get("deployment_model_name") or ""))
+        groups.append(str(metadata.get("model_group") or ""))
+    groups.append(
+        str(_responses_execution_module._request_model_group(request_kwargs) or "")
+    )
+    return list(dict.fromkeys(group for group in groups if group.strip()))
+
+
 def _next_upstream_surface_for_failed_deployment(
     router: Any,
     exception: Exception,
@@ -6969,21 +6999,22 @@ def _next_upstream_surface_for_failed_deployment(
     )
     if not failed_id:
         return None
-    model_group = _responses_execution_module._request_model_group(request_kwargs)
-    if not model_group:
-        return None
-    try:
-        deployments = _router_configured_deployments(router, model_group)
-    except Exception:
-        return None
-    deployment = next(
-        (
-            candidate
-            for candidate in deployments
-            if _responses_request_module._deployment_id(candidate) == failed_id
-        ),
-        None,
-    )
+    deployment = None
+    for model_group in _failed_deployment_model_groups(request_kwargs):
+        try:
+            deployments = _router_configured_deployments(router, model_group)
+        except Exception:
+            continue
+        deployment = next(
+            (
+                candidate
+                for candidate in deployments
+                if _responses_request_module._deployment_id(candidate) == failed_id
+            ),
+            None,
+        )
+        if deployment is not None:
+            break
     if _deployment_protocol_mode(deployment) != _UPSTREAM_PROTOCOL_MODE_FALLBACK:
         return None
     fallback_surface = _deployment_surface(deployment)
@@ -7445,6 +7476,12 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         # the trace, and that is why a client could be told the router could not
         # classify a stop the transport had described by its own class name.
         reason = "upstream-body-read-failed"
+    elif status_code == 402:
+        # Payment required is the upstream's own statement about this account,
+        # not a transient class.  LiteLLM's ``APIError`` reached the temporary
+        # branch below and the row read 上游临时不可用 for an account that had
+        # already said its balance was zero.
+        reason = "upstream-auth-or-balance"
     elif status_code in (408, 429) or (status_code is not None and status_code >= 500):
         reason = f"upstream-status-{status_code}"
     elif type(exception).__name__ in _UPSTREAM_TEMPORARY_ERROR_CLASS_NAMES:
@@ -8053,7 +8090,7 @@ def _is_upstream_deployment_failover_error(exception: Exception) -> bool:
     if _is_terminal_prompt_or_policy_error(exception):
         return False
     status_code = _exception_status_code(exception)
-    if status_code in (401, 403):
+    if status_code in (401, 402, 403):
         return True
     if _is_ssl_verification_error(exception):
         return True
@@ -9215,6 +9252,67 @@ def _request_allows_failed_deployment_order(request_kwargs: Optional[dict]) -> b
     return False
 
 
+def _mark_endpoint_surface_failover(
+    exception: Exception,
+    request_kwargs: Optional[dict],
+) -> None:
+    """Mark a 404/405 as this route's wire being wrong, not the route failing.
+
+    A route that declares a fallback wire is tried on the client's protocol
+    first.  When the upstream answers the endpoint itself with 404/405 (MiniMax's
+    ``/v1/messages`` beside a working ``/v1/chat/completions`` is the live
+    example), the same route must be asked again on its declared wire.  The
+    generic helper marks that when the error is raised inside its call, but a
+    streamed Messages turn raises while the client iterates the returned
+    stream, outside that call.  The failure then reached the ordinary deployment
+    failover, paid a cooldown and advanced to the next order tier -- the route
+    the user had just put first was never tried on the wire it declared.
+
+    Only a route that explicitly declares a different fallback wire is marked:
+    a fixed route has nothing else to try, and a route that already failed on
+    its declared wire must advance to a sibling.
+    """
+
+    if getattr(exception, "upstream_surface_unsupported", False):
+        return
+    if _exception_status_code(exception) not in (404, 405):
+        return
+    current_surface = _request_current_upstream_surface(
+        request_kwargs
+    ) or _normalized_request_surface(
+        getattr(exception, "failed_deployment_surface", None)
+    )
+    if not current_surface:
+        return
+    model_info = _request_context_module._request_model_info(request_kwargs)
+    if not isinstance(model_info, dict) or not model_info:
+        marker = _selected_deployment_marker_from_box()
+        marker_info = marker.get("model_info") if isinstance(marker, dict) else None
+        if isinstance(marker_info, dict):
+            model_info = marker_info
+    if not isinstance(model_info, dict):
+        return
+    configured_surface = _normalized_request_surface(
+        model_info.get(_UPSTREAM_URL_SURFACE_KEY)
+    )
+    protocol_mode = str(
+        model_info.get(
+            _UPSTREAM_PROTOCOL_MODE_KEY,
+            _UPSTREAM_PROTOCOL_MODE_FALLBACK,
+        )
+    ).strip().lower()
+    if (
+        protocol_mode != _UPSTREAM_PROTOCOL_MODE_FALLBACK
+        or not configured_surface
+        or configured_surface == current_surface
+    ):
+        return
+    try:
+        exception.upstream_surface_unsupported = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+
 def _mark_exception_for_deployment_failover(
     exception: Exception,
     request_kwargs: Optional[dict],
@@ -9251,6 +9349,10 @@ def _mark_exception_for_deployment_failover(
         or selected_marker_id == failed_id_from_exception
     ):
         _apply_current_selected_deployment_to_request(request_kwargs)
+    # The request now names the route that actually failed (or still held the
+    # authoritative selection), so a wire mismatch can be judged against that
+    # route's declared fallback rather than a stale request copy.
+    _mark_endpoint_surface_failover(exception, request_kwargs)
     # The attempt that held this route's slot is over, whatever comes next: the
     # hop this exception starts claims again (and asking for a slot this turn
     # already holds refreshes it), so releasing here cannot under-count. Without

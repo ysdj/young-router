@@ -655,9 +655,12 @@ def _entry_from_editor(
     if tier is not None:
         params["order"] = tier
         # The rank is what LiteLLM compares; the number a person set stays
-        # beside it so the editor reads the value it wrote.
-        if str(tier) != str(order):
-            model_info["order"] = order
+        # beside it so the editor reads the value it wrote.  This is written on
+        # every save, not only when the rank differs from the number: a value
+        # an older document left in ``model_info.order`` used to survive in the
+        # entry's extras, so the pane showed an order the router never used and
+        # two routes the user had separated looked tied.
+        model_info["order"] = order
     # The route's transport trust is part of the entry, not of the editor's own
     # fields: the loader lifts `ssl_verify` out of the extras bucket and the
     # pane reads it, so a save has to put it back or an Apply silently

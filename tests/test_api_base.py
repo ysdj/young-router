@@ -93,29 +93,55 @@ class APIBaseTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.assertEqual(api_base_for_surface(source, "anthropic"), expected)
 
-    def test_minimax_mounts_each_wire_under_its_own_root(self) -> None:
-        """A service that names its wires in the path keeps that path.
+    def test_minimax_reaches_each_wire_from_whichever_official_base_is_configured(self) -> None:
+        """Either MiniMax base reaches all three wires, and neither is a prefix.
 
-        MiniMax publishes ``https://api.minimax.cn/anthropic`` for Messages and
-        ``https://api.minimax.cn/v1`` for Chat.  Appending ``/v1`` to the
-        Anthropic root changed the address the user typed, and the listing then
-        read ``/anthropic/v1/v1/models`` on the paths that also added a version.
+        MiniMax publishes its OpenAI wires at ``https://api.minimax.cn/v1`` and
+        its Messages wire at ``https://api.minimax.cn/anthropic`` -- the China
+        station's spelling; the global station splits the same way on
+        ``api.minimax.io``, and ``api.minimaxi.com`` is the host LiteLLM's own
+        MiniMax adapter names.  Measured live (2026-12-11): ``/v1/messages``
+        and ``/anthropic/v1/chat/completions`` both answer 404, while
+        ``/v1/chat/completions``, ``/v1/responses`` and
+        ``/anthropic/v1/messages`` exist.  A route is therefore served at the
+        wire's own root, not at whichever official base the user typed.
         """
 
-        for source in (
-            "https://api.minimax.cn/anthropic",
-            "https://api.minimax.cn/anthropic/",
-            "https://api.minimax.cn/anthropic/v1",
-        ):
-            with self.subTest(source=source):
-                self.assertEqual(
-                    "https://api.minimax.cn/anthropic/v1/messages",
-                    api_base_for_surface(source, "anthropic"),
-                )
-                self.assertEqual(
-                    "https://api.minimax.cn/anthropic/v1",
-                    api_base_for_surface(source, "openai/chat"),
-                )
+        hosts = ("api.minimax.cn", "api.minimax.io", "api.minimaxi.com")
+        paths = (
+            "",
+            "/",
+            "/v1",
+            "/v1/",
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/models",
+            "/v1/messages",
+            "/models",
+            "/messages",
+            "/anthropic",
+            "/anthropic/",
+            "/anthropic/v1",
+            "/anthropic/v1/messages",
+            "/anthropic/v1/models",
+        )
+        for host in hosts:
+            for path in paths:
+                source = f"https://{host}{path}"
+                with self.subTest(source=source):
+                    self.assertEqual(
+                        f"https://{host}/anthropic/v1/messages",
+                        api_base_for_surface(source, "anthropic"),
+                    )
+                    for surface in ("openai/chat", "openai/responses"):
+                        self.assertEqual(
+                            f"https://{host}/v1",
+                            api_base_for_surface(source, surface),
+                        )
+
+    def test_minimax_base_spellings_are_stored_as_the_user_named_them(self) -> None:
+        """The configured base keeps its shape; each wire is resolved per turn."""
+
         self.assertEqual(
             "https://api.minimax.cn/anthropic",
             normalize_configured_api_base("https://api.minimax.cn/anthropic"),
@@ -125,8 +151,16 @@ class APIBaseTests(unittest.TestCase):
             f"{service_root('https://api.minimax.cn/anthropic')}/v1/models",
         )
         self.assertEqual(
+            "https://api.minimax.cn/anthropic/v1/models",
+            f"{service_root('https://api.minimax.cn/anthropic/v1')}/v1/models",
+        )
+        self.assertEqual(
             "https://api.minimax.cn/v1",
             normalize_configured_api_base("https://api.minimax.cn/v1"),
+        )
+        self.assertEqual(
+            "https://api.minimax.cn/v1/models",
+            f"{service_root('https://api.minimax.cn/v1')}/v1/models",
         )
         self.assertEqual(
             "https://api.minimax.cn/openai",
@@ -169,10 +203,28 @@ class APIBaseTests(unittest.TestCase):
             "https://api.deepseek.com.example.test/v1": "https://api.deepseek.com.example.test/v1/messages",
             "https://notapi.deepseek.com": "https://notapi.deepseek.com/v1/messages",
             "https://api.deepseek.company": "https://api.deepseek.company/v1/messages",
+            "https://api.minimax.cn.example.test": "https://api.minimax.cn.example.test/v1/messages",
+            "https://api.minimax.cn.example.test/v1": "https://api.minimax.cn.example.test/v1/messages",
+            "https://notapi.minimax.io": "https://notapi.minimax.io/v1/messages",
+            "https://api.minimax.company": "https://api.minimax.company/v1/messages",
         }
         for source, expected in cases.items():
             with self.subTest(source=source):
                 self.assertEqual(api_base_for_surface(source, "anthropic"), expected)
+
+    def test_a_lookalike_anthropic_base_is_not_mapped_back_to_a_v1_root(self) -> None:
+        """The reverse mapping is as host-exact as the sibling itself."""
+
+        cases = {
+            "https://api.minimax.cn.example.test/anthropic": "https://api.minimax.cn.example.test/anthropic/v1",
+            "https://api.minimax.cn.example.test/anthropic/v1": "https://api.minimax.cn.example.test/anthropic/v1",
+            "https://api.deepseek.com.example.test/anthropic": "https://api.deepseek.com.example.test/anthropic/v1",
+            "https://notapi.minimax.io/anthropic/v1": "https://notapi.minimax.io/anthropic/v1",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                for surface in ("openai/chat", "openai/responses"):
+                    self.assertEqual(expected, api_base_for_surface(source, surface))
 
     def test_documented_messages_root_keeps_a_configured_path(self) -> None:
         """A user-supplied path stays the service root it already named."""
@@ -180,6 +232,10 @@ class APIBaseTests(unittest.TestCase):
         self.assertEqual(
             api_base_for_surface("https://api.deepseek.com/beta", "anthropic"),
             "https://api.deepseek.com/beta/v1/messages",
+        )
+        self.assertEqual(
+            api_base_for_surface("https://api.minimax.cn/beta", "openai/chat"),
+            "https://api.minimax.cn/beta/v1",
         )
 
     def test_documented_messages_root_reaches_request_and_metadata_together(self) -> None:
@@ -200,6 +256,37 @@ class APIBaseTests(unittest.TestCase):
         self.assertEqual(
             request["litellm_metadata"]["api_base"],
             "https://api.deepseek.com/anthropic/v1/messages",
+        )
+
+    def test_a_documented_messages_base_reaches_the_openai_wire_too(self) -> None:
+        """A route configured with MiniMax's Messages base answers Chat on /v1.
+
+        MiniMax does not mount Chat or Responses under ``/anthropic``, so the
+        request adapter must resolve the OpenAI wire from the documented table
+        instead of appending its endpoint to the configured path.
+        """
+
+        request = {
+            "litellm_params": {"api_base": "https://api.minimax.cn/anthropic/v1"},
+            "litellm_metadata": {"api_base": "https://api.minimax.cn/anthropic/v1"},
+        }
+
+        self.assertTrue(apply_surface_api_base(request, "openai/chat"))
+        self.assertEqual(request["litellm_params"]["api_base"], "https://api.minimax.cn/v1")
+        self.assertEqual(request["api_base"], "https://api.minimax.cn/v1")
+        self.assertEqual(request["litellm_metadata"]["api_base"], "https://api.minimax.cn/v1")
+
+        self.assertTrue(apply_surface_api_base(request, "anthropic"))
+        self.assertEqual(
+            request["litellm_params"]["api_base"],
+            "https://api.minimax.cn/anthropic/v1/messages",
+        )
+        self.assertEqual(
+            request["api_base"], "https://api.minimax.cn/anthropic/v1/messages"
+        )
+        self.assertEqual(
+            request["litellm_metadata"]["api_base"],
+            "https://api.minimax.cn/anthropic/v1/messages",
         )
 
     def test_unversioned_anthropic_messages_endpoint_is_detected(self) -> None:

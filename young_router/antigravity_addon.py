@@ -1,12 +1,12 @@
 """The native-catalog bridge that publishes this router's routes to Antigravity.
 
-Antigravity's picker reads its own native model catalog.  The staged
-standalone proxy publishes saved models in that catalog with
+Antigravity's picker reads its own native model catalog.  The bundled
+standalone bridge publishes saved models in that catalog with
 ``MODEL_PLACEHOLDER_M*`` ids, so this router's routes appear in the picker
 without the client's gateway catalog.
 
 This module builds the addon's configuration and installs it without touching
-the client: a standalone proxy on loopback plus a login-shell
+the client: a standalone bridge on loopback plus a login-shell
 ``CLOUD_CODE_URL`` handoff.  It does not modify or re-sign Antigravity.  Young
 Router supplies the route list and a provider pointing back at this router.
 """
@@ -41,14 +41,14 @@ DEFAULT_SERVICE_PORT = 50999
 
 
 class AddonError(RuntimeError):
-    """The staged addon cannot be used or its installation failed."""
+    """The bundled addon cannot be used or its installation failed."""
 
     def __init__(self, message: str, *, code: str = "") -> None:
         super().__init__(message)
         self.code = code
 
 
-def staged_root() -> Path | None:
+def bridge_root() -> Path | None:
     """Prefer a durable installed runtime, including when the CLI is run from source."""
 
     installed = Path(__file__).resolve().parent / "adapters" / ADDON_DIRECTORY
@@ -58,24 +58,23 @@ def staged_root() -> Path | None:
         release = Path("/Applications/Young Router.app/Contents/Resources/Core/young_router/adapters") / ADDON_DIRECTORY
         if (release / "scripts" / "desktop-service.mjs").is_file():
             return release
-    checkout = Path(__file__).resolve().parents[1] / "rn" / ".staging-cache" / ADDON_DIRECTORY
+    checkout = Path(__file__).resolve().parents[1] / "young_router" / "adapters" / ADDON_DIRECTORY
     if (checkout / "scripts" / "desktop-service.mjs").is_file():
         return checkout
     return None
 
 
 def available(root: Path | None = None) -> bool:
-    root = root or staged_root()
+    root = root or bridge_root()
     return bool(
         root
         and (root / "scripts" / "desktop-service.mjs").is_file()
         and (root / "dist" / "standaloneService.js").is_file()
-        and (root / "dist" / "proxy.js").is_file()
     )
 
 
 def _node(root: Path) -> str:
-    # A staged Core ships the same Node that runs its workers.  A source
+    # A built Core ships the same Node that runs its workers.  A source
     # checkout falls back to PATH, as the build's own stager does.
     name = "node.exe" if sys.platform == "win32" else "node"
     candidate = root.resolve().parent.parent.parent / "runtime" / "bin" / name
@@ -561,7 +560,7 @@ def launch_agent_path(home: Path | None = None) -> Path:
 
 
 def _install_launch_agent(root: Path, data_dir: Path | str, port: int, *, home: Path | None = None) -> None:
-    """Start the standalone proxy at login without touching the client app."""
+    """Start the standalone bridge at login without touching the client app."""
 
     if sys.platform != "darwin":
         return
@@ -613,7 +612,7 @@ def install_env(
     """Install without touching app.asar: standalone service + login-shell env."""
 
     if not available(root):
-        raise AddonError("The Antigravity standalone proxy is not staged")
+        raise AddonError("The Antigravity standalone bridge is not built")
     if not entries:
         raise AddonError("There are no routes for the addon to install")
     target = Path(app).expanduser()
@@ -697,7 +696,7 @@ __all__ = [
     "remove_models",
     "router_entries",
     "service_running",
-    "staged_root",
+    "bridge_root",
     "start_service",
     "stop_service",
     "write_env_block",

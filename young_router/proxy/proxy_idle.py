@@ -52,6 +52,16 @@ The supervisor's own pass cadence is unchanged; this is only how often one
 worker is asked to answer through the multiprocessing pipe.
 """
 
+SUPERVISOR_HEALTHCHECK_TIMEOUT_SECONDS = 5.0
+"""How long one liveness ping may wait for a worker's answer.
+
+This stays a liveness bound, not the rolling reload's readiness budget.  The
+supervisor reads ``timeout_worker_healthcheck`` for both, and a replacement
+worker needs tens of seconds to finish its router startup; letting that number
+into the ping would make a genuinely hung worker hold each supervisor pass for
+as long as a startup is allowed.
+"""
+
 _IDLE_TICK_PATCH_ATTR = "_young_router_idle_tick_patch"
 _TICK_WAKE_ATTR = "_young_router_idle_tick_wake"
 # Set on each worker process once the supervisor begins stopping, so the
@@ -162,7 +172,8 @@ def _install_uvicorn_supervisor_healthcheck_patch() -> None:
         if checked_at is not None and now - checked_at < SUPERVISOR_HEALTHCHECK_INTERVAL_SECONDS:
             return True
         setattr(self, "_young_router_healthcheck_at", now)
-        return self.ping(self.config.timeout_worker_healthcheck if timeout is None else timeout)
+        wait = self.config.timeout_worker_healthcheck if timeout is None else timeout
+        return self.ping(min(wait, SUPERVISOR_HEALTHCHECK_TIMEOUT_SECONDS))
 
     setattr(is_alive, _IDLE_TICK_PATCH_ATTR, True)
     setattr(is_alive, "_original_is_alive", original_is_alive)

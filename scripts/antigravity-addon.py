@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the staged Antigravity environment bridge.
+"""Install the bundled Antigravity environment bridge.
 
 The addon publishes this router's routes through Google's native model
 catalog.  This command starts its standalone loopback service and writes the
@@ -31,15 +31,15 @@ from young_router import antigravity_addon
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("install", "remove"))
-    parser.add_argument("--root", type=Path, default=None, help="staged addon directory")
+    parser.add_argument("--root", type=Path, default=None, help="built addon directory")
     parser.add_argument("--app", type=Path, default=antigravity_addon.DEFAULT_APP)
     parser.add_argument("--data-dir", type=Path, default=antigravity_addon.DEFAULT_DATA_DIR)
     parser.add_argument("--config", type=Path, default=None, help="Young Router runtime config (defaults to this installation)")
     parser.add_argument("--port", type=int, default=antigravity_addon.DEFAULT_SERVICE_PORT)
     arguments = parser.parse_args(argv)
-    root = arguments.root or antigravity_addon.staged_root()
+    root = arguments.root or antigravity_addon.bridge_root()
     if root is None or not antigravity_addon.available(root):
-        print("The standalone Antigravity proxy is not staged. Run the build first.", file=sys.stderr)
+        print("The standalone Antigravity bridge is not built. Run the build first.", file=sys.stderr)
         return 2
 
     try:
