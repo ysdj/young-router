@@ -3993,9 +3993,12 @@ class ProvidersModelsDomain:
             if isinstance(planned_engine, Mapping) and planned_engine.get("name")
             else modelprint_adapter.engine()
         )
-        bench_applies = claude_bench_adapter.applies(target or "") or claude_bench_adapter.applies(
-            model_name
-        )
+        # The plan already named the engine that will answer, so which battery
+        # runs is read from it rather than derived again from the route's name:
+        # a second derivation is a second producer of one verdict, and the two
+        # disagree for every plan written before a route was renamed -- or
+        # built by hand, as a caller may.
+        bench_applies = str(engine.get("name") or "") == "claude-bench"
         result: dict[str, Any] = {
             "status": "skipped",
             "target": target,

@@ -68,8 +68,8 @@ general_settings:
 """
 
 
-DEEP_TEST_MODEL = "claude-opus-4-8"
-DEEP_TEST_PROTOCOL = "anthropic"
+DEEP_TEST_MODEL = "gpt-6.1-sol"
+DEEP_TEST_PROTOCOL = "openai"
 
 
 def deep_test_config(model_name: str = DEEP_TEST_MODEL, *, protocol_mode: str = "") -> str:
@@ -1950,7 +1950,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         self.assertEqual(DEEP_TEST_PROTOCOL, arguments["protocol"])
         self.assertEqual("matched", result["degradation"]["status"])
         self.assertEqual(DEEP_TEST_MODEL, result["degradation"]["target"])
-        self.assertEqual("anthropic", result["degradation"]["protocol"])
+        self.assertEqual("openai", result["degradation"]["protocol"])
         self.assertEqual("passed", result["degradation"]["verdict"])
         self.assertEqual(100.0, result["degradation"]["score"])
         self.assertEqual("modelprint", result["degradation"]["engine"]["name"])
@@ -1960,10 +1960,21 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             {
                 "includes_degradation": True,
                 "target": DEEP_TEST_MODEL,
-                "protocol": "anthropic",
-                "surface": "anthropic",
+                "protocol": "openai",
+                "surface": "openai/chat",
                 "probes": ["tok-english"],
                 "reason": "",
+                # The plan names the engine before the press runs, so the pane
+                # can state which measurement it is about to spend requests on.
+                "engine": {
+                    "name": "modelprint",
+                    "source": "test",
+                    "license": "MIT",
+                    "revision": "test",
+                    "staged_at": "",
+                    "mode": "quick",
+                    "available": True,
+                },
                 "precision_reference": None,
             },
             model["deep_probe"],
@@ -2179,7 +2190,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 "includes_degradation": True,
                 "target": DEEP_TEST_MODEL,
                 "protocol": DEEP_TEST_PROTOCOL,
-                "surface": "anthropic",
+                "surface": "openai/chat",
             }
             arguments = {
                 "plan": plan,
@@ -3086,6 +3097,17 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 "surface": "openai/chat",
                 "probes": ["tok-english"],
                 "reason": "",
+                # The plan names the engine before the press runs, so the pane
+                # can state which measurement it is about to spend requests on.
+                "engine": {
+                    "name": "modelprint",
+                    "source": "test",
+                    "license": "MIT",
+                    "revision": "test",
+                    "staged_at": "",
+                    "mode": "quick",
+                    "available": True,
+                },
                 "precision_reference": None,
             },
             model["deep_probe"],
@@ -3111,7 +3133,10 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                     {"provider_id": "primary", "model_id": "00000071"},
                     domain="providers_models",
                 )
-            model = core.snapshot()["domains"]["providers_models"]["providers"][0]["models"][0]
+                # The projection asks the same plan question, so it is read
+                # while the staged tables answer for this name: the engine the
+                # plan names is the staged one, not the unconfigured default.
+                model = core.snapshot()["domains"]["providers_models"]["providers"][0]["models"][0]
 
         self.assertEqual([], staged.call_args_list)
         self.assertEqual("skipped", result["degradation"]["status"])
@@ -3127,6 +3152,17 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 "surface": "",
                 "probes": [],
                 "reason": "no-baseline",
+                # The plan names the engine before the press runs, so the pane
+                # can state which measurement it is about to spend requests on.
+                "engine": {
+                    "name": "modelprint",
+                    "source": "test",
+                    "license": "MIT",
+                    "revision": "test",
+                    "staged_at": "",
+                    "mode": "quick",
+                    "available": True,
+                },
                 "precision_reference": None,
             },
             model["deep_probe"],
