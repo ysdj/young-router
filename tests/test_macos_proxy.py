@@ -218,8 +218,12 @@ class MacOSProxyLauncherTests(unittest.TestCase):
             fd=None,
             workers=16,
             loop="uvloop",
-            ws_max_size=67108864,
             timeout_graceful_shutdown=14400.0,
+            # The rolling reload's readiness budget; the environment is cleared
+            # here, so this is the launcher's own default rather than uvicorn's
+            # five-second one.
+            timeout_worker_healthcheck=macos_proxy.WORKER_HEALTHCHECK_DEFAULT_SECONDS,
+            ws_max_size=67108864,
         )
 
     def test_launcher_modules_do_not_import_the_workers_runtime(self) -> None:
