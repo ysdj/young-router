@@ -3745,6 +3745,49 @@ class HookHeadHedgeTests(HookTestCase):
             getattr(hedge_tasks[0], "_young_router_hedge_lost", False)
         )
 
+    async def test_the_winning_hedge_marks_the_primary_before_it_cancels(self) -> None:
+        """A route the router cancelled is not a turn the reader abandoned.
+
+        The dispatch layer closes a cancelled attempt's row, and it used to
+        name every cancellation that was not a worker reload a client stop --
+        including the primary this race cancels itself once the sibling has
+        produced the head.  Two delivered turns then read 客户端已停止 beside
+        the cooldown their losses earned, which reads as if pressing stop had
+        parked a route (live 2026-12-11 05:43 on the gateway: both rows were
+        settled by the race, and the hedge answered each one).
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        streaming._HEAD_HEDGED_REQUESTS.clear()
+        self.addCleanup(streaming._HEAD_HEDGED_REQUESTS.clear)
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        request = self._request()
+        hedge_response, hedge_payload = self._hedge_response("order1-b")
+        primary_tasks: list = []
+
+        async def dispatch(request_data, *, stage="first_frame"):
+            return hedge_response, hedge_payload
+
+        async def hung_primary():
+            primary_tasks.append(asyncio.current_task())
+            await asyncio.sleep(10)
+            return "primary-response"
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    hung_primary(), request
+                ),
+                2,
+            )
+
+        self.assertIs(hedge_response, response)
+        self.assertEqual(1, len(primary_tasks))
+        self.assertTrue(
+            getattr(primary_tasks[0], "_young_router_hedge_lost", False)
+        )
+
     async def test_a_hedge_does_not_hedge_again_when_the_router_drops_the_marker(
         self,
     ) -> None:

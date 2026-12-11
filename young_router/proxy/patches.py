@@ -2675,11 +2675,16 @@ def _close_cancelled_dispatch_attempt(
     retired said 发送中 until the viewer's stale window expired (live 2026-11-30
     03:38:15: a turn cut by a rolling restart kept 发送中 while the client was
     shown HTTP 500).  The cancellation is what ended the attempt, and the
-    reason names which side ended it: this worker's own retirement, or the
-    reader closing the turn.  A graceful retirement is a rolling worker
-    handover, not a service restart -- the service keeps serving and only this
-    worker is replaced -- so it is named ``worker_reload``; the boot sweep
-    keeps the ``service_restart`` words for a process a real restart replaced.
+    reason names which side ended it: this worker's own retirement, the head
+    race this router cancelled the loser of, or the reader closing the turn.
+    A graceful retirement is a rolling worker handover, not a service restart --
+    the service keeps serving and only this worker is replaced -- so it is
+    named ``worker_reload``; the boot sweep keeps the ``service_restart`` words
+    for a process a real restart replaced.  A race loser was cancelled by the
+    router because a sibling produced the head, and the turn went on to be
+    answered there: naming it a client stop told the log a person pressed stop
+    on two delivered turns, and the cooldown those losses earned then read as a
+    punishment for the stop (live 2026-12-11 05:43 on the gateway).
 
     Only an attempt that published a row (its marker is not the one this hop
     inherited) has one to close.
@@ -2692,11 +2697,21 @@ def _close_cancelled_dispatch_attempt(
         return False
     local_restart = _routing_module._is_local_shutdown_exception(cancellation)
     cancelled_request = dict(request) if isinstance(request, dict) else {}
-    reason = "worker_reload" if local_restart else "client_disconnect"
+    # The race marks the tasks it cancels (``_young_router_hedge_lost``); a
+    # cancellation for any other reason is the reader's or this worker's.
+    hedge_lost = not local_restart and bool(
+        getattr(asyncio.current_task(), "_young_router_hedge_lost", False)
+    )
     from . import state as _state_module
 
-    if not _state_module._settle_recent_request(request_id, reason):
-        return False
+    if hedge_lost:
+        reason = "head_hedge_lost"
+        if not _state_module._settle_hedge_request(request_id):
+            return False
+    else:
+        reason = "worker_reload" if local_restart else "client_disconnect"
+        if not _state_module._settle_recent_request(request_id, reason):
+            return False
     _trace_module._request_route_trace(
         "request_log_closed_for_cancelled_dispatch",
         cancelled_request,

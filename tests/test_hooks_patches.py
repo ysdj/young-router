@@ -1179,6 +1179,81 @@ class HookPatchTests(HookTestCase):
                         route_type="acompletion",
                     )
 
+    async def test_a_cancelled_race_loser_is_not_logged_as_a_client_stop(self) -> None:
+        """The router's own cancellation must name the race, not the reader.
+
+        The dispatch handler closes the row a cancelled attempt left in flight,
+        and it only knew "worker reload" and "reader left".  The head race
+        cancels the losing primary itself the moment the sibling produces the
+        head, so two turns the hedge answered were logged as turns a person
+        stopped, and the cooldown their losses earned read as if pressing stop
+        had parked the route (live 2026-12-11 05:43 on the gateway).  The race
+        marks the task it cancels; a cancellation without that mark is still
+        the reader's, and a worker retirement is still the restart's.
+        """
+
+        hooks, _ = load_hook_module()
+        patches = sys.modules["young_router.proxy.patches"]
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        requests_log = Path(scratch.name) / "recent-requests.jsonl"
+        self.set_log_env(requests_log)
+        hook = hooks.YoungRouterHook()
+
+        async def cancelled_turn(turn: str, marked: bool) -> None:
+            request = {
+                "model": "default-chat",
+                "call_type": "acompletion",
+                "messages": [{"role": "user", "content": "Continue."}],
+                "stream": True,
+                "model_info": {"id": f"route-{turn}", "order": 1},
+                "litellm_params": {"model": "openai/gpt-x"},
+                "litellm_call_id": turn,
+            }
+            box: dict = {}
+            token = hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set(box)
+            try:
+                hooks._remember_selected_deployment(request)
+                hook._record_recent_request_started(request)
+                marker = box.get("marker")
+                self.assertIsInstance(marker, dict)
+            finally:
+                hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.reset(token)
+
+            async def attempt() -> None:
+                if marked:
+                    # What the head race sets on the task it cancels.
+                    asyncio.current_task()._young_router_hedge_lost = True
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError as cancellation:
+                    patches._close_cancelled_dispatch_attempt(
+                        "acompletion", request, marker, None, cancellation
+                    )
+                    raise
+
+            task = asyncio.create_task(attempt())
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        await cancelled_turn("race-loser", True)
+        await cancelled_turn("reader-left", False)
+
+        rows: dict[str, dict] = {}
+        for line in runtime_store.read_records(requests_log, limit=50):
+            row = json.loads(line)
+            rows[row.get("request_id")] = row
+        self.assertEqual("aborted", rows["race-loser"]["status"])
+        self.assertEqual(
+            "head_hedge_lost", rows["race-loser"]["aborted"]["reason"]
+        )
+        self.assertEqual("aborted", rows["reader-left"]["status"])
+        self.assertEqual(
+            "client_disconnect", rows["reader-left"]["aborted"]["reason"]
+        )
+
     async def test_a_buffered_responses_answer_leaves_as_a_stream(self) -> None:
         """A streaming client may never receive a buffered Responses object.
 

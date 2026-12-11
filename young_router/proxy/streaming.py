@@ -4941,9 +4941,17 @@ async def _await_upstream_dispatch_with_head_hedge(
             if task is not None and task is not winner
         ]
         for task in losers:
-            if task is not primary and winner is not None:
-                # The race ended here, not with a client leaving: this hedge
-                # never produced a head and will get no terminal callback.
+            if winner is not None and not task.done():
+                # The race ended here, not with a client leaving: this task
+                # produced no head and will get no terminal callback.  The
+                # mark covers the primary too -- when the hedge wins, the
+                # router itself cancels the primary, and the dispatch layer
+                # that closes a cancelled attempt's row must be able to name
+                # that ending instead of reading every cancellation it did not
+                # start as "the client stopped" (live 2026-12-11 05:43 on the
+                # gateway: two turns the hedge answered, both primary rows
+                # reading 客户端已停止 next to the cooldown their losses
+                # earned).
                 setattr(task, "_young_router_hedge_lost", True)
             if not task.done():
                 task.cancel()
