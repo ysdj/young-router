@@ -2536,6 +2536,69 @@ class HookPatchTests(HookTestCase):
             "official-route", hooks._request_surface_target_deployment_id(calls[1])
         )
 
+    async def test_chat_gateway_retries_forced_choice_once_on_the_selected_deployment(self) -> None:
+        hooks, _ = load_hook_module()
+        router_module = types.ModuleType("litellm.router")
+        deployment = {
+            "litellm_params": {"model": "openai/fixture", "api_base": "https://relay.example/v1"},
+            "model_info": {"id": "relay-route"},
+        }
+        calls = []
+
+        class ProviderBadRequest(Exception):
+            status_code = 400
+
+        refusal = ProviderBadRequest(
+            "Request field tool_choice cannot force a tool while thinking is enabled. "
+            "Use auto or disable thinking."
+        )
+        refusal.request = types.SimpleNamespace(
+            method="POST", url="https://relay.example/v1/chat/completions"
+        )
+
+        class Router:
+            def _update_kwargs_with_deployment(self, deployment, kwargs, function_name=None):
+                kwargs["model_info"] = deployment["model_info"].copy()
+
+            async def make_call(self, original_function, *args, **kwargs):
+                return await original_function(*args, **kwargs)
+
+            async def _acompletion(self, **kwargs):
+                calls.append(kwargs.copy())
+                self._update_kwargs_with_deployment(deployment, kwargs)
+                if kwargs["tool_choice"] != "auto" or retry_fails:
+                    raise refusal
+                return {"ok": True}
+
+        router_module.Router = Router
+        sys.modules["litellm.router"] = router_module
+        hooks._install_selected_deployment_marker_patch()
+        router = Router()
+        tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}]
+
+        for choice in ("required", {"type": "function", "function": {"name": "inspect"}}):
+            for retry_fails in (False, True):
+                with self.subTest(choice=choice, retry_fails=retry_fails):
+                    calls.clear()
+                    request = dict(
+                        model="fixture",
+                        messages=[{"role": "user", "content": "inspect"}],
+                        tools=tools, tool_choice=choice, reasoning_effort="high",
+                        extra_body={"tool_choice": choice, "thinking": {"type": "enabled"}},
+                    )
+                    if retry_fails:
+                        with self.assertRaises(ProviderBadRequest) as error:
+                            await router.make_call(router._acompletion, **request)
+                        self.assertIs(refusal, error.exception)
+                    else:
+                        self.assertEqual({"ok": True}, await router.make_call(router._acompletion, **request))
+                    self.assertEqual([choice, "auto"], [call["tool_choice"] for call in calls])
+                    self.assertEqual("relay-route", calls[1]["model"])
+                    self.assertEqual("relay-route", hooks._request_surface_target_deployment_id(calls[1]))
+                    self.assertIs(tools, calls[1]["tools"])
+                    self.assertEqual("high", calls[1]["reasoning_effort"])
+                    self.assertEqual({"thinking": {"type": "enabled"}}, calls[1]["extra_body"])
+
     async def test_selected_deployment_marker_patch_marks_failed_deployment_order(self) -> None:
         hooks, _ = load_hook_module()
         router_module = types.ModuleType("litellm.router")

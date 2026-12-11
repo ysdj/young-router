@@ -324,6 +324,46 @@ class HookResponsesToolBridgeTests(HookTestCase):
             {"name": "inspect"},
         )
 
+    async def test_thinking_forced_choice_refusal_retries_once_with_tools_and_reasoning(self) -> None:
+        for choice in ("required", {"type": "function", "name": "inspect"}):
+            for succeeds in (True, False):
+                with self.subTest(choice=choice, succeeds=succeeds):
+                    hooks, _ = load_hook_module()
+                    request = hooks._codex_contract_module._with_injected_tool_choice(
+                        {
+                            "call_type": "aresponses",
+                            "input": "Use the function.",
+                            "tool_choice": "auto",
+                            "tools": [{"type": "function", "name": "inspect"}],
+                            "reasoning": {"effort": "high"},
+                        },
+                        choice,
+                    )
+                    error = RuntimeError(
+                        "Request field tool_choice cannot force a tool while thinking "
+                        "is enabled. Use auto or disable thinking."
+                    )
+                    error.status_code = 400
+                    attempts = []
+
+                    async def upstream(**kwargs):
+                        attempts.append(kwargs)
+                        if len(attempts) == 1 or not succeeds:
+                            raise error
+                        return {"ok": True}
+
+                    if succeeds:
+                        result = await hooks._execute_responses_tool_adapter_call(upstream, request)
+                        self.assertEqual(result, {"ok": True})
+                    else:
+                        with self.assertRaises(RuntimeError) as raised:
+                            await hooks._execute_responses_tool_adapter_call(upstream, request)
+                        self.assertIs(raised.exception, error)
+
+                    self.assertEqual([attempt["tool_choice"] for attempt in attempts], [choice, "auto"])
+                    self.assertIs(attempts[1]["tools"], request["tools"])
+                    self.assertEqual(attempts[1]["reasoning"], request["reasoning"])
+
     def test_function_schema_retry_drops_only_explicit_false_strict(self) -> None:
         hooks, _ = load_hook_module()
         request = {

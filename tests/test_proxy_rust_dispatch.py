@@ -188,6 +188,59 @@ class RustDispatchTests(unittest.TestCase):
             asyncio.run(main())
             ''')
 
+    def test_chat_gateway_retries_forced_choice_once_at_rust_dispatch(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.proxy import patches
+
+            patches.install_all()
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_base": "https://relay.example/v1", "api_key": "sk-fake"},
+                "model_info": {"id": "primary"},
+            }], num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}]
+            refusal = litellm.BadRequestError(
+                message="Request field tool_choice cannot force a tool while thinking is enabled. Use auto or disable thinking.",
+                model="fixture", llm_provider="openai",
+            )
+
+            async def main():
+                calls = []
+
+                async def provider(**kwargs):
+                    calls.append(kwargs)
+                    if kwargs["tool_choice"] != "auto" or retry_fails:
+                        raise refusal
+                    return {"ok": True}
+
+                with patch.object(litellm, "acompletion", provider):
+                    for choice in ("required", {"type": "function", "function": {"name": "inspect"}}):
+                        for retry_fails in (False, True):
+                            calls.clear()
+                            try:
+                                result = await router.acompletion(
+                                    model="probe", messages=[{"role": "user", "content": "inspect"}],
+                                    tools=tools, tool_choice=choice, reasoning_effort="high",
+                                )
+                            except Exception:
+                                assert retry_fails, calls
+                            else:
+                                assert not retry_fails and result.get("ok") is True, result
+                            assert [call["tool_choice"] for call in calls] == [choice, "auto"], calls
+                            assert all(call["model_info"]["id"] == "primary" for call in calls), calls
+                            assert calls[1]["tools"] == tools, calls[1]
+                            assert calls[1]["reasoning_effort"] == "high", calls[1]
+
+            asyncio.run(main())
+        ''')
+
     def test_responses_wait_through_an_all_route_network_outage(self) -> None:
         self.run_router_probe('''
             import asyncio

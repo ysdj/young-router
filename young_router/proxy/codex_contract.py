@@ -391,7 +391,7 @@ def _deepseek_tool_choice_retry_kwargs(
     return updated
 
 
-async def _call_with_deepseek_tool_choice(
+async def _call_with_tool_choice_compat(
     call: Any, request_kwargs: dict, call_type: Any = None, *, prepare_retry: Any = None
 ) -> Any:
     """Repair a rejected combination before any upstream response is delivered."""
@@ -420,12 +420,20 @@ async def _call_with_deepseek_tool_choice(
         if failed_request is None:
             raise
         retry = _deepseek_tool_choice_retry_kwargs(exc, failed_request, call_type)
+        retry_event = "deepseek_forced_tool_choice_repaired"
+        if retry is None and call_type == "acompletion":
+            from .responses_execution import _forced_tool_choice_auto_retry_kwargs
+
+            retry = _forced_tool_choice_auto_retry_kwargs(
+                exc, failed_request, request_kwargs
+            )
+            retry_event = "forced_tool_choice_auto_retry_start"
         if retry is None:
             raise
         from . import trace as _trace_module
 
         _trace_module._request_route_trace(
-            "deepseek_forced_tool_choice_repaired", retry, automatic=True
+            retry_event, retry, automatic=True, include_route_identity=True
         )
         return await call(**retry)
 

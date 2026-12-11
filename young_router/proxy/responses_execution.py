@@ -1606,7 +1606,7 @@ def _wrap_generic_function_for_deployment_failover(
             # turn instead of handing it to whichever sibling accepts the
             # history.
             return await _reasoning_replay_module.call_with_replay_repair(
-                lambda: _codex_contract_module._call_with_deepseek_tool_choice(
+                lambda: _codex_contract_module._call_with_tool_choice_compat(
                     call_deployment, dispatch_kwargs
                 ),
                 dispatch_kwargs,

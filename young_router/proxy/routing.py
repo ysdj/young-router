@@ -11854,6 +11854,7 @@ def _is_forced_tool_choice_unsupported_text(exception: Exception) -> bool:
         "not support",
         "does not support",
         "not allowed",
+        "cannot force a tool",
         "invalid",
         "不支持",
         "不允许",
@@ -11879,6 +11880,7 @@ def _is_forced_tool_choice_unsupported_text(exception: Exception) -> bool:
             "forced tool choice",
             "force tool choice",
             "forced choice",
+            "force a tool",
             "强制选择",
             "强制工具",
         )
@@ -12009,6 +12011,7 @@ def _is_thinking_tool_choice_unsupported_error(exception: Exception) -> bool:
             "does not support",
             "unsupported",
             "not allowed",
+            "cannot force a tool",
             "不支持",
             "不允许",
         )

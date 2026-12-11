@@ -88,6 +88,24 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             routing._RECOVERY_POLICY_ERROR,
         )
 
+    def test_cannot_force_a_tool_refusal_reaches_the_compatibility_retry(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        error = _tool_choice_error(
+            "Request field tool_choice cannot force a tool while thinking is enabled. "
+            "Use auto or disable thinking."
+        )
+        request = {**_route_request(), "tool_choice": "required"}
+
+        self.assertTrue(routing._is_thinking_tool_choice_unsupported_error(error))
+        self.assertTrue(routing._is_forced_tool_choice_unsupported_error(error, request))
+        self.assertTrue(routing._is_forced_tool_choice_auto_retry_error(error, request))
+        self.assertFalse(
+            routing._is_forced_tool_choice_auto_retry_error(
+                error, {**request, "tool_choice": "auto"}
+            )
+        )
+
     async def test_unresolved_official_wire_is_repaired_after_the_specific_refusal(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
@@ -109,7 +127,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
                 raise refusal
             return "tool call returned"
 
-        self.assertEqual("tool call returned", await contract._call_with_deepseek_tool_choice(upstream, request))
+        self.assertEqual("tool call returned", await contract._call_with_tool_choice_compat(upstream, request))
         self.assertEqual(["required", "auto"], [call["tool_choice"] for call in calls])
         self.assertNotIn("extra_body", calls[0])
         self.assertEqual({"type": "enabled"}, calls[1]["thinking"])
@@ -137,7 +155,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
         refusal = _tool_choice_error()
         refusal.request = types.SimpleNamespace(method="GET", url="https://litellm.ai")
         with self.assertRaises(_BadRequest) as error:
-            await contract._call_with_deepseek_tool_choice(upstream, request)
+            await contract._call_with_tool_choice_compat(upstream, request)
 
         self.assertIs(refusal, error.exception)
         self.assertEqual(["auto"], [call["tool_choice"] for call in calls])
@@ -167,7 +185,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             return "tool call returned"
 
         self.assertEqual(
-            "tool call returned", await contract._call_with_deepseek_tool_choice(upstream, request)
+            "tool call returned", await contract._call_with_tool_choice_compat(upstream, request)
         )
         self.assertEqual(["required", "auto"], [call["tool_choice"] for call in calls])
         self.assertEqual("high", calls[1]["reasoning_effort"])
@@ -187,7 +205,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             calls.append(kwargs)
             return "tool call returned"
 
-        self.assertEqual("tool call returned", await contract._call_with_deepseek_tool_choice(upstream, request))
+        self.assertEqual("tool call returned", await contract._call_with_tool_choice_compat(upstream, request))
         self.assertEqual(1, len(calls))
         self.assertEqual({"type": "auto"}, calls[0]["tool_choice"])
         self.assertEqual(request["thinking"], calls[0]["thinking"])
@@ -211,7 +229,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             return {**active, "litellm_params": {"model": "deepseek/fixture"}}
 
         self.assertEqual(
-            "ok", await contract._call_with_deepseek_tool_choice(upstream, request, prepare_retry=selected_route)
+            "ok", await contract._call_with_tool_choice_compat(upstream, request, prepare_retry=selected_route)
         )
         self.assertEqual(["required", "auto"], [call["tool_choice"] for call in calls])
         self.assertEqual("high", calls[1]["reasoning_effort"])
@@ -232,7 +250,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             calls.append(kwargs)
             return "ok"
 
-        self.assertEqual("ok", await contract._call_with_deepseek_tool_choice(upstream, request))
+        self.assertEqual("ok", await contract._call_with_tool_choice_compat(upstream, request))
         self.assertEqual(["required"], [call["tool_choice"] for call in calls])
 
     async def test_official_chat_preserves_native_thinking_in_wire_body(self) -> None:
@@ -251,7 +269,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             calls.append(kwargs)
             return "ok"
 
-        self.assertEqual("ok", await contract._call_with_deepseek_tool_choice(upstream, request))
+        self.assertEqual("ok", await contract._call_with_tool_choice_compat(upstream, request))
         self.assertEqual("auto", calls[0]["tool_choice"])
         self.assertEqual({"type": "enabled"}, calls[0]["thinking"])
         self.assertEqual({"thinking": {"type": "enabled"}, "temperature": 0.5}, calls[0]["extra_body"])
@@ -302,7 +320,7 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             return "ok"
 
         result = await replay.call_with_replay_repair(
-            lambda: contract._call_with_deepseek_tool_choice(upstream, request),
+            lambda: contract._call_with_tool_choice_compat(upstream, request),
             request,
         )
 

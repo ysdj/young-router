@@ -1776,7 +1776,7 @@ def _install_selected_deployment_marker_patch() -> None:
 
             response = await _reasoning_replay_module.call_with_replay_repair(
                 lambda: (
-                    _codex_contract_module._call_with_deepseek_tool_choice(
+                    _codex_contract_module._call_with_tool_choice_compat(
                         dispatch, kwargs, "acompletion", prepare_retry=prepare_chat_retry
                     )
                     if getattr(original_function, "__name__", "") == "_acompletion"
@@ -2913,7 +2913,7 @@ def _install_rust_dispatch_patch() -> None:
 
             if op == "acompletion":
                 response = await _reasoning_replay_module.call_with_replay_repair(
-                    lambda: _codex_contract_module._call_with_deepseek_tool_choice(
+                    lambda: _codex_contract_module._call_with_tool_choice_compat(
                         compatible_call, kwargs, op
                     ),
                     kwargs,
