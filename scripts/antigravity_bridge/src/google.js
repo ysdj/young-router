@@ -5,6 +5,7 @@
 const https = require('node:https');
 
 const HOST = 'daily-cloudcode-pa.googleapis.com';
+const DEBUG = process.env.ANTIGRAVITY_BRIDGE_DEBUG === '1';
 const PASS_HEADERS = new Set([
   'authorization',
   'cookie',
@@ -57,10 +58,19 @@ function fetchCatalog(headers) {
 
 function proxyGoogle(req, res, body) {
   const headers = forwardedHeaders(req.headers);
+  if (DEBUG) console.error('[bridge] google-request', req.method, req.url);
   const request = https.request(
     new URL(`https://${HOST}${req.url}`),
     { method: req.method, headers, timeout: 30000 },
     upstream => {
+      if (DEBUG) {
+        const chunks = [];
+        upstream.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        upstream.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          console.error('[bridge] google-response', req.url, upstream.statusCode, text.length, text.slice(0, 500));
+        });
+      }
       res.writeHead(upstream.statusCode || 502, {
         'content-type': upstream.headers['content-type'] || 'application/json',
         'cache-control': 'no-store',

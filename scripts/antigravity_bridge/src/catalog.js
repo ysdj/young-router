@@ -8,6 +8,9 @@
  * the picker and generation resolve the same row without a second registry.
  */
 
+const fs = require('node:fs');
+const path = require('node:path');
+
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const LEVEL_NAMES = {
   low: 'Low',
@@ -18,6 +21,9 @@ const LEVEL_NAMES = {
 };
 const CHECKPOINT_DEFAULT = 50000;
 const CHECKPOINT_RESERVE = 1024;
+const PLACEHOLDER_CAPACITY = 651;
+const PLACEHOLDER_START = 100;
+const IDENTITY_FILE = 'custom_model_identities.json';
 
 const MIME_TYPES = {
   'image/png': true,
@@ -78,7 +84,54 @@ function catalogModelSlug(row, rows) {
 }
 
 function placeholder(index) {
-  return `MODEL_PLACEHOLDER_M${1000 + index}`;
+  return `MODEL_PLACEHOLDER_M${index}`;
+}
+
+function readIdentityAssignments(dataDirectory) {
+  const assignments = new Map();
+  const reserved = new Set();
+  if (!dataDirectory) return { assignments, reserved };
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(dataDirectory, IDENTITY_FILE), 'utf8'));
+    if (state?.version !== 1) return { assignments, reserved };
+    for (const [name, value] of Object.entries(state.assignments || {})) {
+      if (typeof name === 'string' && Number.isInteger(value) && value >= 0 && value < PLACEHOLDER_CAPACITY) {
+        assignments.set(name, value);
+      }
+    }
+    for (const value of Array.isArray(state.reserved) ? state.reserved : []) {
+      if (Number.isInteger(value) && value >= 0 && value < PLACEHOLDER_CAPACITY) reserved.add(value);
+    }
+  } catch {
+    /* A missing or unreadable identity file keeps this bridge usable. */
+  }
+  return { assignments, reserved };
+}
+
+function allocatePlaceholders(rows, identity) {
+  const assigned = identity.assignments;
+  const used = new Set(identity.reserved);
+  for (const row of rows) {
+    const value = assigned.get(row.name);
+    if (value !== undefined) used.add(value);
+  }
+  const result = new Map();
+  for (const row of [...rows].sort((left, right) => String(left.name).localeCompare(String(right.name)))) {
+    let index = assigned.get(row.name);
+    if (index === undefined || identity.reserved.has(index) || [...result.values()].includes(index)) {
+      index = undefined;
+      for (let offset = 0; offset < PLACEHOLDER_CAPACITY; offset++) {
+        const candidate = (PLACEHOLDER_START + offset) % PLACEHOLDER_CAPACITY;
+        if (!used.has(candidate) && ![...result.values()].includes(candidate)) {
+          index = candidate;
+          break;
+        }
+      }
+    }
+    if (index === undefined) continue;
+    result.set(row.name, index);
+  }
+  return result;
 }
 
 function checkpoint(row) {
@@ -105,11 +158,12 @@ function modelEntry(row, index) {
     supportsVideo: false,
     supportedMimeTypes: MIME_TYPES,
     recommended: true,
+    quotaInfo: { remainingFraction: 1 },
     maxTokens: Number(row.contextWindow) || 128000,
     maxOutputTokens: Number(row.maxOutputTokens) || 8192,
     tokenizerType: 'LLAMA_WITH_SPECIAL',
     model: placeholder(index),
-    apiProvider: 'API_PROVIDER_OPENAI_RESPONSES_VERTEX',
+    apiProvider: 'API_PROVIDER_GOOGLE_GEMINI',
     modelProvider: 'MODEL_PROVIDER_GOOGLE',
   };
   const experiment = checkpoint(row);
@@ -123,7 +177,9 @@ function modelEntry(row, index) {
   return entry;
 }
 
-function buildLocalCatalog(rows) {
+function buildLocalCatalog(rows, dataDirectory) {
+  const identity = readIdentityAssignments(dataDirectory);
+  const placeholders = allocatePlaceholders(rows, identity);
   const models = {};
   const groupedModels = {};
   const groups = new Map();
@@ -136,7 +192,7 @@ function buildLocalCatalog(rows) {
     const id = catalogModelSlug(row, rows);
     const family = familyOf(row);
     const level = levelOf(row);
-    const entry = modelEntry(row, index);
+    const entry = modelEntry(row, placeholders.get(row.name) ?? index);
     models[id] = entry;
     modelIds.push(id);
     byId.set(id, row);
@@ -173,37 +229,39 @@ function buildLocalCatalog(rows) {
 
 function mergeCatalog(local, remote) {
   if (!remote || typeof remote !== 'object') return local;
-  const catalog = {
+  const localIds = local.agentModelSorts.flatMap(sort => sort.groups.flatMap(group => group.modelIds || []));
+  const remoteSorts = Array.isArray(remote.agentModelSorts) ? remote.agentModelSorts : [];
+  const sorts = remoteSorts.length
+    ? remoteSorts.map(sort => ({
+        ...sort,
+        groups: Array.isArray(sort.groups) ? sort.groups.map(group => ({ ...group, modelIds: [...(group.modelIds || [])] })) : [],
+      }))
+    : local.agentModelSorts.map(sort => ({ ...sort, groups: sort.groups.map(group => ({ ...group, modelIds: [...group.modelIds] })) }));
+  if (sorts.length) {
+    if (!sorts[0].groups.length) sorts[0].groups.push({ modelIds: [] });
+    const first = sorts[0].groups[0];
+    first.modelIds = [...new Set([...(first.modelIds || []), ...localIds])];
+  }
+  return {
     models: { ...local.models, ...(remote.models && typeof remote.models === 'object' ? remote.models : {}) },
     groupedModels: {
       ...local.groupedModels,
       ...(remote.groupedModels && typeof remote.groupedModels === 'object' ? remote.groupedModels : {}),
     },
-    agentModelSorts: local.agentModelSorts.map(sort => ({ ...sort, groups: sort.groups.map(group => ({ ...group, modelIds: [...group.modelIds] })) })),
+    agentModelSorts: sorts,
     byId: local.byId,
     byName: local.byName,
     byPlaceholder: local.byPlaceholder,
   };
-  const remoteSorts = Array.isArray(remote.agentModelSorts) ? remote.agentModelSorts : [];
-  if (remoteSorts.length) {
-    const target = catalog.agentModelSorts[0];
-    for (const sort of remoteSorts) {
-      for (const group of Array.isArray(sort.groups) ? sort.groups : []) {
-        const ids = Array.isArray(group.modelIds) ? group.modelIds : [];
-        target.groups.push({ ...group, modelIds: [...ids] });
-      }
-    }
-  }
-  return catalog;
 }
 
 function isLevel(value) {
   return LEVELS.includes(value);
 }
 
-function resolveConfiguredSubagentModel(rows, model) {
+function resolveConfiguredSubagentModel(rows, model, dataDirectory) {
   if (!Array.isArray(rows) || typeof model !== 'string' || model === '') return undefined;
-  const local = buildLocalCatalog(rows);
+  const local = buildLocalCatalog(rows, dataDirectory);
   if (local.byId.has(model)) return local.byId.get(model);
   if (local.byName.has(model)) return local.byName.get(model);
   if (local.byPlaceholder.has(model)) return local.byPlaceholder.get(model);

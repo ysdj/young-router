@@ -24,6 +24,11 @@ const { fetchCatalog, proxyGoogle } = require('./google');
 const MAX_BODY = 64 * 1024 * 1024;
 const SERVICE_NAME = 'antigravity-model-proxy';
 const INTERIM_DELAY = 300;
+const DEBUG = process.env.ANTIGRAVITY_BRIDGE_DEBUG === '1';
+
+function debug(...parts) {
+  if (DEBUG) console.error('[bridge]', ...parts);
+}
 
 function json(res, status, value) {
   const body = JSON.stringify(value);
@@ -135,7 +140,7 @@ function readHttpError(response, chunks) {
 function streamGeneration(req, res, requestBody, options) {
   const model = requestBody?.model;
   const rows = readRows(options.dataDirectory);
-  const row = resolveConfiguredSubagentModel(rows, model);
+  const row = resolveConfiguredSubagentModel(rows, model, options.dataDirectory);
   if (!row) {
     json(res, 404, geminiError(404, `Unknown managed model: ${model || '(missing)'}`));
     return;
@@ -347,13 +352,23 @@ function streamGeneration(req, res, requestBody, options) {
 
 async function handleCatalog(req, res, dataDirectory) {
   const rows = readRows(dataDirectory);
-  const local = buildLocalCatalog(rows);
+  const local = buildLocalCatalog(rows, dataDirectory);
   const remote = await fetchCatalog(req.headers);
-  json(res, 200, mergeCatalog(local, remote));
+  const response = mergeCatalog(local, remote);
+  debug('catalog', {
+    rows: rows.length,
+    local: Object.keys(local.models).length,
+    remote: remote ? Object.keys(remote.models || {}).length : 0,
+    total: Object.keys(response.models).length,
+    sorts: response.agentModelSorts.length,
+  });
+  debug('catalog-response', JSON.stringify(response).slice(0, 3000));
+  debug('catalog-remote', remote ? JSON.stringify(remote).slice(0, 3000) : 'none');
+  json(res, 200, response);
 }
 
-function handleModels(res, rows) {
-  const catalog = buildLocalCatalog(rows);
+function handleModels(res, rows, dataDirectory) {
+  const catalog = buildLocalCatalog(rows, dataDirectory);
   json(res, 200, {
     models: Object.entries(catalog.models).map(([id, entry]) => ({
       name: catalog.byId.get(id)?.name || `models/${id}`,
@@ -375,6 +390,7 @@ async function startStandaloneService(options) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      debug('request', req.method, req.url);
       if (req.url === '/_addon/health') {
         if (!equalToken(req.headers.authorization, options.token)) return json(res, 401, { error: 'Unauthorized' });
         return json(res, 200, { service: SERVICE_NAME, instance: options.instance, pid: process.pid, port: actualPort });
@@ -391,7 +407,7 @@ async function startStandaloneService(options) {
         return await handleCatalog(req, res, dataDirectory);
       }
       if (req.url?.startsWith('/v1beta/models') && req.method === 'GET' && !req.url.includes(':streamGenerateContent')) {
-        return handleModels(res, readRows(dataDirectory));
+        return handleModels(res, readRows(dataDirectory), dataDirectory);
       }
       const countMatch = req.url?.match(/^\/v1beta\/(.+):countTokens(?:\?.*)?$/);
       if (countMatch && req.method === 'POST') {
@@ -415,8 +431,8 @@ async function startStandaloneService(options) {
         const text = JSON.stringify(body || {});
         return json(res, 200, { totalTokens: Math.ceil(Buffer.byteLength(text) / 4) });
       }
-      if (req.url?.startsWith('/v1internal:') && req.method === 'POST') {
-        const body = await readBody(req);
+      if (req.url?.startsWith('/v1internal:') || req.url?.startsWith('/v1internal/')) {
+        const body = req.method === 'GET' || req.method === 'HEAD' ? Buffer.alloc(0) : await readBody(req);
         const upstream = proxyGoogle(req, res, body);
         requests.add(upstream);
         upstream.on('close', () => requests.delete(upstream));

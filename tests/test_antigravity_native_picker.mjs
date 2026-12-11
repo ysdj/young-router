@@ -16,7 +16,7 @@ const runtime = process.env.ANTIGRAVITY_BRIDGE_TEST_ROOT
   ?? fileURLToPath(new URL('../young_router/adapters/antigravity-proxy/', import.meta.url));
 const load = createRequire(path.join(runtime, 'package.json'));
 const { startStandaloneService } = load('./dist/standaloneService.js');
-const { catalogModelSlug, resolveConfiguredSubagentModel } = load('./dist/catalog.js');
+const { buildLocalCatalog, catalogModelSlug, resolveConfiguredSubagentModel } = load('./dist/catalog.js');
 const { mapGeminiToOpenAI } = load('./dist/translate.js');
 
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -140,6 +140,26 @@ test('the catalog serves managed rows, effort groups, experiments and Google ven
     });
   } finally {
     await new Promise(resolve => fixture.close(resolve));
+  }
+});
+
+test('saved native identities keep an open selection on the same placeholder', async t => {
+  const rows = [
+    fixtureRow({ name: 'models/saved-low', externalModelName: 'saved', effortGroup: 'saved', reasoningEffort: 'low' }),
+    fixtureRow({ name: 'models/saved-high', externalModelName: 'saved', effortGroup: 'saved', reasoningEffort: 'high' }),
+  ];
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yr-agy-identity-'));
+  try {
+    await fs.writeFile(
+      path.join(dir, 'custom_model_identities.json'),
+      JSON.stringify({ version: 1, assignments: { 'models/saved-low': 445, 'models/saved-high': 493 }, reserved: [322] }),
+    );
+    const catalog = buildLocalCatalog(rows, dir);
+    assert.equal(catalog.models['custom-saved-low'].model, 'MODEL_PLACEHOLDER_M445');
+    assert.equal(catalog.models['custom-saved-high'].model, 'MODEL_PLACEHOLDER_M493');
+    assert.equal(resolveConfiguredSubagentModel(rows, 'MODEL_PLACEHOLDER_M493', dir).reasoningEffort, 'high');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });
 

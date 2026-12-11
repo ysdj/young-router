@@ -10,8 +10,11 @@ It is intentionally small and dependency-free:
 
 - `src/config.js` reads `custom_models.json`, keeps only `youngRouter: true`
   rows, and decrypts their local AES-GCM router key.
-- `src/catalog.js` builds placeholders, family/effort groups, checkpoint
-  experiments, and the catalog merged with Google's optional native entries.
+- `src/catalog.js` reuses the saved `custom_model_identities.json` placeholder
+  assignments (so an open conversation keeps its selection), builds family and
+  effort groups plus checkpoint experiments, and attaches managed IDs to the
+  first group of Google's recommended model sort. Without that sort attachment
+  the native picker can show an empty list even when `models` is populated.
 - `src/translate.js` maps Gemini contents, tools, tool results, images,
   system instructions, and generation settings to Chat Completions.
 - `src/router.js` opens the managed route and marks the request as an
@@ -40,3 +43,6 @@ packages or compile TypeScript.
 `tests/test_antigravity_native_picker.mjs` runs the built service against a
 loopback fixture. Point `ANTIGRAVITY_BRIDGE_TEST_ROOT` at the output directory
 when it is not the default `young_router/adapters/antigravity-proxy`.
+
+Set `ANTIGRAVITY_BRIDGE_DEBUG=1` on the launcher to log request shapes and
+catalog counts to the service log while diagnosing a native client.
