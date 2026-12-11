@@ -495,6 +495,44 @@ class ClaudeDesktopListingPatchTests(unittest.TestCase):
             [claude_desktop_alias("deepseek-v4.1-flash")], [row["id"] for row in rows]
         )
 
+    def test_the_desktop_view_never_reads_the_canonical_capabilities(self) -> None:
+        # Claude Desktop derives its effort ladder from the alias family; the
+        # Anthropic capabilities block belongs to the canonical listing and
+        # must not even be resolved for this view.
+        token = claude_desktop_listing._VIEW_ACTIVE.set(True)
+        try:
+            with mock.patch.object(
+                claude_desktop_listing,
+                "_published_effort_levels",
+                side_effect=AssertionError("desktop view resolved capabilities"),
+            ), mock.patch.object(
+                claude_desktop_listing, "_route_is_generation", return_value=False
+            ):
+                rows = self.module.create_anthropic_model_list_response(
+                    [{"id": "grok-4.7", "object": "model"}]
+                )["data"]
+        finally:
+            claude_desktop_listing._VIEW_ACTIVE.reset(token)
+        self.assertNotIn("capabilities", rows[0])
+
+    def test_the_code_view_never_reads_the_canonical_capabilities(self) -> None:
+        # Claude Code's view keeps LiteLLM's compatibility ids and carries no
+        # canonical picker metadata; the capabilities block is equally out of
+        # scope and must not be resolved for it.
+        token = claude_desktop_listing._CODE_VIEW_ACTIVE.set(True)
+        try:
+            with mock.patch.object(
+                claude_desktop_listing,
+                "_published_effort_levels",
+                side_effect=AssertionError("code view resolved capabilities"),
+            ):
+                rows = self.module.create_anthropic_model_list_response(
+                    [{"id": "grok-4.7", "object": "model"}]
+                )["data"]
+        finally:
+            claude_desktop_listing._CODE_VIEW_ACTIVE.reset(token)
+        self.assertNotIn("capabilities", rows[0])
+
     def test_the_marker_publishes_the_desktop_view(self) -> None:
         token = claude_desktop_listing._VIEW_ACTIVE.set(True)
         try:
@@ -565,3 +603,97 @@ class PublishedWindowTests(unittest.TestCase):
         self.assertNotIn("behaves_as", rows[1])
         self.assertEqual("image", rows[2]["type"])
         self.assertNotIn("claude_alias", rows[2])
+
+
+class AnthropicCapabilityTests(unittest.TestCase):
+    """The canonical Anthropic answer states the route's thinking dial.
+
+    Messages-API clients (MiniMax Code, for one) read ``capabilities.effort``
+    and ``capabilities.thinking`` during discovery.  Pi's ``supported_efforts``
+    only exists on the OpenAI shape, so without this block those clients see a
+    plain chat model and hide the effort control the route actually serves.
+    """
+
+    LEVELS = {
+        "grok-4.7": ("low", "medium", "high", "xhigh"),
+        "claude-opus-5-5": ("none", "low", "medium", "high", "xhigh", "max"),
+    }
+
+    def setUp(self) -> None:
+        patcher = mock.patch.object(
+            claude_desktop_listing,
+            "_published_effort_levels",
+            side_effect=lambda name: self.LEVELS.get(name, ()),
+        )
+        self.addCleanup(patcher.stop)
+        patcher.start()
+
+    def test_effort_levels_and_the_disabled_step_are_published(self) -> None:
+        rows = claude_desktop_listing.with_anthropic_capabilities(
+            _response("grok-4.7")
+        )["data"]
+        capabilities = rows[0]["capabilities"]
+        self.assertTrue(capabilities["effort"]["supported"])
+        self.assertTrue(capabilities["effort"]["high"]["supported"])
+        self.assertFalse(capabilities["effort"]["max"]["supported"])
+        self.assertTrue(capabilities["thinking"]["types"]["enabled"]["supported"])
+        self.assertFalse(capabilities["thinking"]["types"]["disabled"]["supported"])
+
+    def test_a_disabled_step_is_not_an_extra_effort_key(self) -> None:
+        rows = claude_desktop_listing.with_anthropic_capabilities(
+            _response("claude-opus-5-5")
+        )["data"]
+        capabilities = rows[0]["capabilities"]
+        self.assertTrue(capabilities["effort"]["none"]["supported"])
+        self.assertTrue(capabilities["thinking"]["types"]["disabled"]["supported"])
+
+    def test_a_row_that_states_effort_keeps_its_own_object(self) -> None:
+        response = _response("grok-4.7")
+        stated = {"effort": {"supported": True, "custom": {"supported": True}}}
+        response["data"][0]["capabilities"] = {"effort": stated["effort"]}
+        rows = claude_desktop_listing.with_anthropic_capabilities(response)["data"]
+        self.assertEqual(stated["effort"], rows[0]["capabilities"]["effort"])
+
+    def test_a_generator_is_not_advertised_as_a_reasoning_model(self) -> None:
+        with mock.patch.object(
+            claude_desktop_listing, "_listing_row_serves_generation", return_value=True
+        ):
+            rows = claude_desktop_listing.with_anthropic_capabilities(
+                _response("gpt-image-2.6-flare")
+            )["data"]
+        self.assertNotIn("capabilities", rows[0])
+
+    def test_a_route_without_a_ladder_gets_no_capabilities(self) -> None:
+        rows = claude_desktop_listing.with_anthropic_capabilities(
+            _response("nobody-knows")
+        )["data"]
+        self.assertNotIn("capabilities", rows[0])
+
+    def test_the_canonical_listing_carries_the_capability_block(self) -> None:
+        from litellm.llms.anthropic import common_utils
+
+        claude_desktop_listing.install_patch()
+        with mock.patch.object(
+            claude_desktop_listing, "_public_context_window", return_value=None
+        ):
+            rows = common_utils.create_anthropic_model_list_response(
+                [{"id": "grok-4.7", "object": "model"}]
+            )["data"]
+        self.assertTrue(rows[0]["capabilities"]["effort"]["high"]["supported"])
+
+
+class PublishedEffortLevelTests(unittest.TestCase):
+    def test_codex_only_ultra_is_not_an_anthropic_effort(self) -> None:
+        from young_router.core.model_contexts import ReasoningCapability
+
+        registry = mock.Mock()
+        registry.catalog_reasoning_for.return_value = ReasoningCapability(
+            True, ("none", "low", "ultra"), "low"
+        )
+        with mock.patch(
+            "young_router.proxy.reasoning._reasoning_registry", return_value=registry
+        ):
+            self.assertEqual(
+                ("none", "low"),
+                claude_desktop_listing._published_effort_levels("grok-4.7"),
+            )

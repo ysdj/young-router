@@ -67,6 +67,20 @@ _ONE_MILLION: Final = 1_000_000
 #: ``ccd``.
 _CLAUDE_CODE_SELECTOR_SURFACES: Final = frozenset({"cc", "ccd", "ccr"})
 
+#: The keys Anthropic's model ``capabilities.effort`` object spells.  A level
+#: outside this set (this router's Codex-only ``ultra``) is not an Anthropic
+#: effort tier and is published nowhere on this shape.  The disabled step is
+#: ``capabilities.thinking.types.disabled``, not an extra effort key.
+_ANTHROPIC_EFFORT_KEYS: Final = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+
 #: The paths whose Anthropic-shaped answer this view rewrites.  The single-model
 #: lookup is not part of discovery and keeps the canonical id.
 _LISTING_PATHS: Final = frozenset({"/v1/models", "/models"})
@@ -372,6 +386,89 @@ def with_claude_picker_metadata(response: Mapping[str, object]) -> dict[str, obj
     return {**dict(response), "data": filled}
 
 
+def _published_effort_levels(name: str) -> tuple[str, ...]:
+    """The route's reasoning ladder in Anthropic's vocabulary.
+
+    ``catalog_reasoning_for`` is the same resolution the canonical OpenAI
+    listing publishes as ``supported_efforts`` and the request path clamps
+    against, so both shapes state one ladder.  An unreadable registry is no
+    observation, not a reason to advertise the full dial.
+    """
+
+    try:
+        from . import reasoning as _reasoning
+
+        capability = _reasoning._reasoning_registry().catalog_reasoning_for(name)
+    except Exception:
+        return ()
+    return tuple(
+        level for level in capability.supported_levels if level in _ANTHROPIC_EFFORT_KEYS
+    )
+
+
+def with_anthropic_capabilities(response: Mapping[str, object]) -> dict[str, object]:
+    """Publish the reasoning dial in Anthropic's ``capabilities`` shape.
+
+    Anthropic-shaped discovery reads ``capabilities.effort`` and
+    ``capabilities.thinking``; ``supported_efforts`` is Pi's spelling and only
+    exists on the OpenAI-compatible listing.  A client that speaks the Messages
+    API (MiniMax Code, for one) therefore discovered every route here as a plain
+    chat model and hid its thinking control, even though this proxy maps the
+    levels.  The ladder is the same one the OpenAI shape publishes, so a route
+    cannot offer one set of tiers to Pi and another to an Anthropic client.
+
+    A row that already states an ``effort`` object keeps it: that is the
+    provider's own claim about its route, and this view only fills what would
+    otherwise be no observation at all.  Generators are skipped because their
+    catalog entry can fall back to the generic ladder and would otherwise be
+    advertised as reasoning chat models.
+    """
+
+    rows = response.get("data")
+    if not isinstance(rows, list):
+        return dict(response)
+    filled: list[object] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            filled.append(row)
+            continue
+        current = dict(row)
+        model_id = current.get("id")
+        if (
+            not isinstance(model_id, str)
+            or not model_id.strip()
+            or _listing_row_serves_generation(current)
+        ):
+            filled.append(current)
+            continue
+        existing = current.get("capabilities")
+        capabilities = dict(existing) if isinstance(existing, Mapping) else {}
+        if isinstance(capabilities.get("effort"), Mapping):
+            filled.append(current)
+            continue
+        levels = _published_effort_levels(model_id)
+        if not levels:
+            filled.append(current)
+            continue
+        effort: dict[str, object] = {"supported": True}
+        for level in _ANTHROPIC_EFFORT_KEYS:
+            effort[level] = {"supported": level in levels}
+        capabilities["effort"] = effort
+        capabilities.setdefault(
+            "thinking",
+            {
+                "supported": True,
+                "types": {
+                    "enabled": {"supported": True},
+                    "disabled": {"supported": "none" in levels},
+                },
+            },
+        )
+        current["capabilities"] = capabilities
+        filled.append(current)
+    return {**dict(response), "data": filled}
+
+
 def desktop_model_rows(
     response: Mapping[str, object],
     display_names: Mapping[str, str] | None = None,
@@ -568,7 +665,11 @@ def install_patch() -> None:
             # metadata belongs to the generic listing the plugin reads, not to
             # the Claude Code view.
             return response
-        return with_claude_picker_metadata(response)
+        # The canonical Anthropic answer is also the discovery source for
+        # Messages-API clients that are not Claude apps; they read the
+        # reasoning ladder from ``capabilities``, not from Pi's
+        # ``supported_efforts`` key.
+        return with_anthropic_capabilities(with_claude_picker_metadata(response))
 
     setattr(patched, _PATCH_ATTR, True)
     setattr(patched, "_original_create_anthropic_model_list_response", original)
@@ -670,6 +771,7 @@ __all__ = [
     "is_claude_desktop_client",
     "is_claude_listing_client",
     "register",
+    "with_anthropic_capabilities",
     "with_claude_picker_metadata",
     "with_published_windows",
 ]
