@@ -509,6 +509,7 @@ export const zhHans: Record<TranslationKey, string> = {
   "general.portHostStated": "端口由这台主机的服务自己声明（反向代理和健康检查都指向它）；要换端口，改的是那个服务的配置。",
   "general.apiKey": "API 密钥",
   "general.apiKeyPlaceholder": "输入代理 API 密钥",
+  "general.apiKeyHostStated": "代理密钥由这台主机自己声明；在这里更换后代理会重启，已连接的客户端要改用新密钥。",
   "general.webPage": "网页",
   "general.webPageHint": "在本机浏览器打开下面的地址，用这个密钥登录。无需单独安装。",
   "general.webKey": "网页密钥",

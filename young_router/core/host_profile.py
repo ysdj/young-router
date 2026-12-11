@@ -65,14 +65,26 @@ def active() -> bool:
     return os.environ.get(PROFILE_ENV, "").strip().lower() == GATEWAY
 
 
+def stated_key_path() -> Path | None:
+    """The file this host was told to keep its proxy key in, if any.
+
+    The path is the host's statement of ownership, not a second copy of the
+    key: General's field writes this file when it replaces the key, so a host
+    with no stated path keeps editing the shared document.
+    """
+
+    configured = os.environ.get(PROXY_KEY_ENV, "").strip()
+    return Path(configured).expanduser() if configured else None
+
+
 def stated_key() -> str:
     """The key this host states for itself, or ``""`` when it states none."""
 
-    configured = os.environ.get(PROXY_KEY_ENV, "").strip()
-    if not configured:
+    path = stated_key_path()
+    if path is None:
         return ""
     try:
-        text = Path(configured).expanduser().read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
     except OSError:
         return ""
     stripped = text.strip()
@@ -228,4 +240,5 @@ __all__ = [
     "effective_master_key",
     "reachable",
     "stated_key",
+    "stated_key_path",
 ]

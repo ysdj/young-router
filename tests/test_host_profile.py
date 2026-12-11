@@ -187,6 +187,10 @@ class HostProfileProjectionTests(unittest.TestCase):
                 clear=True,
             ):
                 self.assertEqual("sk-lv-stated", host_profile.effective_master_key("sk-published"))
+                # The pane writes the file this path names, so the statement
+                # has to be readable as a path and not only as a value.
+                self.assertEqual(key_file, host_profile.stated_key_path())
+            self.assertIsNone(host_profile.stated_key_path())
             # A desktop keeps the document's key: nothing overrides it there.
             with mock.patch.dict("os.environ", {host_profile.PROXY_KEY_ENV: str(key_file)}, clear=True):
                 self.assertEqual("sk-published", host_profile.effective_master_key("sk-published"))

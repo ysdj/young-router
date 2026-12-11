@@ -375,12 +375,19 @@ class RuntimeSettingsDomain:
         # what an Apply compares against, exactly like this file's own baseline.
         # The document is the one this Core was told to serve, so a Core run
         # against a copy never edits the configuration the native app is using.
+        # A gateway states its own key in the file ``host_profile`` names, and
+        # that file -- not this document -- is what this field then owns.
         self.master_key_path: Path = (
             Path(config_path).expanduser() if config_path else _default_provider_config_path()
         )
         self._master_key: str = DEFAULT_MASTER_KEY
         self._master_key_bytes: bytes | None = None
         self._master_key_draft: str = DEFAULT_MASTER_KEY
+        # A host that states its own key keeps it in the file that host names,
+        # not in the shared document: the pane reads and replaces that file, so
+        # a key shown here is the one this proxy actually accepts.
+        self._master_key_host_path: Path | None = None
+        self._master_key_host_stated = False
         # Read by Core right after this domain's Apply: the proxy authenticates
         # with that key, so a commit that changed it needs a replaced process
         # rather than the rolling reload a document change takes.
@@ -430,10 +437,21 @@ class RuntimeSettingsDomain:
             baseline = _file_bytes(self.settings_path)
             values = read_settings_file(self.settings_path, specs)
             values = self._canonicalize_dsh_values(values)
-            key_baseline = _file_bytes(self.master_key_path)
-            key = master_key_from_document(
-                key_baseline.decode("utf-8", "replace") if key_baseline is not None else ""
-            )
+            document_baseline = _file_bytes(self.master_key_path)
+            host_path = host_profile.stated_key_path() if host_profile.active() else None
+            host_key = host_profile.stated_key() if host_path is not None else ""
+            if host_path is not None and host_key:
+                # The proxy is handed this file's key (``host_profile.document``),
+                # so this is the credential a client of this host presents --
+                # the shared document's line belongs to another machine.
+                key = host_key
+                key_baseline = _file_bytes(host_path)
+            else:
+                host_path = None
+                key_baseline = document_baseline
+                key = master_key_from_document(
+                    document_baseline.decode("utf-8", "replace") if document_baseline is not None else ""
+                )
         except DomainError:
             raise
         except Exception as exc:
@@ -441,6 +459,8 @@ class RuntimeSettingsDomain:
         self._metadata = metadata
         self._master_key = key
         self._master_key_bytes = key_baseline
+        self._master_key_host_path = host_path
+        self._master_key_host_stated = host_path is not None
         return specs, values, baseline
 
     @staticmethod
@@ -546,6 +566,9 @@ class RuntimeSettingsDomain:
             "settings": fields,
             "values": values,
             "raw_editor_available": True,
+            # The pane says whose key the field states.  A host that states one
+            # owns it; the shared document's line cannot replace it.
+            "master_key_host_stated": self._master_key_host_stated,
         }
 
     def draft_state(self) -> object:
@@ -587,6 +610,8 @@ class RuntimeSettingsDomain:
             "master_key": self._master_key,
             "master_key_bytes": self._master_key_bytes,
             "master_key_draft": self._master_key_draft,
+            "master_key_host_path": str(self._master_key_host_path) if self._master_key_host_path is not None else None,
+            "master_key_host_stated": self._master_key_host_stated,
             "last_apply_master_key_changed": self._last_apply_master_key_changed,
             "revision": self.revision,
         }
@@ -601,6 +626,9 @@ class RuntimeSettingsDomain:
         self._master_key = str(checkpoint["master_key"])
         self._master_key_bytes = checkpoint["master_key_bytes"]  # type: ignore[assignment]
         self._master_key_draft = str(checkpoint["master_key_draft"])
+        host_path = checkpoint.get("master_key_host_path")
+        self._master_key_host_path = Path(str(host_path)) if isinstance(host_path, str) and host_path else None
+        self._master_key_host_stated = bool(checkpoint.get("master_key_host_stated", False))
         self._last_apply_master_key_changed = bool(checkpoint["last_apply_master_key_changed"])
         self.revision = int(checkpoint["revision"])  # type: ignore[arg-type]
 
@@ -919,14 +947,18 @@ class RuntimeSettingsDomain:
         return self._last_apply_master_key_changed
 
     def _write_master_key(self) -> None:
-        """Replace ``general_settings.master_key`` in the live document.
+        """Replace the one key this proxy accepts.
 
-        The document is shared with the provider editor, which writes its own
-        sections from the copy its draft loaded.  This write therefore owns one
-        line: it re-reads the file, refuses when the key it states moved, and
-        leaves every other byte this domain did not write alone.
+        A host that states its own key keeps it outside the shared document, so
+        that file is the one written there; every other installation owns the
+        key's line in ``config.yaml``.  The two writes share one rule: re-read
+        what this draft was based on, refuse when it moved, and leave every
+        byte this field did not write alone.
         """
 
+        if self._master_key_host_path is not None:
+            self._write_host_master_key(self._master_key_host_path)
+            return
         if self._master_key_bytes is None:
             # A key needs a document to live in: with no provider
             # configuration there is no proxy to hand any key to.
@@ -957,22 +989,63 @@ class RuntimeSettingsDomain:
         except PersistenceError as exc:
             raise DomainError(safe_exception_message(exc)) from None
 
+    def _write_host_master_key(self, path: Path) -> None:
+        """Replace the key file this host says its own proxy accepts.
+
+        The file is the host's, not this document's: a staged key that only
+        reached ``config.yaml`` would leave every client refused by a proxy
+        still started with the mounted value.  The value is written with the
+        file's own private mode and read back before it counts, exactly like the
+        document branch above.
+        """
+
+        if not master_key_is_valid(self._master_key_draft):
+            raise DomainError("The API key contains unsupported characters")
+        # The same first-line reading every reader of this file uses
+        # (``host_profile.stated_key``): a trailing newline is what a text file
+        # carries, and nothing else in the file is a key.
+        try:
+            current = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DomainError(safe_exception_message(exc)) from None
+        current_line = current.strip().splitlines()[0].strip() if current.strip() else ""
+        if current_line != self._master_key:
+            raise DomainError("The gateway API key changed on disk; reload and try again")
+        try:
+            atomic_write_text(path, f"{self._master_key_draft}\n", mode=0o600)
+        except PersistenceError as exc:
+            raise DomainError(safe_exception_message(exc)) from None
+        try:
+            written = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DomainError(safe_exception_message(exc)) from None
+        written_line = written.strip().splitlines()[0].strip() if written.strip() else ""
+        if written_line != self._master_key_draft:
+            raise DomainError("The gateway API key could not be written")
+
     def external_disk_state(self) -> dict[str, bool]:
         """Compare both sources with the bytes this draft was read from.
 
-        The proxy key lives in the provider document, and an edit made to that
-        file in an editor is as much a change this pane must report as an edit
-        to the settings file: the pane states the key, so it has to notice when
-        the key it states is no longer the one on disk.
+        The proxy key lives in the provider document -- or, on a host that
+        states its own, in that host's key file -- and an edit made there in an
+        editor is as much a change this pane must report as an edit to the
+        settings file: the pane states the key, so it has to notice when the
+        key it states is no longer the one on disk.
         """
 
         current = _file_bytes(self.settings_path)
-        key_current = _file_bytes(self.master_key_path)
         key_moved = False
-        if key_current != self._master_key_bytes:
-            # A document that existed when this draft loaded and is gone now
-            # no longer states the key this pane shows.
-            key_moved = key_current is None or master_key_from_document(key_current.decode("utf-8", "replace")) != self._master_key
+        if self._master_key_host_path is not None:
+            host_current = _file_bytes(self._master_key_host_path)
+            host_text = host_current.decode("utf-8", "replace").strip() if host_current is not None else ""
+            host_key = host_text.splitlines()[0].strip() if host_text else ""
+            key_moved = host_key != self._master_key
+        else:
+            key_current = _file_bytes(self.master_key_path)
+            if key_current != self._master_key_bytes:
+                # A document that existed when this draft loaded and is gone now
+                # no longer states the key this pane shows.
+                key_moved = key_current is None or master_key_from_document(key_current.decode("utf-8", "replace")) != self._master_key
         return {
             "changed": current != self._baseline_bytes or key_moved,
             "exists": current is not None,
@@ -992,7 +1065,11 @@ class RuntimeSettingsDomain:
         """Accept current disk bytes as Apply's baseline without losing the draft."""
 
         self._baseline_bytes = _file_bytes(self.settings_path)
-        self._master_key_bytes = _file_bytes(self.master_key_path)
+        self._master_key_bytes = (
+            _file_bytes(self._master_key_host_path)
+            if self._master_key_host_path is not None
+            else _file_bytes(self.master_key_path)
+        )
         self.revision += 1
         return self.snapshot()
 

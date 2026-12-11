@@ -26,6 +26,7 @@ from young_router.core.domains.runtime import (
     master_key_in_document,
 )
 from young_router.core.service import CoreStore
+from young_router.core import host_profile
 
 
 DOCUMENT = """\
@@ -227,6 +228,95 @@ class GeneralApiKeyDomainTests(unittest.TestCase):
 
         self.assertNotIn("sk-never-in-a-snapshot", rendered)
         self.assertNotIn("sk-young-router", rendered)
+
+
+class GeneralApiKeyHostProfileTests(unittest.TestCase):
+    """A gateway's field states the key its own proxy accepts.
+
+    The shared document travels over WebDAV and its ``master_key`` is another
+    machine's line; the proxy on this host is handed the mounted key file
+    instead.  The pane therefore reads that file, and a key typed there replaces
+    it -- writing the document would change a value no client of this host ever
+    presents.
+    """
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+        self.root = Path(self._directory.name)
+        self.config = self.root / "config.yaml"
+        self.config.write_text(textwrap.dedent(DOCUMENT), encoding="utf-8")
+        self.key_file = self.root / "gateway-master-key"
+        self.key_file.write_text("sk-lv-stated\n", encoding="utf-8")
+        self.key_file.chmod(0o600)
+        patcher = unittest.mock.patch.dict(
+            "os.environ",
+            {
+                host_profile.PROFILE_ENV: host_profile.GATEWAY,
+                host_profile.PROXY_KEY_ENV: str(self.key_file),
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.domain = RuntimeSettingsDomain(self.root / "runtime-settings.env")
+        self.domain.master_key_path = self.config
+        self.domain.reload()
+
+    def tearDown(self) -> None:
+        self._directory.cleanup()
+
+    def test_the_field_reads_the_hosts_key_not_the_documents(self) -> None:
+        self.assertEqual(
+            self.domain.trusted_secret_value("setting", MASTER_KEY_SETTING),
+            "sk-lv-stated",
+        )
+        snapshot = self.domain.snapshot()
+        self.assertIs(True, snapshot["master_key_host_stated"])
+        # The status is not the credential: no snapshot carries either key.
+        self.assertNotIn("sk-lv-stated", repr(snapshot))
+        self.assertNotIn("sk-young-router", repr(snapshot))
+
+    def test_replacing_it_writes_the_hosts_file_and_leaves_the_document(self) -> None:
+        before = self.config.read_bytes()
+
+        self.domain.stage_secret("setting", MASTER_KEY_SETTING, "sk-lv-replacement")
+        self.assertFalse(self.domain.external_disk_state()["changed"])
+        applied = self.domain.apply()
+
+        self.assertTrue(applied["master_key_changed"])
+        self.assertEqual(self.key_file.read_text(encoding="utf-8"), "sk-lv-replacement\n")
+        self.assertEqual(self.config.read_bytes(), before)
+        # The host's credential stays owner-only, and it stays rewritable by
+        # that owner, so the next replacement does not need a host-side chmod.
+        self.assertEqual(self.key_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(
+            self.domain.trusted_secret_value("setting", MASTER_KEY_SETTING),
+            "sk-lv-replacement",
+        )
+
+    def test_the_documents_key_is_not_this_fields_baseline(self) -> None:
+        """A desktop's pull rewrites its own line; it never moves this field."""
+
+        self.config.write_text(
+            self.config.read_text(encoding="utf-8").replace(
+                "master_key: sk-young-router", "master_key: sk-desktop-edited"
+            ),
+            encoding="utf-8",
+        )
+
+        self.assertFalse(self.domain.external_disk_state()["changed"])
+        self.assertEqual(
+            self.domain.trusted_secret_value("setting", MASTER_KEY_SETTING),
+            "sk-lv-stated",
+        )
+
+    def test_a_host_file_edited_elsewhere_is_reported_and_not_overwritten(self) -> None:
+        self.key_file.write_text("sk-lv-elsewhere\n", encoding="utf-8")
+
+        self.assertTrue(self.domain.external_disk_state()["changed"])
+        self.domain.stage_secret("setting", MASTER_KEY_SETTING, "sk-lv-replacement")
+        with self.assertRaisesRegex(Exception, "changed on disk"):
+            self.domain.apply()
+        self.assertEqual(self.key_file.read_text(encoding="utf-8"), "sk-lv-elsewhere\n")
 
 
 class GeneralApiKeyCoreTests(unittest.TestCase):

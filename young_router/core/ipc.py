@@ -2184,13 +2184,14 @@ class CoreIPCServer:
             if not hmac.compare_digest(capability.session_token, session_token):
                 raise CoreError("invalid_secret", "The requested secret field is unavailable")
             # A failure still consumes the lease: native code must request a
-            # fresh capability after a revision change or transport retry.
+            # fresh capability after a revision change or transport retry.  A
+            # read itself is live and is not refused for a revision that moved
+            # between these two requests (see ``trusted_secret_value``).
             self._secret_read_capabilities.pop(token, None)
         return self.core.trusted_secret_value(
             capability.domain,
             capability.field,
             capability.target,
-            revision=capability.revision,
         )
 
     def _editor_capability(self, token: object, *, session_token: str) -> _EditorCapability:

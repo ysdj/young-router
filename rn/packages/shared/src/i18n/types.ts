@@ -518,6 +518,7 @@ export type TranslationKey =
   | "general.portOccupied"
   | "general.apiKey"
   | "general.apiKeyPlaceholder"
+  | "general.apiKeyHostStated"
   | "general.webPage"
   | "general.webPageHint"
   | "general.webKey"

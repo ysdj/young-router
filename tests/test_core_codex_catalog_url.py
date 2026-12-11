@@ -879,6 +879,30 @@ class ServedRouteTests(unittest.TestCase):
                 self.assertEqual(200, call("sk-host-key"))
                 self.assertEqual(401, call("sk-synthetic-master"))
 
+    def test_a_replaced_host_key_reaches_the_catalog_route_without_a_document_change(self) -> None:
+        """The cached answer follows the file General writes, not only config.yaml."""
+
+        from young_router.core import host_profile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, domain = self._core(root)
+            self._expose(domain, ["public-a"])
+            key_file = root / "gateway-master-key"
+            key_file.write_text("sk-host-key\n", encoding="utf-8")
+            env = {
+                host_profile.PROFILE_ENV: host_profile.GATEWAY,
+                host_profile.PROXY_KEY_ENV: str(key_file),
+            }
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual("sk-host-key", core.local_master_key())
+                key_file.write_text("sk-replaced-host-key\n", encoding="utf-8")
+                stamp = key_file.stat().st_mtime_ns
+                os.utime(key_file, ns=(stamp + 1_000_000, stamp + 1_000_000))
+                # The shared document did not move: the host's file is the
+                # answer, and its stamp is part of the cache identity.
+                self.assertEqual("sk-replaced-host-key", core.local_master_key())
+
 
 class ServedCatalogBodyTests(unittest.TestCase):
     def test_a_reader_gets_indented_json_and_a_client_gets_the_wire_form(self) -> None:

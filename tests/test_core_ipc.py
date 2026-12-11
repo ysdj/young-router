@@ -2211,6 +2211,78 @@ class CorePersistenceAndStoreTests(unittest.TestCase):
                     client.close()
                     server.stop()
 
+    def test_a_plaintext_read_survives_a_settings_change_between_its_two_requests(self) -> None:
+        """A read is live: a revision that lands after the lease is not a refusal.
+
+        A page asks for the lease and reads it as two host requests.  A first
+        paint once applied an unrelated runtime value between them, and the
+        second request answered 400 -- leaving General's API-key field blank
+        with no error to act on.  The lease still authorizes exactly one read;
+        what it must not do is turn a concurrent settings write into a missing
+        value.
+        """
+
+        from young_router.core import RevisionConflict
+
+        secret = "synthetic-live-secret"
+
+        class LiveSecretDomain(MemoryDomain):
+            def __init__(self) -> None:
+                super().__init__("relay_accounts", {"configured": True})
+                self.secret = secret
+
+            def secret_present(self, field: str, target: str | None = None) -> bool:
+                if field != "api_key" or target != "account:resource":
+                    raise ValueError("unavailable")
+                return bool(self.secret)
+
+            def trusted_secret_value(self, field: str, target: str | None = None) -> str:
+                if field != "api_key" or target != "account:resource":
+                    raise ValueError("unavailable")
+                return self.secret
+
+        core = CoreStore(domains=[LiveSecretDomain()])
+        server = CoreIPCServer(core)
+        endpoint = server.start()
+        self.addCleanup(server.stop)
+        client = CoreIPCClient(endpoint, server.bootstrap_token)
+        self.addCleanup(client.close)
+        client.call("snapshot")
+        session = client._session_token
+
+        status, body, _headers = client._http(
+            "/ipc/host/secret/read-capability",
+            payload=encode_message({"domain": "relay_accounts", "field": "api_key", "target": "account:resource"}),
+            token=session,
+        )
+        self.assertEqual(200, status)
+        capability = decode_message(body)
+
+        # Move the store's head between the lease and the read, exactly like
+        # the launch-time apply that raced a first paint.
+        core.dispatch({"domain": "relay_accounts", "type": "patch", "payload": {"configured": False}})
+        with self.assertRaises(RevisionConflict):
+            core.trusted_secret_value(
+                "relay_accounts", "api_key", "account:resource", revision=capability["revision"]
+            )
+
+        status, body, _headers = client._http(
+            "/ipc/host/secret/read",
+            payload=encode_message({"secret_read_token": capability["secret_read_token"]}),
+            token=session,
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(secret, decode_message(body)["value"])
+
+        # The lease is still read once, and the value never rides a snapshot.
+        replay, _body, _headers = client._http(
+            "/ipc/host/secret/read",
+            payload=encode_message({"secret_read_token": capability["secret_read_token"]}),
+            token=session,
+        )
+        self.assertNotEqual(200, replay)
+        self.assertNotIn(secret, json.dumps(core.snapshot()))
+
 class CoreIPCKeepAliveTests(unittest.TestCase):
     """One loopback socket must carry every request a window makes.
 

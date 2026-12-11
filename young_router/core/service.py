@@ -1549,7 +1549,11 @@ class CoreStore:
         self._snapshot_view: dict[str, Any] | None = None
         # The router key the served catalog endpoint accepts, with the file
         # identity it was read from.  A client fetch asks for it every time.
-        self._master_key_cache: tuple[tuple[Path, int], str] | None = None
+        # A host-stated key lives in a second file, so its stamp is part of the
+        # identity: replacing the key from General moves nothing in the shared
+        # document, and a cache keyed on that document alone kept answering the
+        # credential the proxy no longer had.
+        self._master_key_cache: tuple[tuple[object, ...], str] | None = None
         # What the last published event left a window holding, and the revision
         # it carried: the next event is the patch that takes a window from here
         # to the store's current state.  It is the whole projection, not only
@@ -3081,8 +3085,16 @@ class CoreStore:
             stamp = target.stat().st_mtime_ns
         except OSError:
             return ""
+        from . import host_profile
+
+        host_path = host_profile.stated_key_path() if host_profile.active() else None
+        try:
+            host_stamp = host_path.stat().st_mtime_ns if host_path is not None else None
+        except OSError:
+            host_stamp = None
+        identity: tuple[object, ...] = (target, stamp, host_path, host_stamp)
         cached = self._master_key_cache
-        if cached is not None and cached[0] == (target, stamp):
+        if cached is not None and cached[0] == identity:
             return cached[1]
         try:
             from . import codex_config
@@ -3090,7 +3102,7 @@ class CoreStore:
             key = codex_config.local_api_key(codex_config.load_yaml(target))
         except Exception:
             key = ""
-        self._master_key_cache = ((target, stamp), key)
+        self._master_key_cache = (identity, key)
         return key
 
     def codex_catalog_response(self, *, pretty: bool = False) -> tuple[int, bytes]:
@@ -4229,7 +4241,7 @@ class CoreStore:
         field: str,
         target: object | None,
         *,
-        revision: int,
+        revision: int | None = None,
     ) -> str:
         """Read one plaintext field via an already-authorized native lease.
 
@@ -4240,11 +4252,19 @@ class CoreStore:
         the store already authorized, so a busy store is not a reason to wait —
         the read uses the free lock when it can have it and the live document
         otherwise, and the caller re-reads after any later change.
+
+        A read is not a write: it answers what the field holds now, and a
+        settings change that lands between the lease's two requests must not
+        refuse it.  That refusal is what left General's API-key field blank on
+        a first paint -- a page opens, asks for a lease, and the same launch
+        applies an unrelated runtime value before the read arrives.  Callers
+        that pass ``revision`` still get the old stamp check; the IPC lease path
+        deliberately does not.
         """
 
         # The lease is checked under the lock when the lock is free, and the
         # lock is given back before the value is read.
-        if self._lock.acquire(timeout=_SECRET_READ_LOCK_TIMEOUT_SECONDS):
+        if revision is not None and self._lock.acquire(timeout=_SECRET_READ_LOCK_TIMEOUT_SECONDS):
             try:
                 self._check_revision(revision)
             finally:
