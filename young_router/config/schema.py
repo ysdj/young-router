@@ -132,6 +132,24 @@ PUBLIC_MODEL_LIMIT_KEYS = (PUBLIC_MODEL_CONTEXT_KEY,)
 #: it changes.  ``0`` is an explicit "no cap for this route".
 MODEL_CONCURRENCY_KEY = "max_concurrency"
 MODEL_CONCURRENCY_MAX = 4096
+#: The user's own note about one route.
+#:
+#: Free text the router never reads: it is stored beside the route so a person
+#: can say what a line is for ("cheap first, 2026-01 opened"), and every edit is a
+#: normal settings write that survives a save and a reload.  It lives on the
+#: route rather than on the public model because a group's routes differ in
+#: exactly the ways a note is useful for.  A route that states nothing writes
+#: nothing, so an unrelated Apply never adds an empty key to every line.
+#:
+#: Because it is written into ``model_list``'s ``model_info`` it is part of the
+#: configuration document, and therefore of every copy of it: a backup, an
+#: exported package, and a WebDAV sync all carry the note to another machine.
+#: Nothing here may treat it as a local-only observation -- doing so would make
+#: a note typed here disappear the next time a machine that never had it synced.
+MODEL_NOTE_KEY = "x-young-router-note"
+#: The note's ceiling.  Long enough for a paragraph, bounded so one field cannot
+#: turn a route row into a document of its own.
+MODEL_NOTE_MAX_CHARS = 2000
 MENU_PROVIDER_SOURCE_KEY = "x-young-router-provider-source"
 MENU_PROVIDER_AUTH_KEY = "x-young-router-provider-auth"
 #: Which channel of a multi-channel integration a provider row is.
@@ -1044,6 +1062,22 @@ def _validate_current_schema(data: dict[str, Any], path: pathlib.Path) -> None:
                     raise ValueError(
                         f"{path.name} {section_name}[{index}] {exc}"
                     ) from exc
+            if MODEL_NOTE_KEY in model_info:
+                note = model_info.get(MODEL_NOTE_KEY)
+                # The note is the user's text, so it is validated for shape only:
+                # what it says is none of this file's business.  A non-string
+                # (YAML reads a lone number or a date as one) is refused rather
+                # than stringified, because a reload that silently rewords the
+                # note would be editing the user's writing.
+                if note is not None and not isinstance(note, str):
+                    raise ValueError(
+                        f"{path.name} {section_name}[{index}] {MODEL_NOTE_KEY} must be text"
+                    )
+                if isinstance(note, str) and len(note) > MODEL_NOTE_MAX_CHARS:
+                    raise ValueError(
+                        f"{path.name} {section_name}[{index}] {MODEL_NOTE_KEY} "
+                        f"must be at most {MODEL_NOTE_MAX_CHARS} characters"
+                    )
 
 
 def safe_load_yaml_text(text: str, source_name: str) -> Any:

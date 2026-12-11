@@ -47,6 +47,8 @@ from .schema import (
     MENU_ROUTE_KEY,
     MODEL_CONCURRENCY_KEY,
     MODEL_CONCURRENCY_MAX,
+    MODEL_NOTE_KEY,
+    MODEL_NOTE_MAX_CHARS,
     MODEL_ORDER_MODES,
     PUBLIC_MODEL_CONTEXT_KEY,
     RANDOM_DEPLOYMENT_ID_RE,
@@ -754,6 +756,21 @@ def _entry_from_editor(
         model_info.pop(MODEL_CONCURRENCY_KEY, None)
     else:
         model_info[MODEL_CONCURRENCY_KEY] = route_concurrency
+    # The user's note about this route.  A cleared note writes nothing, so the
+    # file states a note exactly while one exists; anything longer than the
+    # field's ceiling is refused here as the schema does, because a truncated
+    # note would be this writer editing the user's words.
+    note = model.get("note", model.get(MODEL_NOTE_KEY))
+    if note is None or (isinstance(note, str) and not note.strip()):
+        model_info.pop(MODEL_NOTE_KEY, None)
+    elif not isinstance(note, str):
+        raise ValueError("Route note must be text")
+    elif len(note) > MODEL_NOTE_MAX_CHARS:
+        raise ValueError(
+            f"Route note must be at most {MODEL_NOTE_MAX_CHARS} characters"
+        )
+    else:
+        model_info[MODEL_NOTE_KEY] = note
 
     if params:
         entry["litellm_params"] = params

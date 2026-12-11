@@ -1281,6 +1281,87 @@ class ReactNativeUiParityTests(unittest.TestCase):
                 (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
             )
 
+    def test_a_route_note_is_the_users_own_text_and_is_never_read_by_the_router(self) -> None:
+        """One route's note: stated in the pane, edited on its own surface.
+
+        The row is a reading — the note, or 未填写 — plus one 编辑 button, and the
+        editor is a dialog drawn over the route.  Three things follow.  The note
+        is not a field in the inspector, because a note is written rarely and
+        read often and a two-line box there spends the pane's scarcest room on
+        the rare half.  The dialog is not drawn where it sits, because the row
+        lives inside a scrolling column that would clip the card and centre it
+        in a 320 pt strip.  保存 hands the text back whole and 关闭 discards it,
+        which is what "the user's own words" means for a form.
+        """
+
+        for marker in (
+            # The row: label, the note (or 未填写), and the one button.
+            'const note = stringValue(model.note);',
+            'note.trim() ? <TooltipText numberOfLines={2} tooltip={note} accessibilityLabel={note} style={styles.routeNoteText}>{note}</TooltipText> : <Text numberOfLines={1} style={styles.routeNoteEmpty}>{translate("providers.routeNoteEmpty")}</Text>',
+            '<NativeButton title={translate("common.edit")} compact disabled={busy} onPress={() => setOpen(true)} style={styles.routeNoteEdit} />',
+            # The dialog opens on the stored note and never rewrites text the
+            # user is typing; it saves through the one model op and states a
+            # refusal beside its own buttons.
+            'const [draft, setDraft] = useState(note);',
+            'if (opened.current) return;\n    opened.current = true;\n    setDraft(note);',
+            'onSave(draft)',
+            '<NativeTextField value={draft} placeholder={translate("providers.routeNotePlaceholder")} editable={!busy && !saving} autoFocus multiline onChangeText={setDraft} style={styles.routeNoteInput} accessibilityLabel={translate("providers.routeNote")} />',
+            'void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { note: next } })',
+            # Published to the route's dialog layer, not drawn in the column:
+            # the inspector scrolls, and a card there would be clipped by it.
+            'const dialogHosted = useRelayDialogSurface(() => dialog);',
+            '{dialogHosted ? null : dialog}',
+            '<NativeButton title={translate("common.save")} compact primary busy={saving} disabled={busy} onPress={() => onSave(draft)} />',
+            # The footer carries 关闭 and 保存, never 取消: closing does not write.
+            '<NativeButton title={translate("status.close")} compact disabled={saving} onPress={onClose} />',
+            # The layer is the route's, not the column's: full bleed, above the
+            # panes, and it joins the page's one presentation stack so Escape
+            # closes the surface a person is looking at and nothing else.
+            'routeNoteLayer: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 100 }',
+            'return pushPresentation({ dismiss: () => closeRef.current(), trap: trapWithin(card) });',
+            'routeNoteInput: { minHeight: 46, maxHeight: 46, textAlignVertical: "top"',
+        ):
+            self.assert_ui_has(marker)
+        # One dialog, drawn once: the row mount publishes nothing else, and the
+        # pane draws no note field of its own.
+        self.assertEqual(1, self.ui.count("<RouteNoteDialog "))
+        self.assertEqual(1, self.ui.count("<RouteNoteField "))
+        for locale in (self.zh, self.en):
+            for key in ("providers.routeNote", "providers.routeNoteEmpty", "providers.routeNoteDialogTitle", "providers.routeNotePlaceholder", "providers.routeNoteHint"):
+                self.assertIn(f'"{key}":', locale)
+        for key in ("providers.routeNote", "providers.routeNoteEmpty", "providers.routeNoteDialogTitle", "providers.routeNotePlaceholder", "providers.routeNoteHint"):
+            self.assertIn(
+                f'| "{key}"',
+                (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
+            )
+        # The hint states the note travels with the document, because it does:
+        # it is written into ``model_list``'s ``model_info``, which every backup,
+        # exported package, and WebDAV sync carries.  The earlier wording said
+        # "this machine only", which would have been a promise the storage layer
+        # does not keep -- and a reader who believed it would lose a note on the
+        # first sync from a machine that never had it.
+        self.assertIn('"providers.routeNoteHint": "和路由一起保存在 config.yaml 里，会随备份与同步到其他机器；不发给上游，也不计入模型目录。"', self.zh)
+        self.assertIn("so a backup or a sync carries it to your other machines", self.en)
+        self.assertNotIn("只保存在本机", self.zh)
+        self.assertNotIn("Saved with this route only", self.en)
+        # The note reaches a document through the route's own stored field, and
+        # nothing outside the settings layer reads it: it is text for the
+        # person, not an input to routing, listing, or logging.
+        domain_source = (
+            ROOT / "young_router/core/domains/providers_models.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('def _route_note(value: object) -> str:', domain_source)
+        note_readers = [
+            path
+            for path in (ROOT / "young_router").rglob("*.py")
+            if path.is_file()
+            and path.name != "schema.py"
+            and path.parts[-2:] not in {("config", "load.py"), ("config", "dump.py")}
+            and path.name != "providers_models.py"
+            and "MODEL_NOTE_KEY" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual([], note_readers)
+
     def test_a_stopped_provider_greys_its_rows_and_holds_their_switches(self) -> None:
         """One fact, drawn once: the provider is off, so these routes are off.
 

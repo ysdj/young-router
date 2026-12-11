@@ -886,6 +886,15 @@ export const en: Record<TranslationKey, string> = {
   // The same control in the same place as 顺序's follow multiplier: checked,
   // the route keeps no cap of its own.
   "providers.routeConcurrencyInherit": "Follow global",
+  // The route's own note.  The app never reads it and never rewords it; the
+  // hint says so, because "note" elsewhere can mean an instruction to the model.
+  // The row states it; the editing happens in a dialog, because a note is
+  // written rarely and read often.
+  "providers.routeNote": "Note",
+  "providers.routeNoteEmpty": "Not set",
+  "providers.routeNoteDialogTitle": "Edit note",
+  "providers.routeNotePlaceholder": "Anything you want to remember about this route.",
+  "providers.routeNoteHint": "Stored with the route in config.yaml, so a backup or a sync carries it to your other machines. It is never sent upstream and never reaches the model catalog.",
   "providers.addWizard": "Add with wizard…",
   "providers.wizard.title": "Configure provider",
   "providers.wizard.stepProvider": "Provider",

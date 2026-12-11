@@ -50,6 +50,7 @@ import { postActionRefreshNeeded, publishSnapshot, type EventChannelState } from
 import { followedCredentialChoiceID, providerCredentialKeys, relayCredentialKey } from "./providerCredentials";
 import { focusProviderAfterWizard, isAssistantEditorOpen, isGroupManagerOpen, isProviderWizardOpen, isWebDavSettingsOpen, providerWizardFocusID, setAssistantEditorOpen, setGroupManagerOpen, setProviderWizardOpen, setWebDavSettingsOpen, subscribeProviderWizard } from "./providerWizardGate";
 import { RelayDialogHost, useRelayDialogSurface } from "./relayDialogSurface";
+import { pushPresentation, trapWithin } from "../platform/presentationStack";
 import { SOURCE_LIST_FONT_SIZE, UI_FONT_SIZE, UI_TIP_FONT_SIZE } from "./typography";
 import type {
   AppRoute,
@@ -10031,6 +10032,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
       })} style={styles.routeFollowControl} /> : undefined} />
       <RouteConcurrencyField providerId={providerId} model={model} busy={busy} globalLimit={globalConcurrencyLimit} translate={translate} dispatch={dispatch} />
       <ProtocolPicker providerId={providerId} model={model} busy={busy} translate={translate} dispatch={dispatch} />
+      <RouteNoteField providerId={providerId} model={model} busy={busy} translate={translate} dispatch={dispatch} />
     </View>
   </View>;
 }
@@ -10217,6 +10219,149 @@ function ProtocolPicker({ providerId, model, busy, translate, dispatch }: { prov
   return <View style={styles.protocolSettings}>
     <PickerField label={translate("providers.protocolMode")} labelWidth={MODEL_INSPECTOR_LABEL_WIDTH} allowShrink value={fixed ? "fixed" : "fallback"} values={modeOptions} disabled={busy} onSelect={selectMode} />
     <PickerField label={fixed ? translate("providers.fixedProtocol") : translate("providers.fallbackProtocol")} labelWidth={MODEL_INSPECTOR_LABEL_WIDTH} allowShrink value={protocol} values={options} disabled={busy} onSelect={selectProtocol} accessory={<HelpTip open={tipOpen} text={protocolHint} title={translate("providers.protocolModeHelp")} onToggle={() => setTipOpen((current) => !current)} />} />
+  </View>;
+}
+
+/**
+ * The user's own note about one route, stated in the pane and edited on its own
+ * surface.
+ *
+ * The row is a reading, not a field: it states the two first lines of the note
+ * (with the whole text on the tooltip) and offers 编辑, which opens
+ * ``RouteNoteDialog`` over the route.  A note is written rarely and read
+ * often — the opposite of the number fields around it — so an always-editable
+ * box would spend the pane's scarcest asset, vertical room, on something the
+ * reader almost never touches.
+ *
+ * Core neither reads nor rewords the text: it is stored beside the route in the
+ * configuration document's own ``model_info``, so it comes back byte for byte
+ * and a backup, an exported package, or a sync carries it to another machine.
+ * That is why this row shows nothing but what the document states.
+ */
+function RouteNoteField({ providerId, model, busy, translate, dispatch }: { providerId: string; model: UnknownRecord; busy: boolean; translate: Translate; dispatch: Dispatch }): React.JSX.Element {
+  const id = editorIdentifier(model);
+  const note = stringValue(model.note);
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const close = (): void => {
+    if (saving) return;
+    setOpen(false);
+    setError(undefined);
+  };
+  const save = (next: string): void => {
+    setSaving(true);
+    setError(undefined);
+    // The dialog stays up until the write answers, and a refusal is stated
+    // beside its own buttons: closing first would discard text the user cannot
+    // get back from the pane behind it.
+    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { note: next } }).then((ok) => {
+      if (!ok) {
+        setSaving(false);
+        setError(translate("error.generic"));
+        return;
+      }
+      setSaving(false);
+      setOpen(false);
+    }).catch(() => {
+      setSaving(false);
+      setError(translate("error.generic"));
+    });
+  };
+  const dialog = <RouteNoteDialog visible={open} note={note} busy={busy} saving={saving} error={error} translate={translate} onClose={close} onSave={save} />;
+  // The card is published to the route's dialog layer, exactly as the keys
+  // panel publishes its create form: this row lives inside the inspector's
+  // scrolling column, which would clip a card drawn where it sits and centre
+  // it in that 320 pt strip instead of over the window that asked.
+  const dialogHosted = useRelayDialogSurface(() => dialog);
+  return <>
+    <View style={styles.formRow}>
+      <Text numberOfLines={1} style={styles.modelInspectorLabel}>{translate("providers.routeNote")}</Text>
+      <View style={styles.routeNoteValue}>
+        {note.trim() ? <TooltipText numberOfLines={2} tooltip={note} accessibilityLabel={note} style={styles.routeNoteText}>{note}</TooltipText> : <Text numberOfLines={1} style={styles.routeNoteEmpty}>{translate("providers.routeNoteEmpty")}</Text>}
+      </View>
+      <NativeButton title={translate("common.edit")} compact disabled={busy} onPress={() => setOpen(true)} style={styles.routeNoteEdit} />
+    </View>
+    {dialogHosted ? null : dialog}
+  </>;
+}
+
+/**
+ * The route note's editor, drawn over the route that opened it.
+ *
+ * A form with a text area is not something a decision or a prompt can carry —
+ * the host's prompt is one line — so this is the app's own form surface.  It is
+ * published to the route's dialog layer (``RelayDialogHost``) rather than drawn
+ * where it sits: the row lives inside the inspector column, a scroll view that
+ * would clip the card and centre it in a 320 pt strip instead of over the
+ * window that asked for it.
+ *
+ * The text is the user's, so the dialog never trims it and never rewrites it:
+ * 保存 hands the draft back whole, and 关闭 discards it, which is the same rule
+ * every child form here follows.  Escape closes it through the page's own
+ * presentation stack; on the two native hosts ``accessibilityViewIsModal`` and
+ * ``onAccessibilityEscape`` do the same.
+ */
+function RouteNoteDialog({ visible, note, busy, saving, error, translate, onClose, onSave }: { visible: boolean; note: string; busy: boolean; saving: boolean; error?: string; translate: Translate; onClose: () => void; onSave: (note: string) => void }): React.JSX.Element | null {
+  const [draft, setDraft] = useState(note);
+  // Opens on the note this route currently states, and never while it is up: a
+  // projection that lands under the dialog must not replace text being typed.
+  const opened = useRef(false);
+  useEffect(() => {
+    if (!visible) {
+      opened.current = false;
+      return;
+    }
+    if (opened.current) return;
+    opened.current = true;
+    setDraft(note);
+  }, [visible, note]);
+  const frame = useRef<HTMLElement | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    // Only the page has a document to trap focus in; the native hosts keep
+    // their own modal presentation.
+    if (!visible || Platform.OS !== "web") return undefined;
+    const card = frame.current;
+    if (!card) return undefined;
+    return pushPresentation({ dismiss: () => closeRef.current(), trap: trapWithin(card) });
+  }, [visible]);
+  const rememberFrame = (node: unknown): void => {
+    // The platform check comes first: there is no `HTMLElement` in the two
+    // native bundles, and naming it there is a throw, not a failed test.
+    if (Platform.OS !== "web") return;
+    if (node instanceof HTMLElement) frame.current = node;
+  };
+  if (!visible) return null;
+  return <View style={styles.routeNoteLayer} accessibilityViewIsModal onAccessibilityEscape={onClose}>
+    <View style={styles.routeNoteBackdrop}>
+      {/* The dimmed area outside the card is the dialog's own dismiss target:
+          a click there closes the dialog instead of being swallowed by the
+          layer.  The card is drawn after this, so it stays on top. */}
+      <Pressable accessible={false} onPress={onClose} style={StyleSheet.absoluteFill} />
+      <View ref={rememberFrame} style={styles.routeNoteCard} accessibilityViewIsModal>
+        <View style={styles.routeNoteHeader}>
+          <Text numberOfLines={1} style={styles.routeNoteTitle}>{translate("providers.routeNoteDialogTitle")}</Text>
+          <NativeButton title={translate("status.close")} symbol="close" compact disabled={saving} onPress={onClose} style={styles.routeNoteClose} />
+        </View>
+        <View style={styles.routeNoteBody}>
+          <Text style={styles.routeNoteLabel}>{translate("providers.routeNote")}</Text>
+          {/* Two lines, the size the row it came from states: enough for the
+              reminder a note is ("cheap first, opened in January") and small
+              enough that this stays a form rather than an editor. */}
+          <NativeTextField value={draft} placeholder={translate("providers.routeNotePlaceholder")} editable={!busy && !saving} autoFocus multiline onChangeText={setDraft} style={styles.routeNoteInput} accessibilityLabel={translate("providers.routeNote")} />
+          <Text style={styles.fieldHint}>{translate("providers.routeNoteHint")}</Text>
+        </View>
+        <View style={styles.routeNoteFooter}>
+          {error ? <Text accessibilityLiveRegion="polite" numberOfLines={2} style={styles.routeNoteError}>{error}</Text> : <View style={styles.routeNoteSpacer} />}
+          <View style={styles.routeNoteActions}>
+            <NativeButton title={translate("status.close")} compact disabled={saving} onPress={onClose} />
+            <NativeButton title={translate("common.save")} compact primary busy={saving} disabled={busy} onPress={() => onSave(draft)} />
+          </View>
+        </View>
+      </View>
+    </View>
   </View>;
 }
 
@@ -17294,7 +17439,7 @@ const ActionButton = React.forwardRef<HostInstance, { title: string; onPress: ()
 
 function TextField({ label, value, onCommit, onDraftChange, hint, hintStyle, placeholder, secret, multiline, compactMultiline, keyboardType, stacked, labelWidth, labelAlign, controlWidth, labelVisible = true, suffix, disabled, validate, accessory, style }: { label: string; value: string; onCommit: (value: string) => void | Promise<unknown>; onDraftChange?: (value: string) => void; hint?: string; hintStyle?: StyleProp<TextStyle>; placeholder?: string; secret?: boolean; multiline?: boolean; compactMultiline?: boolean; keyboardType?: "default" | "numeric"; stacked?: boolean; labelWidth?: number; labelAlign?: "left" | "right"; controlWidth?: number; /** The caller renders the label itself (a stacked keys-editor row). */ labelVisible?: boolean; suffix?: string; disabled?: boolean; /** Commit-time validation: an invalid draft stays in the field with its message instead of reaching Core. */ validate?: (next: string) => string | undefined; /** A control that belongs to this row beside the field, such as its help mark. It rides the same grid level as PickerField's, so a field with an accessory and a picker with one draw the same column. */ accessory?: React.ReactNode; style?: StyleProp<ViewStyle> }): React.JSX.Element {
   const field = usePendingTextField(value, onCommit, label, onDraftChange, validate);
-  return <View style={[styles.formRow, compactStyles.formRow, (stacked || multiline) && styles.formRowStacked, style]}>{labelVisible ? <Text style={[styles.formRowLabel, labelWidth === undefined ? null : { width: labelWidth }, labelAlign === undefined ? null : { textAlign: labelAlign }, (stacked || multiline) && styles.formRowLabelStacked]}>{label}</Text> : null}<View style={[controlWidth === undefined ? styles.formRowControl : styles.formRowControlFixed, compactStyles.formRowControl, controlWidth === undefined ? null : { width: controlWidth }]}><NativeTextField style={[styles.input, compactStyles.input, multiline && styles.textArea, compactMultiline && styles.compactTextArea, field.error !== undefined && styles.inputInvalid]} value={field.draft} placeholder={placeholder} editable={!disabled} onChangeText={field.onChangeText} onBlur={() => { if (!disabled) void field.commit().catch(() => undefined); }} onSubmitEditing={multiline ? undefined : () => { if (!disabled) void field.commit().catch(() => undefined); }} multiline={multiline} secureTextEntry={secret} autoCapitalize="none" autoCorrect={false} keyboardType={keyboardType} accessibilityLabel={label} />{hint ? <Text style={[styles.fieldHint, hintStyle]}>{hint}</Text> : null}{field.error !== undefined ? <Text style={[styles.fieldError, hintStyle]} accessibilityLiveRegion="polite">{field.error}</Text> : null}</View>{accessory ?? null}{suffix ? <Text style={[styles.fieldHint, hintStyle]}>{suffix}</Text> : null}</View>;
+  return <View style={[styles.formRow, compactStyles.formRow, (stacked || multiline) && styles.formRowStacked, style]}>{labelVisible ? <Text style={[styles.formRowLabel, labelWidth === undefined ? null : { width: labelWidth }, labelAlign === undefined ? null : { textAlign: labelAlign }, (stacked || multiline) && styles.formRowLabelStacked]}>{label}</Text> : null}<View style={[controlWidth === undefined ? styles.formRowControl : styles.formRowControlFixed, compactStyles.formRowControl, controlWidth === undefined ? null : { width: controlWidth }]}><NativeTextField style={[styles.input, compactStyles.input, multiline && (compactMultiline ? styles.compactTextArea : styles.textArea), field.error !== undefined && styles.inputInvalid]} value={field.draft} placeholder={placeholder} editable={!disabled} onChangeText={field.onChangeText} onBlur={() => { if (!disabled) void field.commit().catch(() => undefined); }} onSubmitEditing={multiline ? undefined : () => { if (!disabled) void field.commit().catch(() => undefined); }} multiline={multiline} secureTextEntry={secret} autoCapitalize="none" autoCorrect={false} keyboardType={keyboardType} accessibilityLabel={label} />{hint ? <Text style={[styles.fieldHint, hintStyle]}>{hint}</Text> : null}{field.error !== undefined ? <Text style={[styles.fieldError, hintStyle]} accessibilityLiveRegion="polite">{field.error}</Text> : null}</View>{accessory ?? null}{suffix ? <Text style={[styles.fieldHint, hintStyle]}>{suffix}</Text> : null}</View>;
 }
 
 function NativeSecretInputControl({ label, hint, busy, domain, field, target, multiline = false, plainText = false, autoCommit = false, resetToken = 0, onSecretState, setTitle, setBelow, onSetReady, inputMinWidth }: { label: string; hint?: string; busy: boolean; domain: "providers_models" | "relay_accounts" | "codex" | "claude" | "runtime" | "webdav"; field: string; target?: string; multiline?: boolean; plainText?: boolean; autoCommit?: boolean; resetToken?: number; onSecretState: (state: SecretState) => void; setTitle?: string; setBelow?: boolean; onSetReady?: (requestSet: () => void, saving: boolean) => void; inputMinWidth?: number }): React.JSX.Element {
@@ -18704,6 +18849,10 @@ inspectorProbeFinding: { flexShrink: 1, minWidth: 0, cursor: "pointer" }, inspec
   // the protocol picker's mark below stood 7 pt from its pill.  Three of those
   // points are taken back — the amount that puts both rings the same distance
   // from their control's ink on this host.
+  // The route note's row states the note and one 编辑 button; the dialog it
+  // opens is drawn on the route's dialog layer, above every column, because a
+  // card inside the inspector would be clipped by the pane that holds the row.
+  routeNoteValue: { flex: 1, minWidth: 0 }, routeNoteText: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE, lineHeight: 16 }, routeNoteEmpty: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE }, routeNoteEdit: { flexShrink: 0 }, routeNoteLayer: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 100 }, routeNoteBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, backgroundColor: "rgba(0, 0, 0, 0.22)" }, routeNoteCard: { width: "94%", maxWidth: 520, maxHeight: "86%", borderRadius: 7, overflow: "hidden", backgroundColor: systemColors.window, borderWidth: 1, borderColor: systemColors.separator }, routeNoteHeader: { height: 36, minHeight: 36, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 8, borderBottomWidth: 1, borderBottomColor: systemColors.separator }, routeNoteTitle: { flex: 1, minWidth: 0, color: systemColors.label, fontSize: UI_FONT_SIZE, fontWeight: "600" }, routeNoteClose: { width: 22, minWidth: 22, height: 22 }, routeNoteBody: { minWidth: 0, paddingHorizontal: 12, paddingVertical: 10, gap: 5 }, routeNoteLabel: { color: systemColors.label, fontSize: UI_FONT_SIZE, fontWeight: "500" }, routeNoteInput: { minHeight: 46, maxHeight: 46, textAlignVertical: "top", color: systemColors.label, fontSize: UI_FONT_SIZE }, routeNoteFooter: { minHeight: 44, paddingHorizontal: 12, paddingVertical: 7, flexDirection: "row", alignItems: "center", gap: 6, borderTopWidth: 1, borderTopColor: systemColors.separator }, routeNoteError: { flex: 1, minWidth: 0, color: systemColors.red, fontSize: UI_TIP_FONT_SIZE, lineHeight: 15 }, routeNoteSpacer: { flex: 1 }, routeNoteActions: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 },
   routeFollowHelp: { flexShrink: 0, marginLeft: Platform.OS === "macos" ? -3 : 0 }, modelWindowValue: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }, modelWindowText: { flexShrink: 1, minWidth: 0, color: systemColors.label, fontSize: UI_FONT_SIZE }, modelWindowLink: { flexShrink: 0 }, protocolSettings: { gap: 4 }, helpTipAnchor: { position: "relative", zIndex: 2 }, helpTipDismiss: { position: "absolute", left: -2400, right: -2400, top: -2400, bottom: -2400 }, helpTipButton: { width: 22, height: 22, minWidth: 22, minHeight: 22, marginVertical: -3 }, helpTipPopupLeft: { position: "absolute", left: 0, bottom: 25, width: 208, zIndex: 4, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: systemColors.separator, borderRadius: 6, backgroundColor: systemColors.control, shadowColor: "#000000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } }, helpTipPopup: { position: "absolute", right: 0, bottom: 25, width: 208, zIndex: 4, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: systemColors.separator, borderRadius: 6, backgroundColor: systemColors.control, shadowColor: "#000000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } }, helpTipText: { color: systemColors.secondaryLabel, fontSize: UI_TIP_FONT_SIZE, lineHeight: 15 },
   
   // One rail entry can carry two apps, so each app's block keeps the grid's
@@ -18766,7 +18915,12 @@ inspectorProbeFinding: { flexShrink: 1, minWidth: 0, cursor: "pointer" }, inspec
   input: { width: "100%", minHeight: 26, color: systemColors.label, fontSize: UI_FONT_SIZE },
   inputInvalid: { borderWidth: 1, borderColor: systemColors.red, borderRadius: 4 },
   textArea: { minHeight: 108, textAlignVertical: "top", fontFamily: "Menlo" },
-  compactTextArea: { minHeight: 56, maxHeight: 56 },
+  // A short plain-text field (a note), not a document: two lines of the UI font
+  // and no monospace.  It is the multiline arm of the same control, so it is an
+  // alternative to `textArea` rather than a layer on top of it — a Menlo note
+  // reads as configuration text and a 108 pt box for a two-line reminder pushes
+  // the rows above it out of a short pane.
+  compactTextArea: { minHeight: 46, maxHeight: 46, textAlignVertical: "top" },
   secretFieldActions: { flexDirection: "row", alignItems: "center", gap: 6 },
   secretFieldButtons: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 4 },
   secretFieldButton: { flex: 1, minWidth: 0, height: 26 },

@@ -32,6 +32,7 @@ from ...config.schema import (
     MENU_RELAY_KEYS_VERSION,
     MODEL_CONCURRENCY_KEY,
     MODEL_CONCURRENCY_MAX,
+    MODEL_NOTE_MAX_CHARS,
     MODEL_ORDER_MODES,
     PUBLIC_MODEL_CONTEXT_KEY,
     RESPONSES_COMPACTION_CAPABILITY_ALIASES,
@@ -1268,6 +1269,10 @@ class ProvidersModelsDomain:
                         "supports_responses_image_generation_tool_present": bool(model.get("supports_responses_image_generation_tool_present")),
                         "image_model_metadata": copy.deepcopy(image_model_metadata) if isinstance(image_model_metadata, Mapping) else None,
                         "litellm_extra": safe_litellm_extra,
+                        # The user's own note about this route, in their own
+                        # words.  Core neither reads nor rewrites it; the field
+                        # states it and every write replaces it whole.
+                        "note": str(model.get("note", "")),
                         "api_key_configured": model_key,
                         "deep_probe": self._deep_probe_plan(model),
                         "probe": redact(live_probe) if live_probe else None,
@@ -10666,6 +10671,19 @@ class ProvidersModelsDomain:
                 if changes[MODEL_CONCURRENCY_KEY] is None:
                     model.pop(MODEL_CONCURRENCY_KEY, None)
                     changes.pop(MODEL_CONCURRENCY_KEY, None)
+            if "note" in changes:
+                # The note is the user's text, so the write normalizes nothing
+                # but its shape: a string is kept byte for byte (leading and
+                # trailing whitespace included, because the field is the only
+                # copy of what they wrote), and an emptied one clears the key
+                # instead of storing a blank line on every route.  The draft
+                # carries the text under ``note`` (the name the pane and the
+                # read-back both use); the dumper is what files it under the
+                # stored ``model_info`` key.
+                changes["note"] = self._route_note(changes["note"])
+                if not changes["note"]:
+                    model.pop("note", None)
+                    changes.pop("note", None)
             # A route declares no Codex window of its own.  The number is the
             # public model's, written once for the whole group by
             # ``public.model_patch``, so a per-route write is refused instead of
@@ -10871,6 +10889,29 @@ class ProvidersModelsDomain:
             models[model_index] = model
         for provider_index, provider in changed_providers.items():
             self._draft["providers"][provider_index] = provider
+
+    @staticmethod
+    def _route_note(value: object) -> str:
+        """One route's user note, as text, with its own words kept.
+
+        The field is the only copy of what the user wrote, so nothing here
+        trims, wraps or rewrites it: an empty answer clears the key, and a
+        non-text answer is refused rather than stringified, because a note that
+        came back reworded would be this writer editing the user's writing.  The
+        ceiling is refused instead of truncated for the same reason.
+        """
+
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise DomainError("Route note must be text")
+        if not value.strip():
+            return ""
+        if len(value) > MODEL_NOTE_MAX_CHARS:
+            raise DomainError(
+                f"Route note must be at most {MODEL_NOTE_MAX_CHARS} characters"
+            )
+        return value
 
     @staticmethod
     def _route_concurrency_limit(value: object) -> int | None:

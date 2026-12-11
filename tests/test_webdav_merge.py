@@ -100,6 +100,21 @@ def route_order(text: str, deployment_id: str) -> float | None:
     return None
 
 
+def set_note(text: str, deployment_id: str, note: str) -> str:
+    document = yaml.safe_load(text)
+    for row in document["model_list"]:
+        if row["model_info"]["id"] == deployment_id:
+            row["model_info"]["x-young-router-note"] = note
+    return dump(document)
+
+
+def route_note(text: str, deployment_id: str) -> str | None:
+    for row in yaml.safe_load(text)["model_list"]:
+        if row["model_info"]["id"] == deployment_id:
+            return row["model_info"].get("x-young-router-note")
+    return None
+
+
 def remove_route(text: str, deployment_id: str) -> str:
     document = yaml.safe_load(text)
     document["model_list"] = [
@@ -172,6 +187,45 @@ class MergeDocumentTests(unittest.TestCase):
 
         assert merged is not None
         self.assertEqual(4, route_order(merged, "00000002"))
+
+    def test_a_route_note_travels_with_the_row_it_belongs_to(self) -> None:
+        """A note is content, not a local observation.
+
+        It is stored in the route's own ``model_info``, so it is part of the
+        document the sync carries: typed on one machine, it arrives on the
+        other, and a machine that only adds a route of its own does not erase
+        it.  Treating it as a local fact -- which the row's wording once
+        claimed -- would have made the note vanish on the next sync from any
+        machine that never had it.
+        """
+
+        noted_here = set_note(CONFIG, "00000001", "第一条备份线路")
+        merged = self.merge(CONFIG, noted_here, CONFIG)
+
+        assert merged is not None
+        self.assertEqual("第一条备份线路", route_note(merged, "00000001"))
+
+        # Two machines writing notes on two different routes keep both, exactly
+        # as two route edits do.
+        both = self.merge(
+            CONFIG,
+            set_note(CONFIG, "00000001", "here"),
+            set_note(CONFIG, "00000002", "there"),
+        )
+
+        assert both is not None
+        self.assertEqual("here", route_note(both, "00000001"))
+        self.assertEqual("there", route_note(both, "00000002"))
+
+        # One route's note changed on both machines is one field of one row
+        # changed twice: neither copy is a version of the other.
+        self.assertIsNone(
+            self.merge(
+                CONFIG,
+                set_note(CONFIG, "00000001", "here"),
+                set_note(CONFIG, "00000001", "there"),
+            )
+        )
 
     def test_a_key_added_on_both_sides_merges(self) -> None:
         """A provider's keys are rows too, identified by the name given them."""

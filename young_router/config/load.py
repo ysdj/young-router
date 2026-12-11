@@ -25,6 +25,7 @@ from .schema import (
     MENU_ROUTE_KEY,
     MENU_PROVIDER_SOURCE_KEY,
     MODEL_CONCURRENCY_KEY,
+    MODEL_NOTE_KEY,
     PUBLIC_MODEL_CONTEXT_KEY,
     PUBLIC_MODEL_LIMIT_KEYS,
     UPSTREAM_PROTOCOL_MODE_KEY,
@@ -359,6 +360,7 @@ def _model_to_editor(
             "x-young-router-upstream-url-surface-order",
             MENU_MODEL_ENABLED_KEY,
             MODEL_CONCURRENCY_KEY,
+            MODEL_NOTE_KEY,
             *PUBLIC_MODEL_LIMIT_KEYS,
         }
     }
@@ -432,6 +434,10 @@ def _model_to_editor(
         # is unlimited), so the value is kept as stated instead of being folded
         # into a number the pane could not tell apart from an absent setting.
         "max_concurrency": _route_concurrency(model_info.get(MODEL_CONCURRENCY_KEY)),
+        # The user's own note about this route.  Absent is the ordinary case
+        # and the pane draws an empty field; an empty string read from a file
+        # is kept as the stated empty note so a cleared note round-trips.
+        "note": _string_value(model_info.get(MODEL_NOTE_KEY)),
         "entry_extra": entry_extra,
         "litellm_extra": litellm_extra,
         "model_info_extra": model_info_extra,

@@ -892,6 +892,14 @@ export const zhHans: Record<TranslationKey, string> = {
   "providers.routeConcurrencyHelp": "这条路由最多同时服务多少个请求。满了以后同一条公开模型的下一条路由会接手，和路由冷却一样被跳过；只有该模型的每条路由都满时才会返回并发上限错误。数字是这条路由自己的，因为一个公开模型下是多个速度不同的部署；填 0 表示这条路由不设上限。",
   // 与 顺序 行的「跟随倍率」同一位置、同一种控件：勾选时不写这条路由自己的值。
   "providers.routeConcurrencyInherit": "跟随全局",
+  // 这条路由自己的备注：本应用不读它，也不改写它，只按原样保存。标签只说它属于哪条线，
+  // 提示说清它不会被发给上游，因为“备注”在别处的含义可能是写给模型的指令。
+  // 行里只读，编辑在弹窗里：备注写得少、读得多，占着面板的竖直空间不值得。
+  "providers.routeNote": "备注",
+  "providers.routeNoteEmpty": "未填写",
+  "providers.routeNoteDialogTitle": "编辑备注",
+  "providers.routeNotePlaceholder": "这条路由的备注。",
+  "providers.routeNoteHint": "和路由一起保存在 config.yaml 里，会随备份与同步到其他机器；不发给上游，也不计入模型目录。",
   "providers.addWizard": "添加向导…",
   "providers.wizard.title": "配置供应商",
   "providers.wizard.stepProvider": "供应商",

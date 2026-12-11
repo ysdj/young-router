@@ -398,6 +398,12 @@ export interface ProviderModelSummary {
    * states that the route is deliberately uncapped.
    */
   max_concurrency?: number | null;
+  /**
+   * The user's own note about this route, in their own words.  Core stores it
+   * and hands it back unchanged; it is never sent upstream, never rendered into
+   * a model catalog, and never read by routing.
+   */
+  note?: string;
   binding_health?: ModelBindingHealth;
   upstream_protocol_mode?: "fallback" | "fixed";
   upstream_url_surface?: ProbeSurfaceName;
