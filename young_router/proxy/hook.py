@@ -23,6 +23,7 @@ from . import tool_result_images as _tool_result_images_module
 from . import web_search_native as _web_search_native_module
 from . import reasoning as _reasoning_module
 from . import routing as _routing_module
+from . import client_fingerprint as _client_fingerprint_module
 from . import state as _state_module
 from . import patches as _patches_module
 from . import streaming as _streaming_module
@@ -526,6 +527,17 @@ class YoungRouterHook(CustomLogger):
             changed = True
         if not is_compaction_capability_probe:
             await _routing_module._ensure_codex_compaction_capability(modified_kwargs)
+        # A route that refused an earlier turn because it only serves one client
+        # family is asked again with that client's marks.  The mark is per route
+        # and expires, and it is the only place this proxy adds an identity the
+        # caller did not send: a route earns it by refusing first.
+        fingerprint_kwargs = _client_fingerprint_module.with_marks(
+            modified_kwargs,
+            anthropic_wire=_call_type_is_anthropic_messages(call_type),
+        )
+        if fingerprint_kwargs is not None:
+            modified_kwargs = fingerprint_kwargs
+            changed = True
         # Last stop before the provider: this proxy's own routing keys must not
         # reach a payload validator.  The Anthropic adapter rejects unknown
         # fields outright, and these ride along on exactly the fallback path
@@ -1186,6 +1198,19 @@ class YoungRouterHook(CustomLogger):
             )
         ):
             yield chunk
+
+
+def _call_type_is_anthropic_messages(call_type: Any) -> bool:
+    """Whether this attempt speaks the Anthropic Messages wire.
+
+    Only that wire carries the two body fields a client gate reads (``system``
+    and ``metadata``).  On every other wire the marks stay header-only: writing
+    them into a Chat payload would be a second translation this module does not
+    own.
+    """
+
+    value = str(getattr(call_type, "value", call_type) or "")
+    return value in {"anthropic_messages", "aanthropic_messages"}
 
 
 def _settle_client_stopped_stream(request_data: dict) -> None:

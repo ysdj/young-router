@@ -592,6 +592,12 @@ _PROTOCOL_FALLBACK_TTL_SECONDS_ENV = (
     "YOUNG_ROUTER_PROTOCOL_FALLBACK_TTL_SECONDS"
 )
 _PROTOCOL_FALLBACK_DEFAULT_TTL_SECONDS = 600.0
+# A route that gates on the client that called it refuses every later request
+# the same way, so that verdict is remembered for the route and the client's own
+# marks are sent with the next attempts.  Ten minutes is the same window this
+# app already gives a route-level capability verdict.
+_CLIENT_FINGERPRINT_TTL_SECONDS_ENV = "YOUNG_ROUTER_CLIENT_FINGERPRINT_TTL_SECONDS"
+_CLIENT_FINGERPRINT_TTL_SECONDS_DEFAULT = 600.0
 _DEPLOYMENT_COOLDOWN_FAILURE_RECORDED_ATTR = (
     "_deployment_cooldown_failure_recorded"
 )

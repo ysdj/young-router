@@ -11,6 +11,7 @@ import sqlite3
 from . import responses_output as _responses_output_module
 from . import image_inputs as _image_inputs_module
 from . import agent_message as _agent_message_module
+from . import client_fingerprint as _client_fingerprint_module
 from . import responses_request as _responses_request_module
 from . import request_context as _request_context_module
 from .. import api_base as _api_base_module
@@ -1591,6 +1592,14 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         _is_upstream_relay_capacity_error(exception)
         or _is_upstream_model_unavailable_error(exception)
     ):
+        if _client_fingerprint_module.demands_client_identity(exception):
+            # The route stated two things at once: nothing is free right now,
+            # and this group only serves one client family.  The first is
+            # capacity, but the second is what this route answers to *this*
+            # caller -- and the next attempt on it carries that client's marks
+            # (see ``client_fingerprint``).  Parking it would only delay the
+            # attempt that can succeed, so the turn advances without a cooldown.
+            return _RECOVERY_POLICY_RECOVERY
         return _recovery_policy_setting(
             _RECOVERY_POLICY_SERVER_ENV,
             _RECOVERY_POLICY_COOLDOWN,
@@ -7378,8 +7387,15 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         # A relay whose channel pool is empty answers like nothing else here, and
         # ``other`` hid it: the stop it produces is transient, so a trace that
         # could not name it is how the same pool kept being read as a request
-        # error.
-        reason = "upstream-relay-capacity"
+        # error.  A pool that is empty *for this caller* because the group only
+        # serves one client family is named for that instead: the next attempt
+        # carries that client's marks, and triage reading "capacity" would look
+        # for accounts that are not missing.
+        reason = (
+            "upstream-client-identity-required"
+            if _client_fingerprint_module.demands_client_identity(exception)
+            else "upstream-relay-capacity"
+        )
     elif _is_upstream_channel_refused_error(exception):
         # The station's channel refused, not this route's key.  ``other`` hid
         # which side of the relay the refusal belonged to, and the credential
@@ -9401,6 +9417,11 @@ def _mark_exception_for_deployment_failover(
             exception.failed_deployment_route_key = route_key  # type: ignore[attr-defined]
         except Exception:
             pass
+    # A route that gates on the client that called it refuses every replay the
+    # same way, so the verdict is remembered for that route and the client's own
+    # marks are sent with the next attempt.  Read after the failure identity is
+    # stamped: the mark belongs to the route that actually answered.
+    _client_fingerprint_module.remember(exception, request_kwargs)
     # The hedge's next sibling must be a route this turn has not asked yet; the
     # route that just answered is not a sibling for the same bytes.  A pool
     # answering "nothing available" named no route at all, so it records none.
