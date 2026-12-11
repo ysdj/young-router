@@ -67,6 +67,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
     # derivation no matter what the copy happens to spell.
     PRODUCERS = (
         Producer(
+            "a native descendant final-answer notification",
+            ROOT / "young_router/proxy/agent_message.py",
+            r"def is_descendant_final_message\(",
+        ),
+        Producer(
             "a relay key catalog's reuse window",
             ROOT / "young_router/core/domains/relay_accounts.py",
             r"def _catalog_confirmed_recently\(",

@@ -2691,7 +2691,7 @@ def _codex_descendant_status_is_active(status: Any) -> bool:
     return True
 
 
-def _codex_list_agents_output_has_active_descendants(output: Any) -> Optional[bool]:
+def _codex_list_agents_active_descendants(output: Any) -> Optional[set[str]]:
     text = _codex_tool_output_text(output).strip()
     if not text:
         return None
@@ -2702,6 +2702,7 @@ def _codex_list_agents_output_has_active_descendants(output: Any) -> Optional[bo
     agents = payload.get("agents") if isinstance(payload, dict) else None
     if not isinstance(agents, list):
         return None
+    active: set[str] = set()
     for agent in agents:
         if not isinstance(agent, dict):
             return None
@@ -2713,8 +2714,8 @@ def _codex_list_agents_output_has_active_descendants(output: Any) -> Optional[bo
         if name.startswith("/root/") and _codex_descendant_status_is_active(
             agent.get("agent_status")
         ):
-            return True
-    return False
+            active.add(name)
+    return active
 
 
 def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[str]:
@@ -2724,6 +2725,10 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     serialized order in ``input`` is not an execution-order guarantee, so a
     ``list_agents`` call from the same batch as a lifecycle mutation cannot
     release the barrier in either ordering.
+
+    Native final-answer notifications complete their named descendant after a
+    snapshot. A snapshot already in flight can still report that descendant
+    running, so completions received since its call also update its result.
 
     Only a replay that already carries a descendant-management call can hold a
     live descendant.  A root whose request merely declares the collaboration
@@ -2739,16 +2744,30 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     if not _codex_descendant_cleanup_has_history(request_kwargs):
         return None
 
-    calls: dict[str, tuple[str, bool, int]] = {}
+    calls: dict[str, tuple[str, bool, int, int]] = {}
     batch = 0
     batch_open = False
     lifecycle_batches: set[int] = set()
-    snapshot_active: Optional[bool] = None
+    snapshot_active: set[str] = set()
     snapshot_valid = False
     snapshot_invalidated = False
-    for item in input_value:
+    final_positions: dict[str, int] = {}
+    metadata = _request_context_module._request_metadata_dict(
+        request_kwargs, "litellm_metadata"
+    ) or {}
+    bridge = metadata.get(_AGENT_MESSAGE_ITEMS_BRIDGED_METADATA_KEY) or {}
+    final_authors = bridge.get(_agent_message_module.DESCENDANT_FINAL_AUTHORS, {})
+    for position, item in enumerate(input_value):
         if not isinstance(item, dict):
             continue
+        final_author = (
+            item["author"]
+            if _agent_message_module.is_descendant_final_message(item)
+            else final_authors.get(item.get("id"))
+        )
+        if final_author is not None:
+            final_positions[final_author] = position
+            snapshot_active.discard(final_author)
         item_type = item.get("type")
         if isinstance(item_type, str) and item_type in {"function_call", "custom_tool_call"}:
             if not batch_open:
@@ -2758,7 +2777,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             name = _codex_tool_definition_name(item)
             if isinstance(call_id, str) and name is not None:
                 covers_root = name == "list_agents" and _codex_list_agents_call_covers_root(item)
-                calls[call_id] = (name, covers_root, batch)
+                calls[call_id] = (name, covers_root, batch, position)
             if name in _CODEX_DESCENDANT_LIFECYCLE_TOOLS:
                 lifecycle_batches.add(batch)
                 snapshot_invalidated = True
@@ -2775,10 +2794,12 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             or call[2] in lifecycle_batches
         ):
             continue
-        active = _codex_list_agents_output_has_active_descendants(item.get("output"))
+        active = _codex_list_agents_active_descendants(item.get("output"))
         if active is None:
             continue
-        snapshot_active = active
+        snapshot_active = {
+            name for name in active if final_positions.get(name, -1) < call[3]
+        }
         snapshot_valid = True
         snapshot_invalidated = False
 

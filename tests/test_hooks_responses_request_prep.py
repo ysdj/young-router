@@ -1901,6 +1901,165 @@ class HookResponsesRequestPrepTests(HookTestCase):
         )
         self.assertEqual(request["tool_choice"], "auto")
 
+    def _root_request_with_descendant_final(self) -> dict:
+        request = self._as_root_collaboration_request(
+            self._codex_collaboration_request()
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-list-active",
+            name="list_agents",
+            arguments="{}",
+            output=json.dumps(
+                {"agents": [
+                    {"agent_name": "/root/audit", "agent_status": "running"}
+                ]}
+            ),
+        )
+        request["input"].append({
+            "type": "agent_message",
+            "id": "amsg_audit_final",
+            "author": "/root/audit",
+            "recipient": "/root",
+            "content": [{
+                "type": "input_text",
+                "text": "Message Type: FINAL_ANSWER\nTask name: /root\n"
+                "Sender: /root/audit\nPayload:\nAudit complete.",
+            }],
+        })
+        return request
+
+    async def test_codex_descendant_final_releases_active_snapshot_on_every_wire(self) -> None:
+        for wire in ("native", "portable", "refusal"):
+            with self.subTest(wire=wire):
+                hooks, _ = load_hook_module()
+                contract = hooks._codex_contract_module
+                request = self._root_request_with_descendant_final()
+                original = deepcopy(request)
+                if wire == "portable":
+                    request["api_base"] = "https://gateway.example/v1"
+                    modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
+                        request, call_type="aresponses"
+                    )
+                else:
+                    if wire == "refusal":
+                        error = RuntimeError("request field input must be a string")
+                        error.status_code = 400
+                        self.assertTrue(hooks._strip_unsupported_agent_messages(request, error))
+                    self.assertIsNone(contract.with_descendant_cleanup_barrier(request))
+                    modified = request
+
+                self.assertIsNotNone(modified)
+                assert modified is not None
+                self.assertEqual(modified["tool_choice"], "auto")
+                self.assertNotIn(
+                    hooks._CODEX_DESCENDANT_CLEANUP_METADATA_KEY,
+                    modified.get("litellm_metadata", {}),
+                )
+                self.assertEqual(modified["instructions"], original["instructions"])
+                self.assertEqual(
+                    [item for item in modified["input"] if item.get("role") == "developer"
+                     and item.get("type") != "additional_tools"],
+                    [item for item in original["input"] if item.get("role") == "developer"
+                     and item.get("type") != "additional_tools"],
+                )
+                self.assertIsNone(hooks._codex_descendant_cleanup_runtime_state(modified))
+                self.assertIsNone(contract.required_tool_call_choice(modified))
+                if wire != "native":
+                    self.assertEqual(modified["input"][-1]["type"], "message")
+                    self.assertNotIn("author", modified["input"][-1])
+
+    def test_codex_descendant_final_requires_the_native_completion_envelope(self) -> None:
+        hooks, _ = load_hook_module()
+        for changes in (
+            {"type": "message", "role": "user"},
+            {"author": "/root"},
+            {"recipient": "/root/other"},
+            {"content": "Message Type: MESSAGE\nPayload:\nStill working."},
+        ):
+            with self.subTest(changes=changes):
+                request = self._root_request_with_descendant_final()
+                request["input"][-1].update(changes)
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(request),
+                    "active_descendants",
+                )
+
+    def test_codex_snapshot_after_descendant_final_reports_the_current_tree(self) -> None:
+        hooks, _ = load_hook_module()
+        for bridge in (False, True):
+            for status, expected in (("completed", None), ("running", "active_descendants")):
+                with self.subTest(bridge=bridge, status=status):
+                    request = self._root_request_with_descendant_final()
+                    if bridge:
+                        request["api_base"] = "https://gateway.example/v1"
+                        request = hooks._responses_request_module._with_agent_message_items_as_messages(request)
+                    self._append_collaboration_call(
+                        request,
+                        call_id="call-list-fresh",
+                        name="list_agents",
+                        arguments="{}",
+                        output=json.dumps({"agents": [{
+                            "agent_name": "/root/audit", "agent_status": status,
+                        }]}),
+                    )
+                    self.assertEqual(
+                        hooks._codex_descendant_cleanup_runtime_state(request), expected
+                    )
+
+    def test_codex_snapshot_in_flight_cannot_revive_a_completed_descendant(self) -> None:
+        hooks, _ = load_hook_module()
+        for bridge in (False, True):
+            with self.subTest(bridge=bridge):
+                request = self._root_request_with_descendant_final()
+                completion = request["input"].pop()
+                self._append_collaboration_call(
+                    request, call_id="call-list-in-flight", name="list_agents",
+                    arguments="{}", output=json.dumps({"agents": [{
+                        "agent_name": "/root/audit", "agent_status": "running",
+                    }]}),
+                )
+                request["input"].insert(-1, completion)
+                if bridge:
+                    request["api_base"] = "https://gateway.example/v1"
+                    request = hooks._responses_request_module._with_agent_message_items_as_messages(request)
+                self.assertIsNone(hooks._codex_descendant_cleanup_runtime_state(request))
+
+    def test_codex_descendant_final_only_completes_its_author(self) -> None:
+        hooks, _ = load_hook_module()
+        for bridge in (False, True):
+            with self.subTest(bridge=bridge):
+                request = self._root_request_with_descendant_final()
+                snapshot = next(
+                    item for item in request["input"]
+                    if item.get("type") == "function_call_output"
+                )
+                snapshot["output"] = json.dumps({
+                    "agents": [
+                        {"agent_name": name, "agent_status": "running"}
+                        for name in ("/root/audit", "/root/other", "/root/audit/child")
+                    ]
+                })
+                if bridge:
+                    request["api_base"] = "https://gateway.example/v1"
+                    request = hooks._responses_request_module._with_agent_message_items_as_messages(request)
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(request),
+                    "active_descendants",
+                )
+
+    def test_codex_followup_after_descendant_final_requires_a_new_snapshot(self) -> None:
+        hooks, _ = load_hook_module()
+        request = self._root_request_with_descendant_final()
+        self._append_collaboration_call(
+            request, call_id="call-followup", name="followup_task",
+            arguments='{"target":"/root/audit","message":"check again"}', output="",
+        )
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "snapshot_invalidated",
+        )
+
     def test_codex_root_lifecycle_call_invalidates_clean_snapshot(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module

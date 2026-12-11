@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 AGENT_MESSAGE_TYPE = "agent_message"
 MESSAGE_TYPE = "message"
 USER_ROLE = "user"
+DESCENDANT_FINAL_AUTHORS = "descendant_final_authors"
 
 
 def encrypted_part_is_plain_text(value: Any) -> bool:
@@ -91,6 +92,22 @@ def _portable_content(item: dict) -> Tuple[List[Any], int]:
     return parts, dropped_encrypted
 
 
+def is_descendant_final_message(item: dict) -> bool:
+    """Whether a native notification reports a descendant's final answer."""
+
+    author = item.get("author")
+    if (
+        item.get("type") != AGENT_MESSAGE_TYPE
+        or item.get("recipient") != "/root"
+        or not isinstance(author, str)
+        or not author.startswith("/root/")
+    ):
+        return False
+    parts, _ = _portable_content(item)
+    text = "\n".join(part.get("text", "") for part in parts)
+    return text.partition("\n")[0].strip() == "Message Type: FINAL_ANSWER"
+
+
 def agent_message_as_user_message(
     item: dict,
 ) -> Tuple[Optional[dict], Dict[str, int]]:
@@ -128,7 +145,7 @@ def agent_message_as_user_message(
 
 def agent_messages_as_user_messages(
     items: List[Any],
-) -> Tuple[List[Any], Dict[str, int], bool]:
+) -> Tuple[List[Any], Dict[str, Any], bool]:
     """Convert every ``agent_message`` in a Responses input list.
 
     The returned list is a new list; the caller decides whether to replace the
@@ -137,11 +154,12 @@ def agent_messages_as_user_messages(
     """
 
     updated: List[Any] = []
-    stats = {
+    stats: Dict[str, Any] = {
         "converted": 0,
         "dropped_empty": 0,
         "dropped_encrypted_parts": 0,
     }
+    final_authors: Dict[str, str] = {}
     changed = False
     for item in items:
         if not (
@@ -156,6 +174,14 @@ def agent_messages_as_user_messages(
             stats[key] = stats.get(key, 0) + value
         if converted is not None:
             updated.append(converted)
+            item_id = converted.get("id")
+            if isinstance(item_id, str) and is_descendant_final_message(item):
+                final_authors[item_id] = item["author"]
     if not changed:
         return list(items), stats, False
+    if final_authors:
+        # The portable message omits author/recipient. Keep the native event's
+        # identity in request-local metadata for lifecycle accounting. The
+        # visible prose of an ordinary user message cannot produce this fact.
+        stats[DESCENDANT_FINAL_AUTHORS] = final_authors
     return updated, stats, True

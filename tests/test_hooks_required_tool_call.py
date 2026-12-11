@@ -235,6 +235,55 @@ class RequiredToolCallResponseTests(HookTestCase):
             )
         )
 
+    async def test_descendant_final_releases_the_stream_after_a_running_snapshot(self) -> None:
+        for api_base in ("https://api.openai.com/v1", "https://gateway.example/v1"):
+            with self.subTest(api_base=api_base):
+                hooks, _ = load_hook_module()
+                request = self._root_request()
+                request.update({"api_base": api_base, "tool_choice": "auto"})
+                request["input"].extend([
+                    {
+                        "type": "function_call", "call_id": "call-list",
+                        "name": "list_agents", "namespace": "collaboration",
+                        "arguments": "{}",
+                    },
+                    {
+                        "type": "function_call_output", "call_id": "call-list",
+                        "output": json.dumps({"agents": [{
+                            "agent_name": "/root/audit", "agent_status": "running",
+                        }]}),
+                    },
+                    {
+                        "type": "agent_message", "id": "amsg_audit_final",
+                        "author": "/root/audit", "recipient": "/root",
+                        "content": [{"type": "input_text", "text":
+                            "Message Type: FINAL_ANSWER\nTask name: /root\n"
+                            "Sender: /root/audit\nPayload:\nAudit complete."}],
+                    },
+                ])
+                modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
+                    request, call_type="aresponses"
+                )
+                assert modified is not None
+                self.assertEqual(modified["tool_choice"], "auto")
+                self.assertIsNone(hooks._codex_contract_module.required_tool_call_choice(modified))
+
+                chunks = [
+                    chunk
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        None, self._message_stream("done"), modified
+                    )
+                ]
+                self.assertEqual(chunks[-1]["type"], "response.completed")
+                response = chunks[-1]["response"]
+                self.assertNotIn("end_turn", response)
+                self.assertEqual(len(response["output"]), 1)
+                self.assertEqual(response["output"][0]["content"][0]["text"], "done")
+                self.assertFalse(any(
+                    item.get("phase") == "commentary"
+                    for item in response["output"]
+                ))
+
     async def test_a_clients_own_forced_choice_is_not_a_descendant_barrier(self) -> None:
         hooks, _ = load_hook_module()
         request = self._root_request()
