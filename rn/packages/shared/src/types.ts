@@ -327,6 +327,12 @@ export interface ProbeSummary {
 export type ProbeDegradationStatus =
   | "matched"
   | "mismatch"
+  /**
+   * The answers are weaker than the model's: the behavioural battery graded
+   * them below the band a full route scores.  Distinct from `mismatch`, which
+   * names a different model from a fingerprint.
+   */
+  | "degraded"
   | "unknown"
   | "unavailable"
   | "unreachable"
@@ -361,6 +367,8 @@ export interface ProbeDegradationResult {
   cause?: string;
   detail?: string;
   checked_at?: string;
+  /** What a behavioural battery counted: questions, recalls, injected tokens. */
+  measurements?: Record<string, unknown>;
   engine?: ProbeDegradationEngine;
 }
 
@@ -370,6 +378,8 @@ export interface ModelDeepProbePlan {
   target?: string | null;
   protocol?: string;
   surface?: string;
+  /** The engine this route's deep test will run, so the pane can name it. */
+  engine?: ProbeDegradationEngine;
 }
 
 export interface ProviderModelSummary {

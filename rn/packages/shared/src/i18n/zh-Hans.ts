@@ -721,6 +721,7 @@ export const zhHans: Record<TranslationKey, string> = {
   "providers.probe": "探测",
   "providers.deepTest": "探测",
   "providers.deepTestHint": "先验可用性，再核对指纹",
+  "providers.deepTestHintClaude": "按答案核对是否满血（10 道推理 + 4 道常识，约 15 次请求）",
   // The Images wire has no dry run: the only honest availability test is one
   // picture.  Said before the press, because the user pays for it.
   "providers.probeImagesHint": "发一次生图请求验可用性（会计费）",
@@ -729,6 +730,8 @@ export const zhHans: Record<TranslationKey, string> = {
   "providers.degradationMismatch": "疑似{label}",
   "providers.degradationMismatchDetail": "核验未通过：{target} 的指纹更像 {label}",
   "providers.degradationMismatchUnnamed": "疑似掺水（指纹不足以指认具体模型）",
+  "providers.degradationDegraded": "疑似降智",
+  "providers.degradationDegradedDetail": "核验未通过：答案不如满血模型（见推理/知识得分）",
   "providers.degradationUnknown": "核验存疑",
   "providers.degradationUnavailable": "核验不可用",
   "providers.degradationError": "核验失败",

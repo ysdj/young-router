@@ -1013,7 +1013,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
             ': translate("providers.probe");',
             '<ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={probeNotes} disabled={busy && !probing} onProbe={probeKind} translate={translate} />',
             '...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),',
-            '...(degradationIncluded ? { identity: translate("providers.deepTestHint") } : {}),',
+            'const degradationEngineName = stringValue(asRecord(asRecord(model.deep_probe).engine).name);',
+            'degradationEngineName === "claude-bench"',
+            '? "providers.deepTestHintClaude"',
+            ': "providers.deepTestHint",',
             'const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;',
             'context: contextProbeTokens > 0',
             'function probeDegradationLine(degradation: UnknownRecord, translate: Translate, detailed = false): string {',
@@ -1021,6 +1024,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'const degradation = asRecord(result?.degradation ?? probe.degradation);',
             'case "matched":',
             'case "mismatch":',
+            'case "degraded":',
             'case "unavailable":',
             'translate("providers.degradationEngine", { engine: stringValue(engine.name), revision: revision || "?" })',
             'titleWidth="tight"',
@@ -1457,7 +1461,16 @@ class ReactNativeUiParityTests(unittest.TestCase):
 
         self.assert_ui_has('notes={probeNotes}')
         self.assert_ui_has('...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),')
-        self.assert_ui_has('...(degradationIncluded ? { identity: translate("providers.deepTestHint") } : {}),')
+        # The row names the engine it will run: a Claude route is measured by
+        # the answer battery, everything else by the staged fingerprint table.
+        self.assert_ui_has('const degradationEngineName = stringValue(asRecord(asRecord(model.deep_probe).engine).name);')
+        self.assert_ui_has('? "providers.deepTestHintClaude"')
+        for locale in (self.zh, self.en):
+            self.assertIn('"providers.deepTestHintClaude":', locale)
+        self.assertIn(
+            '| "providers.deepTestHintClaude"',
+            (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
+        )
         self.assert_ui_has('const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;')
         # The note rides the row it is about: `连通性` is the press that
         # generates the picture, and `真伪` is the one that scans after it.

@@ -9793,6 +9793,11 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   // staged degradation engine can attribute adds the fingerprint probe, every
   // other route keeps the plain availability probe.
   const degradationIncluded = booleanValue(asRecord(model.deep_probe).includes_degradation);
+  // Which engine the deep test will run, named by the plan Core wrote: a
+  // Claude route is measured by the answer battery, everything else by the
+  // staged fingerprint table, and the menu row says which one it is about to
+  // spend the press on.
+  const degradationEngineName = stringValue(asRecord(asRecord(model.deep_probe).engine).name);
   // Every route offers the speed reading: the menu row is the statement of
   // intent, and a route's name says nothing about whether its speed may be
   // asked for.  What the press measures is the one protocol the route
@@ -9812,7 +9817,15 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;
   const probeNotes: Partial<Record<ProbeKind, string>> = {
     ...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),
-    ...(degradationIncluded ? { identity: translate("providers.deepTestHint") } : {}),
+    ...(degradationIncluded
+      ? {
+        identity: translate(
+          degradationEngineName === "claude-bench"
+            ? "providers.deepTestHintClaude"
+            : "providers.deepTestHint",
+        ),
+      }
+      : {}),
     ...(servesImages ? {} : {
       context: contextProbeTokens > 0
         ? translate("providers.contextCeilingHint", {
@@ -18257,6 +18270,12 @@ function probeDegradationLine(degradation: UnknownRecord, translate: Translate, 
       return detailed
         ? translate("providers.degradationMismatchDetail", { label: label || "?", target })
         : translate("providers.degradationMismatch");
+    case "degraded":
+      // The answers were graded locally against a full model's band; a
+      // different model from a fingerprint keeps its own word above.
+      return detailed
+        ? translate("providers.degradationDegradedDetail")
+        : translate("providers.degradationDegraded");
     case "unknown":
       return translate("providers.degradationUnknown");
     case "unavailable":

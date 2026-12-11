@@ -147,6 +147,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"translate\((?:LOGIN_FAILURE_MESSAGES\[|[\"']relay\.autoSignIn(?:Rejected|SessionLimit|SessionUnconfirmed|Unavailable))",
         ),
         Producer(
+            "the identity a Claude Code client presents",
+            ROOT / "young_router/claude_client.py",
+            r"claude-cli/2\.1\.309",
+        ),
+        Producer(
             "the surviving neighbor when a selected row is removed",
             UI_DIR / "rowSelection.ts",
             r"function adjacentSelectionAfterRemoval\(",

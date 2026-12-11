@@ -51,6 +51,7 @@ from ...config.schema import (
     infer_upstream_fallback_surface,
 )
 
+from ...adapters import claude_bench as claude_bench_adapter
 from ...adapters import llm_fingerprint as fingerprint_adapter
 from ...adapters import modelprint as modelprint_adapter
 from ...adapters import our_free_model as our_free_model_module
@@ -3832,6 +3833,29 @@ class ProvidersModelsDomain:
             }
         protocol = modelprint_adapter.protocol_for(wire_name, public_name)
         surface = self._degradation_requirements(protocol)
+        # A Claude route is measured by the behavioural battery, not by the
+        # fingerprint table: the table names a route from a staged baseline for
+        # that exact model, and no staged table carries a Claude name newer
+        # than its last revision -- the press would promise a verdict and then
+        # report a skip on the routes a caller most wants measured.  The
+        # battery compares the answers against their own exact values, so it
+        # needs no baseline to stage and no reference to record first.
+        if claude_bench_adapter.applies(wire_name) or claude_bench_adapter.applies(
+            public_name
+        ):
+            bench = claude_bench_adapter.plan(model=wire_name or public_name)
+            reachable = surfaces is None or not surface or surface in surfaces
+            includes = bool(wire_name) and bench["includes_degradation"] and reachable
+            return {
+                "includes_degradation": includes,
+                "target": bench["target"] if includes else None,
+                "protocol": bench["protocol"] if includes else "",
+                "surface": bench["surface"] if includes else "",
+                "probes": list(bench["probes"]) if includes else [],
+                "reason": "" if includes else (bench["reason"] or "protocol"),
+                "engine": claude_bench_adapter.engine(),
+                "precision_reference": self._precision_reference(model),
+            }
         # The plan describes the deep test and nothing else.  It used to drop
         # itself when the route's name said "flash", because that route's press
         # was a speed measurement on this same wire and the scan would have been
@@ -3859,6 +3883,10 @@ class ProvidersModelsDomain:
             "surface": surface if includes else "",
             "probes": list(plan["probes"]) if includes else [],
             "reason": "" if includes else (plan["reason"] or "protocol"),
+            # The engine the press will run is named before it runs, so a pane
+            # states which measurement it is about to spend the user's requests
+            # on instead of only naming it after the finding exists.
+            "engine": modelprint_adapter.engine(),
             # A fingerprint recorded for the precision probe travels with the
             # plan so the probe does not have to re-read the model document, and
             # so a pane can say whether that second measurement is available.
@@ -3955,7 +3983,19 @@ class ProvidersModelsDomain:
         planned_protocol = plan.get("protocol")
         protocol = planned_protocol if isinstance(planned_protocol, str) else ""
         required_surface = str(plan.get("surface", ""))
-        engine = modelprint_adapter.engine()
+        # The engine that will answer is the plan's, not a global default: a
+        # Claude route is measured by the behavioural battery, and a pane that
+        # printed "claude-bench" beside a modelprint finding (or the reverse)
+        # would misname every route but one.
+        planned_engine = plan.get("engine")
+        engine = (
+            dict(planned_engine)
+            if isinstance(planned_engine, Mapping) and planned_engine.get("name")
+            else modelprint_adapter.engine()
+        )
+        bench_applies = claude_bench_adapter.applies(target or "") or claude_bench_adapter.applies(
+            model_name
+        )
         result: dict[str, Any] = {
             "status": "skipped",
             "target": target,
@@ -3977,7 +4017,18 @@ class ProvidersModelsDomain:
         # still be checked for quantization.
         if not plan.get("includes_degradation") and "precision" not in layers:
             return result
-        if surface_status != "ok":
+        # A Claude route is measured by the battery, and the battery makes its
+        # own first request: a group that gates on the client answers the
+        # availability probe with a refusal, and that refusal is precisely what
+        # the battery knows how to get past.  Only a transport failure -- no
+        # answer at all -- keeps the battery from running; an HTTP answer of any
+        # kind is a route that was reached.
+        transport_only = bench_applies and surface_status not in {
+            "refused",
+            "timeout",
+            "network_error",
+        }
+        if surface_status != "ok" and not transport_only:
             # The route failed the surface its own protocol speaks, so the
             # longer scan has nothing to measure. A route that answered nowhere
             # is never a finding about what answers behind its name: the
@@ -3998,7 +4049,12 @@ class ProvidersModelsDomain:
         # can run in a build where the tables were never staged. Gating both on
         # the same condition made the precision probe silently unavailable for
         # a reason that had nothing to do with it.
-        needs_tables = "identity" in layers
+        # A Claude route is measured by the battery, which carries its own
+        # questions rather than reading a staged table: the "tables are not
+        # staged" gate belongs to modelprint alone, and letting it stand here
+        # would refuse the one engine that can measure a Claude name no table
+        # carries.
+        needs_tables = "identity" in layers and not bench_applies
         if needs_tables and not engine.get("available"):
             result["status"] = "unavailable"
             result["detail"] = "The probe tables are not staged in this build"
@@ -4063,6 +4119,19 @@ class ProvidersModelsDomain:
             result["status"] = "skipped"
             result["detail"] = "This press asked for the precision check only"
             return result
+        if bench_applies:
+            # The behavioural battery answers the question a Claude route is
+            # asked: is this the full model?  Its verdict comes from locally
+            # graded answers, so a relay that rewrites ``usage`` or returns a
+            # cheerful summary cannot move it.  It replaces the identity table
+            # rather than joining it -- the two would be one press billed twice
+            # for one reading.
+            return self._claude_bench_finding(
+                result=result,
+                api_base=root,
+                credential=credential,
+                model_name=model_name,
+            )
         try:
             decision = modelprint_adapter.run(
                 api_base=root,
@@ -4146,6 +4215,91 @@ class ProvidersModelsDomain:
             if summary
             else f"The probe table measured {measured_count} rows"
         )
+        return result
+
+    def _claude_bench_finding(
+        self,
+        *,
+        result: dict[str, Any],
+        api_base: str,
+        credential: str,
+        model_name: str,
+    ) -> dict[str, Any]:
+        """Run the Claude battery and write its answer into the finding.
+
+        The battery replaces the fingerprint table for a Claude route because
+        it answers the question that route is asked -- is this the full model?
+        -- from locally graded answers.  A harness is not a verdict: a route
+        behind an agent bundle serves the same model with a prompt in front of
+        it, so what it names itself by is reported and does not decide.  Only
+        the answers do.
+        """
+
+        try:
+            decision = claude_bench_adapter.run(
+                api_base=api_base,
+                api_key=credential,
+                model=model_name,
+                timeout_seconds=self._degradation_timeout_seconds(),
+            )
+        except claude_bench_adapter.ClaudeBenchUnavailable as exc:
+            result["status"] = "unavailable"
+            result["detail"] = safe_exception_message(exc)
+            return result
+        except (RuntimeError, ValueError) as exc:
+            result["status"] = "error"
+            result["detail"] = safe_exception_message(exc)
+            return result
+        probes = decision.get("probes")
+        skipped = set(decision.get("skipped") or ())
+        failed = set(decision.get("failed") or ())
+        result["detectors"] = [
+            {
+                "name": str(item.get("name", "")),
+                "status": (
+                    "skip"
+                    if str(item.get("name", "")) in skipped
+                    else "fail"
+                    if str(item.get("name", "")) in failed
+                    else "pass"
+                ),
+                "score": None,
+                "value": str(item.get("value", "")),
+            }
+            for item in probes
+            if isinstance(item, Mapping)
+        ][:24] if isinstance(probes, Sequence) and not isinstance(probes, (str, bytes)) else []
+        measured = decision.get("measured")
+        result["numbers"] = (
+            len(measured) if isinstance(measured, Sequence) and not isinstance(measured, (str, bytes)) else 0
+        )
+        result["engine"] = decision.get("engine") or claude_bench_adapter.engine()
+        label = decision.get("label")
+        result["label"] = str(label).strip() if isinstance(label, str) and label.strip() else None
+        result["label_source"] = str(decision.get("label_source") or "")
+        result["label_confidence"] = decision.get("label_confidence")
+        result["verdict"] = str(decision.get("verdict") or "")
+        result["score"] = decision.get("score")
+        run_error = str(decision.get("run_error") or "").strip()
+        if run_error:
+            # Nothing was read, so there is no verdict about the model.  The
+            # refusal or the transport failure keeps its own word instead of
+            # being reported as a weak model.
+            result["verdict"] = ""
+            result["score"] = None
+            result["status"] = "unavailable"
+            result["cause"] = "run_error"
+            result["detail"] = run_error
+            return result
+        verdict = result["verdict"]
+        result["status"] = (
+            "matched" if verdict == "passed" else "degraded" if verdict == "failed" else "unknown"
+        )
+        measurements = decision.get("measurements")
+        measurements = measurements if isinstance(measurements, Mapping) else {}
+        result["detail"] = str(decision.get("summary") or "").strip()
+        if measurements:
+            result["measurements"] = dict(measurements)
         return result
 
     _PROBE_SURFACES: tuple[str, ...] = ("openai/responses", "openai/chat", "anthropic")

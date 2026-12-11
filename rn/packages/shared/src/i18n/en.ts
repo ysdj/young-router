@@ -715,6 +715,7 @@ export const en: Record<TranslationKey, string> = {
   "providers.probe": "Probe",
   "providers.deepTest": "Probe",
   "providers.deepTestHint": "Availability first, then the fingerprint check",
+  "providers.deepTestHintClaude": "Grades the answers against a full model (10 reasoning + 4 recall, ~15 requests)",
   // The Images wire has no dry run: the only honest availability test is one
   // picture.  Said before the press, because the user pays for it.
   "providers.probeImagesHint": "Sends one image request to test availability (billed)",
@@ -723,6 +724,8 @@ export const en: Record<TranslationKey, string> = {
   "providers.degradationMismatch": "Looks like {label}",
   "providers.degradationMismatchDetail": "Check failed: the fingerprint of {target} looks like {label}",
   "providers.degradationMismatchUnnamed": "Looks diluted (the fingerprint cannot name the model)",
+  "providers.degradationDegraded": "Looks degraded",
+  "providers.degradationDegradedDetail": "Check failed: the answers are weaker than the full model",
   "providers.degradationUnknown": "Inconclusive check",
   "providers.degradationUnavailable": "Check unavailable",
   "providers.degradationError": "Check failed",
