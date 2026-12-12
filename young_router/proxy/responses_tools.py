@@ -689,6 +689,75 @@ def _tool_record_identifiers(item: Any) -> set[str]:
     }
 
 
+def _with_responses_tool_output_images(
+    items: Any,
+) -> tuple[Any, int]:
+    """Move tool-result images into user-message image parts.
+
+    A Responses relay can accept an image inside a function/custom tool result
+    and still omit it from the model's visual context. The same image in a user
+    message is the input shape these relays actually serve. Keep the tool result
+    and its identifiers, replace only its image parts with references, then
+    carry the image bytes in an adjacent message.
+    """
+
+    if not isinstance(items, list):
+        return items, 0
+    rewritten: list[Any] = []
+    pending_image_messages: list[dict[str, Any]] = []
+    lifted_images = 0
+    output_types = {"function_call_output", "custom_tool_call_output"}
+    for item in items:
+        if (
+            not isinstance(item, dict)
+            or item.get("type") not in output_types
+        ):
+            rewritten.extend(pending_image_messages)
+            pending_image_messages.clear()
+            rewritten.append(item)
+            continue
+        if not isinstance(item.get("output"), list):
+            rewritten.append(item)
+            continue
+
+        updated_item = copy.deepcopy(item)
+        result_parts: list[Any] = []
+        image_content: list[dict[str, Any]] = []
+        call_id = updated_item.get("call_id")
+        image_number = 0
+        for part in updated_item["output"]:
+            if isinstance(part, dict) and part.get("type") == "input_image":
+                image_number += 1
+                reference = {
+                    "type": "input_text",
+                    "text": f"Tool result {call_id}, image {image_number}.",
+                }
+                result_parts.append(reference)
+                image_content.extend([reference.copy(), part])
+            else:
+                result_parts.append(part)
+        if not image_number:
+            rewritten.append(item)
+            continue
+
+        updated_item["output"] = result_parts
+        rewritten.append(updated_item)
+        # Keep consecutive results together even when their calls live in a
+        # previous_response_id or the immutable replay prefix.
+        pending_image_messages.append(
+            {
+                "type": "message",
+                "role": "user",
+                "content": image_content,
+            }
+        )
+        lifted_images += image_number
+    rewritten.extend(pending_image_messages)
+    if not lifted_images:
+        return items, 0
+    return rewritten, lifted_images
+
+
 def _with_contiguous_responses_chat_tool_records(
     items: list[Any],
 ) -> tuple[list[Any], int]:
@@ -928,6 +997,9 @@ def _responses_chat_bridge_input(
         filtered.append(updated_item)
 
     filtered.extend(closing_delegations)
+    filtered, lifted_tool_output_images = _with_responses_tool_output_images(
+        filtered
+    )
     filtered, moved_tool_record_barriers = (
         _with_contiguous_responses_chat_tool_records(filtered)
     )
@@ -939,6 +1011,7 @@ def _responses_chat_bridge_input(
         and converted_custom_tool_outputs == 0
         and flattened_namespace_calls == 0
         and lifted_delegation_tasks == 0
+        and lifted_tool_output_images == 0
         and bridged_agent_messages == 0
         and dropped_agent_messages == 0
         and moved_tool_record_barriers == 0
@@ -950,6 +1023,8 @@ def _responses_chat_bridge_input(
     }
     if lifted_delegation_tasks:
         stats["lifted_delegation_tasks"] = lifted_delegation_tasks
+    if lifted_tool_output_images:
+        stats["lifted_tool_output_images"] = lifted_tool_output_images
     if bridged_agent_messages:
         stats["bridged_agent_messages"] = bridged_agent_messages
     if dropped_agent_messages:

@@ -1,11 +1,198 @@
 from __future__ import annotations
 
+from copy import deepcopy
+
 from hook_test_utils import *
 
 from young_router import runtime_store
 
 
 class HookResponsesToolBridgeTests(HookTestCase):
+    async def test_generic_native_function_results_deliver_images_without_an_adapter(self) -> None:
+        hooks, _ = load_hook_module()
+        image = {
+            "type": "input_image",
+            "image_url": f"data:image/png;base64,{VALID_IMAGE_RESULT}",
+            "detail": "high",
+        }
+        calls = [
+            {
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "view_image",
+                "arguments": "{}",
+            }
+            for call_id in ("call-image", "call-text")
+        ]
+        outputs = [
+            {
+                "type": "function_call_output",
+                "call_id": "call-image",
+                "output": [{"type": "input_text", "text": "figure"}, image],
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call-text",
+                "output": "second result",
+            },
+        ]
+        for use_previous_response in (False, True):
+            with self.subTest(use_previous_response=use_previous_response):
+                request = {
+                    "call_type": "aresponses",
+                    "model": "native-images",
+                    "api_base": "https://gateway.example/v1",
+                    "model_info": {
+                        "id": "native-images",
+                        "upstream_url_surface": "openai/responses",
+                        "supports_responses_client_tools": True,
+                    },
+                    "input": deepcopy(outputs if use_previous_response else calls + outputs),
+                }
+                if use_previous_response:
+                    request["previous_response_id"] = "resp-previous"
+                else:
+                    request["tools"] = [{"type": "function", "name": "view_image"}]
+                original = deepcopy(request)
+                dispatched = []
+
+                async def original_function(**kwargs):
+                    dispatched.append(deepcopy(kwargs))
+                    return {"ok": True}
+
+                wrapped = hooks._wrap_generic_function_for_deployment_failover(original_function)
+                self.assertEqual(await wrapped(**request), {"ok": True})
+                self.assertEqual(request, original)
+                sent = dispatched[0]
+                self.assertEqual(sent.get("tools"), request.get("tools"))
+                self.assertFalse(sent.get("use_chat_completions_api"))
+                self.assertNotIn(hooks._RESPONSES_TOOL_ADAPTER_METADATA_KEY, sent.get("litellm_metadata", {}))
+                self.assertEqual(sent["input"][-2], outputs[-1])
+                self.assertEqual(sent["input"][-1]["content"][1], image)
+                self.assertEqual(sent["input"][-3]["output"][0]["text"], "figure")
+                self.assertEqual(sent["input"][-3]["output"][1]["text"], "Tool result call-image, image 1.")
+                self.assertEqual(await wrapped(**sent), {"ok": True})
+                self.assertEqual(len(dispatched), 2)
+                self.assertEqual(dispatched[1]["input"], sent["input"])
+
+    async def test_generic_native_custom_images_preserve_the_native_history(self) -> None:
+        hooks, _ = load_hook_module()
+        call = {
+            "type": "custom_tool_call",
+            "id": "ctc-image",
+            "call_id": "call-custom",
+            "namespace": "native",
+            "name": "render",
+            "input": "draw(figure)",
+            "status": "completed",
+        }
+        image = {"type": "input_image", "file_id": "file-image", "detail": "original"}
+        output = {
+            "type": "custom_tool_call_output",
+            "id": "ctco-image",
+            "call_id": "call-custom",
+            "output": [image],
+        }
+        blank_message = {"type": "message", "role": "assistant", "content": " "}
+        request = {
+            "call_type": "aresponses",
+            "model": "native-custom-images",
+            "api_base": "https://gateway.example/v1",
+            "model_info": {
+                "id": "native-custom-images",
+                "upstream_url_surface": "openai/responses",
+                "supports_responses_client_tools": True,
+            },
+            "tools": [{
+                "type": "namespace",
+                "name": "native",
+                "tools": [{"type": "custom", "name": "render"}],
+            }],
+            "input": [blank_message, call, output],
+        }
+        original = deepcopy(request)
+        dispatched = []
+
+        async def original_function(**kwargs):
+            dispatched.append(kwargs)
+            return {"ok": True}
+
+        wrapped = hooks._wrap_generic_function_for_deployment_failover(original_function)
+        self.assertEqual(await wrapped(**request), {"ok": True})
+        self.assertEqual(request, original)
+        self.assertEqual(len(dispatched), 1)
+        sent = dispatched[0]
+        self.assertEqual(sent["tools"], request["tools"])
+        self.assertEqual(sent["extra_body"]["tools"], request["tools"])
+        self.assertEqual(sent["input"][:2], [blank_message, call])
+        self.assertEqual(sent["input"][2], {**output, "output": [sent["input"][3]["content"][0]]})
+        self.assertEqual(sent["input"][3]["content"][1], image)
+        self.assertNotIn(hooks._RESPONSES_TOOL_ADAPTER_METADATA_KEY, sent["litellm_metadata"])
+
+    async def test_deployment_hook_lifts_native_function_result_images(self) -> None:
+        hooks, _ = load_hook_module()
+        request = {
+            "call_type": "aresponses",
+            "model": "native-images",
+            "api_base": "https://gateway.example/v1",
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call-image",
+                "output": [{"type": "input_image", "file_id": "file-image"}],
+            }],
+        }
+        original = deepcopy(request)
+        modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(request, call_type="aresponses")
+        self.assertIsNotNone(modified)
+        self.assertEqual(request, original)
+        self.assertEqual(modified["input"][1]["content"][1], original["input"][0]["output"][0])
+
+    def test_native_image_lift_respects_wire_and_compaction_boundaries(self) -> None:
+        hooks, _ = load_hook_module()
+        request = {
+            "call_type": "aresponses",
+            "api_base": "https://gateway.example/v1",
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "call-image",
+                "output": [{"type": "input_image", "file_id": "file-image"}],
+            }],
+        }
+        for changes in (
+            {"api_base": "https://api.openai.com/v1"},
+            {"api_base": None},
+            {"call_type": "acompletion"},
+            {"use_chat_completions_api": True},
+            {"_young_router_upstream_url_surface": "openai/chat"},
+            {"client_metadata": {"x-codex-turn-metadata": '{"request_kind":"compaction"}'}},
+        ):
+            with self.subTest(changes=changes):
+                candidate = deepcopy({**request, **changes})
+                original = deepcopy(candidate)
+                self.assertIsNone(hooks._responses_surfaces_module._with_responses_native_tool_output_images(candidate))
+                self.assertEqual(candidate, original)
+
+    def test_native_image_lift_keeps_the_signed_prefix_and_is_idempotent(self) -> None:
+        hooks, _ = load_hook_module()
+        image = {"type": "input_image", "file_id": "file-image"}
+        output = {"type": "function_call_output", "call_id": "call-image", "output": [image]}
+        prefix = [output, {"type": "reasoning", "encrypted_content": "opaque-signature"}]
+        request = {
+            "call_type": "aresponses",
+            "api_base": "https://gateway.example/v1",
+            "input": deepcopy(prefix + [output]),
+        }
+        original = deepcopy(request)
+        lift = hooks._responses_surfaces_module._with_responses_native_tool_output_images
+        modified = lift(request)
+        self.assertIsNotNone(modified)
+        self.assertEqual(request, original)
+        self.assertEqual(modified["input"][:2], prefix)
+        self.assertEqual(modified["input"][-1]["content"][1], image)
+        self.assertIsNone(lift(modified))
+        self.assertIsNone(lift({**request, "input": prefix}))
+        self.assertIsNone(lift({**request, "input": [{**output, "output": [{"type": "input_text", "text": "text only"}]}]}))
+
     def test_tool_adapter_preserves_provider_native_search_with_client_tools(self) -> None:
         hooks, _ = load_hook_module()
         native_search = {"type": "openrouter:web_search"}

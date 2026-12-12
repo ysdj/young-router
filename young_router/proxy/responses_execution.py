@@ -1590,6 +1590,13 @@ def _wrap_generic_function_for_deployment_failover(
             dispatch_kwargs = _routing_module._surface_adapted_dispatch_kwargs(
                 call_kwargs
             )
+            image_kwargs = (
+                _responses_surfaces_module._with_responses_native_tool_output_images(
+                    dispatch_kwargs
+                )
+            )
+            if image_kwargs is not None:
+                dispatch_kwargs = image_kwargs
 
             async def call_deployment(**payload: Any) -> Any:
                 response = original_function(**payload)

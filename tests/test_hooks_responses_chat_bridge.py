@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from hook_test_utils import *
 
+import copy
 import importlib
 
 
@@ -2988,6 +2989,83 @@ class HookResponsesChatBridgeTests(HookTestCase):
                 self.assertNotIn("lifted_delegation_tasks", stats)
                 self.assertFalse(stats.get("changed"))
                 self.assertEqual(len(bridged), 1)
+
+    def test_tool_result_images_reach_the_compatible_message_surface(self) -> None:
+        hooks, _ = load_hook_module()
+        first_image = {
+            "type": "input_image",
+            "image_url": "data:image/png;base64,first-image",
+            "detail": "original",
+        }
+        second_image = {"type": "input_image", "file_id": "file-second-image"}
+        output = {
+            "type": "function_call_output",
+            "id": "fco-image",
+            "call_id": "call-image",
+            "output": [
+                {"type": "input_text", "text": "before"},
+                first_image,
+                {"type": "input_text", "text": "between"},
+                second_image,
+                {"type": "input_text", "text": "after"},
+            ],
+        }
+        original = copy.deepcopy(output)
+        bridged, stats = hooks._responses_chat_bridge_input([output])
+
+        self.assertEqual(stats["lifted_tool_output_images"], 2)
+        self.assertEqual(output, original)
+        self.assertEqual(bridged[0]["id"], "fco-image")
+        self.assertEqual(bridged[0]["call_id"], "call-image")
+        self.assertEqual(
+            [part["text"] for part in bridged[0]["output"]],
+            [
+                "before", "Tool result call-image, image 1.", "between",
+                "Tool result call-image, image 2.", "after",
+            ],
+        )
+        self.assertEqual(bridged[1]["role"], "user")
+        self.assertEqual(bridged[1]["content"][1], first_image)
+        self.assertEqual(bridged[1]["content"][3], second_image)
+        unchanged, repeated_stats = hooks._responses_chat_bridge_input(bridged)
+        self.assertIs(unchanged, bridged)
+        self.assertFalse(repeated_stats["changed"])
+
+    def test_images_follow_the_whole_parallel_tool_result_group(self) -> None:
+        hooks, _ = load_hook_module()
+        image = {"type": "input_image", "image_url": "data:image/png;base64,image"}
+        items = [
+            {"type": "function_call", "call_id": call_id, "name": "view_image", "arguments": "{}"}
+            for call_id in ("call-first", "call-second")
+        ]
+        items.extend([
+            {"type": "function_call_output", "call_id": "call-first", "output": [image]},
+            {"type": "function_call_output", "call_id": "call-second", "output": "text result"},
+        ])
+        bridged, stats = hooks._responses_chat_bridge_input(items)
+
+        self.assertEqual(stats["lifted_tool_output_images"], 1)
+        self.assertEqual(
+            [item["type"] for item in bridged],
+            ["function_call", "function_call", "function_call_output", "function_call_output", "message"],
+        )
+        self.assertEqual(bridged[3]["output"], "text result")
+        self.assertEqual(bridged[4]["content"][1], image)
+
+    def test_custom_tool_images_use_the_same_bridge(self) -> None:
+        hooks, _ = load_hook_module()
+        image = {"type": "input_image", "image_url": "data:image/png;base64,image"}
+        items = [
+            {"type": "custom_tool_call", "call_id": "call-exec", "name": "exec", "input": "image(result)"},
+            {"type": "custom_tool_call_output", "call_id": "call-exec", "output": [image]},
+        ]
+        bridged, stats = hooks._responses_chat_bridge_input(items)
+
+        self.assertEqual(stats["converted_custom_tool_outputs"], 1)
+        self.assertEqual(stats["lifted_tool_output_images"], 1)
+        self.assertEqual(bridged[1]["type"], "function_call_output")
+        self.assertEqual(bridged[1]["call_id"], "call-exec")
+        self.assertEqual(bridged[2]["content"][1], image)
 
 
 class DeclaredProtocolIsNotTheWireTests(unittest.TestCase):

@@ -759,6 +759,44 @@ def _request_has_responses_tool_adapter_attempt(
     return False
 
 
+def _with_responses_native_tool_output_images(
+    request_kwargs: dict,
+) -> Optional[dict]:
+    if (
+        not _responses_request_module._request_is_responses_api(request_kwargs)
+        or request_kwargs.get("use_chat_completions_api") is True
+        or not _request_uses_responses_endpoint(request_kwargs)
+        or not _responses_request_module._request_api_base(request_kwargs)
+        or _request_is_direct_openai_route(request_kwargs)
+        or _responses_request_module._request_is_codex_compaction(request_kwargs)
+    ):
+        return None
+    input_items = request_kwargs.get("input")
+    if not isinstance(input_items, list):
+        return None
+
+    # Signed history uses the same immutable prefix as the other native
+    # replay repairs. Only the mutable suffix can change its image carriers.
+    prefix_end = _responses_request_module._immutable_replay_prefix_end(
+        input_items
+    )
+    rewritten, lifted_images = (
+        _responses_tools_module._with_responses_tool_output_images(
+            input_items[prefix_end:]
+        )
+    )
+    if not lifted_images:
+        return None
+    modified_kwargs = request_kwargs.copy()
+    modified_kwargs["input"] = input_items[:prefix_end] + rewritten
+    _trace_module._request_route_trace(
+        "responses_native_tool_output_images_lifted",
+        request_kwargs,
+        lifted_tool_output_images=lifted_images,
+    )
+    return modified_kwargs
+
+
 def _with_responses_native_client_tool_passthrough(
     request_kwargs: Optional[dict],
     outer_request_kwargs: Optional[dict] = None,

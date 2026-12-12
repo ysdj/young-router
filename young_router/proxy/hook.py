@@ -479,6 +479,7 @@ class YoungRouterHook(CustomLogger):
             *_codex_contract_module.CODEX_CONTRACT_REQUEST_STEPS,
             _responses_request_module._with_empty_tool_controls_removed,
             _responses_request_module._with_codex_compaction_controls,
+            _responses_surfaces_module._with_responses_native_tool_output_images,
             _responses_request_module._with_responses_native_extra_body,
             _responses_request_module._with_codex_compaction_headers,
             _responses_request_module._with_streaming_plaintext_headers,
