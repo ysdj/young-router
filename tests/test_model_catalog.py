@@ -809,6 +809,144 @@ class ModelCatalogTests(unittest.TestCase):
         assert openai_prefixed is not None
         self.assertEqual(prefixed.thinking_level_map, openai_prefixed.thinking_level_map)
 
+    def test_a_reasoning_flag_does_not_hide_the_models_stated_ladder(self) -> None:
+        """models.dev knows the name but not the tiers; Codex knows both.
+
+        ``openai/gpt-6.3-astra`` resolved to models.dev's provider copy, which
+        says only ``reasoning: true``.  The capability reader fills that in with
+        Pi's default ladder through ``high``, so the exact copy won and the
+        Codex catalogue's stated ``xhigh``/``max`` never reached the picker:
+        the group was published as ``low/medium/high`` plus the inherited
+        delegation ``ultra``.  A record that states levels answers the ladder
+        question; a boolean alone is not a statement of which tiers a model
+        serves.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "config.yaml"
+            runtime.write_text(
+                "model_list:\n"
+                "  - model_name: gpt-6.3-astra\n"
+                "    litellm_params:\n"
+                "      model: openai/gpt-6.3-astra\n"
+                "      api_base: https://relay.test/v1\n",
+                encoding="utf-8",
+            )
+            cache = root / "model-contexts.json"
+            cache.write_text(
+                json.dumps(
+                    {
+                        "records": {
+                            "openai/gpt-6.3-astra": {
+                                "context_window": 1_050_000,
+                                "max_context_window": 1_050_000,
+                                "source": MODEL_CONTEXT_SOURCES[2],
+                                "priority": 20,
+                                "reasoning": True,
+                            },
+                            "gpt-6.3-astra": {
+                                "context_window": 500_000,
+                                "max_context_window": 500_000,
+                                "source": MODEL_CONTEXT_SOURCES[1],
+                                "priority": 30,
+                                "supported_reasoning_levels": [
+                                    "low",
+                                    "medium",
+                                    "high",
+                                    "xhigh",
+                                    "max",
+                                    "ultra",
+                                ],
+                                "default_reasoning_level": "low",
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            registry = ModelContextRegistry(
+                runtime_config_path=runtime,
+                cache_path=cache,
+                refresh_enabled=False,
+            )
+            prefixed = registry.reasoning_for_model_id("openai/gpt-6.3-astra")
+            group = registry.catalog_reasoning_for("gpt-6.3-astra")
+            native = {
+                "slug": "gpt-6.2-sol",
+                "base_instructions": "Native prompt",
+                "model_messages": {"instructions_template": "Native prompt"},
+                "default_reasoning_level": "low",
+                "supported_reasoning_levels": [
+                    {"effort": level, "description": f"Native {level}"}
+                    for level in ("low", "medium", "high", "xhigh", "max", "ultra")
+                ],
+            }
+            with mock.patch(
+                "young_router.core.model_catalog.load_native_catalog",
+                return_value=[native],
+            ), mock.patch("litellm.model_cost", {}):
+                model = catalog_payload(
+                    ["gpt-6.3-astra"], registry=registry, base_slug="gpt-6.2-sol"
+                )["models"][0]
+
+        assert prefixed is not None
+        self.assertEqual(
+            ("low", "medium", "high", "xhigh", "max", "ultra"),
+            prefixed.supported_levels,
+        )
+        self.assertEqual("low", prefixed.default_level)
+        # The public copy's own statement -- that the model does reason -- is
+        # kept; only the ladder it did not state comes from the bare record.
+        self.assertIs(True, prefixed.reasoning)
+        self.assertEqual(prefixed.supported_levels, group.supported_levels)
+        self.assertEqual(
+            ["low", "medium", "high", "xhigh", "max", "ultra"],
+            [item["effort"] for item in model["supported_reasoning_levels"]],
+        )
+        self.assertEqual("low", model["default_reasoning_level"])
+
+    def test_a_bundled_relay_policy_does_not_answer_for_another_vendors_copy(self) -> None:
+        """A ladder measured on this app's relays is not a fact about every host.
+
+        ``glm-5.3-flash`` carries a bundled policy because the relays this app
+        serves only think at the top of the dial.  That measurement must not
+        replace a vendor-prefixed copy that states the model's name and merely
+        omits its ladder: the vendor's deployment is not one of those relays.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "contexts.json"
+            cache.write_text(
+                json.dumps(
+                    {
+                        "records": {
+                            "nvidia/z-ai/glm-5.3-flash": {
+                                "context_window": 1_000_000,
+                                "max_context_window": 1_000_000,
+                                "source": MODEL_CONTEXT_SOURCES[0],
+                                "priority": 40,
+                                "reasoning": True,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            registry = ModelContextRegistry(
+                cache_path=cache, refresh_enabled=False
+            )
+            capability = registry.reasoning_for_model_id("nvidia/z-ai/glm-5.3-flash")
+
+        assert capability is not None
+        # The map-less copy's own statement is Pi's default ladder, not the
+        # bundled relay's low/high/max mapping.
+        self.assertEqual(
+            ("none", "minimal", "low", "medium", "high"),
+            capability.supported_levels,
+        )
+        self.assertIsNone(capability.thinking_level_map)
+
     def test_suffix_lookup_keeps_safest_window_when_provider_copies_differ(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "contexts.json"

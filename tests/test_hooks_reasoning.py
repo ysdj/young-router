@@ -183,6 +183,56 @@ class HookReasoningMappingTests(HookTestCase):
         }
         self.assertIsNone(hooks._with_model_reasoning_mapping(unknown))
 
+    def test_a_reasoning_flag_does_not_clamp_the_models_stated_max(self) -> None:
+        """A public copy that says only ``reasoning: true`` is not a ladder.
+
+        The exact provider copy described ``openai/gpt-6.3-astra`` as reasoning
+        capable without naming tiers, and the capability reader's fallback
+        ladder ended at ``high``.  A request for ``max`` was clamped there even
+        though the same registry's Codex record states ``xhigh`` and ``max``.
+        """
+
+        hooks, _ = load_hook_module()
+        root = Path(self.create_temp_dir())
+        self._configure_pi_cache(
+            root,
+            {
+                "openai/gpt-6.3-astra": {
+                    "context_window": 1_050_000,
+                    "max_context_window": 1_050_000,
+                    "source": "https://models.dev/models.json",
+                    "priority": 20,
+                    "reasoning": True,
+                },
+                "gpt-6.3-astra": {
+                    "context_window": 500_000,
+                    "max_context_window": 500_000,
+                    "source": "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json",
+                    "priority": 30,
+                    "supported_reasoning_levels": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max",
+                        "ultra",
+                    ],
+                    "default_reasoning_level": "low",
+                },
+            },
+        )
+        request = {
+            "model": "gpt-6.3-astra",
+            "litellm_params": {
+                "model": "openai/gpt-6.3-astra",
+                "custom_llm_provider": "tken",
+            },
+            "reasoning": {"effort": "max", "summary": "auto"},
+        }
+        # No rewrite is the proof: ``max`` is a served level here, so the
+        # mapping leaves the request exactly as the client sent it.
+        self.assertIsNone(hooks._with_model_reasoning_mapping(request))
+
     def test_a_client_ultra_is_clamped_onto_the_hardest_mapped_level(self) -> None:
         """An old client may still send a tier the deployment doesn't declare."""
 

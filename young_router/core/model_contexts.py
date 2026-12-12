@@ -858,6 +858,21 @@ _REASONING_RECORD_KEYS = (
 )
 
 
+def _states_reasoning_levels(record: Mapping[str, Any]) -> bool:
+    """Whether a record answers which levels a model serves.
+
+    ``reasoning: true`` alone only says that a model thinks; ``_reasoning_capability``
+    supplies Pi's default ladder for it.  A record that enumerates levels is
+    answering the ladder question itself rather than leaving it to that
+    inference.
+    """
+
+    return (
+        "supported_reasoning_levels" in record
+        or "thinking_level_map" in record
+    )
+
+
 def _consensus_reasoning(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Merge several provider copies of one model into the ladder they share.
 
@@ -2733,6 +2748,30 @@ class ModelContextRegistry:
             alias = _BUNDLED_ALIASES.get(normalized_id)
             if alias:
                 record = _lookup(self._records, alias)
+        # A provider-qualified public copy that only says a model reasons
+        # states no ladder, and ``_reasoning_capability`` fills that in with
+        # Pi's default levels through ``high``.  The Codex catalogue's own bare
+        # entry may state the ladder for that same model, and a statement
+        # outranks that inference.  A prefixed record that states its own
+        # levels is kept.  Only the Codex entry is consulted: a relay policy
+        # this app bundles is measured on one provider's routes and must not
+        # be handed to a vendor-prefixed deployment that states its own name.
+        if (
+            record is not None
+            and record.get("reasoning") is True
+            and "/" in normalized_id
+            and not _states_reasoning_levels(record)
+        ):
+            declared = self._records.get(normalized_id.rsplit("/", 1)[-1])
+            if (
+                declared is not None
+                and declared.get("source") == _CODEX_SOURCE
+                and _states_reasoning_levels(declared)
+            ):
+                merged = dict(declared)
+                if isinstance(record.get("reasoning"), bool):
+                    merged["reasoning"] = record["reasoning"]
+                record = merged
         return record
 
     def reasoning_for_model_id(self, model_id: str) -> ReasoningCapability | None:
