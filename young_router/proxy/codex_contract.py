@@ -37,10 +37,17 @@ adaptation, so the ordered step lists in :mod:`young_router.proxy.hook` and
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import re
 import sys
+import sqlite3
+import threading
+import time
+from contextvars import ContextVar
 from urllib.parse import SplitResult, urlsplit
 
+from .. import runtime_store as _runtime_store_module
 from . import request_context as _request_context_module
 from .codex_edit_replay import (
     LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE,
@@ -90,6 +97,34 @@ _INJECTED_TOOL_CHOICE_KEY = "codex_contract_injected_tool_choice"
 #: progress sentence, and the client will ask again forever (2026-11-19: one
 #: Codex turn spent an hour and forty-two minutes emitting them).
 _CODEX_PROGRESS_LOOP_MESSAGES = 2
+
+# Chat/Antigravity carries the same tool transcript as Responses, but under
+# ``messages[].tool_calls`` / ``role=tool``.  Keep the recovery threshold and
+# the explicit patch-context cues in this module so both wires share one loop
+# contract instead of letting the Chat bridge replay a broken edit forever.
+_CHAT_TOOL_LOOP_FAILURE_MARKERS = (
+    "no edits were applied",
+    "target content not found",
+    "target content does not match",
+    "context mismatch",
+    "patch failed",
+    "does not apply",
+    "failed to find",
+    "could not find",
+)
+
+# LiteLLM can rebuild a Chat request between deployment attempts and drop the
+# injected system message while preserving its internal metadata.  Keep the
+# recovery decision request-scoped so a sibling route cannot inject the same
+# checkpoint again and again.
+_CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY = "codex_chat_tool_loop_recovery"
+_CHAT_TOOL_LOOP_RECOVERY_REQUEST_ID: ContextVar[Optional[str]] = ContextVar(
+    "young_router_chat_tool_loop_recovery_request_id",
+    default=None,
+)
+_CHAT_TOOL_LOOP_RECOVERY_REQUESTS: dict[str, float] = {}
+_CHAT_TOOL_LOOP_RECOVERY_REQUESTS_LOCK = threading.Lock()
+_CHAT_TOOL_LOOP_RECOVERY_REQUEST_TTL_SECONDS = 4 * 60 * 60
 
 #: The CUA browser service closes an activity with this standalone assistant
 #: commentary.  It is not the turn's answer; Codex only records it as a final
@@ -845,6 +880,10 @@ def with_progress_message_contract(
 def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     """Steer a stuck sample, without deciding that the user's task is over."""
 
+    messages = request_kwargs.get("messages")
+    if "input" not in request_kwargs and isinstance(messages, list) and messages:
+        return _with_chat_repeated_tool_loop_contract(request_kwargs, messages)
+
     items = request_kwargs.get("input")
     if not isinstance(items, list) or not items or not _is_codex_responses_request(request_kwargs):
         return None
@@ -875,6 +914,334 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
         "content": [{"type": "input_text", "text": _LOOP_RECOVERY_MESSAGE}],
     }
     return {**request_kwargs, "input": [*items, note]}
+
+
+def _chat_replay_as_responses_items(messages: list[Any]) -> list[dict[str, Any]]:
+    """Project a Chat tool transcript onto the shared loop evidence shape."""
+
+    projected: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "").strip().lower()
+        if role in {"user", "system", "developer"}:
+            projected.append({"type": "message", "role": role, "content": message.get("content")})
+            continue
+        if role == "assistant":
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                for offset, call in enumerate(tool_calls):
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function")
+                    if not isinstance(function, dict):
+                        function = {}
+                    call_id = call.get("id") or f"chat-call-{len(projected)}-{offset}"
+                    projected.append(
+                        {
+                            "type": "function_call",
+                            "call_id": call_id,
+                            "name": function.get("name"),
+                            "arguments": function.get("arguments", ""),
+                            "status": "completed",
+                        }
+                    )
+            elif isinstance(message.get("content"), str) and message["content"].strip():
+                projected.append({"type": "message", "role": "assistant", "content": message["content"]})
+            continue
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if isinstance(call_id, str) and call_id:
+                projected.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": message.get("content", ""),
+                        "status": "completed",
+                    }
+                )
+    return projected
+
+
+def _chat_tool_loop_failure_count(messages: list[Any]) -> int:
+    count = 0
+    for message in messages:
+        if not isinstance(message, dict) or str(message.get("role") or "").lower() != "tool":
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            content = "\n".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        text = str(content or "").casefold()
+        if any(marker in text for marker in _CHAT_TOOL_LOOP_FAILURE_MARKERS):
+            count += 1
+    return count
+
+
+def _chat_loop_checkpoint_present(messages: list[Any]) -> bool:
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if str(message.get("role") or "").strip().lower() not in {"system", "developer"}:
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and _LOOP_RECOVERY_MESSAGE in content:
+            return True
+        if isinstance(content, list) and any(
+            isinstance(part, dict) and _LOOP_RECOVERY_MESSAGE in str(part.get("text") or "")
+            for part in content
+        ):
+            return True
+    return False
+
+
+def _chat_loop_transcript_key(request_kwargs: dict) -> Optional[str]:
+    """Hash the Chat body so a rebuilt worker gets the same fallback key."""
+
+    messages = request_kwargs.get("messages")
+    if not isinstance(messages, list):
+        return None
+    session_id = None
+    try:
+        session_id = _routing_module._trace_session_context(request_kwargs).get("id")
+    except Exception:
+        session_id = None
+    try:
+        transcript = json.dumps(
+            messages,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    except Exception:
+        transcript = repr(messages).encode("utf-8", "replace")
+    digest = hashlib.sha256(transcript).hexdigest()
+    prefix = f"session:{session_id}:" if session_id else "messages:"
+    return f"{prefix}{digest}"
+
+
+def _chat_loop_recovery_keys(request_kwargs: dict) -> list[str]:
+    """Return all aliases a worker may use for this retrying Chat turn.
+
+    Request log ids can be absent or allocated per deployment attempt. Hash the
+    exact Chat transcript (and the conversation id when available) so every
+    worker derives the same key from the bytes LiteLLM retries.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return []
+    containers: list[dict] = [request_kwargs]
+    for key in ("litellm_params", "litellm_metadata", "metadata"):
+        nested = request_kwargs.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+            for inner in ("litellm_metadata", "metadata"):
+                deeper = nested.get(inner)
+                if isinstance(deeper, dict):
+                    containers.append(deeper)
+
+    keys: list[str] = []
+    # LiteLLM's trace id names the whole logical request, including retries and
+    # hedge workers. Prefer it whenever present so two fresh HTTP requests
+    # carrying the same transcript do not share the fallback transcript key.
+    for container in containers:
+        value = container.get("litellm_trace_id")
+        if isinstance(value, str) and value.strip():
+            keys.append(f"trace:{value.strip()}")
+            break
+    transcript_key = _chat_loop_transcript_key(request_kwargs)
+    if transcript_key:
+        keys.append(transcript_key)
+    if not keys:
+        fallback = _routing_module._trace_request_id(request_kwargs)
+        if fallback:
+            keys.append(fallback)
+    return list(dict.fromkeys(keys))
+
+
+def _chat_loop_recovery_marked(request_kwargs: dict) -> bool:
+    """Whether this request has already received the Chat recovery checkpoint."""
+
+    if request_kwargs.get(_CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY) is True:
+        return True
+    if _request_context_module._request_metadata_flag(
+        request_kwargs,
+        _CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY,
+    ):
+        return True
+    request_ids = _chat_loop_recovery_keys(request_kwargs)
+    if request_ids and any(
+        request_id == _CHAT_TOOL_LOOP_RECOVERY_REQUEST_ID.get()
+        for request_id in request_ids
+    ):
+        return True
+    if not request_ids:
+        return False
+    now = time.monotonic()
+    with _CHAT_TOOL_LOOP_RECOVERY_REQUESTS_LOCK:
+        expired = [
+            key
+            for key, marked_at in _CHAT_TOOL_LOOP_RECOVERY_REQUESTS.items()
+            if now - marked_at >= _CHAT_TOOL_LOOP_RECOVERY_REQUEST_TTL_SECONDS
+        ]
+        for key in expired:
+            _CHAT_TOOL_LOOP_RECOVERY_REQUESTS.pop(key, None)
+        return any(
+            request_id in _CHAT_TOOL_LOOP_RECOVERY_REQUESTS
+            for request_id in request_ids
+        )
+
+
+def _chat_loop_recovery_state_path() -> Optional[str]:
+    runtime_root = (
+        os.getenv("LITELLM_RUNTIME_ROOT", "").strip()
+        or os.getenv("YOUNG_ROUTER_HOME", "").strip()
+    )
+    if not runtime_root:
+        return None
+    return os.path.join(
+        os.path.expanduser(runtime_root),
+        ".litellm-runtime",
+        "chat-tool-loop-recovery.json",
+    )
+
+
+def _claim_chat_loop_recovery(request_kwargs: dict) -> bool:
+    """Claim the one Chat recovery checkpoint across proxy worker processes."""
+
+    request_ids = _chat_loop_recovery_keys(request_kwargs)
+    if not request_ids:
+        return True
+    now = time.time()
+    path = _chat_loop_recovery_state_path()
+    if path:
+        try:
+            def update(payload: dict[str, Any]) -> bool:
+                entries = payload.get("requests")
+                if not isinstance(entries, dict):
+                    entries = {}
+                for key, marked_at in list(entries.items()):
+                    try:
+                        stale = now - float(marked_at) >= _CHAT_TOOL_LOOP_RECOVERY_REQUEST_TTL_SECONDS
+                    except (TypeError, ValueError):
+                        stale = True
+                    if stale:
+                        entries.pop(key, None)
+                already = any(key in entries for key in request_ids)
+                if not already:
+                    for key in request_ids:
+                        entries[key] = now
+                payload["requests"] = entries
+                return already
+
+            return not bool(_runtime_store_module.update_document(path, update))
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            pass
+
+    with _CHAT_TOOL_LOOP_RECOVERY_REQUESTS_LOCK:
+        if any(key in _CHAT_TOOL_LOOP_RECOVERY_REQUESTS for key in request_ids):
+            return False
+        marked_at = time.monotonic()
+        for key in request_ids:
+            _CHAT_TOOL_LOOP_RECOVERY_REQUESTS[key] = marked_at
+    return True
+
+
+def _with_chat_loop_checkpoint(request_kwargs: dict, messages: list[Any]) -> dict:
+    """Add one provider-neutral recovery checkpoint to a Chat replay.
+
+    A system message is kept at the front because several OpenAI-compatible
+    relays reject a developer/system item appended after tool results.  The
+    marker is stable, so a rebuilt request cannot stack the same checkpoint.
+    """
+
+    next_messages = [dict(message) if isinstance(message, dict) else message for message in messages]
+    checkpoint = _LOOP_RECOVERY_MESSAGE
+    for index, message in enumerate(next_messages):
+        if not isinstance(message, dict) or str(message.get("role") or "").lower() != "system":
+            continue
+        content = message.get("content")
+        updated = dict(message)
+        if isinstance(content, str):
+            updated["content"] = f"{checkpoint}\n\n{content}"
+        elif isinstance(content, list):
+            updated["content"] = [{"type": "text", "text": checkpoint}, *content]
+        else:
+            updated["content"] = checkpoint
+        next_messages[index] = updated
+        break
+    else:
+        next_messages.insert(0, {"role": "system", "content": checkpoint})
+    modified_kwargs = {**request_kwargs, "messages": next_messages}
+    modified_kwargs[_CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY] = True
+    metadata = (
+        _request_context_module._request_metadata_dict(
+            modified_kwargs,
+            "litellm_metadata",
+        )
+        or {}
+    )
+    metadata = metadata.copy()
+    metadata[_CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY] = True
+    modified_kwargs["litellm_metadata"] = metadata
+    request_ids = _chat_loop_recovery_keys(request_kwargs)
+    request_id = next(iter(request_ids), None)
+    if request_id:
+        _CHAT_TOOL_LOOP_RECOVERY_REQUEST_ID.set(request_id)
+        with _CHAT_TOOL_LOOP_RECOVERY_REQUESTS_LOCK:
+            marked_at = time.monotonic()
+            for key in request_ids:
+                _CHAT_TOOL_LOOP_RECOVERY_REQUESTS[key] = marked_at
+            if len(_CHAT_TOOL_LOOP_RECOVERY_REQUESTS) > 1024:
+                oldest = min(
+                    _CHAT_TOOL_LOOP_RECOVERY_REQUESTS,
+                    key=_CHAT_TOOL_LOOP_RECOVERY_REQUESTS.get,
+                )
+                _CHAT_TOOL_LOOP_RECOVERY_REQUESTS.pop(oldest, None)
+    return modified_kwargs
+
+
+def _with_chat_repeated_tool_loop_contract(
+    request_kwargs: dict,
+    messages: list[Any],
+) -> Optional[dict]:
+    """Recover a native Chat transcript that repeats a failed tool call."""
+
+    if _chat_loop_recovery_marked(request_kwargs) or _chat_loop_checkpoint_present(messages):
+        return None
+    if not request_kwargs.get("tools"):
+        return None
+    for fields in (request_kwargs, request_kwargs.get("extra_body"), request_kwargs.get("litellm_params")):
+        if isinstance(fields, dict) and fields.get("tool_choice") not in (None, "auto"):
+            return None
+    projected = _chat_replay_as_responses_items(messages)
+    if not projected:
+        return None
+    evidence = _responses_request_module._codex_replay_tool_loop_evidence(
+        {"input": projected, "messages": messages}
+    )
+    failure_count = _chat_tool_loop_failure_count(messages)
+    if not evidence.confirmed and failure_count < 2:
+        return None
+    if not _claim_chat_loop_recovery(request_kwargs):
+        return None
+
+    from . import trace as _trace_module
+
+    _trace_module._request_route_trace(
+        "chat_tool_loop_recovery",
+        request_kwargs,
+        repeated_tool_pairs=evidence.repeated_pairs,
+        patch_context_failures=failure_count,
+        recovery_reason=(
+            "chat_patch_context_failure" if failure_count >= 2 else "repeated_tool_loop"
+        ),
+    )
+    return _with_chat_loop_checkpoint(request_kwargs, messages)
 
 
 # The protocol-layer replacements for the three former prompt steps, in the

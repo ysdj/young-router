@@ -1266,6 +1266,250 @@ class HookResponsesRequestPrepTests(HookTestCase):
         )
         self.assertIsNone(contract.with_repeated_tool_loop_contract(request))
 
+    def test_antigravity_chat_repeated_tool_failure_gets_one_recovery_checkpoint(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        messages = [
+            {"role": "system", "content": "You are an editing agent."},
+            {"role": "user", "content": "Fix the article."},
+        ]
+        for index in range(3):
+            call_id = f"edit-{index}"
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": "edit_file",
+                                    "arguments": '{"path":"article.md","old":"wrong","new":"right"}',
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "no edits were applied; target content not found",
+                    },
+                ]
+            )
+        request = {
+            "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "edit_file"}}],
+            "tool_choice": "auto",
+            "headers": {"x-young-router-client": "antigravity"},
+        }
+        modified = contract.with_repeated_tool_loop_contract(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(request["messages"][0]["content"], "You are an editing agent.")
+        self.assertIn(contract._LOOP_RECOVERY_MESSAGE, modified["messages"][0]["content"])
+        self.assertEqual(len(modified["messages"]), len(messages))
+        self.assertTrue(
+            modified["litellm_metadata"][contract._CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY]
+        )
+        # A rebuilt request carrying the checkpoint must not stack it forever.
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(modified))
+
+        # LiteLLM may rebuild the body from the original transcript while
+        # retaining only one of its metadata shapes.  The request marker still
+        # makes this the same recovery attempt.
+        rebuilt = {
+            **request,
+            "litellm_metadata": {
+                contract._CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY: True,
+            },
+        }
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(rebuilt))
+        rebuilt["litellm_metadata"] = {}
+        rebuilt["metadata"] = {
+            contract._CHAT_TOOL_LOOP_RECOVERY_METADATA_KEY: True,
+        }
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(rebuilt))
+
+    def test_antigravity_chat_rebuilt_retry_uses_request_id_when_metadata_is_lost(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        messages = [
+            {"role": "user", "content": "Fix it."},
+        ]
+        for index in range(3):
+            call_id = f"edit-{index}"
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "edit_file", "arguments": "{}"},
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "no edits were applied; target content not found",
+                    },
+                ]
+            )
+        request = {
+            "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "edit_file"}}],
+            "tool_choice": "auto",
+            "request_id": "chat-retry-idempotency",
+        }
+        modified = contract.with_repeated_tool_loop_contract(request)
+        self.assertIsNotNone(modified)
+        rebuilt = {**request, "litellm_metadata": {}}
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(rebuilt))
+
+        # A distinct request may still receive its own checkpoint in the same
+        # worker task.
+        fresh = {
+            **rebuilt,
+            "request_id": "chat-retry-idempotency-next",
+            "messages": [*rebuilt["messages"], {"role": "user", "content": "Fix a different article."}],
+        }
+        self.assertIsNotNone(contract.with_repeated_tool_loop_contract(fresh))
+
+    def test_antigravity_chat_retry_marker_survives_a_new_async_context(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        messages = [{"role": "user", "content": "Fix it."}]
+        for index in range(3):
+            call_id = f"edit-{index}"
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "edit_file", "arguments": "{}"},
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "no edits were applied; target content not found",
+                    },
+                ]
+            )
+        request = {
+            "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "edit_file"}}],
+            "tool_choice": "auto",
+        }
+        self.assertIsNotNone(contract.with_repeated_tool_loop_contract(request))
+
+        async def rebuilt_call() -> None:
+            rebuilt = {**request, "litellm_metadata": {}}
+            self.assertIsNone(contract.with_repeated_tool_loop_contract(rebuilt))
+
+        asyncio.run(rebuilt_call())
+
+    def test_antigravity_chat_recovery_claim_is_idempotent(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = {
+            "messages": [{"role": "user", "content": "Fix it."}],
+            "tools": [{"type": "function", "function": {"name": "edit_file"}}],
+            "tool_choice": "auto",
+        }
+        for index in range(3):
+            call_id = f"edit-{index}"
+            request["messages"].extend(
+                [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "edit_file", "arguments": "{}"},
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "no edits were applied; target content not found",
+                    },
+                ]
+            )
+        self.assertTrue(contract._claim_chat_loop_recovery(request))
+        self.assertFalse(contract._claim_chat_loop_recovery({**request, "litellm_metadata": {}}))
+
+    def test_antigravity_chat_single_tool_failure_is_left_to_the_model(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = {
+            "messages": [
+                {"role": "user", "content": "Fix it."},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "edit-1",
+                        "type": "function",
+                        "function": {"name": "edit_file", "arguments": "{}"},
+                    }],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "edit-1",
+                    "content": "no edits were applied; target content not found",
+                },
+            ],
+            "tools": [{"type": "function", "function": {"name": "edit_file"}}],
+        }
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(request))
+
+    async def test_chat_generic_wrapper_applies_the_loop_checkpoint_before_dispatch(self) -> None:
+        hooks, _ = load_hook_module()
+        calls = []
+
+        async def original(**kwargs):
+            calls.append(kwargs)
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+        wrapper_request = {"original_generic_function": original}
+        hooks._with_generic_deployment_failover_wrapper(wrapper_request)
+        messages = [{"role": "user", "content": "Fix it."}]
+        for index in range(3):
+            call_id = f"edit-{index}"
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "edit_file", "arguments": "{}"},
+                        }],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": "no edits were applied; target content not found",
+                    },
+                ]
+            )
+        response = await wrapper_request["original_generic_function"](
+            call_type="acompletion",
+            model="gemini-4-neon",
+            messages=messages,
+            tools=[{"type": "function", "function": {"name": "edit_file"}}],
+            tool_choice="auto",
+        )
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(len(calls), 1)
+        self.assertIn(
+            hooks._codex_contract_module._LOOP_RECOVERY_MESSAGE,
+            calls[0]["messages"][0]["content"],
+        )
+
     def test_codex_repeated_tool_loop_ignores_exec_wall_time_metadata(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
