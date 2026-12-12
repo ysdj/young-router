@@ -174,6 +174,7 @@ function streamGeneration(req, res, requestBody, options) {
       'cache-control': 'no-store',
       connection: 'keep-alive',
     });
+    if (finished) return;
     heartbeat = setInterval(() => {
       if (!finished && !res.writableEnded) res.write(': keepalive\n\n');
     }, 15000);
@@ -191,16 +192,16 @@ function streamGeneration(req, res, requestBody, options) {
     upstreamResponse?.destroy();
   };
 
-  const emitParts = (parts, finish) => {
-    if (!parts.length && !finish) return;
+  const endStream = value => {
+    finished = true;
+    clearTimers();
     ensureHeaders();
-    writeSse(res, candidate(parts, finish), wrapped);
+    writeSse(res, value, wrapped);
+    res.end();
   };
 
   const emitFinal = () => {
     if (finished) return;
-    finished = true;
-    clearTimers();
     const cleaned = cleanAssistantText(rawText);
     const calls = [...toolCalls.values()]
       .sort((left, right) => left.index - right.index)
@@ -219,9 +220,7 @@ function streamGeneration(req, res, requestBody, options) {
     const hasContent = Boolean(text.trim()) || calls.length > 0;
 
     if (!finishValue && (text || calls.length || thought)) {
-      ensureHeaders();
-      writeSse(res, { error: geminiError(502, 'Upstream stream ended before completion').error }, wrapped);
-      res.end();
+      endStream({ error: geminiError(502, 'Upstream stream ended before completion').error });
       return;
     }
     if (!finishValue) {
@@ -236,8 +235,7 @@ function streamGeneration(req, res, requestBody, options) {
       const partial = [];
       if (thought) partial.push({ text: thought, thought: true });
       if (text) partial.push({ text });
-      emitParts(partial, reason);
-      res.end();
+      endStream(candidate(partial, reason));
       return;
     }
     if (!hasContent) {
@@ -246,8 +244,7 @@ function streamGeneration(req, res, requestBody, options) {
         return;
       }
       if (receiptOnly && !thought) {
-        emitParts([{ text: rawText }], 'STOP');
-        res.end();
+        endStream(candidate([{ text: rawText }], 'STOP'));
         return;
       }
       closeWithError(502, 'The upstream returned without assistant text or structured tool calls');
@@ -257,13 +254,16 @@ function streamGeneration(req, res, requestBody, options) {
     if (thought) parts.push({ text: thought, thought: true });
     if (text) parts.push({ text });
     parts.push(...calls);
-    emitParts(parts, 'STOP');
-    res.end();
+    endStream(candidate(parts, 'STOP'));
   };
 
   let finishValue;
   const handleData = value => {
-    if (value === '[DONE]') return;
+    if (value === '[DONE]') {
+      emitFinal();
+      upstreamResponse.destroy();
+      return;
+    }
     const parsed = parseJson(Buffer.from(value));
     if (!parsed) return;
     if (parsed.error) {
@@ -297,7 +297,7 @@ function streamGeneration(req, res, requestBody, options) {
         const error = readHttpError(response, chunks);
         closeWithError(error.code, error.message);
       });
-      response.on('error', () => {});
+      response.on('error', () => closeWithError(response.statusCode, 'Upstream error response was interrupted'));
       return;
     }
     response.setEncoding('utf8');
@@ -305,7 +305,7 @@ function streamGeneration(req, res, requestBody, options) {
     response.on('data', chunk => {
       buffer += chunk;
       let newline;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
+      while (!finished && (newline = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, newline).replace(/\r$/, '');
         buffer = buffer.slice(newline + 1);
         if (line === '') continue;
@@ -319,6 +319,7 @@ function streamGeneration(req, res, requestBody, options) {
       }
     });
     response.on('end', () => {
+      if (finished) return;
       if (buffer.trim().startsWith('data:')) handleData(buffer.trim().slice(5).trim());
       emitFinal();
     });
@@ -343,7 +344,7 @@ function streamGeneration(req, res, requestBody, options) {
   // A single SSE comment keeps the native scanner alive without claiming the
   // stream has produced an answer.
   interim = setTimeout(() => {
-    if (!headersSent && !upstreamResponse && !finished) {
+    if (!headersSent && !finished) {
       ensureHeaders();
       res.write(': waiting for upstream\n\n');
     }

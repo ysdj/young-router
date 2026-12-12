@@ -177,6 +177,17 @@ test('generation maps text, reasoning, tools, images and the session identity', 
     const scenario = body.messages.at(-1).content;
     if (scenario === 'unavailable') return res.writeHead(503).end();
     res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (scenario === 'empty') return res.end();
+    if (scenario === 'done-open') {
+      res.write('data: {"choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+      return;
+    }
+    if (scenario === 'empty-stop') {
+      return res.end('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n');
+    }
+    if (scenario === 'unknown-finish') {
+      return res.end('data: {"choices":[{"delta":{},"finish_reason":"unknown"}]}\n\n');
+    }
     if (scenario === 'cancel') {
       res.write('data: {"choices":[{"delta":{"content":"first"},"finish_reason":null}]}\n\n');
       res.once('close', () => closed.emit('cancelled'));
@@ -284,6 +295,17 @@ test('generation maps text, reasoning, tools, images and the session identity', 
       const truncated = await post({ model: id, request: { contents: [{ role: 'user', parts: [{ text: 'truncated' }] }] } });
       assert.equal(truncated.status, 200);
       assert.match((await truncated.text()).trimEnd().split('\n\n').at(-1), /ended before completion/);
+
+      const empty = await post({ model: id, request: { contents: [{ role: 'user', parts: [{ text: 'empty' }] }] } }, AbortSignal.timeout(2000));
+      assert.equal(empty.status, 502);
+      assert.match(await empty.text(), /ended before completion/);
+      for (const text of ['empty-stop', 'unknown-finish']) {
+        const reply = await post({ model: id, request: { contents: [{ role: 'user', parts: [{ text }] }] } }, AbortSignal.timeout(2000));
+        assert.equal(reply.status, 502, text);
+        assert.match(await reply.text(), /upstream returned/i);
+      }
+      const done = await post({ model: id, request: { contents: [{ role: 'user', parts: [{ text: 'done-open' }] }] } }, AbortSignal.timeout(2000));
+      assert.deepEqual(parts(parseFrames(await done.text())), [{ text: 'ready' }]);
 
       const controller = new AbortController();
       const stopped = once(closed, 'cancelled', { signal: AbortSignal.timeout(4000) });
