@@ -4440,6 +4440,110 @@ def _install_model_listing_efforts_patch() -> None:
     litellm_proxy_utils.create_model_info_response = patched_create_model_info_response
 
 
+_CODEX_CATALOG_REASONING_PATCH_ATTR = "_young_router_codex_catalog_reasoning_patch"
+
+
+def _install_codex_catalog_reasoning_patch() -> None:
+    """State each route's own ladder in the catalog Codex translates for itself.
+
+    A Codex on a machine without this app discovers models by itself, from
+    ``<provider base_url>/models?client_version=``, and LiteLLM answers that
+    with a Codex catalog: a model Codex's own catalog names keeps Codex's
+    entry, anything else is translated from its model group.  A translated
+    entry's levels are the group's ``supported_reasoning_efforts``, which
+    LiteLLM resolves through its cost map -- and that map knows none of the
+    relay names this router serves (``gpt-6.3-astra``, ``grok-4.7``,
+    ``glm-5.4``), so those entries were published with an empty level list and
+    no default.  The picker then offered exactly one level ("中") for a route
+    whose entry on ``/codex/models`` states six.
+
+    The ladder is stated once, by ``catalog_reasoning_for``: the same answer
+    the listing already publishes to Pi as ``supported_efforts``.  This
+    wrapper reads that answer for the entries Codex had no row for, and keeps
+    LiteLLM's translation of everything else -- including its per-release
+    level filter (a Codex older than 0.138.0 cannot parse a custom level) and
+    the description it writes beside each level.  The client's delegation mode
+    (``ultra``) stays in the entries Codex itself ships: it is not a provider
+    effort this route states, and a translated level's description truthfully
+    says the wire effort it sends.
+
+    A route that serves only image or video generation is not a model Codex
+    can drive, and the translated entry has no way to say so: its ``mode`` is
+    absent for a name the cost map does not know, so it reached the picker as
+    a chat model.  ``codex_can_drive`` is where this listing decides that, and
+    it answers from the same resolver the other pickers use.
+    """
+
+    try:
+        from litellm.proxy.common_utils import codex_model_catalog
+        from litellm.proxy.common_utils.codex_model_translation import codex_reasoning_levels
+    except Exception:
+        return
+
+    original_entry = getattr(codex_model_catalog, "codex_fallback_entry", None)
+    if not callable(original_entry) or getattr(
+        original_entry, _CODEX_CATALOG_REASONING_PATCH_ATTR, False
+    ):
+        return
+
+    def patched_codex_fallback_entry(*args: Any, **kwargs: Any) -> Any:
+        entry = original_entry(*args, **kwargs)
+        slug = kwargs.get("slug")
+        if not isinstance(slug, str) or not slug.strip():
+            return entry
+        try:
+            capability = _reasoning_module._reasoning_registry().catalog_reasoning_for(slug)
+            declared = published_reasoning_levels(capability.supported_levels)
+            if not declared:
+                return entry
+            levels, translated_default = codex_reasoning_levels(
+                declared, kwargs.get("client_version")
+            )
+            if not levels:
+                return entry
+            stated = capability.default_level
+            default = (
+                stated
+                if isinstance(stated, str) and any(level.effort == stated for level in levels)
+                else translated_default
+            )
+            return entry.model_copy(
+                update={
+                    "supported_reasoning_levels": levels,
+                    "default_reasoning_level": default,
+                }
+            )
+        except Exception:
+            return entry
+
+    setattr(patched_codex_fallback_entry, _CODEX_CATALOG_REASONING_PATCH_ATTR, True)
+    setattr(patched_codex_fallback_entry, "_original_codex_fallback_entry", original_entry)
+    codex_model_catalog.codex_fallback_entry = patched_codex_fallback_entry
+
+    original_can_drive = getattr(codex_model_catalog, "_codex_can_drive", None)
+    if not callable(original_can_drive) or getattr(
+        original_can_drive, _CODEX_CATALOG_REASONING_PATCH_ATTR, False
+    ):
+        return
+
+    def patched_codex_can_drive(model_id: str, mode: str | None) -> bool:
+        if not original_can_drive(model_id, mode):
+            return False
+        try:
+            from ..core.model_catalog import route_serves_only_generation
+
+            return not route_serves_only_generation(model_id)
+        except Exception:
+            # The listing's own mode remains the filter when the resolver
+            # cannot be built: an unreadable cache is not evidence that a
+            # route is a generator.
+            return True
+
+    setattr(patched_codex_can_drive, _CODEX_CATALOG_REASONING_PATCH_ATTR, True)
+    setattr(patched_codex_can_drive, "_original_codex_can_drive", original_can_drive)
+    codex_model_catalog._codex_can_drive = patched_codex_can_drive
+
+
 #: A ``chatgpt/`` deployment names the account it answers with this scheme in
 #: its ``api_key``.  LiteLLM's ChatGPT adapter resolves one token directory from
 #: the process environment at construction, so a proxy process could serve
@@ -4671,6 +4775,10 @@ def install_all() -> None:
     # streaming deltas; without this the Messages bridge sends ``input: {}``.
     _install_one('_install_anthropic_responses_tool_arguments_patch', lambda: _install_anthropic_responses_tool_arguments_patch())
     _install_one('_install_model_listing_efforts_patch', lambda: _install_model_listing_efforts_patch())
+    # A Codex with no copy of this app discovers from ``/v1/models?client_version=``;
+    # that translation knows no relay name, so the route's own ladder has to be
+    # stated for it too.
+    _install_one('_install_codex_catalog_reasoning_patch', lambda: _install_codex_catalog_reasoning_patch())
     # Claude Desktop's picker discovers from /v1/models; the view is installed
     # beside the listing patch so both listing branches publish it.
     def _install_claude_desktop_listing() -> None:
