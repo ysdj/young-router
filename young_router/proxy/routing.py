@@ -1618,7 +1618,6 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         or _is_request_body_size_rejection_error(exception)
         or _is_terminal_prompt_or_policy_error(exception)
         or _is_ssl_verification_error(exception)
-        or _is_upstream_model_not_found_error(exception)
         or _is_responses_schema_unsupported_error(exception)
         or _is_upstream_gateway_bad_request_error(exception)
         or _is_image_parameter_or_capability_bad_request_error(exception)
@@ -1698,7 +1697,7 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         # cannot decrypt, the turn ends with a named stop instead of replaying
         # the same ciphertext for the recovery window.
         return _RECOVERY_POLICY_ERROR
-    if status_code in {400, 401, 404, 405, 409, 422}:
+    if status_code in {400, 409, 422}:
         return _recovery_policy_setting(
             _RECOVERY_POLICY_REQUEST_ERROR_ENV,
             _RECOVERY_POLICY_ERROR,
@@ -1757,7 +1756,7 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
     # 504 or 599, and the configured server-error policy is what decides what to
     # do about that.  Wording still decides a failure whose status this proxy
     # could not read.
-    if status_code == 408 or (status_code is not None and status_code >= 500):
+    if status_code != 429 and _is_upstream_http_route_error(exception):
         return _recovery_policy_setting(
             _RECOVERY_POLICY_SERVER_ENV,
             _RECOVERY_POLICY_COOLDOWN,
@@ -1884,7 +1883,7 @@ def _is_route_recovery_poll_payload(request_kwargs: Optional[dict]) -> bool:
 def _is_route_recovery_poll_error(exception: Exception) -> bool:
     # A reachable route gave a definite, unusable answer. The ordinary
     # failover may try a peer; polling the same history for hours cannot help.
-    if isinstance(exception, _HistoricalNotesWithoutAnswer):
+    if isinstance(exception, _HistoricalNotesWithoutAnswer) or _is_upstream_model_not_found_error(exception):
         return False
     return _recovery_policy_for_exception(exception) != _RECOVERY_POLICY_ERROR
 
@@ -2468,6 +2467,57 @@ def _record_session_deployment_affinity(request_kwargs: Optional[dict]) -> None:
             )
             _SESSION_DEPLOYMENT_AFFINITY.clear()
             _SESSION_DEPLOYMENT_AFFINITY.update(pruned)
+
+
+def _clear_session_deployment_affinity(
+    request_kwargs: Optional[dict],
+    deployment_id: Optional[str],
+) -> bool:
+    """Forget a sticky route as soon as that route fails this session."""
+
+    if not _session_deployment_affinity_enabled():
+        return False
+    if not isinstance(deployment_id, str) or not deployment_id.strip():
+        return False
+    session_id = _request_session_affinity_id(request_kwargs)
+    model_group = _responses_execution_module._request_model_group(request_kwargs)
+    if not session_id or not model_group:
+        return False
+    key = _session_affinity_map_key(session_id, model_group)
+    deployment_id = deployment_id.strip()
+
+    def clear(
+        entries: dict[str, dict[str, Any]],
+        _now: float,
+    ) -> bool:
+        entry = entries.get(key)
+        if not isinstance(entry, dict) or entry.get("deployment_id") != deployment_id:
+            return False
+        entries.pop(key, None)
+        return True
+
+    result = _session_affinity_update_shared(clear)
+    if isinstance(result, bool):
+        cleared = result
+    else:
+        with _SESSION_DEPLOYMENT_AFFINITY_LOCK:
+            entry = _SESSION_DEPLOYMENT_AFFINITY.get(key)
+            cleared = (
+                isinstance(entry, dict)
+                and entry.get("deployment_id") == deployment_id
+            )
+            if cleared:
+                _SESSION_DEPLOYMENT_AFFINITY.pop(key, None)
+    if cleared:
+        _trace_module._route_trace(
+            "session_affinity_cleared",
+            request_id=_trace_request_id(request_kwargs),
+            session=_trace_session_context(request_kwargs),
+            model_group=model_group,
+            deployment_id=deployment_id,
+            reason="deployment-failure",
+        )
+    return cleared
 
 
 def _session_affinity_deployment_id(
@@ -7498,8 +7548,9 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         # branch below and the row read 上游临时不可用 for an account that had
         # already said its balance was zero.
         reason = "upstream-auth-or-balance"
-    elif status_code in (408, 429) or (status_code is not None and status_code >= 500):
-        reason = f"upstream-status-{status_code}"
+    elif _is_upstream_http_route_error(exception):
+        status = status_code or _nested_upstream_status_code(exception)
+        reason = f"upstream-status-{status}"
     elif type(exception).__name__ in _UPSTREAM_TEMPORARY_ERROR_CLASS_NAMES:
         reason = "upstream-temporary-class"
     elif any(marker in text for marker in _UPSTREAM_TEMPORARY_ERROR_MARKERS):
@@ -7817,8 +7868,8 @@ _NESTED_UPSTREAM_STATUS_PATTERN = re.compile(
     # it turns a server refusal into a connection error.  The labelled forms
     # cover the other spellings the same wrapper produces.
     r"(?:"
-    r"\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\D{0,3}([45]\d\d)\b"
-    r"|(?:^|[-\s])([45]\d\d)\s*:"
+    r"\b(?:http(?:\s+status)?|status(?:\s+code)?|error(?:\s+code)?)\D{0,3}([4-9]\d\d)\b"
+    r"|(?:^|[-\s])([4-9]\d\d)\s*:"
     r")",
     re.IGNORECASE,
 )
@@ -8112,6 +8163,30 @@ def _is_upstream_deployment_failover_error(exception: Exception) -> bool:
         return True
     text = _exception_text(exception)
     return any(marker in text for marker in _UPSTREAM_BALANCE_ERROR_MARKERS)
+
+
+def _is_upstream_http_route_error(exception: Exception) -> bool:
+    """An HTTP failure that did not reject the caller's request body.
+
+    Unknown status codes belong to the route that returned them. A short list
+    of body/validation statuses retains its request-error treatment; spelling
+    each gateway's other codes must not be required to advance or park a route.
+    Local authentication and explicit body/policy verdicts keep their own paths.
+    """
+
+    if (
+        _is_local_gateway_auth_rejection_error(exception)
+        or _is_local_shutdown_exception(exception)
+        or _is_no_deployments_available_error(exception)
+        or _is_context_size_error(exception)
+        or _is_request_body_size_rejection_error(exception)
+        or _is_terminal_prompt_or_policy_error(exception)
+    ):
+        return False
+    status = _exception_status_code(exception)
+    if status is None:
+        status = _nested_upstream_status_code(exception)
+    return status is not None and status >= 400 and status not in {400, 409, 422}
 
 
 def _exception_indicates_network_connectivity_error(exception: Exception) -> bool:
@@ -9759,14 +9834,11 @@ def _is_priority_deployment_failover_error(exception: Exception) -> bool:
         return True
     if _is_deployment_compatible_bad_request_error(exception):
         return True
+    if _is_upstream_http_route_error(exception):
+        return True
     if _exception_indicates_network_connectivity_error(exception):
         return True
     if type(exception).__name__ in _UPSTREAM_TEMPORARY_ERROR_CLASS_NAMES:
-        return True
-    status_code = _exception_status_code(exception)
-    if status_code in (408, 429):
-        return True
-    if status_code is not None and status_code >= 500:
         return True
     text = _exception_text(exception)
     return any(marker in text for marker in _UPSTREAM_TEMPORARY_ERROR_MARKERS)
@@ -10011,6 +10083,14 @@ def _record_deployment_failure_for_cooldown(
             setattr(exception, "failed_deployment_id", deployment_id)
         except Exception:
             pass
+    if deployment_id and _should_count_deployment_failure_for_cooldown(
+        exception,
+        request_kwargs,
+    ):
+        # Affinity is a prompt-cache preference. Once its route fails, the
+        # next turn must be able to discover a sibling even before the route
+        # reaches its cooldown strike threshold.
+        _clear_session_deployment_affinity(request_kwargs, deployment_id)
     # A counted route failure must stop this attempt's own success callback from
     # clearing it: the transport closes normally when the proxy replaces the
     # body with a fallback.  The callback compares its call id with this one, so
@@ -11248,34 +11328,13 @@ def _request_group_deployment_count(
 
     if not isinstance(request_kwargs, dict):
         return None
-    model_group = _responses_execution_module._request_model_group(request_kwargs)
-    if not isinstance(model_group, str) or not model_group.strip():
-        return None
     try:
         from litellm.proxy.proxy_server import llm_router
     except Exception:
         return None
     if llm_router is None:
         return None
-    metadata = _request_context_module._request_metadata_dict(
-        request_kwargs,
-        "metadata",
-    ) or {}
-    try:
-        deployments = _router_configured_deployments(
-            llm_router,
-            model_group,
-            team_id=metadata.get("user_api_key_team_id"),
-        )
-    except Exception:
-        return None
-    deployment_ids = {
-        _responses_request_module._deployment_id(deployment)
-        for deployment in deployments
-        if isinstance(deployment, dict)
-    }
-    deployment_ids.discard(None)
-    return len(deployment_ids) or None
+    return len(_streaming_module._configured_deployment_ids(llm_router, request_kwargs)) or None
 
 
 _LITELLM_EXCEPTION_PREFIX = re.compile(r"^litellm\.[A-Za-z0-9_.]+:\s*")

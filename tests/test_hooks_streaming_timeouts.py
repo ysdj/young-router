@@ -3896,6 +3896,60 @@ class HookHeadHedgeTests(HookTestCase):
 
         self.assertFalse(streaming._stream_hedge_eligible(request))
 
+    def test_a_rebuilt_responses_input_still_allows_a_hedge(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        request = self._request()
+        request.pop("proxy_server_request", None)
+        request.pop("call_type", None)
+        request.pop("messages", None)
+        request["input"] = [{"role": "user", "content": "Continue."}]
+        request["model"] = "deepseek-v4.1-flash"
+        request["stream"] = True
+
+        with mock.patch.object(
+            streaming._routing_module,
+            "_request_group_deployment_count",
+            return_value=2,
+        ):
+            self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+            self.assertTrue(streaming._stream_hedge_eligible(request))
+
+    def test_a_rewritten_upstream_model_still_counts_the_public_route_pool(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        routing = sys.modules["young_router.proxy.routing"]
+        request = self._chat_request()
+        request.update(model="openai/fixture-chat")
+        request["model_info"] = {
+            "id": "order0-a",
+            "order": 0,
+            "model_group": "fixture-chat",
+            "route_key": "model=fixture-chat / order=0",
+        }
+        calls: list[str] = []
+
+        def configured(_router, model_name, *, team_id=None):
+            calls.append(model_name)
+            return [
+                {"model_info": {"id": "order0-a"}},
+                {"model_info": {"id": "order1-b"}},
+                {"model_info": {"id": "order2-c"}},
+            ] if model_name == "fixture-chat" else [
+                {"model_info": {"id": "unrelated"}},
+            ]
+
+        with mock.patch.object(routing, "_router_configured_deployments", configured):
+            proxy_server.llm_router = object()
+            self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+            self.assertEqual(
+                routing._request_group_deployment_count(request),
+                3,
+            )
+            self.assertTrue(streaming._stream_hedge_eligible(request))
+        self.assertNotIn("openai/fixture-chat", calls)
+        self.assertIn("fixture-chat", calls)
+
     async def test_the_hedge_skips_the_route_the_turn_is_already_prefilling(self) -> None:
         """The walk can move on while the hedge timer runs.
 

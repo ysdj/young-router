@@ -192,6 +192,42 @@ class HookRoutingTests(HookTestCase):
         self.assertTrue(hooks._should_count_deployment_failure_for_cooldown(rate_limit))
         self.assertTrue(hooks._should_count_deployment_failure_for_cooldown(start_timeout))
 
+    async def test_http_route_failures_advance_and_cool_without_a_status_allowlist(self) -> None:
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(hooks._RECOVERY_POLICY_SERVER_ENV, None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "deployment-cooldowns.json"
+            self.set_env(hooks._DEPLOYMENT_COOLDOWN_FILE_ENV, str(path))
+            for status in (404, 405, 408, 410, 418, 471, 500, 599, 603, 777):
+                for wrapped in (False, True):
+                    with self.subTest(status=status, wrapped=wrapped):
+                        route_id = f"route-{status}-{wrapped}"
+                        deployment = {"model_info": {"id": route_id, "order": 0}}
+                        peer = {"model_info": {"id": "healthy-peer", "order": 1}}
+                        request = {"model": "default-chat", **deployment}
+                        failure = RuntimeError(f"HTTP {status}")
+                        if not wrapped:
+                            failure.status_code = status
+                        self.assertTrue(hooks._is_priority_deployment_failover_error(failure))
+                        self.assertEqual(
+                            "recovery_cooldown", hooks._recovery_policy_for_exception(failure)
+                        )
+                        hooks._mark_same_deployment_retry_exhausted(failure)
+                        hooks._mark_exception_for_deployment_failover(failure, request)
+                        self.assertIn(route_id, request["_excluded_deployment_ids"])
+                        available, cooled, _ = hooks._with_active_deployment_cooldowns([deployment, peer])
+                        self.assertEqual([peer], available)
+                        self.assertEqual(1, len(cooled))
+                        stored = runtime_store.read_document(path)["cooldowns"][f"id:{route_id}"]
+                        self.assertEqual(1, stored["failures"])
+
+            for status in (400, 409, 413, 422):
+                failure = RuntimeError("invalid request input")
+                failure.status_code = status
+                self.assertFalse(hooks._is_upstream_http_route_error(failure))
+                self.assertEqual("error", hooks._recovery_policy_for_exception(failure))
+
     def test_every_server_error_status_cools_the_route_whatever_it_says(self) -> None:
         """A 5xx is the route failing, not a rate limit in different words.
 

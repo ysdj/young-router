@@ -70,6 +70,56 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
     def chunk(delta, reason=None):
         return {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
 
+    async def test_only_a_complete_valid_sample_can_win_the_bridge_race(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.03")
+        data = {**self.request(), "request_id": "bridge-race", "tool_choice": "required",
+                "model_info": {"id": "first", "order": 0},
+                "stream_idle_timeout_seconds": 0.02,
+                "stream_start_timeout_seconds": 0.02}
+        routes = ["first", "silent", "partial", "prose", "ready"]
+        attempts = []
+        closed = []
+        answer = [self.chunk({"tool_calls": [{"index": 0, "id": "valid", "type": "function",
+                  "function": {"name": "save", "arguments": "{}"}}]}), self.chunk({}, "tool_calls")]
+
+        async def sample(route):
+            try:
+                if route == "first":
+                    yield self.chunk({"reasoning_content": "planning"})
+                    yield self.chunk({"content": "uncommitted"})
+                    await asyncio.Future()
+                elif route == "silent":
+                    await asyncio.Future()
+                elif route == "partial":
+                    yield self.chunk({"role": "assistant"})
+                    yield self.chunk({"reasoning_content": "incomplete"})
+                elif route == "prose":
+                    yield self.chunk({"content": "not a call"})
+                    yield self.chunk({}, "stop")
+                else:
+                    for frame in answer:
+                        yield frame
+            finally:
+                closed.append(route)
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [{"model_info": {"id": name, "order": i}} for i, name in enumerate(routes)]
+
+            async def acompletion(self, **payload):
+                route = next(name for name in routes if name not in payload["_excluded_deployment_ids"])
+                attempts.append(route)
+                hooks._remember_selected_deployment({"model_info": {"id": route, "order": routes.index(route)}})
+                return sample(route)
+
+        proxy_server.llm_router = Router()
+        async with asyncio.timeout(1):
+            result = [part async for part in hooks._yield_start_buffered_stream_with_error_fallback(sample("first"), data)]
+        self.assertEqual(attempts, routes[1:])
+        self.assertCountEqual(closed, routes)
+        self.assertEqual(result, answer)
+
     async def test_a_stalled_tool_followup_releases_only_the_siblings_answer(self) -> None:
         hooks, proxy_server = load_hook_module()
         streaming = hooks._streaming_module
@@ -94,6 +144,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
             self.assertEqual(request["messages"], data["messages"])
             self.assertEqual(request["tools"], data["tools"])
             self.assertEqual(exception.status_code, 504)
+            self.assertEqual(request["_excluded_deployment_ids"], ["primary"])
             recovery_calls.append(request)
             for part in recovered:
                 yield part

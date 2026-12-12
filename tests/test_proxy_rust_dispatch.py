@@ -576,6 +576,119 @@ class RustDispatchTests(unittest.TestCase):
                 asyncio.run(main())
             ''')
 
+    def test_a_chat_head_still_races_after_an_earlier_route_refuses(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            import os
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import patches, routing, trace
+
+            patches.install_all()
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[
+                {
+                    "model_name": "probe",
+                    "litellm_params": {
+                        "model": "openai/fixture", "order": order,
+                        "api_key": "sk-fake",
+                    },
+                    "model_info": {
+                        "id": route, "order": order,
+                        "upstream_url_surface": "openai/chat",
+                        "upstream_protocol_mode": "fixed",
+                    },
+                }
+                for order, route in enumerate(("missing", "silent", "timeout", "custom-error", "healthy"))
+            ], num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+
+            class Refusal(Exception):
+                def __init__(self, status):
+                    super().__init__(f"HTTP {status}")
+                    self.status_code = status
+
+            class Stream:
+                def __aiter__(self):
+                    return self
+
+                async def __anext__(self):
+                    return {"choices": [{"delta": {"content": "sibling"}}]}
+
+                async def aclose(self):
+                    pass
+
+            async def main():
+                attempts = []
+
+                async def provider(**kwargs):
+                    route = kwargs["model_info"]["id"]
+                    attempts.append(route)
+                    if route == "missing":
+                        raise Refusal(404)
+                    if route == "timeout":
+                        raise Refusal(408)
+                    if route == "custom-error":
+                        raise Refusal(603)
+                    if route == "silent":
+                        await asyncio.Future()
+                    return Stream()
+
+                with patch.object(litellm, "acompletion", provider), patch.dict(os.environ, {
+                    "YOUNG_ROUTER_STREAM_HEDGE_ENABLED": "1",
+                    "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS": "0.01",
+                    "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS": "2",
+                    "YOUNG_ROUTER_SAME_DEPLOYMENT_RETRIES": "0",
+                }):
+                    response = await asyncio.wait_for(router.acompletion(
+                        model="probe", messages=[{"role": "user", "content": "test"}],
+                        stream=True, request_id="chat-after-refusal",
+                    ), 1)
+                    marker = routing._selected_deployment_marker_from_response(response)
+                    assert marker["model_info"]["id"] == "healthy", (marker, attempts)
+                    assert attempts == ["missing", "silent", "timeout", "custom-error", "healthy"], attempts
+                    await response.aclose()
+
+            with patch.object(trace, "_route_trace"):
+                asyncio.run(main())
+        ''')
+
+    def test_head_hedge_claim_and_dispatch_count_are_shared_by_workers(self) -> None:
+        self.run_router_probe('''
+            import concurrent.futures
+            import json
+            import subprocess
+            import sys
+
+            from young_router.proxy import streaming
+
+            request = {"request_id": "shared-hedge-turn"}
+            streaming._head_hedge_state_update(lambda requests: None)
+            child = (
+                'import json; from young_router.proxy import streaming; '
+                'print(json.dumps(streaming._claim_head_hedge_race({"request_id": "shared-hedge-turn"})))'
+            )
+
+            def claim():
+                result = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True)
+                assert result.returncode == 0, result.stderr
+                return json.loads(result.stdout.strip())
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as workers:
+                claims = list(workers.map(lambda _: claim(), range(3)))
+            assert claims.count(True) == 1, claims
+            streaming._release_head_hedge_race(request)
+            assert claim() is True
+            streaming._release_head_hedge_race(request)
+            assert claim() is True
+            streaming._release_head_hedge_race(request)
+            assert claim() is False
+        ''')
+
     def test_a_chat_head_is_raced_through_the_rust_driver(self) -> None:
         """The Rust driver bypasses ``Router.make_call``; the chat wire needs the
         head race too.

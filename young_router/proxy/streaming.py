@@ -4111,6 +4111,10 @@ def _resolved_stream_timeout_seconds(
                 return explicit
     return default_resolver(request_data)
 
+def _stream_route_group(request_data: dict) -> Optional[str]:
+    return _explicit_route_model_group(request_data) or _routing_module._request_public_model(request_data)
+
+
 async def _dispatch_stream_hedge(
     request_data: dict,
     *,
@@ -4173,10 +4177,7 @@ async def _dispatch_stream_hedge(
         excluded.add(live_deployment_id.strip())
     # Once the provider's endpoint and credentials are removed, dispatch by
     # the public group again. Its wire model may exist in several groups.
-    payload["model"] = (
-        _explicit_route_model_group(request_data)
-        or _routing_module._request_public_model(request_data)
-    )
+    payload["model"] = _stream_route_group(request_data)
     payload["_excluded_deployment_ids"] = sorted(excluded)
     payload["disable_fallbacks"] = True
     payload["num_retries"] = 0
@@ -4188,6 +4189,7 @@ async def _dispatch_stream_hedge(
     ) or {}
     updated_hedge_metadata = hedge_metadata.copy()
     updated_hedge_metadata[_HEAD_HEDGE_METADATA_KEY] = True
+    updated_hedge_metadata["excluded_deployment_ids"] = sorted(excluded)
     payload["litellm_metadata"] = updated_hedge_metadata
     # The sibling picks its own origin and credentials. Copying a shaped
     # request's API key pins the primary relay's key on a different relay.
@@ -4197,8 +4199,8 @@ async def _dispatch_stream_hedge(
     if router_method is None:
         return None
     if not _claim_head_hedge_race(request_data):
-        # Another layer of this same turn already asked a sibling.  One race is
-        # the design; a race per layer is three prefills for one head.
+        # Another layer holds the sibling slot, or this turn spent its finite
+        # candidate budget. A race per layer buys duplicate prefills.
         return None
     _trace_module._request_route_trace(
         "stream_hedge_start", request_data,
@@ -4233,9 +4235,10 @@ async def _dispatch_stream_hedge(
             ),
         )
     except BaseException as exc:
-        if _routing_module._apply_current_selected_deployment_to_request(
+        selected = _routing_module._apply_current_selected_deployment_to_request(
             payload, selected_box=selected_box
-        ):
+        )
+        if selected:
             _routing_module._release_request_concurrency_slots(payload, deployment_only=True)
         if not isinstance(exc, Exception):
             if getattr(asyncio.current_task(), "_young_router_hedge_lost", False):
@@ -4246,6 +4249,13 @@ async def _dispatch_stream_hedge(
                 # path that owns that ending.
                 _settle_head_hedge_row(selected_box.get("marker"))
             raise
+        if selected:
+            # Progress through the candidate pool does not depend on the
+            # refusal's status or wording. The next sibling must not buy this
+            # deployment's failed prefill again, even when no callback ran.
+            _routing_module._remember_refused_deployment(
+                request_data, _routing_module._deployment_id_from_request(payload)
+            )
         # A sibling that fails before returning a response has no LiteLLM
         # terminal callback either. Close its progress row while the route's
         # exception still names the attempt; otherwise it remains "sending"
@@ -4260,9 +4270,8 @@ async def _dispatch_stream_hedge(
             stage=stage,
             exception=_routing_module._trace_exception(exc),
         )
-        # This sibling died without a head, so it is not the turn's answer and
-        # the claim that stopped other layers from racing must not outlive it:
-        # the caller re-arms one replacement with that slot.
+        # This sibling died without a head. Release the active slot so the
+        # caller can advance to another candidate within the turn's budget.
         _release_head_hedge_race(request_data)
         return _SIBLING_DIED
     finally:
@@ -4584,21 +4593,32 @@ _HEAD_HEDGED_REQUEST_LIMIT = 4096
 #: dead sibling's race slot has been given back by the time this is returned.
 _SIBLING_DIED = object()
 
-# How many siblings one turn may dispatch: the head race, one replacement for a
-# head race that died, and the first-frame race that runs later on a route that
-# did produce a head.  A sibling that ends without a head did not answer, and
-# the turn is still the primary's to win or lose -- but the replacement is what
-# keeps a dead sibling from costing the turn the rest of its budget.  Live
-# 2026-12-09 07:23 (gemini-4-neon): the head hedge went to the order-1 relay at
-# 07:23:42, that relay answered "all available accounts exhausted" (502) at
-# 07:24:22, and no sibling was asked again -- the silent order-0 primary ran its
-# full 120 s dispatch budget to 07:25:28, the walk then re-picked the route that
-# had just refused (another 160 s), and the client saw its first token at 181 s.
-# Three is the design: a group where a third sibling also dies has no healthy
-# route left to race, and that is the walk's own failover to handle.
+# Bounds for a caller without a configured router. A configured group uses its
+# own route count: two failed siblings do not prove its remaining routes dead.
 _HEAD_HEDGE_MAX_SIBLINGS = 3
-#: How many of those the head stage may spend: the race and its replacement.
 _HEAD_HEDGE_MAX_HEAD_SIBLINGS = 2
+
+
+def _head_hedge_sibling_limit(request_kwargs: Optional[dict], *, stage: str = "first_frame") -> int:
+    count = _routing_module._request_group_deployment_count(request_kwargs)
+    if count is not None:
+        return max(0, count - 1)
+    return _HEAD_HEDGE_MAX_HEAD_SIBLINGS if stage == "head" else _HEAD_HEDGE_MAX_SIBLINGS
+
+
+def _head_hedge_state_update(callback: Callable) -> Any:
+    # The reconnect may land on any worker. Counts and the active claim must
+    # be shared there, just like route cooldowns and concurrency leases.
+    cooldown_path = _state_module._deployment_cooldown_file_path()
+    if cooldown_path is None:
+        with _HEAD_HEDGED_REQUESTS_LOCK:
+            return callback(_HEAD_HEDGED_REQUESTS)
+    path = os.path.join(os.path.dirname(cooldown_path), "stream-hedges.json")
+
+    def update(payload: dict) -> Any:
+        return callback(payload.setdefault("requests", {}))
+
+    return _state_module._locked_json_state_update(path, update)
 
 
 # The route a live head hedge is prefilling, keyed by the turn's own request
@@ -4718,11 +4738,13 @@ def _release_head_hedge_race(request_kwargs: Optional[dict]) -> None:
     names = _routing_module._lease_identifier_candidates(request_kwargs)
     if not names:
         return
-    with _HEAD_HEDGED_REQUESTS_LOCK:
+    def release(requests: dict) -> None:
         for name in names:
-            entry = _HEAD_HEDGED_REQUESTS.get(name)
+            entry = requests.get(name)
             if entry is not None:
                 entry[2] = False
+
+    _head_hedge_state_update(release)
 
 
 def _claim_head_hedge_race(request_kwargs: Optional[dict]) -> bool:
@@ -4737,29 +4759,33 @@ def _claim_head_hedge_race(request_kwargs: Optional[dict]) -> bool:
     if not names:
         return True
     now = time.time()
-    with _HEAD_HEDGED_REQUESTS_LOCK:
-        for name, entry in list(_HEAD_HEDGED_REQUESTS.items()):
+    limit = _head_hedge_sibling_limit(request_kwargs)
+
+    def claim(requests: dict) -> bool:
+        for name, entry in list(requests.items()):
             if now - entry[0] > _HEAD_HEDGED_REQUEST_TTL_SECONDS:
-                _HEAD_HEDGED_REQUESTS.pop(name, None)
-        entries = [_HEAD_HEDGED_REQUESTS.get(name) for name in names]
+                requests.pop(name, None)
+        entries = [requests.get(name) for name in names]
         if any(entry is not None and entry[2] for entry in entries):
             return False
         dispatched = max(
             (entry[1] for entry in entries if entry is not None), default=0
         )
-        if dispatched >= _HEAD_HEDGE_MAX_SIBLINGS:
+        if dispatched >= limit:
             return False
         for name in names:
-            _HEAD_HEDGED_REQUESTS[name] = [now, dispatched + 1, True]
-        if len(_HEAD_HEDGED_REQUESTS) > _HEAD_HEDGED_REQUEST_LIMIT:
+            requests[name] = [now, dispatched + 1, True]
+        if len(requests) > _HEAD_HEDGED_REQUEST_LIMIT:
             oldest = sorted(
-                _HEAD_HEDGED_REQUESTS.items(), key=lambda item: item[1][0]
+                requests.items(), key=lambda item: item[1][0]
             )
             for name, _entry in oldest[
-                : len(_HEAD_HEDGED_REQUESTS) - _HEAD_HEDGED_REQUEST_LIMIT
+                : len(requests) - _HEAD_HEDGED_REQUEST_LIMIT
             ]:
-                _HEAD_HEDGED_REQUESTS.pop(name, None)
+                requests.pop(name, None)
         return True
+
+    return _head_hedge_state_update(claim)
 
 
 def _stream_hedge_eligible(request_data: dict) -> bool:
@@ -4774,7 +4800,12 @@ def _stream_hedge_eligible(request_data: dict) -> bool:
     if _request_is_image_generation(request_data):
         # A lost race would generate a second image, not a second prefill.
         return False
-    if not _responses_request_module._request_is_responses_api(request_data) and (
+    # A Responses request rebuilt by LiteLLM may lose its endpoint/call-type
+    # markers while retaining the native ``input`` body. The stream helper
+    # already treats that shape as a Responses stream; using the stricter API
+    # predicate here silently disabled both head and first-frame hedges for
+    # long Codex replays (the request then waited on one route until timeout).
+    if not _request_is_responses_stream(request_data) and (
         _streaming_error_fallback_method_name(request_data) != "acompletion"
     ):
         return False
@@ -4795,7 +4826,9 @@ def _stream_hedge_eligible(request_data: dict) -> bool:
         return False
     if metadata.get(_ROUTE_RECOVERY_POLL_METADATA_KEY) is True:
         return False
-    return _routing_module._request_group_deployment_count(request_data) != 1
+    if _routing_module._request_group_deployment_count(request_data) == 1:
+        return False
+    return True
 
 
 async def _head_hedge(request_data: dict) -> Any:
@@ -4887,6 +4920,7 @@ async def _await_upstream_dispatch_with_head_hedge(
     primary_lost_without_a_head = False
     hedge_started = False
     client_abandoned = False
+    sibling_limit = _head_hedge_sibling_limit(request_data, stage="head")
     try:
         async with asyncio.timeout(None if per_attempt_budget or budget_seconds <= 0 else budget_seconds) as timeout:
             done, _ = await asyncio.wait({primary}, timeout=delay)
@@ -4915,14 +4949,13 @@ async def _await_upstream_dispatch_with_head_hedge(
                     # was no other route to ask -- and it took its claim with
                     # it.  A failed sibling says nothing about the primary, so
                     # the primary keeps running; but leaving it alone until its
-                    # whole budget expires is what a dead sibling used to cost
-                    # (see ``_HEAD_HEDGE_MAX_SIBLINGS``).  One replacement race
-                    # is asked for while the budget still has room.
+                    # whole budget expires hides every remaining candidate.
+                    # Keep advancing within this group's finite sibling pool.
                     sibling_died = hedge_result is _SIBLING_DIED
                     hedge = None
                     if (
                         sibling_died
-                        and siblings_started < _HEAD_HEDGE_MAX_HEAD_SIBLINGS
+                        and siblings_started < sibling_limit
                         and not primary.done()
                     ):
                         hedge = asyncio.create_task(_head_hedge(request_data))
@@ -5123,17 +5156,42 @@ async def _hedged_first_chunk(
     primary_marker = _routing_module._selected_deployment_marker_from_box()
     started_at = time.monotonic()
     chat = _streaming_error_fallback_method_name(request_data) == "acompletion"
+    buffered_antigravity_sample = (
+        _request_uses_native_event_stream(request_data)
+        and (
+            _antigravity_module.requires_bridge_call(request_data)
+            or _antigravity_module.is_bridge_tool_followup(request_data)
+        )
+    )
     idle_seconds = _resolved_stream_timeout_seconds(
         request_data, "stream_idle_timeout_seconds", _routing_module._stream_idle_timeout_seconds_for_request,
     ) if chat else 0.0
 
     async def read_opening(source: Any, frames: list[Any]) -> None:
         idle = asyncio.timeout(None)
+        finished_choice_indices: set[int] = set()
         try:
             async with idle:
                 while True:
                     chunk = await source.__anext__()
                     frames.append(chunk)
+                    if buffered_antigravity_sample:
+                        if _native_stream_chunk_is_terminal(
+                            chunk,
+                            request_data,
+                            finished_choice_indices,
+                        ):
+                            _validate_antigravity_completion(frames, request_data)
+                            return
+                        for frame in _stream_chunk_dumps(chunk):
+                            error = _stream_chunk_error_exception(frame)
+                            if error is not None:
+                                raise error
+                        if len(frames) == 1 and idle_seconds > 0:
+                            idle.reschedule(
+                                asyncio.get_running_loop().time() + idle_seconds
+                            )
+                        continue
                     if not chat or _stream_chunk_has_meaningful_delta(chunk) or _stream_chunk_is_native_terminal(chunk):
                         return
                     # A Chat relay can send just the assistant role as soon as
@@ -5151,6 +5209,13 @@ async def _hedged_first_chunk(
             if source is iterator and idle.expired():
                 raise _stream_idle_timeout_exception(
                     request_data, idle_seconds=idle_seconds, saw_chunk=True,
+                ) from None
+            raise
+        except StopAsyncIteration:
+            if buffered_antigravity_sample:
+                raise _native_stream_incomplete_exception(
+                    request_data,
+                    buffered_chunks=len(frames),
                 ) from None
             raise
 
@@ -5249,7 +5314,7 @@ async def _hedged_first_chunk(
                     # (see ``_release_head_hedge_race``), so the turn asks one
                     # replacement rather than waiting out its budget on a
                     # route that may never answer.
-                    if sibling_died and siblings_started < _HEAD_HEDGE_MAX_SIBLINGS:
+                    if sibling_died and siblings_started < _head_hedge_sibling_limit(request_data):
                         budget = remaining()
                         if budget is None or budget > 0:
                             hedge_dispatch_task = asyncio.create_task(
@@ -5312,7 +5377,7 @@ async def _hedged_first_chunk(
                 # free again (``_release_head_hedge_race``) and the turn asks
                 # one replacement instead of waiting out its budget.
                 _release_head_hedge_race(request_data)
-                if siblings_started < _HEAD_HEDGE_MAX_SIBLINGS:
+                if siblings_started < _head_hedge_sibling_limit(request_data):
                     budget = remaining()
                     if budget is None or budget > 0:
                         hedge_dispatch_task = asyncio.create_task(
@@ -5778,17 +5843,20 @@ async def _stream_with_selected_deployment_box(
     selected_deployment_box: dict[str, Any],
 ) -> AsyncIterator[Any]:
     iterator = response.__aiter__()
-    while True:
-        selected_deployment_box_token = _CURRENT_SELECTED_DEPLOYMENT_BOX.set(
-            selected_deployment_box
-        )
-        try:
-            chunk = await iterator.__anext__()
-        except StopAsyncIteration:
-            return
-        finally:
-            _CURRENT_SELECTED_DEPLOYMENT_BOX.reset(selected_deployment_box_token)
-        yield chunk
+    try:
+        while True:
+            selected_deployment_box_token = _CURRENT_SELECTED_DEPLOYMENT_BOX.set(
+                selected_deployment_box
+            )
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                return
+            finally:
+                _CURRENT_SELECTED_DEPLOYMENT_BOX.reset(selected_deployment_box_token)
+            yield chunk
+    finally:
+        await _close_async_iterator_safely(iterator)
 
 def _request_is_responses_stream(request_data: Optional[dict]) -> bool:
     return _responses_request_module._request_is_responses_api(request_data) or "input" in (request_data or {})
@@ -6051,6 +6119,34 @@ def _build_streaming_error_fallback_payload(
             or _responses_request_module._request_allows_upstream_metadata(request_data)
         ):
             payload["metadata"] = metadata.copy()
+    bridge_header_names = {
+        "x-young-router-client",
+        "x-antigravity-conversation-id",
+        "x-young-router-antigravity-tool-media",
+    }
+    for incoming_headers in _responses_request_module._incoming_request_headers(
+        request_data
+    ):
+        carried_headers: dict[str, Any] = {}
+        if isinstance(incoming_headers, dict):
+            carried_headers = {
+                str(key): value
+                for key, value in incoming_headers.items()
+                if str(key).casefold() in bridge_header_names
+            }
+        elif isinstance(incoming_headers, (list, tuple)):
+            carried_headers = {
+                str(key): value
+                for key, value in incoming_headers
+                if str(key).casefold() in bridge_header_names
+            }
+        if carried_headers:
+            # The fallback is rebuilt from the request body and otherwise loses
+            # the bridge identity before Antigravity's completion validator
+            # runs. Keep only the bridge markers in internal metadata; they are
+            # routing context, not provider parameters.
+            merged_litellm_metadata.setdefault("headers", carried_headers)
+            break
     for trace_key in ("request_id", "litellm_call_id", "call_id"):
         trace_value = request_data.get(trace_key)
         if isinstance(trace_value, str) and trace_value.strip():
@@ -6596,10 +6692,28 @@ async def _stream_streaming_error_fallback_round(
         fallback_request = (
             fallback_payload if "fallback_payload" in locals() else request_data
         )
-        _routing_module._apply_current_selected_deployment_to_request(
+        selected_route = _routing_module._apply_current_selected_deployment_to_request(
             fallback_request,
             selected_box=selected_deployment_box,
         )
+        if _routing_module._is_local_stream_timeout_error(fallback_exception):
+            # A stream timeout is deliberately not a cooldown verdict, but the
+            # deployment has still spent this turn's attempt. Exclude that
+            # selected route from the next replay so a silent sibling cannot
+            # be retried forever while other configured routes wait untouched.
+            failed_id = _responses_execution_module._failed_deployment_id(
+                fallback_exception
+            )
+            if failed_id is None and selected_route:
+                failed_id = _routing_module._deployment_id_from_request(
+                    fallback_request
+                )
+            if failed_id:
+                excluded = _responses_request_module._request_excluded_deployment_ids(
+                    request_data
+                )
+                excluded.add(failed_id)
+                _write_request_excluded_deployment_ids(request_data, excluded)
         # The second route can also return an iterator successfully and then
         # reject the encrypted compaction on its first/next read.  Record that
         # route-local capability failure before priority/failover classification
@@ -9911,13 +10025,16 @@ async def _yield_antigravity_tool_followup(
         if llm_router is None or not failed_id:
             raise
         excluded = _responses_request_module._request_excluded_deployment_ids(request_data) | {failed_id}
+        excluded.update(_routing_module._refused_deployments_for_request(request_data))
+        excluded.update(_CURRENT_EXCLUDED_DEPLOYMENT_IDS.get() or ())
+        excluded.update(_routing_module._exception_excluded_deployment_ids(exception))
         if not _configured_deployment_ids(llm_router, request_data) - excluded:
             raise
 
         # A stalled sample has spent this deployment's attempt. Try the
         # remaining routes without reopening the failed one in recovery polls.
         _routing_module._mark_same_deployment_retry_exhausted(exception)
-        _routing_module._sync_failed_deployment_exclusions(request_data, exception, deployment_id=failed_id)
+        _write_request_excluded_deployment_ids(request_data, excluded)
         delivered = False
         try:
             async with aclosing(_stream_streaming_error_fallback(request_data, exception)) as fallback:
@@ -10366,4 +10483,5 @@ from .streaming_recovery import (  # noqa: E402
     _validate_antigravity_completion,
     _yield_downstream_keepalive_stream,
     _yield_native_stream_after_terminal,
+    _write_request_excluded_deployment_ids,
 )

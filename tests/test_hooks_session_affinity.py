@@ -511,6 +511,47 @@ class HookFilterSessionAffinityTests(HookTestCase):
             self.assertEqual(len(candidates), 1)
             self.assertEqual(candidates[0]["model_info"]["id"], "dep-a")
 
+    def test_route_failure_clears_affinity_before_cooldown_threshold(self) -> None:
+        """One transient failure must release a conversation from its dead route."""
+
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "5")
+        with tempfile.TemporaryDirectory() as directory:
+            self.set_env(
+                hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV,
+                str(Path(directory) / "session-deployment-affinity.json"),
+            )
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(directory) / "deployment-cooldowns.json"),
+            )
+            headers = {"headers": {"session_id": "sess-123"}}
+            hooks._record_session_deployment_affinity(
+                {
+                    "proxy_server_request": headers,
+                    "model_info": {"id": "dep-b"},
+                    "metadata": {"model_group": "default-chat"},
+                }
+            )
+
+            failure = RuntimeError("upstream returned 503")
+            failure.status_code = 503
+            hooks._mark_exception_for_deployment_failover(
+                failure,
+                {
+                    "proxy_server_request": headers,
+                    "model": "default-chat",
+                    "litellm_params": _deployment("dep-b")["litellm_params"],
+                    "model_info": {"id": "dep-b"},
+                },
+            )
+
+            self.assertIsNone(
+                hooks._session_affinity_deployment_id(
+                    {"proxy_server_request": headers}, "default-chat"
+                )
+            )
+
     async def test_filter_deployments_without_affinity_keeps_all(self) -> None:
         hooks, _ = load_hook_module()
         hook = hooks.YoungRouterHook()

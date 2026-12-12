@@ -67,6 +67,21 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
     # derivation no matter what the copy happens to spell.
     PRODUCERS = (
         Producer(
+            "the public route pool for a rewritten stream",
+            ROOT / "young_router/proxy/streaming.py",
+            r"def _stream_route_group\(",
+        ),
+        Producer(
+            "whether an upstream HTTP failure belongs to its route",
+            ROOT / "young_router/proxy/routing.py",
+            r"def _is_upstream_http_route_error\(",
+        ),
+        Producer(
+            "the number of sibling routes one turn may race",
+            ROOT / "young_router/proxy/streaming.py",
+            r"def _head_hedge_sibling_limit\(",
+        ),
+        Producer(
             "a native descendant final-answer notification",
             ROOT / "young_router/proxy/agent_message.py",
             r"def is_descendant_final_message\(",

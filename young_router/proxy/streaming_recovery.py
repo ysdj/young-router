@@ -129,53 +129,32 @@ def _write_request_excluded_deployment_ids(
     _CURRENT_EXCLUDED_DEPLOYMENT_IDS.set(set(serialized))
 
 
-def _configured_deployment_orders(router: Any, request_data: dict) -> list[_RouteOrder]:
-    model_group = _responses_execution_module._request_model_group(request_data)
-    if not isinstance(model_group, str) or not model_group.strip():
+def _configured_stream_deployments(router: Any, request_data: dict) -> list[dict]:
+    # The wire model can also be another public group's name. Ask only the
+    # group that owns the selected route, just as the hedge dispatch does.
+    group = _streaming_module._stream_route_group(request_data)
+    if not group:
         return []
+    metadata = _request_context_module._request_metadata_dict(request_data, "metadata") or {}
     try:
-        metadata = _request_context_module._request_metadata_dict(request_data, "metadata") or {}
-        team_id = metadata.get("user_api_key_team_id")
-        deployments = _routing_module._router_configured_deployments(
-            router,
-            model_group,
-            team_id=team_id,
+        return _routing_module._router_configured_deployments(
+            router, group, team_id=metadata.get("user_api_key_team_id"),
         )
     except Exception:
         return []
-    orders = {
-        order
-        for order in (
-            _responses_request_module._deployment_order(deployment)
-            for deployment in list(deployments or [])
-        )
-        if order is not None
-    }
-    return sorted(orders)
+
+
+def _configured_deployment_orders(router: Any, request_data: dict) -> list[_RouteOrder]:
+    return sorted({
+        order for deployment in _configured_stream_deployments(router, request_data)
+        if (order := _responses_request_module._deployment_order(deployment)) is not None
+    })
+
 
 def _configured_deployment_ids(router: Any, request_data: dict) -> set[str]:
-    model_group = _responses_execution_module._request_model_group(request_data)
-    if not isinstance(model_group, str) or not model_group.strip():
-        return set()
-    try:
-        metadata = _request_context_module._request_metadata_dict(
-            request_data,
-            "metadata",
-        ) or {}
-        deployments = _routing_module._router_configured_deployments(
-            router,
-            model_group,
-            team_id=metadata.get("user_api_key_team_id"),
-        )
-    except Exception:
-        return set()
     return {
-        deployment_id
-        for deployment_id in (
-            _responses_request_module._deployment_id(deployment)
-            for deployment in list(deployments or [])
-        )
-        if deployment_id
+        route for deployment in _configured_stream_deployments(router, request_data)
+        if (route := _responses_request_module._deployment_id(deployment))
     }
 
 def _next_configured_order(
