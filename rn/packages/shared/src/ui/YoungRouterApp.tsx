@@ -15822,6 +15822,22 @@ const LOG_COST_COLUMN_WIDTH = 78;
 // back to its own widest cell, so a page of `645.3 / 0` rows costs 73 pt, not
 // 108. The header `令牌数(k)` is narrower than the pair, so the pair decides.
 const LOG_TOKEN_PAIR_COLUMN_WIDTH = 108;
+// The key a row spent is an identity, like the model, and it is the one column
+// that says which of a provider's keys paid for the turn.  Its cells are not
+// bare slugs: a relay binds `账号/分组` (`sisct2/混合分组` is 93.4 pt) and an
+// imported station key keeps the station's own group name, so the 64 pt this
+// column used to declare held `default` and ellipsized every row that was not
+// the fallback key.  The width stops at the star run: `DeepSeek 官转 ⭐` fills
+// 113.8 pt in the table's own face (94.8 for the title plus a 19 pt emoji), so
+// 144 is that plus the cell's 8 pt padding on each side and the 10.4 pt tail
+// `…` AppKit needs to state the cut: at 130 the tail took the star's place and
+// the cell read `DeepSeek 官转…`, which names no tier at all.  The star run is a
+// tier marker shared by many rows, and the parenthetical after it (`(已上M4)`) is
+// a second fact that the row's hover and double-click detail state whole, the
+// rule the model columns follow.  A key bound to a relay spends only what its
+// own name needs, because `fitLogColumnsToContent` hands the column back to its
+// longest cell.
+const LOG_KEY_COLUMN_WIDTH = 144;
 
 /**
  * Whether this page actually needs a column to tell its rows apart.
@@ -15873,7 +15889,11 @@ function logColumns(
     { label: translate("logs.clientModel"), width: LOG_MODEL_COLUMN_WIDTH, floor: LOG_MODEL_COLUMN_WIDTH, value: (row) => row.model },
     { label: translate("logs.upstreamModel"), width: LOG_MODEL_COLUMN_WIDTH, floor: LOG_MODEL_COLUMN_WIDTH, value: (row) => row.upstreamModel },
     { label: translate("common.provider"), width: 78, value: (row) => row.provider },
-    { label: translate("logs.apiKeyName"), width: 64, value: (row) => row.apiKeyName },
+    // Under the model columns rather than at 64 pt, which held `default` and
+    // ellipsized every relay key (`gpt-pl...`, `sisct2/混...`): a route log that
+    // names its provider and both models but cannot name the key it spent hides
+    // the one fact that tells two routes of one provider apart.
+    { label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },
     // Fit the status to this page's longest recorded cause. A success-only
     // page still spends only the width of its short labels.
     { ...status, width: 440 },
@@ -15913,7 +15933,11 @@ function logColumns(
     { label: translate("logs.clientModel"), width: 142, value: (row) => row.model },
     { label: translate("logs.upstreamModel"), width: 142, value: (row) => row.upstreamModel },
     { label: translate("common.provider"), width: 104, value: (row) => row.provider },
-    { label: translate("logs.apiKeyName"), width: 120, value: (row) => row.apiKeyName },
+    // A cooled deployment is named by the key it was reached with, so this
+    // column is the same name column the requests tab draws, at the same
+    // ceiling: 120 was sized to a bare key id and ellipsized the account/group
+    // spelling a relay binds (`sisct2/混合分组`).
+    { label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },
     { ...status, width: 68 },
     { ...detail, width: 300 },
   ];

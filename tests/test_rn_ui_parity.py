@@ -7965,7 +7965,16 @@ class ReactNativeUiParityTests(unittest.TestCase):
         )
         # The relay and the key are unconditional columns of a request row.
         self.assert_ui_has('{ label: translate("common.provider"), width: 78, value: (row) => row.provider },')
-        self.assert_ui_has('{ label: translate("logs.apiKeyName"), width: 64, value: (row) => row.apiKeyName },')
+        # The key is a name column, not a slug: `DeepSeek 官转 ⭐` fills 113.8 pt
+        # in the table's own face, so 144 holds that run with the cell's padding
+        # and the `…` that states the cut, and truncates the parenthetical after
+        # the stars; 64 held `default` alone and ellipsized every other row's key.
+        self.assert_ui_has('{ label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },')
+        self.assert_ui_has("const LOG_KEY_COLUMN_WIDTH = 144;")
+        self.assertGreaterEqual(144, round(124.2) + 16)
+        # The recovery tab names the same keys, so it declares the same width
+        # instead of a second number that would ellipsize the same spelling.
+        self.assert_ui_has('    { label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },')
 
     def test_the_cache_column_states_a_rate_with_its_own_unit(self) -> None:
         """`100%` is the whole fact; the count beside it was a second spelling.
@@ -8484,7 +8493,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'return translate("logs.routeEvent.routeEvent");',
             'let source = tab === "service" ? translate("logs.service") : logTitle(tab, translate);',
             '{ label: translate("common.provider"), width: 104, value: (row) => row.provider },',
-            '{ label: translate("logs.apiKeyName"), width: 120, value: (row) => row.apiKeyName },',
+            '{ label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },',
             'model: model || recoveryFallback,',
             'upstreamModel: compactUpstreamLogModel(upstreamModel) || recoveryFallback,',
         ):
