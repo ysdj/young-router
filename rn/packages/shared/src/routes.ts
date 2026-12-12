@@ -19,10 +19,14 @@ export const ROUTES: readonly RouteDefinition[] = [
   { id: "webdav-settings", titleKey: "webdav.detailsTitle" },
   { id: "codex-api-settings", titleKey: "settings.directApiTitle" },
   { id: "claude-api-settings", titleKey: "settings.directApiTitle" },
+  // A route's note is a form with a text area, so it is a child window like the
+  // wizard and the WebDAV detail form -- never a card drawn over the inspector
+  // that opens it.
+  { id: "route-note", titleKey: "providers.routeNoteTitle" },
   { id: "logs", titleKey: "status.logs" },
 ];
 
-export const CHILD_ROUTES: readonly AppRoute[] = ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings"];
+export const CHILD_ROUTES: readonly AppRoute[] = ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings", "route-note"];
 
 export const MENU_ROUTES: readonly RouteDefinition[] = ROUTES.filter(({ id }) => id !== "claude-settings" && !CHILD_ROUTES.includes(id));
 

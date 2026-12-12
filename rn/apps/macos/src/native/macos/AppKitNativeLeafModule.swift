@@ -913,6 +913,14 @@ final class AppKitNativeLeafModule: RCTEventEmitter {
         leaf.pendingFileEditorTarget()
     }
 
+    @objc func openRouteNote(_ payload: String) {
+        leaf.openRouteNote(payload)
+    }
+
+    @objc func pendingRouteNoteTarget() -> String {
+        leaf.pendingRouteNoteTarget()
+    }
+
     @objc func quit() {
         leaf.requestQuit()
     }

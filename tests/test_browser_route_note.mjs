@@ -1,10 +1,11 @@
-// The route note field, typed in the real page.
+// The route note window, typed in the real page.
 //
 // Run by tests/test_browser_route_note.py against a live Core holding a
-// document with one route.  Only a running page can answer the three things
-// this change is about: that the note a person types reaches the file, that it
-// comes back exactly as written, and that the field is two lines tall rather
-// than the shared 108 pt document box.
+// document with one route.  Only a running page can answer the things this
+// change is about: that 编辑 presents the note's own child surface (the page's
+// layer, a real window on the native hosts) rather than a field or a card in
+// the inspector, that the note a person types reaches the file, and that it
+// comes back exactly as written.
 //
 // Usage: node test_browser_route_note.mjs <page-url>
 // Prints one JSON object on stdout; exit code 0 means every assertion held.
@@ -162,8 +163,8 @@ async function main() {
     await waitFor(cdp, 'document.querySelector(\'[aria-label="Routes"]\') !== null', "the settings page");
     await click(cdp, '[aria-label="Routes"]');
     await click(cdp, 'button[aria-label^="upstream-noted,"]');
-    // The row states the note and one 编辑 button; the field lives in the dialog
-    // that button opens, because a note is written rarely and read often.
+    // The inspector states the note and one 编辑 button.  The button presents a
+    // child surface; it must not turn the row into a field.
     await waitFor(cdp, 'document.body.innerText.includes("Note")', "the note row");
     const noteSelector = 'textarea[aria-label="Note"]';
     assert.equal(
@@ -176,24 +177,75 @@ async function main() {
       return row ? row.innerText.split("\\n").slice(0, 3) : null;
     })()`);
 
-    await clickUntil(cdp, 'button[aria-label="Edit"]', `document.querySelector(${JSON.stringify(noteSelector)}) !== null`, "the note dialog");
+    // 编辑 presents the note's own child surface.  The page draws it as a layer
+    // with a real title bar over the page, which is this host's form of the
+    // child window the native hosts open.
+    await clickUntil(cdp, 'button[aria-label="Edit"]', `document.querySelector(${JSON.stringify(noteSelector)}) !== null`, "the note window");
     const shape = await evaluate(cdp, `(() => {
       const note = document.querySelector(${JSON.stringify(noteSelector)});
+      const layer = note.closest('[role="dialog"]');
       return {
         multiline: note.tagName === "TEXTAREA",
         height: Math.round(note.getBoundingClientRect().height),
         value: note.value,
         placeholder: note.getAttribute("placeholder"),
-        dialog: !!document.querySelector('[role="dialog"], [aria-modal="true"]'),
+        // The note is a window of its own: a titled layer over the page, with
+        // the inspector behind it still mounted and unchanged.
+        childWindow: !!layer && layer.getAttribute("aria-modal") === "true",
+        title: layer ? layer.getAttribute("aria-label") : null,
+        // The inspector still states its row behind the layer: the edit did
+        // not move the field into the pane.
+        inspectorField: !!document.querySelector('textarea[aria-label="Note"]')
+          && !!layer && !layer.contains(document.querySelector('textarea[aria-label="Note"]')),
       };
     })()`);
-    result.measured.shape = shape;
+    assert.equal(shape.childWindow, true, "editing the note did not present a child surface");
+    assert.equal(shape.title, "Route Note", "the note window is not titled for the note");
+    assert.equal(shape.inspectorField, false, "the note field was drawn in the inspector, not in the note window");
     assert.equal(shape.multiline, true, "the note is not a multiline field");
-    // Two lines of 13 pt text in a 46 pt box: the size the row's own field had,
-    // so the dialog is the same two-line form and not a document editor.
-    assert.ok(shape.height >= 40 && shape.height <= 60, `the note field is ${shape.height} pt tall, not two lines`);
+    assert.ok(shape.height >= 100, `the note field is ${shape.height} pt tall, not a note's text area`);
     assert.equal(shape.value, "", "a route that states no note opens with text in the field");
     assert.ok(shape.placeholder && shape.placeholder.length > 0, "the empty note states no hint");
+
+    // The label, the field and the tip are one column: `NativeFormRow` puts the
+    // label above the control, so a tip indented to a settings row's *value*
+    // column would start to the right of the box it describes and read as
+    // someone else's sentence.  Measured, not read from the source: the bug was
+    // a style value and only a laid-out row can answer where it landed.
+    const column = await evaluate(cdp, `(() => {
+      const layer = document.querySelector('[role="dialog"]');
+      const frame = layer.getBoundingClientRect();
+      const field = document.querySelector(${JSON.stringify(noteSelector)}).getBoundingClientRect();
+      const tip = [...layer.querySelectorAll("*")].find((node) => node.children.length === 0 && /Stored with the route in config/.test(node.textContent || ""));
+      const at = (node) => node === undefined || node === null ? null : Math.round(node.getBoundingClientRect().left - frame.left);
+      return { field: Math.round(field.left - frame.left), tip: at(tip), tipTop: tip ? Math.round(tip.getBoundingClientRect().top - frame.top) : null };
+    })()`);
+    result.measured.column = column;
+    // Within a point: the tip is a plain block and the box carries a 1 pt
+    // border, so their edges differ by that border and nothing else.  The bug
+    // this catches indents the tip by the settings grid's label column — tens
+    // of points, not one.
+    assert.ok(
+      Math.abs(column.tip - column.field) <= 2,
+      `the note's tip starts at ${column.tip}, the box it describes at ${column.field}: it is indented to a settings row's value column, which this stacked row does not have`,
+    );
+    assert.ok(column.tipTop !== null && column.tipTop > 0, "the note states no tip under its field");
+
+    // The field is the window's elbow room: the height left after the label,
+    // the tip and the footer goes to the box, so the window has no band of
+    // empty surface above its buttons.
+    const frameBox = await evaluate(cdp, `(() => {
+      const layer = document.querySelector('[role="dialog"]');
+      const frame = layer.getBoundingClientRect();
+      const field = document.querySelector(${JSON.stringify(noteSelector)}).getBoundingClientRect();
+      return { frame: { w: Math.round(frame.width), h: Math.round(frame.height) }, field: { w: Math.round(field.width), h: Math.round(field.height) } };
+    })()`);
+    result.measured.frameBox = frameBox;
+    assert.ok(
+      frameBox.field.h >= 120,
+      `the note box is ${frameBox.field.h} pt tall in a ${frameBox.frame.h} pt window: the leftover room is a band of empty surface, not the box`,
+    );
+    result.measured.shape = shape;
 
     // Type a two-line note.  Enter inserts a line break rather than saving.
     await click(cdp, noteSelector);
@@ -220,14 +272,14 @@ async function main() {
     result.measured.typed = typed;
     assert.equal(typed, "第一条备份线路\n2026-01 开通", "Enter did not insert a line break in the note");
 
-    // 保存 writes it through the one model patch, closes the dialog, and the
-    // row behind it states the note the document now holds.
-    await clickUntil(cdp, 'button[aria-label="Save"]', `document.querySelector(${JSON.stringify(noteSelector)}) === null`, "the save");
+    // 保存并关闭 writes it through the one model patch, closes the note
+    // window, and the row behind it states the note the document now holds.
+    await clickUntil(cdp, 'button[aria-label="Save and Close"]', `document.querySelector(${JSON.stringify(noteSelector)}) === null`, "the save");
     await waitFor(cdp, 'document.body.innerText.includes("Saved")', "the save strip");
     await waitFor(cdp, `document.body.innerText.includes(${JSON.stringify(typed.split("\n")[0])})`, "the note in its row");
 
     // Selecting the neighbouring route and coming back re-reads the note from
-    // the document: this is the round trip the field exists for.
+    // the document: this is the round trip the window exists for.
     await clickUntil(cdp, 'button[aria-label^="upstream-other,"]', 'document.querySelector(\'button[aria-label^="upstream-other,"][aria-selected="true"]\') !== null', "the peer route");
     await waitFor(cdp, 'document.body.innerText.includes("Not set")', "the peer route's empty note");
     await clickUntil(cdp, 'button[aria-label^="upstream-noted,"]', 'document.querySelector(\'button[aria-label^="upstream-noted,"][aria-selected="true"]\') !== null', "the noted route");

@@ -126,6 +126,8 @@ type NativeModule = {
   openExternalURL?: (url: string) => void;
   revealFile?: (path: string) => void;
   openFileEditor?: (target: string) => void;
+  openRouteNote?: (target: string) => void;
+  pendingRouteNoteTarget?: () => string;
   prepareFileEditor?: () => void;
   prepareDirectApiWindows?: () => void;
   pendingFileEditorTarget?: () => string;
@@ -244,6 +246,8 @@ const nativeBridge: NativeLeafBridge = {
   openExternalURL: (url) => call("openExternalURL", url),
   revealFile: (path) => call("revealFile", path),
   openFileEditor: (target) => call("openFileEditor", target),
+  openRouteNote: (target) => call("openRouteNote", target),
+  pendingRouteNoteTarget: () => (typeof leaf.pendingRouteNoteTarget === "function" ? leaf.pendingRouteNoteTarget() : ""),
   prepareFileEditor: () => call("prepareFileEditor"),
   prepareDirectApiWindows: () => call("prepareDirectApiWindows"),
   pendingFileEditorTarget: () => (typeof leaf.pendingFileEditorTarget === "function" ? leaf.pendingFileEditorTarget() : ""),

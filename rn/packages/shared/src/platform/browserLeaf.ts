@@ -1018,6 +1018,9 @@ export function createBrowserLeafBridge(core: BrowserCoreBridge, options: {
   // hand it to the child window's root through this one query, and the shared
   // pane reads it the same way.
   let pendingFileEditorTarget = "";
+  // The route whose note the note layer was last asked to edit, in the same
+  // JSON shape the native hosts hand their child window's root.
+  let pendingRouteNoteTarget = "";
   // A secret lease is two host-only exchanges: mint a token, then spend it.
   // Both travel on Core's own host routes, so no secret ever passes through
   // the public IPC schema or through React state.
@@ -1265,6 +1268,17 @@ export function createBrowserLeafBridge(core: BrowserCoreBridge, options: {
     prepareFileEditor: () => undefined,
     prepareDirectApiWindows: () => undefined,
     pendingFileEditorTarget: () => pendingFileEditorTarget,
+    openRouteNote: (target) => {
+      // The note form is a child surface on both native hosts and a layer
+      // here: the inspector that opened it keeps every other row as it was.
+      // The layer locks the page behind it, so a second route's note cannot be
+      // asked for while one is open -- the same guarantee the native child
+      // window gives by locking its parent.
+      pendingRouteNoteTarget = target;
+      if (!openChildren.includes("route-note")) openChildren.push("route-note");
+      options.presentChild?.("route-note");
+    },
+    pendingRouteNoteTarget: () => pendingRouteNoteTarget,
     showReadOnlyText: async (title, text, closeLabel) => {
       // The native hosts open their own code-viewer window. A page draws the
       // same record in a layer, with selectable text: the editor's page is

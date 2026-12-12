@@ -192,6 +192,9 @@ let shellRoute: AppRoute = "home";
 
 function presentChild(route: AppRoute): void {
   const underneath = currentRoute === route ? shellRoute : currentRoute;
+  // The note target is the host's one-shot payload: read it as the child root
+  // is created, the same moment a native route window reads its own.
+  const routeNoteTarget = route === "route-note" ? (native.pendingRouteNoteTarget?.() ?? "") : "";
   visibleChildRoute = route;
   // The layer's title follows the language the panes are drawn in, which is the
   // snapshot's choice, not this page's accept-language: a browser set to en-US
@@ -226,6 +229,9 @@ function presentChild(route: AppRoute): void {
           // A child surface is a window, not a window manager: the host has
           // already opened it, so it must not ask for another.
           isWindowManagerHost: true,
+          // A child window that edits one row is handed the row's target at
+          // presentation time, as the native route factory does.
+          ...(route === "route-note" ? { initialRouteNoteTarget: routeNoteTarget } : {}),
         },
       });
       const root = createRoot(container);

@@ -893,9 +893,9 @@ export const en: Record<TranslationKey, string> = {
   // hint says so, because "note" elsewhere can mean an instruction to the model.
   // The row states it; the editing happens in a dialog, because a note is
   // written rarely and read often.
+  "providers.routeNoteTitle": "Route Note",
   "providers.routeNote": "Note",
   "providers.routeNoteEmpty": "Not set",
-  "providers.routeNoteDialogTitle": "Edit note",
   "providers.routeNotePlaceholder": "Anything you want to remember about this route.",
   "providers.routeNoteHint": "Stored with the route in config.yaml, so a backup or a sync carries it to your other machines. It is never sent upstream and never reaches the model catalog.",
   "providers.addWizard": "Add with wizard…",

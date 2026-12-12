@@ -247,7 +247,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         )[0]
         self.assertIn("for child in childPanels.filter({ $0.parent === window }).map({ $0.window }) {", close_path)
         self.assertIn("endChildPanel(child)", close_path)
-        self.assertIn('} else if ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings"].contains(windowRoute) {', open_route)
+        self.assertIn('} else if ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings", "route-note"].contains(windowRoute) {', open_route)
         self.assertIn("presentChildPanel(window, in: settingsWindow())", open_route)
         self.assertIn("endChildPanel(window)", close_route)
         self.assertIn('let restoreProviderModels = selectedRoute == "provider-wizard"', close_route)
@@ -1461,7 +1461,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # an explicit route whitelist; a whitelist silently dropped General
         # onto a plain titled window while the shared shell still reserved its
         # title-bar inset.
-        self.assertIn('NSSet<NSString *> *standaloneRoutes = [NSSet setWithArray:@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings", @"codex-api-settings", @"claude-api-settings"]];', app_delegate)
+        self.assertIn('NSSet<NSString *> *standaloneRoutes = [NSSet setWithArray:@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings", @"codex-api-settings", @"claude-api-settings", @"route-note"]];', app_delegate)
         self.assertIn("const BOOL settingsShell = ![standaloneRoutes containsObject:route];", app_delegate)
         # The material belongs to the window; a per-table backdrop would stack
         # a second vibrancy layer over only the table's own rows.

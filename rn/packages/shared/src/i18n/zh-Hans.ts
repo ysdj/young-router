@@ -898,9 +898,9 @@ export const zhHans: Record<TranslationKey, string> = {
   // 这条路由自己的备注：本应用不读它，也不改写它，只按原样保存。标签只说它属于哪条线，
   // 提示说清它不会被发给上游，因为“备注”在别处的含义可能是写给模型的指令。
   // 行里只读，编辑在弹窗里：备注写得少、读得多，占着面板的竖直空间不值得。
+  "providers.routeNoteTitle": "路由备注",
   "providers.routeNote": "备注",
   "providers.routeNoteEmpty": "未填写",
-  "providers.routeNoteDialogTitle": "编辑备注",
   "providers.routeNotePlaceholder": "这条路由的备注。",
   "providers.routeNoteHint": "和路由一起保存在 config.yaml 里，会随备份与同步到其他机器；不发给上游，也不计入模型目录。",
   "providers.addWizard": "添加向导…",

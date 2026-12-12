@@ -272,6 +272,7 @@ ContentSize RouteMinimumContentSize(std::wstring_view route) {
   if (route == L"file-editor") return {900, 560};
   if (route == L"webdav-settings") return {520, 400};
   if (route == L"codex-api-settings" || route == L"claude-api-settings") return {460, 300};
+  if (route == L"route-note") return {420, 260};
   // The hidden menu-bar host has no route surface. Keep its fallback small so
   // it never inherits a settings window's minimum size before a route opens.
   return {320, 160};
@@ -294,6 +295,7 @@ ContentSize RouteInitialContentSize(std::wstring_view route) {
   // insets, and 470 covers those rows above the pinned footer.
   if (route == L"webdav-settings") return {600, 470};
   if (route == L"codex-api-settings" || route == L"claude-api-settings") return {540, 320};
+  if (route == L"route-note") return {520, 320};
   return {320, 160};
 }
 
@@ -3278,6 +3280,7 @@ std::wstring WinUI3NativeLeaf::RouteTitle(std::wstring_view route) const {
   if (route == L"webdav-settings") return Localized("routeWebDavSettings", L"WebDAV Sync Settings");
   if (route == L"codex-api-settings" || route == L"claude-api-settings")
     return Localized("routeDirectApiSettings", L"Edit API");
+  if (route == L"route-note") return Localized("routeRouteNote", L"Route Note");
   // Settings panes share one window, so its title is the app name while the
   // sidebar selection names the active pane (System Settings style).
   return Localized("appTitle", L"Young Router");

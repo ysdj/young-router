@@ -1,12 +1,13 @@
-"""The route note field, typed in the running page.
+"""The route note window, typed in the running page.
 
 The note is the one field in this app whose value is the user's own writing, so
-a source assertion cannot answer the questions that matter.  Does Enter insert a
-line break (a note of two lines has to be typeable)?  Does the text reach the
-document?  Does it come back exactly as typed once the pane has been left and
-reopened?  Does the box stay two lines tall instead of becoming the shared
-108 pt document editor?  Only the real page against a real Core answers those,
-so this drives the built bundle in a browser.
+a source assertion cannot answer the questions that matter.  Does 编辑 present
+the note's own child surface — a real window on the native hosts, the page's
+layer here — instead of a field or a card inside the inspector?  Does Enter
+insert a line break (a note of two lines has to be typeable)?  Does the text
+reach the document?  Does it come back exactly as typed once the window is
+closed, the pane left and reopened?  Only the real page against a real Core
+answers those, so this drives the built bundle in a browser.
 
 The measurement is repeated in `tests/test_browser_route_note.mjs`, which is
 also runnable by hand:
@@ -82,7 +83,7 @@ def _browser() -> str | None:
 
 @unittest.skipUnless(shutil.which("node"), "node is required to drive the browser")
 @unittest.skipUnless(_browser(), "a Chrome or Chromium binary is required (set CHROME_PATH)")
-class RouteNoteFieldTests(unittest.TestCase):
+class RouteNoteWindowTests(unittest.TestCase):
     def setUp(self) -> None:
         if not (BUILT_PAGE / "index.html").exists():
             self.skipTest(f"no built page at {BUILT_PAGE}; run `pnpm run build:web` first")
@@ -126,7 +127,7 @@ class RouteNoteFieldTests(unittest.TestCase):
             else:
                 os.environ[key] = value
 
-    def test_the_note_typed_in_the_page_is_written_and_read_back_whole(self) -> None:
+    def test_the_note_typed_in_its_window_is_written_and_read_back_whole(self) -> None:
         endpoint = self.server.endpoint
         completed = subprocess.run(
             ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/"],
@@ -142,7 +143,7 @@ class RouteNoteFieldTests(unittest.TestCase):
         measured["stderr"] = completed.stderr[-2000:]
         self.assertTrue(
             measured.get("ok"),
-            "the note field did not behave as its row promises:\n"
+            "the note window did not behave as its route promises:\n"
             + json.dumps(measured, indent=2)
             + "\n\ncontrol:\n"
             + self.config_path.read_text(encoding="utf-8"),
@@ -153,8 +154,8 @@ class RouteNoteFieldTests(unittest.TestCase):
         self.assertIn("x-young-router-note:", saved)
         self.assertIn("第一条备份线路", saved)
         self.assertIn("2026-01 开通", saved)
-        # The field states the note it committed, after leaving the pane and
-        # coming back: the read-back is what proves the writer kept it.
+        # The row states the note the window committed, after leaving the pane
+        # and coming back: the read-back is what proves the writer kept it.
         self.assertEqual("第一条备份线路\n2026-01 开通", measured["measured"]["typed"])
 
 

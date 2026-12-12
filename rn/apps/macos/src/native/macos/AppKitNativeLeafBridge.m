@@ -48,6 +48,8 @@ RCT_EXTERN_METHOD(openFileEditor:(NSString *)payload)
 RCT_EXTERN_METHOD(prepareFileEditor)
 RCT_EXTERN_METHOD(prepareDirectApiWindows)
 RCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(pendingFileEditorTarget)
+RCT_EXTERN_METHOD(openRouteNote:(NSString *)payload)
+RCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(pendingRouteNoteTarget)
 RCT_EXTERN_METHOD(quit)
 @end
 #endif

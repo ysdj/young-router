@@ -182,6 +182,8 @@ export interface NativeLeafBridge {
   openExternalURL?(url: string): void;
   revealFile?(path: string): void;
   openFileEditor?(target: string): void;
+  openRouteNote?(target: string): void;
+  pendingRouteNoteTarget?(): string;
   prepareFileEditor?(): void;
   prepareDirectApiWindows?(): void;
   pendingFileEditorTarget?(): string;
@@ -284,6 +286,8 @@ export function createNativeLeafBridgeAdapter(bridge: NativeLeafBridge): NativeL
     openExternalURL: bridge.openExternalURL ? (url) => bridge.openExternalURL!(url) : undefined,
     revealFile: bridge.revealFile ? (path) => bridge.revealFile!(path) : undefined,
     openFileEditor: bridge.openFileEditor ? (target) => bridge.openFileEditor!(target) : undefined,
+    openRouteNote: bridge.openRouteNote ? (target) => bridge.openRouteNote!(target) : undefined,
+    pendingRouteNoteTarget: bridge.pendingRouteNoteTarget ? () => bridge.pendingRouteNoteTarget!() : undefined,
     prepareFileEditor: bridge.prepareFileEditor ? () => bridge.prepareFileEditor!() : undefined,
     prepareDirectApiWindows: bridge.prepareDirectApiWindows ? () => bridge.prepareDirectApiWindows!() : undefined,
     pendingFileEditorTarget: bridge.pendingFileEditorTarget ? () => bridge.pendingFileEditorTarget!() : undefined,

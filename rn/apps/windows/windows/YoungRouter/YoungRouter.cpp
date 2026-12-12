@@ -31,7 +31,7 @@ std::wstring AllowedRoute(std::wstring route) {
   static constexpr std::wstring_view allowed[] = {
       L"home", L"general-settings", L"providers-models", L"codex-settings",
       L"claude-settings", L"runtime-settings", L"data-management",
-      L"provider-wizard", L"file-editor", L"webdav-settings", L"codex-api-settings", L"claude-api-settings", L"logs"};
+      L"provider-wizard", L"file-editor", L"webdav-settings", L"codex-api-settings", L"claude-api-settings", L"route-note", L"logs"};
   return std::find(std::begin(allowed), std::end(allowed), route) == std::end(allowed)
       ? std::wstring{} : route;
 }
@@ -55,7 +55,7 @@ std::wstring CanonicalRoute(std::wstring route) {
 // spawner, and the window geometry all have to agree on the list.
 bool IsChildRoute(std::wstring_view route) {
   return route == L"provider-wizard" || route == L"file-editor" || route == L"webdav-settings" ||
-      route == L"codex-api-settings" || route == L"claude-api-settings";
+      route == L"codex-api-settings" || route == L"claude-api-settings" || route == L"route-note";
 }
 
 // A child window's own content size, in 96-DPI DIPs: the wizard is the small
@@ -67,14 +67,31 @@ void ChildContentSize(std::wstring_view route, LONG& width, LONG& height) {
     height = 460;
     return;
   }
+  if (route == L"file-editor") {
+    // A document names the room a document needs, instead of taking the
+    // fallback below: that fallback is the settings window's, and a child
+    // surface must never inherit it by omission.
+    width = 900;
+    height = 560;
+    return;
+  }
   if (route == L"webdav-settings") {
     width = 600;
     height = 470;
     return;
   }
   if (route == L"codex-api-settings" || route == L"claude-api-settings") {
+    // The form measures its rows and asks for that height; this is where its
+    // first fit resolves, and RouteInitialContentSize states the same number.
     width = 540;
-    height = 340;
+    height = 320;
+    return;
+  }
+  if (route == L"route-note") {
+    // One label, one text area and its tip above the pinned footer: the same
+    // number the form's own fit resolves to, so it does not jump when it opens.
+    width = 520;
+    height = 320;
     return;
   }
   width = 900;
@@ -473,6 +490,16 @@ _Use_decl_annotations_ int CALLBACK WinMain(HINSTANCE instance, HINSTANCE, PSTR 
         auto target = RequestedChildFileTargetFromCommandLine();
         if (!target.empty()) {
           writer.WritePropertyName(L"initialFileTarget");
+          writer.WriteString(target);
+        }
+      }
+      if (childMode && route == L"route-note") {
+        // The note window reads its target once, during its first render.  A
+        // child root that never hears it draws the refusal instead of an empty
+        // form that would save into no route.
+        auto target = RequestedChildFileTargetFromCommandLine();
+        if (!target.empty()) {
+          writer.WritePropertyName(L"initialRouteNoteTarget");
           writer.WriteString(target);
         }
       }

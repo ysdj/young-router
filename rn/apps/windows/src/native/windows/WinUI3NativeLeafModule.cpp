@@ -20,7 +20,7 @@ namespace {
 // file editor, and the WebDAV detail form.
 bool IsChildRoute(std::wstring_view route) {
   return route == L"provider-wizard" || route == L"file-editor" || route == L"webdav-settings" ||
-      route == L"codex-api-settings" || route == L"claude-api-settings";
+      route == L"codex-api-settings" || route == L"claude-api-settings" || route == L"route-note";
 }
 
 std::wstring Utf8ToWide(std::string const& value) {
@@ -271,6 +271,13 @@ void WinUI3NativeLeafModule::SetTrayActions(winrt::Microsoft::ReactNative::JSVal
 void WinUI3NativeLeafModule::OpenFileEditor(std::wstring const& target) noexcept {
   try {
     OpenReactChildWindow(L"file-editor", target);
+  } catch (...) {
+  }
+}
+
+void WinUI3NativeLeafModule::OpenRouteNote(std::wstring const& target) noexcept {
+  try {
+    OpenReactChildWindow(L"route-note", target);
   } catch (...) {
   }
 }

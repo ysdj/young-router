@@ -33,6 +33,7 @@ export type AppRoute =
   | "relay-accounts"
   | "relay-add"
   | "provider-wizard"
+  | "route-note"
   | "logs";
 
 export type LogTab =
@@ -931,6 +932,7 @@ export interface NativeLocalization {
   routeDataManagement: string;
   routeWebDavSettings: string;
   routeDirectApiSettings: string;
+  routeRouteNote: string;
   routeProviderWizard: string;
   routeFileEditor: string;
   routeLogs: string;
@@ -1314,6 +1316,18 @@ export interface NativeLeafAdapter {
   openFileEditor?(target: string): void;
   /** Create the editor sheet's window (and boot its editor) ahead of time. */
   prepareFileEditor?(): void;
+  /**
+   * Present one route's note as this platform's own child window.
+   *
+   * The payload is the shared UI's JSON description of the route whose note is
+   * being edited (provider id, model id, and the note it opened on); the host
+   * passes it through untouched, exactly as ``openFileEditor`` does for the raw
+   * editor.  A note is a form with a text area, so it is a child window and
+   * never a card drawn over the inspector.
+   */
+  openRouteNote?(target: string): void;
+  /** The note target the host currently asks its child window to show, as JSON. */
+  pendingRouteNoteTarget?(): string;
   /** Create both API edit windows and boot their roots ahead of time. */
   prepareDirectApiWindows?(): void;
   /** The document the host currently asks the editor sheet to show, as JSON. */

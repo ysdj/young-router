@@ -50,7 +50,6 @@ import { postActionRefreshNeeded, publishSnapshot, type EventChannelState } from
 import { followedCredentialChoiceID, providerCredentialKeys, relayCredentialKey } from "./providerCredentials";
 import { focusProviderAfterWizard, isAssistantEditorOpen, isGroupManagerOpen, isProviderWizardOpen, isWebDavSettingsOpen, providerWizardFocusID, setAssistantEditorOpen, setGroupManagerOpen, setProviderWizardOpen, setWebDavSettingsOpen, subscribeProviderWizard } from "./providerWizardGate";
 import { RelayDialogHost, useRelayDialogSurface } from "./relayDialogSurface";
-import { pushPresentation, trapWithin } from "../platform/presentationStack";
 import { SOURCE_LIST_FONT_SIZE, UI_FONT_SIZE, UI_TIP_FONT_SIZE } from "./typography";
 import type {
   AppRoute,
@@ -397,6 +396,12 @@ const SERVICE_RATE_TTL_MS = 5 * 60 * 1000;
 
 /** One child form's width; its height is the body it draws (see CHILD_SURFACE_*). */
 const DIRECT_API_WINDOW_WIDTH = 540;
+/**
+ * The note window's width.  Wider than the wizard's narrow key rows and as wide
+ * as the provider form section, because one column of prose is the whole body:
+ * the label column plus a box worth of lines.
+ */
+const ROUTE_NOTE_WINDOW_WIDTH = 520;
 /**
  * The Edit API form's own additions to its measured body: the child-surface
  * footer (46 pt, its buttons centred) and nothing else, because the window's
@@ -1040,6 +1045,8 @@ export interface YoungRouterAppProps {
   routeRequestSequence?: number;
   /** Document the host opened this window for (the file editor window). */
   fileIdRequest?: string;
+  /** The route whose note the host's note window edits, as JSON. */
+  routeNoteTarget?: string;
   logTabRequest?: LogTab;
   nativeAction?: { id: string; sequence: number };
   isPrimaryHost?: boolean;
@@ -2019,7 +2026,7 @@ function containsPrivateMarker(value: unknown): boolean {
   return Object.values(asRecord(value)).some(containsPrivateMarker);
 }
 
-export function YoungRouterApp({ ipc, native, translate: hostTranslate, initialSnapshot, routeRequest, routeRequestSequence, logTabRequest, fileIdRequest, nativeAction, isPrimaryHost = true, isWindowManagerHost = false }: YoungRouterAppProps): React.JSX.Element {
+export function YoungRouterApp({ ipc, native, translate: hostTranslate, initialSnapshot, routeRequest, routeRequestSequence, logTabRequest, fileIdRequest, routeNoteTarget, nativeAction, isPrimaryHost = true, isWindowManagerHost = false }: YoungRouterAppProps): React.JSX.Element {
   const [route, setRoute] = useState<AppRoute>(routeRequest ?? "home");
   const [snapshot, setSnapshot] = useState<CoreSnapshot | undefined>(initialSnapshot);
   const [error, setError] = useState<string | undefined>();
@@ -2263,7 +2270,7 @@ export function YoungRouterApp({ ipc, native, translate: hostTranslate, initialS
       routeGeneralSettings: translate("status.general"),
       routeCodexSettings: translate("status.codex"), routeClaudeSettings: translate("card.claudeSettings"),
       routeRuntimeSettings: translate("card.runtimeSettings"),
-      routeDataManagement: translate("card.dataManagement"), routeWebDavSettings: translate("webdav.detailsTitle"), routeProviderWizard: translate("providers.wizard.title"), routeFileEditor: translate("settings.editFile"), routeDirectApiSettings: translate("settings.directApiTitle"), routeLogs: translate("status.logs"),
+      routeDataManagement: translate("card.dataManagement"), routeWebDavSettings: translate("webdav.detailsTitle"), routeProviderWizard: translate("providers.wizard.title"), routeFileEditor: translate("settings.editFile"), routeDirectApiSettings: translate("settings.directApiTitle"), routeRouteNote: translate("providers.routeNoteTitle"), routeLogs: translate("status.logs"),
       providerAuthInstruction: translate("relay.officialProviderWebViewHint"),
       providerAuthBlocked: translate("relay.officialProviderAuthBlocked"),
       // The page's own sign-in surface.  The native hosts never show it: their
@@ -2637,7 +2644,7 @@ export function YoungRouterApp({ ipc, native, translate: hostTranslate, initialS
       </View> : error ? <Text style={styles.error}>{error}</Text> : null}
       {route !== "home" && snapshot ? (isSettingsShellRoute(route)
         ? <SettingsShell route={route} windowRoute={settingsWindowRoute.current ?? canonicalWindowRoute(route)} snapshot={snapshot} ipc={ipc} native={native} translate={translate} logTabRequest={logTabRequest} nativeAction={nativeAction} eventChannel={eventChannel} onSnapshot={receiveSnapshot} onNavigate={setRoute} onClose={() => setRoute("home")} />
-        : <RouteSurface route={route} snapshot={snapshot} ipc={ipc} native={native} translate={translate} logTabRequest={logTabRequest} fileIdRequest={fileIdRequest} nativeAction={nativeAction} eventChannel={eventChannel} onSnapshot={receiveSnapshot} onNavigate={setRoute} onClose={() => setRoute(route === "provider-wizard" && Platform.OS === "windows" ? "providers-models" : "home")} />) : null}
+        : <RouteSurface route={route} snapshot={snapshot} ipc={ipc} native={native} translate={translate} logTabRequest={logTabRequest} fileIdRequest={fileIdRequest} routeNoteTarget={routeNoteTarget} nativeAction={nativeAction} eventChannel={eventChannel} onSnapshot={receiveSnapshot} onNavigate={setRoute} onClose={() => setRoute(route === "provider-wizard" && Platform.OS === "windows" ? "providers-models" : "home")} />) : null}
       {route === "home" ? (isWindowsShell && !snapshot
         // Windows keeps one visible window from launch, so "home" is a real
         // surface here and an empty host reads as a blank app. State the wait
@@ -3195,7 +3202,7 @@ function CompactDetailBar({ title, onBack, translate }: { title: string; onBack:
   </View>;
 }
 
-function RouteSurface({ route, shell = false, initialClient, windowRoute, snapshot, ipc, native, translate, logTabRequest, fileIdRequest, nativeAction, eventChannel, onSnapshot, onNavigate, onClose, onRegisterFlush }: { route: AppRoute; shell?: boolean; initialClient?: ClientFile["client"]; windowRoute?: AppRoute; snapshot?: CoreSnapshot; ipc: IpcClient; native: NativeLeafAdapter; translate: Translate; logTabRequest?: LogTab; fileIdRequest?: string; nativeAction?: { id: string; sequence: number }; eventChannel: React.MutableRefObject<EventChannelState>; onSnapshot: (next: CoreSnapshot) => void; onNavigate: (route: AppRoute) => void; onClose: () => void; onRegisterFlush?: (flush?: () => Promise<boolean>) => void }): React.JSX.Element {
+function RouteSurface({ route, shell = false, initialClient, windowRoute, snapshot, ipc, native, translate, logTabRequest, fileIdRequest, routeNoteTarget, nativeAction, eventChannel, onSnapshot, onNavigate, onClose, onRegisterFlush }: { route: AppRoute; shell?: boolean; initialClient?: ClientFile["client"]; windowRoute?: AppRoute; snapshot?: CoreSnapshot; ipc: IpcClient; native: NativeLeafAdapter; translate: Translate; logTabRequest?: LogTab; fileIdRequest?: string; routeNoteTarget?: string; nativeAction?: { id: string; sequence: number }; eventChannel: React.MutableRefObject<EventChannelState>; onSnapshot: (next: CoreSnapshot) => void; onNavigate: (route: AppRoute) => void; onClose: () => void; onRegisterFlush?: (flush?: () => Promise<boolean>) => void }): React.JSX.Element {
   const settingsRoute = isAssistantSettingsRoute(route);
   const directApiClient = route === "codex-api-settings" ? "codex" : route === "claude-api-settings" ? "claude" : undefined;
   // The Codex and Claude settings routes are aliases for one shared surface.
@@ -4578,7 +4585,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       native.window.close("provider-wizard");
       return;
     }
-    if (directApiClient) {
+    if (directApiClient || route === "route-note") {
       native.window.close(route);
       return;
     }
@@ -4603,7 +4610,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   const requestClose = async (): Promise<void> => {
     // The provider wizard is a native child window. Its Cancel button and
     // title-bar close both dismiss that child directly.
-    if (route === "provider-wizard" || directApiClient) {
+    if (route === "provider-wizard" || directApiClient || route === "route-note") {
       closeRoute();
       return;
     }
@@ -4841,11 +4848,12 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     <DirectApiSettings key={directApiClient} client={directApiClient} native={native} ipc={ipc} translate={translate} nativeAction={nativeAction} onClose={closeRoute} />
   </View>;
   return <TranslationContext.Provider value={settingsRoute ? translate : undefined}><PendingFieldContext.Provider value={fieldRegistry}><View style={[styles.windowSurface, shell && isWindowsShell && styles.windowSurfaceShellWindows]}>
-    {!shell && route !== "providers-models" && route !== "logs" && route !== "provider-wizard" && route !== "file-editor" && route !== "data-management" && route !== "webdav-settings" ? <WindowTitle title={windowTitle} /> : null}
-    {route === "providers-models" || route === "provider-wizard" || route === "file-editor" || route === "webdav-settings" || settingsRoute || route === "logs" || route === "runtime-settings" || route === "data-management" || route === "general-settings" ? <View style={[styles.windowContent, compactStyles.windowContent, styles.windowContentFixed, route === "file-editor" && styles.fileEditorRouteContent, route === "providers-models" && styles.providersContent, (route === "provider-wizard" || route === "webdav-settings") && styles.childRouteContent, (settingsRoute || route === "runtime-settings" || route === "data-management" || route === "general-settings") && SETTINGS_PANE_ROUTE, route === "logs" && styles.logsContent]}>
+    {!shell && route !== "providers-models" && route !== "logs" && route !== "provider-wizard" && route !== "file-editor" && route !== "data-management" && route !== "webdav-settings" && route !== "route-note" ? <WindowTitle title={windowTitle} /> : null}
+    {route === "providers-models" || route === "provider-wizard" || route === "file-editor" || route === "webdav-settings" || route === "route-note" || settingsRoute || route === "logs" || route === "runtime-settings" || route === "data-management" || route === "general-settings" ? <View style={[styles.windowContent, compactStyles.windowContent, styles.windowContentFixed, route === "file-editor" && styles.fileEditorRouteContent, route === "providers-models" && styles.providersContent, (route === "provider-wizard" || route === "webdav-settings" || route === "route-note") && styles.childRouteContent, (settingsRoute || route === "runtime-settings" || route === "data-management" || route === "general-settings") && SETTINGS_PANE_ROUTE, route === "logs" && styles.logsContent]}>
     {route === "providers-models" ? <ProviderWorkspace snapshot={snapshot} ipc={ipc} onSnapshot={onSnapshot} native={native} busy={busy} translate={translate} dispatch={dispatch} deleteProvider={deleteProvider} dispatchWithOutcome={dispatchWithOutcome} dispatchModelPick={(type, payload) => enqueueDispatch(type, payload, "providers_models")} withModelPickSave={withModelPickSave} onStatus={setResult} onSecretState={onSecretState} applyProbedSurface={applyProbedSurface} applyStagedQuietly={applyStagedQuietly} onOpenWizard={() => { native.window.open("provider-wizard"); native.window.focus("provider-wizard"); }} relay={relayBridge} /> : null}
     {route === "file-editor" ? <FileEditorWorkspace file={inlineEditorFile} fileId={fileIdRequest} nativeAction={nativeAction} ipc={ipc} native={native} translate={translate} busy={busy} onEditorConflict={resolveRawEditorConflict} reloadToken={settingsRawReloadToken} baselineToken={settingsRawBaselineToken} syncRevision={snapshot?.revision} onFlushPendingFields={flushPendingFields} onClose={closeRoute} /> : null}
     {route === "provider-wizard" ? <ProviderSetupWizard snapshot={snapshot} native={native} providers={providerWizardProviders} relaySources={providerWizardRelaySources} relayStations={providerWizardRelayStations} busy={busy} translate={translate} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onClose={closeRoute} onKeyToken={registerProviderWizardKeyToken} relay={relayBridge} addOfficialAccount={addOfficialAccount} applyStagedQuietly={applyStagedQuietly} stageWithOutcome={stageWithOutcome} /> : null}
+    {route === "route-note" ? <RouteNoteWorkspace snapshot={snapshot} ipc={ipc} native={native} targetPayload={routeNoteTarget} nativeAction={nativeAction} translate={translate} busy={busy} onClose={closeRoute} /> : null}
     {route === "webdav-settings" ? <WebDavSettingsPanel snapshot={snapshot} busy={busy} status={dataManagementStatuses.webdav} translate={translate} onSecretState={onSecretState} onFlushPendingFields={flushPendingFields} onProbe={probeWebDavDetails} onSave={saveWebDavDetails} onSync={syncWebDavAndReadState} onCompareConflict={compareWebDavConflict} onResolveConflict={resolveWebDavConflictAndReadState} onSetContentSize={(width, height) => { void native.window.setContentSize?.("webdav-settings", width, height); }} onClose={closeRoute} /> : null}
     {settingsRoute ? <AssistantSettingsWorkspace
       initialClient={initialClient} busy={busy} native={native}
@@ -10045,7 +10053,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
       })} style={styles.routeFollowControl} /> : undefined} />
       <RouteConcurrencyField providerId={providerId} model={model} busy={busy} globalLimit={globalConcurrencyLimit} translate={translate} dispatch={dispatch} />
       <ProtocolPicker providerId={providerId} model={model} busy={busy} translate={translate} dispatch={dispatch} />
-      <RouteNoteField providerId={providerId} model={model} busy={busy} translate={translate} dispatch={dispatch} />
+      <RouteNoteField providerId={providerId} model={model} busy={busy} translate={translate} native={native} />
     </View>
   </View>;
 }
@@ -10236,146 +10244,202 @@ function ProtocolPicker({ providerId, model, busy, translate, dispatch }: { prov
 }
 
 /**
- * The user's own note about one route, stated in the pane and edited on its own
- * surface.
+ * One route's note in the inspector: a reading, and the 编辑 button that opens
+ * the note's own child window.
  *
- * The row is a reading, not a field: it states the two first lines of the note
- * (with the whole text on the tooltip) and offers 编辑, which opens
- * ``RouteNoteDialog`` over the route.  A note is written rarely and read
- * often — the opposite of the number fields around it — so an always-editable
- * box would spend the pane's scarcest asset, vertical room, on something the
- * reader almost never touches.
+ * The row states the note — its first two lines, the whole text on the tooltip,
+ * 未填写 when there is none — and does not become a field.  Editing happens in
+ * a child window, because a note is a form with a text area and this app
+ * presents every such form that way: the host gives it a real window over the
+ * workspace, with the pane behind it intact.  A card drawn here would be
+ * clipped by the inspector's column and would be the second scrim AGENTS.md
+ * forbids.
  *
  * Core neither reads nor rewords the text: it is stored beside the route in the
  * configuration document's own ``model_info``, so it comes back byte for byte
  * and a backup, an exported package, or a sync carries it to another machine.
  * That is why this row shows nothing but what the document states.
  */
-function RouteNoteField({ providerId, model, busy, translate, dispatch }: { providerId: string; model: UnknownRecord; busy: boolean; translate: Translate; dispatch: Dispatch }): React.JSX.Element {
-  const id = editorIdentifier(model);
+function RouteNoteField({ providerId, model, busy, translate, native }: { providerId: string; model: UnknownRecord; busy: boolean; translate: Translate; native: NativeLeafAdapter }): React.JSX.Element {
   const note = stringValue(model.note);
-  const [open, setOpen] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string>();
-  const close = (): void => {
-    if (saving) return;
-    setOpen(false);
-    setError(undefined);
+  const open = (): void => {
+    const target = routeNoteTargetPayload(providerId, model);
+    if (native.openRouteNote === undefined) return;
+    native.openRouteNote(target);
   };
-  const save = (next: string): void => {
-    setSaving(true);
-    setError(undefined);
-    // The dialog stays up until the write answers, and a refusal is stated
-    // beside its own buttons: closing first would discard text the user cannot
-    // get back from the pane behind it.
-    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { note: next } }).then((ok) => {
-      if (!ok) {
-        setSaving(false);
-        setError(translate("error.generic"));
-        return;
-      }
-      setSaving(false);
-      setOpen(false);
-    }).catch(() => {
-      setSaving(false);
-      setError(translate("error.generic"));
-    });
-  };
-  const dialog = <RouteNoteDialog visible={open} note={note} busy={busy} saving={saving} error={error} translate={translate} onClose={close} onSave={save} />;
-  // The card is published to the route's dialog layer, exactly as the keys
-  // panel publishes its create form: this row lives inside the inspector's
-  // scrolling column, which would clip a card drawn where it sits and centre
-  // it in that 320 pt strip instead of over the window that asked.
-  const dialogHosted = useRelayDialogSurface(() => dialog);
-  return <>
-    <View style={styles.formRow}>
-      <Text numberOfLines={1} style={styles.modelInspectorLabel}>{translate("providers.routeNote")}</Text>
-      <View style={styles.routeNoteValue}>
-        {note.trim() ? <TooltipText numberOfLines={2} tooltip={note} accessibilityLabel={note} style={styles.routeNoteText}>{note}</TooltipText> : <Text numberOfLines={1} style={styles.routeNoteEmpty}>{translate("providers.routeNoteEmpty")}</Text>}
-      </View>
-      <NativeButton title={translate("common.edit")} compact disabled={busy} onPress={() => setOpen(true)} style={styles.routeNoteEdit} />
+  return <View style={styles.formRow}>
+    <Text numberOfLines={1} style={styles.modelInspectorLabel}>{translate("providers.routeNote")}</Text>
+    <View style={styles.routeNoteValue}>
+      {note.trim() ? <TooltipText numberOfLines={2} tooltip={note} accessibilityLabel={note} style={styles.routeNoteText}>{note}</TooltipText> : <Text numberOfLines={1} style={styles.routeNoteEmpty}>{translate("providers.routeNoteEmpty")}</Text>}
     </View>
-    {dialogHosted ? null : dialog}
-  </>;
+    <NativeButton title={translate("common.edit")} compact disabled={busy || native.openRouteNote === undefined} onPress={open} style={styles.routeNoteEdit} />
+  </View>;
+}
+
+/** One route's note child window, as the host hands its target to this root. */
+type RouteNoteTarget = { providerId: string; modelId: string; note: string };
+
+function routeNoteTargetPayload(providerId: string, model: UnknownRecord): string {
+  return JSON.stringify({
+    provider_id: providerId,
+    model_id: editorIdentifier(model),
+    note: stringValue(model.note),
+  } satisfies Record<string, string>);
+}
+
+/** Read one host-provided note target, rejecting anything malformed. */
+function routeNoteTargetFromPayload(payload: string | undefined): RouteNoteTarget | undefined {
+  if (!payload) return undefined;
+  try {
+    const parsed = JSON.parse(payload) as Record<string, unknown>;
+    const providerId = stringValue(parsed.provider_id).trim();
+    const modelId = stringValue(parsed.model_id).trim();
+    if (!providerId || !modelId) return undefined;
+    return { providerId, modelId, note: stringValue(parsed.note) };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * The route note's editor, drawn over the route that opened it.
+ * The note window: one route's own text, edited where the host gave it a room.
  *
- * A form with a text area is not something a decision or a prompt can carry —
- * the host's prompt is one line — so this is the app's own form surface.  It is
- * published to the route's dialog layer (``RelayDialogHost``) rather than drawn
- * where it sits: the row lives inside the inspector column, a scroll view that
- * would clip the card and centre it in a 320 pt strip instead of over the
- * window that asked for it.
+ * The window is a child of the provider workspace (macOS attaches it, Windows
+ * opens a process window of its own, the page draws a layer), so the inspector
+ * that opened it keeps its selection and its staged values while this is up.
+ * The body is one field and its tip; the footer carries 关闭 and 保存并关闭,
+ * and nothing writes until 保存并关闭 answers from Core.  Closing discards the
+ * draft, exactly like the wizard and the WebDAV detail form.
  *
- * The text is the user's, so the dialog never trims it and never rewrites it:
- * 保存 hands the draft back whole, and 关闭 discards it, which is the same rule
- * every child form here follows.  Escape closes it through the page's own
- * presentation stack; on the two native hosts ``accessibilityViewIsModal`` and
- * ``onAccessibilityEscape`` do the same.
+ * The payload names the route the window opened for (provider id and model id)
+ * and the note it opened on; the form re-reads the committed note once the
+ * window is presented so a warmed child window shows the live text rather than
+ * the values captured at startup.
  */
-function RouteNoteDialog({ visible, note, busy, saving, error, translate, onClose, onSave }: { visible: boolean; note: string; busy: boolean; saving: boolean; error?: string; translate: Translate; onClose: () => void; onSave: (note: string) => void }): React.JSX.Element | null {
-  const [draft, setDraft] = useState(note);
-  // Opens on the note this route currently states, and never while it is up: a
-  // projection that lands under the dialog must not replace text being typed.
-  const opened = useRef(false);
-  useEffect(() => {
-    if (!visible) {
-      opened.current = false;
-      return;
-    }
-    if (opened.current) return;
-    opened.current = true;
-    setDraft(note);
-  }, [visible, note]);
-  const frame = useRef<HTMLElement | null>(null);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
-  useEffect(() => {
-    // Only the page has a document to trap focus in; the native hosts keep
-    // their own modal presentation.
-    if (!visible || Platform.OS !== "web") return undefined;
-    const card = frame.current;
-    if (!card) return undefined;
-    return pushPresentation({ dismiss: () => closeRef.current(), trap: trapWithin(card) });
-  }, [visible]);
-  const rememberFrame = (node: unknown): void => {
-    // The platform check comes first: there is no `HTMLElement` in the two
-    // native bundles, and naming it there is a throw, not a failed test.
-    if (Platform.OS !== "web") return;
-    if (node instanceof HTMLElement) frame.current = node;
+function RouteNoteWorkspace({ snapshot, ipc, native, targetPayload, nativeAction, translate, busy, onClose }: { snapshot?: CoreSnapshot; ipc: IpcClient; native: NativeLeafAdapter; targetPayload?: string; nativeAction?: { id: string; sequence: number }; translate: Translate; busy: boolean; onClose: () => void }): React.JSX.Element {
+  // This form is the window: the rows it holds are its body, so it measures
+  // them and asks for that height instead of opening at a fixed one, exactly
+  // as the Edit API form does.  Both numbers live here because this route is
+  // the only place that changes them.
+  const fittedHeight = useRef(0);
+  const fitWindowHeight = (contentHeight: number): void => {
+    if (!Number.isFinite(contentHeight) || contentHeight <= 0) return;
+    const wanted = Math.round(Math.min(CHILD_SURFACE_MAX_HEIGHT, Math.max(CHILD_SURFACE_MIN_HEIGHT, contentHeight + DIRECT_API_WINDOW_CHROME_HEIGHT)));
+    if (Math.abs(wanted - fittedHeight.current) < 4) return;
+    fittedHeight.current = wanted;
+    void native.window.setContentSize?.("route-note", ROUTE_NOTE_WINDOW_WIDTH, wanted);
   };
-  if (!visible) return null;
-  return <View style={styles.routeNoteLayer} accessibilityViewIsModal onAccessibilityEscape={onClose}>
-    <View style={styles.routeNoteBackdrop}>
-      {/* The dimmed area outside the card is the dialog's own dismiss target:
-          a click there closes the dialog instead of being swallowed by the
-          layer.  The card is drawn after this, so it stays on top. */}
-      <Pressable accessible={false} onPress={onClose} style={StyleSheet.absoluteFill} />
-      <View ref={rememberFrame} style={styles.routeNoteCard} accessibilityViewIsModal>
-        <View style={styles.routeNoteHeader}>
-          <Text numberOfLines={1} style={styles.routeNoteTitle}>{translate("providers.routeNoteDialogTitle")}</Text>
-          <NativeButton title={translate("status.close")} symbol="close" compact disabled={saving} onPress={onClose} style={styles.routeNoteClose} />
-        </View>
-        <View style={styles.routeNoteBody}>
-          <Text style={styles.routeNoteLabel}>{translate("providers.routeNote")}</Text>
-          {/* Two lines, the size the row it came from states: enough for the
-              reminder a note is ("cheap first, opened in January") and small
-              enough that this stays a form rather than an editor. */}
-          <NativeTextField value={draft} placeholder={translate("providers.routeNotePlaceholder")} editable={!busy && !saving} autoFocus multiline onChangeText={setDraft} style={styles.routeNoteInput} accessibilityLabel={translate("providers.routeNote")} />
-          <Text style={styles.fieldHint}>{translate("providers.routeNoteHint")}</Text>
-        </View>
-        <View style={styles.routeNoteFooter}>
-          {error ? <Text accessibilityLiveRegion="polite" numberOfLines={2} style={styles.routeNoteError}>{error}</Text> : <View style={styles.routeNoteSpacer} />}
-          <View style={styles.routeNoteActions}>
-            <NativeButton title={translate("status.close")} compact disabled={saving} onPress={onClose} />
-            <NativeButton title={translate("common.save")} compact primary busy={saving} disabled={busy} onPress={() => onSave(draft)} />
-          </View>
+  // The host's payload names the route this window edits.  A warm window keeps
+  // its root alive while hidden, so the target is re-read on the action that
+  // presents it again: the form follows whichever row asked last instead of the
+  // one the process booted with.
+  const readTarget = useCallback(() => (
+    routeNoteTargetFromPayload(native.pendingRouteNoteTarget?.())
+    ?? routeNoteTargetFromPayload(targetPayload)
+  ), [native, targetPayload]);
+  const [target, setTarget] = useState<RouteNoteTarget | undefined>(readTarget);
+  const [draft, setDraft] = useState(target?.note ?? "");
+  // The committed note this window opened on: what 保存 compares against, so a
+  // field the person never touched cannot write.  A ref, because the warm
+  // window's re-targeting and the save answer both read it outside a render.
+  const committed = useRef(target?.note ?? "");
+  // Whether the field holds words the person typed.  A projection that lands
+  // while the field is open must never rewrite what they are writing.
+  const typed = useRef(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string>();
+  const model = useMemo(() => (
+    target && snapshot ? providerModelByEditorId(snapshot, target.providerId, target.modelId) : undefined
+  ), [snapshot, target]);
+  const note = stringValue(model?.note);
+  useEffect(() => {
+    const next = readTarget();
+    setTarget(next);
+    // A fresh target is a fresh form: the note the row now shows is what this
+    // window will save against, and any draft left from the previous route is
+    // not this route's text.
+    typed.current = false;
+    const opening = next?.note ?? "";
+    committed.current = opening;
+    setDraft(opening);
+    setError(undefined);
+  }, [readTarget, nativeAction?.sequence]);
+  useEffect(() => {
+    // The window opened before Core's snapshot named this route: follow the
+    // document once it arrives, but never over a draft in progress, and never
+    // from a snapshot that does not carry this route at all — the payload's
+    // note is what the row showed, so an absent row is no evidence of "".
+    if (typed.current || model === undefined) return;
+    committed.current = note;
+    setDraft(note);
+  }, [model, note]);
+  const save = (): void => {
+    if (!target) return;
+    setSaving(true);
+    setError(undefined);
+    void ipc.dispatch({ domain: "providers_models", type: "model.patch", payload: {
+      provider_id: target.providerId,
+      model_id: target.modelId,
+      changes: { note: draft },
+    } }).then(() => {
+      committed.current = draft;
+      setSaving(false);
+      onClose();
+    }).catch((reason: unknown) => {
+      // A refusal keeps the draft on screen: nothing the person typed is lost.
+      setSaving(false);
+      setError(errorMessage(reason, translate));
+    });
+  };
+  if (!target) {
+    return <>
+      <View style={styles.routeNoteMissing}>
+        <Text style={styles.routeNoteMissingText}>{translate("error.generic")}</Text>
+      </View>
+      <View style={styles.childSurfaceFooter}>
+        <View style={styles.childSurfaceFooterSpacer} />
+        <View style={styles.childSurfaceFooterActions}>
+          <NativeButton title={translate("status.close")} onPress={onClose} />
         </View>
       </View>
+    </>;
+  }
+  return <>
+    <PersistentScrollView style={styles.externalSettingsPane} contentContainerStyle={[SETTINGS_PANE_CONTENT, styles.routeNoteBodyContent]} onContentSizeChange={(_width, height) => fitWindowHeight(height)}>
+      {/* The same row the wizard and the Edit API form draw (`NativeFormRow`:
+          its label above its own field), so the note window reads as one of
+          those windows rather than as a text area that happens to be a dialog. */}
+      <NativeFormRow fill label={translate("providers.routeNote")}>
+        <NativeTextField
+          value={draft}
+          placeholder={translate("providers.routeNotePlaceholder")}
+          editable={!busy && !saving}
+          autoFocus
+          multiline
+          onChangeText={(next) => { typed.current = true; setDraft(next); }}
+          style={styles.routeNoteInput}
+          accessibilityLabel={translate("providers.routeNote")}
+        />
+      </NativeFormRow>
+      {/* The tip starts where the field starts, not where a settings row's
+          value column would: this form's row puts its label above its field
+          (`NativeFormRow`), so the shared slot's indent to the value column
+          hangs the sentence off to the right of the box it describes.
+          `RuntimeFieldMeta` cancels the same indent under its full-width
+          editor for the same reason. */}
+      <View style={[SETTINGS_FIELD_HELP_SLOT, styles.routeNoteHintSlot]}>
+        <Text style={SETTINGS_FIELD_HELP_TEXT}>{translate("providers.routeNoteHint")}</Text>
+      </View>
+      {error !== undefined ? <Text accessibilityLiveRegion="polite" numberOfLines={2} style={styles.routeNoteError}>{error}</Text> : null}
+    </PersistentScrollView>
+    <View style={styles.childSurfaceFooter}>
+      {saving ? <Text style={styles.childSurfaceFooterStatus}>{translate("common.saving")}</Text> : <View style={styles.childSurfaceFooterSpacer} />}
+      <View style={styles.childSurfaceFooterActions}>
+        <NativeButton title={translate("status.close")} disabled={saving} onPress={onClose} />
+        <NativeButton title={translate("status.saveAndClose")} primary disabled={busy || saving || draft === committed.current} busy={saving} onPress={save} />
+      </View>
     </View>
-  </View>;
+  </>;
 }
 
 function providerRecord(provider: ProviderSummary): UnknownRecord {
@@ -18871,7 +18935,7 @@ inspectorProbeFinding: { flexShrink: 1, minWidth: 0, cursor: "pointer" }, inspec
   // The route note's row states the note and one 编辑 button; the dialog it
   // opens is drawn on the route's dialog layer, above every column, because a
   // card inside the inspector would be clipped by the pane that holds the row.
-  routeNoteValue: { flex: 1, minWidth: 0 }, routeNoteText: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE, lineHeight: 16 }, routeNoteEmpty: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE }, routeNoteEdit: { flexShrink: 0 }, routeNoteLayer: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 100 }, routeNoteBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, backgroundColor: "rgba(0, 0, 0, 0.22)" }, routeNoteCard: { width: "94%", maxWidth: 520, maxHeight: "86%", borderRadius: 7, overflow: "hidden", backgroundColor: systemColors.window, borderWidth: 1, borderColor: systemColors.separator }, routeNoteHeader: { height: 36, minHeight: 36, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 8, borderBottomWidth: 1, borderBottomColor: systemColors.separator }, routeNoteTitle: { flex: 1, minWidth: 0, color: systemColors.label, fontSize: UI_FONT_SIZE, fontWeight: "600" }, routeNoteClose: { width: 22, minWidth: 22, height: 22 }, routeNoteBody: { minWidth: 0, paddingHorizontal: 12, paddingVertical: 10, gap: 5 }, routeNoteLabel: { color: systemColors.label, fontSize: UI_FONT_SIZE, fontWeight: "500" }, routeNoteInput: { minHeight: 46, maxHeight: 46, textAlignVertical: "top", color: systemColors.label, fontSize: UI_FONT_SIZE }, routeNoteFooter: { minHeight: 44, paddingHorizontal: 12, paddingVertical: 7, flexDirection: "row", alignItems: "center", gap: 6, borderTopWidth: 1, borderTopColor: systemColors.separator }, routeNoteError: { flex: 1, minWidth: 0, color: systemColors.red, fontSize: UI_TIP_FONT_SIZE, lineHeight: 15 }, routeNoteSpacer: { flex: 1 }, routeNoteActions: { flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 6 },
+  routeNoteValue: { flex: 1, minWidth: 0 }, routeNoteText: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE, lineHeight: 16 }, routeNoteEmpty: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE }, routeNoteEdit: { flexShrink: 0 }, routeNoteInput: { flexGrow: 1, minHeight: 108, maxHeight: 320, textAlignVertical: "top", color: systemColors.label, fontSize: UI_FONT_SIZE }, routeNoteBodyContent: { flexGrow: 1 }, routeNoteHintSlot: { paddingLeft: 0, paddingTop: 6, maxWidth: "100%" }, routeNoteError: { color: systemColors.red, fontSize: UI_TIP_FONT_SIZE, lineHeight: 15 }, routeNoteMissing: { flex: 1, alignItems: "center", justifyContent: "center", padding: SETTINGS_PANE_INSET }, routeNoteMissingText: { color: systemColors.secondaryLabel, fontSize: UI_FONT_SIZE },
   routeFollowHelp: { flexShrink: 0, marginLeft: Platform.OS === "macos" ? -3 : 0 }, modelWindowValue: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }, modelWindowText: { flexShrink: 1, minWidth: 0, color: systemColors.label, fontSize: UI_FONT_SIZE }, modelWindowLink: { flexShrink: 0 }, protocolSettings: { gap: 4 }, helpTipAnchor: { position: "relative", zIndex: 2 }, helpTipDismiss: { position: "absolute", left: -2400, right: -2400, top: -2400, bottom: -2400 }, helpTipButton: { width: 22, height: 22, minWidth: 22, minHeight: 22, marginVertical: -3 }, helpTipPopupLeft: { position: "absolute", left: 0, bottom: 25, width: 208, zIndex: 4, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: systemColors.separator, borderRadius: 6, backgroundColor: systemColors.control, shadowColor: "#000000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } }, helpTipPopup: { position: "absolute", right: 0, bottom: 25, width: 208, zIndex: 4, paddingHorizontal: 8, paddingVertical: 6, borderWidth: 1, borderColor: systemColors.separator, borderRadius: 6, backgroundColor: systemColors.control, shadowColor: "#000000", shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } }, helpTipText: { color: systemColors.secondaryLabel, fontSize: UI_TIP_FONT_SIZE, lineHeight: 15 },
   
   // One rail entry can carry two apps, so each app's block keeps the grid's

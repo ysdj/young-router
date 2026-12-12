@@ -204,7 +204,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_not_has("loginFeedback.current ?? translate")
         # A required field wears its mark at its own label, so the message about
         # required fields points at something the user can see.
-        self.assertIn("export function NativeFormRow({ label, required = false, children }", (ROOT / "rn/packages/shared/src/ui/RelayAccountManager.tsx").read_text(encoding="utf-8"))
+        self.assertIn("export function NativeFormRow({ label, required = false, fill = false, children }", (ROOT / "rn/packages/shared/src/ui/RelayAccountManager.tsx").read_text(encoding="utf-8"))
         self.assertIn('{required ? <Text style={styles.formLabelRequired}>＊</Text> : null}', (ROOT / "rn/packages/shared/src/ui/RelayAccountManager.tsx").read_text(encoding="utf-8"))
         for marker in (
             '<NativeFormRow required label={translate("providers.wizard.selectProvider")}>',
@@ -1286,54 +1286,62 @@ class ReactNativeUiParityTests(unittest.TestCase):
             )
 
     def test_a_route_note_is_the_users_own_text_and_is_never_read_by_the_router(self) -> None:
-        """One route's note: stated in the pane, edited on its own surface.
+        """One route's note: read in the inspector, written in its own window.
 
-        The row is a reading — the note, or 未填写 — plus one 编辑 button, and the
-        editor is a dialog drawn over the route.  Three things follow.  The note
-        is not a field in the inspector, because a note is written rarely and
-        read often and a two-line box there spends the pane's scarcest room on
-        the rare half.  The dialog is not drawn where it sits, because the row
-        lives inside a scrolling column that would clip the card and centre it
-        in a 320 pt strip.  保存 hands the text back whole and 关闭 discards it,
-        which is what "the user's own words" means for a form.
+        The note is a note, so the inspector states it — the text, or 未填写 —
+        and 编辑 presents the note's own child window.  That window is a route
+        like the provider wizard and the raw editor: macOS attaches it to the
+        settings window, Windows opens it as a child process window, and the
+        page draws it as a layer.  It is never a card drawn inside this pane,
+        and it is never a field standing open in the inspector: a note is
+        written rarely and read often, and a child window is how this app
+        presents a form that needs a room.
+
+        The window writes once, when 保存并关闭 answers; 关闭 discards the
+        draft.  The text itself is the user's: Core stores it byte for byte and
+        never reads it.
         """
 
         for marker in (
-            # The row: label, the note (or 未填写), and the one button.
+            # The reading: label, the note (or 未填写), one 编辑 button.
             'const note = stringValue(model.note);',
             'note.trim() ? <TooltipText numberOfLines={2} tooltip={note} accessibilityLabel={note} style={styles.routeNoteText}>{note}</TooltipText> : <Text numberOfLines={1} style={styles.routeNoteEmpty}>{translate("providers.routeNoteEmpty")}</Text>',
-            '<NativeButton title={translate("common.edit")} compact disabled={busy} onPress={() => setOpen(true)} style={styles.routeNoteEdit} />',
-            # The dialog opens on the stored note and never rewrites text the
-            # user is typing; it saves through the one model op and states a
-            # refusal beside its own buttons.
-            'const [draft, setDraft] = useState(note);',
-            'if (opened.current) return;\n    opened.current = true;\n    setDraft(note);',
-            'onSave(draft)',
-            '<NativeTextField value={draft} placeholder={translate("providers.routeNotePlaceholder")} editable={!busy && !saving} autoFocus multiline onChangeText={setDraft} style={styles.routeNoteInput} accessibilityLabel={translate("providers.routeNote")} />',
-            'void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { note: next } })',
-            # Published to the route's dialog layer, not drawn in the column:
-            # the inspector scrolls, and a card there would be clipped by it.
-            'const dialogHosted = useRelayDialogSurface(() => dialog);',
-            '{dialogHosted ? null : dialog}',
-            '<NativeButton title={translate("common.save")} compact primary busy={saving} disabled={busy} onPress={() => onSave(draft)} />',
-            # The footer carries 关闭 and 保存, never 取消: closing does not write.
-            '<NativeButton title={translate("status.close")} compact disabled={saving} onPress={onClose} />',
-            # The layer is the route's, not the column's: full bleed, above the
-            # panes, and it joins the page's one presentation stack so Escape
-            # closes the surface a person is looking at and nothing else.
-            'routeNoteLayer: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 100 }',
-            'return pushPresentation({ dismiss: () => closeRef.current(), trap: trapWithin(card) });',
-            'routeNoteInput: { minHeight: 46, maxHeight: 46, textAlignVertical: "top"',
+            '<NativeButton title={translate("common.edit")} compact disabled={busy || native.openRouteNote === undefined} onPress={open} style={styles.routeNoteEdit} />',
+            # The row asks the host for the note window; it does not open a field.
+            'native.openRouteNote(target);',
+            # The window's own surface: one labelled field, the tip, the pair of
+            # footer buttons.  The label is above the box, not in the inspector's
+            # 89 pt label column, because this surface has the window's width.
+            'function RouteNoteWorkspace(',
+            # The window's own body is the note: the label above it, the text
+            # area filling the room, and the tip under it.
+            # The window's body is the settings grid, exactly as the wizard's
+            # and the Edit API form's are: label column, control column.
+            '<NativeFormRow fill label={translate("providers.routeNote")}>',
+            '<Text style={SETTINGS_FIELD_HELP_TEXT}>{translate("providers.routeNoteHint")}</Text>',
+            '<NativeButton title={translate("status.close")} disabled={saving} onPress={onClose} />',
+            '<NativeButton title={translate("status.saveAndClose")} primary disabled={busy || saving || draft === committed.current} busy={saving} onPress={save} />',
+            # One write, on the answer: a refusal keeps the draft on screen.
+            'changes: { note: draft }',
+            'setError(errorMessage(reason, translate));',
+            # A projection that lands while the field is open never rewrites the
+            # user's words; a fresh target starts a fresh form.
+            'if (typed.current || model === undefined) return;',
+            'typed.current = true; setDraft(next);',
         ):
             self.assert_ui_has(marker)
-        # One dialog, drawn once: the row mount publishes nothing else, and the
-        # pane draws no note field of its own.
-        self.assertEqual(1, self.ui.count("<RouteNoteDialog "))
+        # The route is a child route on every host, not a pane and not a card.
+        routes = (ROOT / "rn/packages/shared/src/routes.ts").read_text(encoding="utf-8")
+        self.assertIn('{ id: "route-note", titleKey: "providers.routeNoteTitle" }', routes)
+        self.assertIn('"claude-api-settings", "route-note"];', routes)
+        # Nothing is drawn over the pane: no scrim, no modal layer, no dialog.
+        for forbidden in ("RouteNoteDialog", "routeNoteLayer", "routeNoteBackdrop", "routeNoteCard", "routeNoteHeader", "routeNoteFooter"):
+            self.assertNotIn(forbidden, self.ui)
         self.assertEqual(1, self.ui.count("<RouteNoteField "))
         for locale in (self.zh, self.en):
-            for key in ("providers.routeNote", "providers.routeNoteEmpty", "providers.routeNoteDialogTitle", "providers.routeNotePlaceholder", "providers.routeNoteHint"):
+            for key in ("providers.routeNote", "providers.routeNoteTitle", "providers.routeNoteEmpty", "providers.routeNotePlaceholder", "providers.routeNoteHint"):
                 self.assertIn(f'"{key}":', locale)
-        for key in ("providers.routeNote", "providers.routeNoteEmpty", "providers.routeNoteDialogTitle", "providers.routeNotePlaceholder", "providers.routeNoteHint"):
+        for key in ("providers.routeNote", "providers.routeNoteTitle", "providers.routeNoteEmpty", "providers.routeNotePlaceholder", "providers.routeNoteHint"):
             self.assertIn(
                 f'| "{key}"',
                 (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
@@ -1365,6 +1373,59 @@ class ReactNativeUiParityTests(unittest.TestCase):
             and "MODEL_NOTE_KEY" in path.read_text(encoding="utf-8")
         ]
         self.assertEqual([], note_readers)
+
+    def test_no_second_scrim_or_overlay_is_drawn_inside_the_shared_ui(self) -> None:
+        """A surface over a pane is the host's to present, never this file's.
+
+        AGENTS.md: confirmation, prompt, viewer and menu come from the host's
+        ``HostChrome``/native decision surfaces, and the shared UI must not draw
+        a second scrim or DOM overlay of its own.  The rule exists because an
+        overlay over a pane is clipped by that pane, cannot be dragged, and
+        leaves the window behind it alive; every such form belongs in a host
+        child panel instead.
+
+        This is the mechanical check the note editor violated: a colour wash, a
+        full-bleed absolutely-positioned layer, or a modal flag inside this file
+        is the mistake, whatever the component is called.  The relay key form is
+        the one exception, and it lives in ``RelayAccountManager.tsx`` (asserted
+        below), so this file must hold none.
+        """
+
+        ui = self.ui
+        # What an in-file modal is made of, checked by shape rather than by
+        # component name: a colour wash over the pane, a dismiss sheet covering
+        # it, and a layer lifted above every sibling.  A component can be
+        # renamed; none of these three can appear without the surface.
+        self.assertNotIn("rgba(0, 0, 0,", ui)
+        self.assertNotIn("rgba(0,0,0,", ui)
+        self.assertNotIn("StyleSheet.absoluteFill", ui)
+        lifted = re.findall(r"zIndex: (\d+)", ui)
+        self.assertTrue(
+            all(int(value) < 10 for value in lifted),
+            f"a pane surface is lifted above every sibling: zIndex {sorted(set(lifted))}",
+        )
+        # A modal accessibility flag is a claim about the surface, so it may
+        # only restate a window this file already fills (the child routes),
+        # never open a question over a pane.  The note row is the case that
+        # taught this: a hand-drawn card with `accessibilityViewIsModal` over the
+        # provider workspace is a second modal surface beside the host's own.
+        self.assertNotIn("accessibilityViewIsModal onAccessibilityEscape", ui)
+        # The one child form that still draws its own scrim is the relay key
+        # form, and it is not this file's: it lives in the relay manager, and
+        # this test would fail on the day a second one is written there.
+        relay = self.relay
+        self.assertEqual(1, relay.count('backgroundColor: "rgba(0, 0, 0, 0.22)"'))
+        self.assertEqual(1, relay.count("<Pressable accessible={false} onPress={onClose} style={StyleSheet.absoluteFill} />"))
+        # The relay manager is the only shared-UI file allowed either signal.
+        ui_dir = ROOT / "rn/packages/shared/src/ui"
+        offenders = sorted(
+            path.name
+            for path in ui_dir.glob("*.tsx")
+            if path.name != "RelayAccountManager.tsx"
+            and ("backgroundColor: \"rgba(0, 0, 0," in path.read_text(encoding="utf-8")
+                 or "StyleSheet.absoluteFill" in path.read_text(encoding="utf-8"))
+        )
+        self.assertEqual([], offenders)
 
     def test_a_stopped_provider_greys_its_rows_and_holds_their_switches(self) -> None:
         """One fact, drawn once: the provider is off, so these routes are off.
@@ -5471,7 +5532,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "rn/apps/windows/windows/YoungRouter/YoungRouter.cpp",
         ):
             self.assertNotIn("image-context", (ROOT / path).read_text(encoding="utf-8"), path)
-        self.assertIn('["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings"].contains(windowRoute)', MACOS_LEAF.read_text(encoding="utf-8"))
+        self.assertIn('["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings", "route-note"].contains(windowRoute)', MACOS_LEAF.read_text(encoding="utf-8"))
         self.assertIn(
             'if (!IsChildRoute(route)) return;',
             (ROOT / "rn/apps/windows/windows/YoungRouter/YoungRouter.cpp").read_text(encoding="utf-8"),
@@ -11324,11 +11385,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # spawn it beside the workspace it belongs to.
         self.assertIn('case "webdav-settings": return localized("routeWebDavSettings", fallback: "WebDAV Sync Settings")', self.macos_leaf)
         self.assertIn('if (route == L"webdav-settings") return Localized("routeWebDavSettings", L"WebDAV Sync Settings");', self.windows_leaf)
-        self.assertIn('@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings", @"codex-api-settings", @"claude-api-settings"]', macos_app)
+        self.assertIn('@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings", @"codex-api-settings", @"claude-api-settings", @"route-note"]', macos_app)
         self.assertIn('route == L"webdav-settings"', windows_app)
         # Both hosts present it the way every child surface is presented, so
         # the pane behind it is locked until the form closes.
-        self.assertIn('["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings"].contains(windowRoute)', self.macos_leaf)
+        self.assertIn('["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings", "route-note"].contains(windowRoute)', self.macos_leaf)
         self.assertIn('native.window.open("webdav-settings")', self.ui)
 
     def test_language_is_one_setting_in_the_general_pane(self) -> None:

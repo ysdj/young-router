@@ -13,7 +13,7 @@ export interface DesktopHostDependencies {
 }
 
 export function registerYoungRouter(componentName: string, dependencies: DesktopHostDependencies): void {
-  AppRegistry.registerComponent(componentName, () => function DesktopHost(props: { initialRoute?: AppRoute; initialLogTab?: LogTab; initialFileTarget?: string; isPrimaryHost?: boolean; isWindowManagerHost?: boolean }): React.JSX.Element {
+  AppRegistry.registerComponent(componentName, () => function DesktopHost(props: { initialRoute?: AppRoute; initialLogTab?: LogTab; initialFileTarget?: string; initialRouteNoteTarget?: string; isPrimaryHost?: boolean; isWindowManagerHost?: boolean }): React.JSX.Element {
     const isPrimaryHost = props.isPrimaryHost !== false;
     // Every route window has its own React root, but all roots in the desktop
     // process share this IPC client. Seed the new root before its first render
@@ -50,6 +50,6 @@ export function registerYoungRouter(componentName: string, dependencies: Desktop
     // stated pane instead of an aborted process.  See RenderFaultBoundary for
     // the failure this answers: an uncaught render error escapes the React
     // TurboModule call as a C++ exception and takes the app down with it.
-    return <RenderFaultBoundary translate={dependencies.translate}><YoungRouterApp {...dependencies} initialSnapshot={initialSnapshot} isPrimaryHost={isPrimaryHost} isWindowManagerHost={props.isWindowManagerHost === true} routeRequest={routeRequest ?? props.initialRoute} routeRequestSequence={routeRequestSequence} logTabRequest={logTabRequest ?? props.initialLogTab} fileIdRequest={props.initialFileTarget} nativeAction={nativeAction} /></RenderFaultBoundary>;
+    return <RenderFaultBoundary translate={dependencies.translate}><YoungRouterApp {...dependencies} initialSnapshot={initialSnapshot} isPrimaryHost={isPrimaryHost} isWindowManagerHost={props.isWindowManagerHost === true} routeRequest={routeRequest ?? props.initialRoute} routeRequestSequence={routeRequestSequence} logTabRequest={logTabRequest ?? props.initialLogTab} fileIdRequest={props.initialFileTarget} routeNoteTarget={props.initialRouteNoteTarget} nativeAction={nativeAction} /></RenderFaultBoundary>;
   });
 }

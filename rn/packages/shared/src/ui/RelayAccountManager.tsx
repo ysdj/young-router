@@ -461,12 +461,19 @@ export function pendingCredentialCleanups(snapshot?: CoreSnapshot): PendingCrede
   });
 }
 
-export function NativeFormRow({ label, required = false, children }: { label: string; required?: boolean; children: React.ReactNode }): React.JSX.Element {
+export function NativeFormRow({ label, required = false, fill = false, children }: { label: string; required?: boolean; /** Whether the row takes the room its form has left over. */ fill?: boolean; children: React.ReactNode }): React.JSX.Element {
   // A required control says so at its own label: a "fill in the required
   // fields" message is only actionable when the fields wear the mark.
-  return <View style={[styles.formRow, compactStyles.formRow]}>
+  //
+  // `fill` is for a row whose control is elastic — the text area of a note —
+  // inside a window whose height is stated by the host's child-size table.  A
+  // row that fills hands its leftover room to the control, so the form has no
+  // band of empty window between its last field and its footer.  Rows of
+  // fixed-height controls (a field, a picker) leave it off and keep the plain
+  // stacked layout the wizard uses.
+  return <View style={[styles.formRow, compactStyles.formRow, fill && styles.formRowFill]}>
     <Text style={styles.formLabel}>{label}{required ? <Text style={styles.formLabelRequired}>＊</Text> : null}</Text>
-    <View style={[styles.formValue, compactStyles.formValue]}>{children}</View>
+    <View style={[styles.formValue, compactStyles.formValue, fill && styles.formValueFill]}>{children}</View>
   </View>;
 }
 
@@ -1798,6 +1805,8 @@ const styles = StyleSheet.create({
   formLabel: { width: "100%", minWidth: 0, color: colors.text, fontSize: UI_FONT_SIZE, fontWeight: "600" },
   formLabelRequired: { color: colors.required },
   formValue: { width: "100%", minWidth: 0, minHeight: 26, justifyContent: "center", gap: 4 },
+  formRowFill: { flexGrow: 1, minHeight: 0 },
+  formValueFill: { flexGrow: 1, minHeight: 0 },
   relayDialogLayer: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0, zIndex: 100 },
   dialogBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, backgroundColor: "rgba(0, 0, 0, 0.22)" },
   dialogHeader: { height: 36, minHeight: 36, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", borderBottomWidth: 1, borderBottomColor: colors.separator },

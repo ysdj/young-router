@@ -33,6 +33,9 @@ const LAYER_SIZE: Partial<Record<AppRoute, { width: number; height: number }>> =
   // same body and the layer does not jump when it opens.
   "codex-api-settings": { width: 540, height: 350 },
   "claude-api-settings": { width: 540, height: 350 },
+  // One route's note: a label, the text area that is the body, and its tip
+  // above the pinned footer.
+  "route-note": { width: 520, height: 320 },
 };
 const DEFAULT_SIZE = { width: 720, height: 520 };
 const MARGIN = 24;

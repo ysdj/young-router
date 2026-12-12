@@ -215,6 +215,12 @@ private enum NativeRelayOriginPolicy {
     /// already loaded window. The pending document travels as a small JSON
     /// payload the window reads through ``pendingFileEditorTarget()``.
     private var pendingFileEditorTargetValue: String?
+    /// The route whose note the note window is asked to edit: a small JSON
+    /// payload (provider id, model id, and the note it opened on) the child
+    /// root reads through ``pendingRouteNoteTarget()``.  A note is a form with a
+    /// text area, so it gets a child window of its own instead of a card drawn
+    /// over the inspector that opens it.
+    private var pendingRouteNoteTargetValue: String?
     /// Starts the React host for a route window the first time one is asked
     /// for; set by the host owner at launch.
     private var reactHostStarter: (() -> Void)?
@@ -300,6 +306,7 @@ private enum NativeRelayOriginPolicy {
         "routeRuntimeSettings": "Runtime",
         "routeDataManagement": "Data Management", "routeLogs": "Tasks & Logs",
         "routeWebDavSettings": "WebDAV Sync Settings",
+        "routeRouteNote": "Route Note",
         "routeDirectApiSettings": "Edit API",
         "modelChooserTitle": "Choose Models to Add", "modelChooserHeading": "Choose models to add",
         "modelChooserProvider": "Provider", "modelChooserKey": "Key", "modelChooserSearch": "Search models",
@@ -442,6 +449,12 @@ private enum NativeRelayOriginPolicy {
         // stay shared with Windows. Fabric component views below that surface
         // supply AppKit controls, focus behavior, and system appearance.
         let windowRoute = canonicalRoute(route)
+        if windowRoute == "route-note", pendingRouteNoteTargetValue == nil {
+            // Same rule as the editor: a bare deep link, a restored window, or
+            // a stale request names no route, and an empty note form would
+            // apply to nothing.
+            return
+        }
         if windowRoute == "file-editor", pendingFileEditorTargetValue == nil {
             // One window edits one registered document. A bare deep link, a
             // restored window, or a stale request has no document to edit, so
@@ -498,7 +511,7 @@ private enum NativeRelayOriginPolicy {
             // the screen only when the user opens the document it edits.
             configureImmediatePresentation(window)
             withoutAnimations { window.orderOut(nil) }
-        } else if ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings"].contains(windowRoute) {
+        } else if ["provider-wizard", "file-editor", "webdav-settings", "codex-api-settings", "claude-api-settings", "route-note"].contains(windowRoute) {
             // The wizard and the file editor are children of the workspace they
             // open from: each is its own movable window with the rest of the
             // app locked until it closes, exactly like the model chooser. A
@@ -584,6 +597,33 @@ private enum NativeRelayOriginPolicy {
             return
         }
         open(route: "file-editor", title: title)
+    }
+
+    /// The route whose note the note window currently edits, as the JSON
+    /// payload the shared UI sent.  The host never parses its contents.
+    public func pendingRouteNoteTarget() -> String {
+        pendingRouteNoteTargetValue ?? ""
+    }
+
+    /// Present the note window for one route, over the workspace that asked.
+    /// ``payload`` is the shared UI's JSON description of that route.
+    func openRouteNote(_ payload: String) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 8192,
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7f }) else { return }
+        pendingRouteNoteTargetValue = trimmed
+        guard let title = routeWindowTitle("route-note") else {
+            pendingRouteNoteTargetValue = nil
+            return
+        }
+        if routeWindows["route-note"] != nil {
+            // The warm window presents and its root reads the new target: the
+            // action is what tells it which route the note now belongs to.
+            open(route: "route-note", title: title)
+            emitAction("edit-route-note")
+            return
+        }
+        open(route: "route-note", title: title)
     }
 
     func close(route: String? = nil) {
@@ -3091,6 +3131,15 @@ private enum NativeRelayOriginPolicy {
                 minSize: NSSize(width: 520, height: 400),
                 maxSize: nil
             )
+        case "route-note":
+            // One label, one text area and its tip above the pinned footer.
+            // The field is the page, so the window opens at the size the form
+            // resolves to rather than jumping once it appears.
+            return RouteWindowLayout(
+                contentSize: NSSize(width: 520, height: 320),
+                minSize: NSSize(width: 420, height: 260),
+                maxSize: nil
+            )
         default:
             return RouteWindowLayout(
                 contentSize: NSSize(width: 1052, height: 600),
@@ -3127,6 +3176,7 @@ private enum NativeRelayOriginPolicy {
         case "provider-wizard": return localized("routeProviderWizard", fallback: "Add Provider")
         case "file-editor": return localized("routeFileEditor", fallback: "Edit File")
         case "webdav-settings": return localized("routeWebDavSettings", fallback: "WebDAV Sync Settings")
+        case "route-note": return localized("routeRouteNote", fallback: "Route Note")
         case "codex-api-settings", "claude-api-settings": return localized("routeDirectApiSettings", fallback: "Edit API")
         default: return nil
         }
