@@ -221,12 +221,26 @@ class HookRoutingTests(HookTestCase):
                         self.assertEqual(1, len(cooled))
                         stored = runtime_store.read_document(path)["cooldowns"][f"id:{route_id}"]
                         self.assertEqual(1, stored["failures"])
-
             for status in (400, 409, 413, 422):
                 failure = RuntimeError("invalid request input")
                 failure.status_code = status
                 self.assertFalse(hooks._is_upstream_http_route_error(failure))
                 self.assertEqual("error", hooks._recovery_policy_for_exception(failure))
+
+    def test_http_route_statuses_are_read_from_string_and_nested_response_fields(self) -> None:
+        hooks, _ = load_hook_module()
+        for failure in (
+            RuntimeError("upstream returned 408"),
+            RuntimeError("upstream returned 603"),
+        ):
+            failure.status_code = str(failure.args[0].split()[-1])
+            self.assertTrue(hooks._is_upstream_http_route_error(failure))
+            self.assertTrue(hooks._is_priority_deployment_failover_error(failure))
+
+        nested = RuntimeError("gateway refused the request")
+        nested.body = {"error": {"status": "603", "message": "busy"}}
+        self.assertTrue(hooks._is_upstream_http_route_error(nested))
+        self.assertTrue(hooks._is_priority_deployment_failover_error(nested))
 
     def test_every_server_error_status_cools_the_route_whatever_it_says(self) -> None:
         """A 5xx is the route failing, not a rate limit in different words.

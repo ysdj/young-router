@@ -754,9 +754,16 @@ async def _await_streaming_fallback_candidate_response(
                     # been given a response object to stay silent on yet.
                     phase=_streaming_module._STREAM_START_TIMEOUT_DISPATCH_PHASE,
                 )
-            if _routing_module._is_request_scoped_priority_deployment_failover_error(
-                exc,
-                request_kwargs,
+            if (
+                _routing_module._is_request_scoped_priority_deployment_failover_error(
+                    exc,
+                    request_kwargs,
+                )
+                and not _routing_module._is_responses_endpoint_not_found_error(
+                    exc,
+                    request_kwargs,
+                    outer_request_kwargs,
+                )
             ):
                 _routing_module._mark_exception_for_deployment_failover(exc, request_kwargs)
             raise exc

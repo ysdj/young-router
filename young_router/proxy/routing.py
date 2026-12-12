@@ -7855,12 +7855,53 @@ def _coerce_order(value: Any) -> Optional[_RouteOrder]:
 
 
 def _exception_status_code(exception: Exception) -> Optional[int]:
-    status_code = getattr(exception, "status_code", None)
-    if isinstance(status_code, int):
-        return status_code
+    def coerce(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value if 100 <= value <= 999 else None
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+            return value if 100 <= value <= 999 else None
+        if isinstance(value, str) and re.fullmatch(r"\s*[1-9]\d{2}\s*", value):
+            return int(value)
+        return None
+
+    def mapping_status(value: Any) -> Optional[int]:
+        if not isinstance(value, dict):
+            return None
+        for key in ("status_code", "status", "http_status", "http_status_code"):
+            status = coerce(value.get(key))
+            if status is not None:
+                return status
+        error = value.get("error")
+        if isinstance(error, dict):
+            for key in ("status_code", "status", "http_status", "http_status_code"):
+                status = coerce(error.get(key))
+                if status is not None:
+                    return status
+        return None
+
+    for candidate in (
+        getattr(exception, "status_code", None),
+        getattr(exception, "status", None),
+        mapping_status(getattr(exception, "body", None)),
+        mapping_status(getattr(exception, "error", None)),
+    ):
+        status = coerce(candidate)
+        if status is not None:
+            return status
     response = getattr(exception, "response", None)
-    response_status_code = getattr(response, "status_code", None)
-    return response_status_code if isinstance(response_status_code, int) else None
+    for candidate in (
+        getattr(response, "status_code", None),
+        getattr(response, "status", None),
+        mapping_status(getattr(response, "body", None)),
+        mapping_status(getattr(response, "json", None)),
+    ):
+        status = coerce(candidate)
+        if status is not None:
+            return status
+    return None
 
 
 _NESTED_UPSTREAM_STATUS_PATTERN = re.compile(
