@@ -24,13 +24,6 @@ LOOP_RECOVERY_MESSAGE = (
     "current contents. The tools remain available to complete and verify the "
     "work. Once the requested deliverable is verified, return the result."
 )
-HISTORY_ARCHAEOLOGY_RECOVERY_MESSAGE = (
-    "The recent tool calls form a repeated git history/stash investigation "
-    "without a deliverable change. Stop comparing old commits or dangling "
-    "objects. Decide from the current worktree and the user's requested "
-    "deliverable: make the needed commit/push or state one concrete blocker. "
-    "Do not run another history comparison before taking that action."
-)
 PROGRESS_LOOP_RECOVERY_MESSAGE = (
     "The previous two responses contained only progress commentary and no tool "
     "call. Treat that as a stalled turn. Use the available tools to complete or "
@@ -48,7 +41,6 @@ PROGRESS_LOOP_RECOVERY_MESSAGES = frozenset({PROGRESS_LOOP_RECOVERY_MESSAGE})
 LOOP_RECOVERY_MESSAGES = frozenset(
     {
         LOOP_RECOVERY_MESSAGE,
-        HISTORY_ARCHAEOLOGY_RECOVERY_MESSAGE,
         _LEGACY_LOOP_RECOVERY_MESSAGE,
         PROGRESS_LOOP_RECOVERY_MESSAGE,
     }
