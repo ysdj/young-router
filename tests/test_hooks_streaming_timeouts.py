@@ -2850,6 +2850,29 @@ class HookHeadHedgeTests(HookTestCase):
             "litellm_params": {"model": "openai/gpt-x", "litellm_call_id": "call-chat-head-hedge"},
         }
 
+    def test_anthropic_messages_stream_can_race_a_sibling(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        request = {
+            "model": "claude-fable-5-2",
+            "call_type": "anthropic_messages",
+            "messages": [{"role": "user", "content": "Continue."}],
+            "stream": True,
+            "proxy_server_request": {"path": "/v1/messages"},
+            "model_info": {"id": "order1-a", "order": 1},
+            "litellm_params": {
+                "model": "anthropic/claude-fable-5-2",
+                "litellm_call_id": "call-anthropic-head-hedge",
+            },
+        }
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        with mock.patch.object(
+            streaming._routing_module,
+            "_request_group_deployment_count",
+            return_value=2,
+        ):
+            self.assertTrue(streaming._stream_hedge_eligible(request))
+
     async def test_chat_role_preamble_does_not_prevent_a_sibling_from_winning(self) -> None:
         hooks, proxy_server = load_hook_module()
         self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")

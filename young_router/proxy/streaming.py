@@ -4805,8 +4805,11 @@ def _stream_hedge_eligible(request_data: dict) -> bool:
     # already treats that shape as a Responses stream; using the stricter API
     # predicate here silently disabled both head and first-frame hedges for
     # long Codex replays (the request then waited on one route until timeout).
+    # Native Anthropic Messages has its own dispatch method, but it is still a
+    # replayable streaming wire and must participate in the same sibling race.
     if not _request_is_responses_stream(request_data) and (
-        _streaming_error_fallback_method_name(request_data) != "acompletion"
+        _streaming_error_fallback_method_name(request_data)
+        not in {"acompletion", "anthropic_messages"}
     ):
         return False
     if _routing_module._stream_hedge_delay_seconds() <= 0:
