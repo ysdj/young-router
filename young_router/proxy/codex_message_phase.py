@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, insort
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
@@ -12,6 +13,11 @@ from .tool_history import _CALL_TYPES
 _ITEM_ADDED = "response.output_item.added"
 _ITEM_DONE = "response.output_item.done"
 _COMPLETED = "response.completed"
+_EMPTY_MESSAGE_TERMINALS = {
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+}
 
 
 def _message_id(item: Any) -> str | None:
@@ -38,6 +44,217 @@ def _is_client_call(item: Any) -> bool:
         return False
     kind = item.get("type")
     return kind in _CALL_TYPES or (kind == "tool_search_call" and item.get("execution") == "client")
+
+
+def _empty_assistant_message(item: Any) -> bool:
+    if _message_id(item) is None:
+        return False
+    if any(
+        key not in {"id", "type", "role", "status", "phase", "content"}
+        and value not in (None, "", [], {})
+        for key, value in item.items()
+    ):
+        return False
+    content = item.get("content")
+    if content is None or content == [] or content == "":
+        return True
+    if isinstance(content, str):
+        return not content
+    if not isinstance(content, list):
+        return False
+    for part in content:
+        if (
+            not isinstance(part, dict)
+            or part.get("type") not in {"output_text", "refusal"}
+            or set(part) - {"type", "text", "annotations", "logprobs"}
+        ):
+            return False
+        text = part.get("text")
+        if text is not None and (not isinstance(text, str) or text):
+            return False
+        if part.get("annotations") or part.get("logprobs"):
+            return False
+    return bool(content)
+
+
+def _frame_item_id(frame: Any) -> str | None:
+    if not isinstance(frame, dict):
+        return None
+    if frame.get("type") in (_ITEM_ADDED, _ITEM_DONE):
+        return _message_id(frame.get("item"))
+    item_id = frame.get("item_id")
+    return item_id if isinstance(item_id, str) else None
+
+
+def _frame_has_visible_text(frame: dict) -> bool:
+    kind = frame.get("type")
+    if kind == "response.output_text.delta":
+        return isinstance(frame.get("delta"), str) and bool(frame["delta"])
+    if kind == "response.output_text.done":
+        return isinstance(frame.get("text"), str) and bool(frame["text"])
+    if kind in {"response.content_part.added", "response.content_part.done"}:
+        part = frame.get("part")
+        return (
+            isinstance(part, dict)
+            and part.get("type") in {"output_text", "refusal"}
+            and isinstance(part.get("text"), str)
+            and bool(part["text"])
+        )
+    return False
+
+
+class _EmptyMessageStream:
+    """Hold empty assistant items until text arrives or the item closes."""
+
+    def __init__(self) -> None:
+        self.pending: list[Any] = []
+        self.candidates: dict[str, int | None] = {}
+        self.removed_indices: list[int] = []
+        self.removed_ids: set[str] = set()
+
+    def _remove(self, item_id: str, output_index: Any) -> None:
+        self.removed_ids.add(item_id)
+        if isinstance(output_index, int) and not isinstance(output_index, bool):
+            insort(self.removed_indices, output_index)
+
+    def _terminal_item(self, frame: dict, item_id: str) -> Any:
+        response = frame.get("response")
+        output = response.get("output") if isinstance(response, dict) else None
+        if isinstance(output, list):
+            return next(
+                (item for item in output if _message_id(item) == item_id),
+                None,
+            )
+        return None
+
+    def _terminal_frame(self, frame: dict) -> dict:
+        response = frame.get("response")
+        output = response.get("output") if isinstance(response, dict) else None
+        if not isinstance(response, dict) or not isinstance(output, list):
+            return frame
+        updated = {**response, "output": list(output)}
+        changed = False
+        if self.removed_ids:
+            kept = [item for item in updated["output"] if _message_id(item) not in self.removed_ids]
+            changed = len(kept) != len(updated["output"])
+            updated["output"] = kept
+        if not changed:
+            return frame
+        return _JSONStreamEvent({**frame, "response": updated})
+
+    def _deliver(self, frame: Any) -> Any | None:
+        if not isinstance(frame, dict):
+            return frame
+        item_id = _frame_item_id(frame)
+        if item_id in self.removed_ids:
+            return None
+        output_index = frame.get("output_index")
+        if isinstance(output_index, int) and not isinstance(output_index, bool):
+            removed_before = bisect_left(self.removed_indices, output_index)
+            if (
+                removed_before < len(self.removed_indices)
+                and self.removed_indices[removed_before] == output_index
+            ):
+                return None
+            if removed_before:
+                return _JSONStreamEvent(
+                    {**frame, "output_index": output_index - removed_before}
+                )
+        if frame.get("type") in _EMPTY_MESSAGE_TERMINALS:
+            return self._terminal_frame(frame)
+        return frame
+
+    def _drain(self) -> list[Any]:
+        pending, self.pending = self.pending, []
+        self.candidates.clear()
+        delivered = []
+        for frame in pending:
+            output = self._deliver(frame)
+            if output is not None:
+                delivered.append(output)
+        return delivered
+
+    def feed(self, frame: Any) -> list[Any]:
+        if not isinstance(frame, dict):
+            if self.pending:
+                self.pending.append(frame)
+                return []
+            return [frame]
+
+        kind = frame.get("type")
+        if kind == "response.metadata" and frame.get("sequence_number") is None:
+            return [frame]
+
+        if not self.pending:
+            if kind == _ITEM_ADDED and (item_id := _message_id(frame.get("item"))) is not None:
+                if _empty_assistant_message(frame["item"]):
+                    index = frame.get("output_index")
+                    self.pending = [frame]
+                    self.candidates[item_id] = index if isinstance(index, int) else None
+                    return []
+            output = self._deliver(frame)
+            return [output] if output is not None else []
+
+        self.pending.append(frame)
+        if kind == _ITEM_ADDED and (item_id := _message_id(frame.get("item"))) is not None:
+            if _empty_assistant_message(frame["item"]):
+                index = frame.get("output_index")
+                self.candidates[item_id] = index if isinstance(index, int) else None
+
+        if kind == _ITEM_ADDED:
+            next_index = frame.get("output_index")
+            if isinstance(next_index, int):
+                for item_id, output_index in list(self.candidates.items()):
+                    if isinstance(output_index, int) and output_index < next_index:
+                        # A later output item closes the place of a still-empty
+                        # placeholder, even if its upstream omitted item.done.
+                        self._remove(item_id, output_index)
+                        self.candidates.pop(item_id, None)
+
+        if kind in _EMPTY_MESSAGE_TERMINALS:
+            response = frame.get("response")
+            output = response.get("output") if isinstance(response, dict) else None
+            if isinstance(output, list):
+                for item_id, output_index in list(self.candidates.items()):
+                    item = self._terminal_item(frame, item_id)
+                    if item is None or _empty_assistant_message(item):
+                        self._remove(item_id, output_index)
+                    self.candidates.pop(item_id, None)
+            else:
+                self.candidates.clear()
+            return self._drain()
+
+        item_id = _frame_item_id(frame)
+        if item_id in self.candidates:
+            output_index = self.candidates[item_id]
+            if kind == _ITEM_DONE:
+                if _empty_assistant_message(frame.get("item")):
+                    self._remove(item_id, output_index)
+                self.candidates.pop(item_id, None)
+            elif _frame_has_visible_text(frame):
+                self.candidates.pop(item_id, None)
+        if not self.candidates:
+            return self._drain()
+        return []
+
+    def finish(self) -> list[Any]:
+        return self._drain() if self.pending else []
+
+
+async def drop_empty_activity_messages(stream: AsyncIterator[Any]) -> AsyncIterator[Any]:
+    messages = _EmptyMessageStream()
+    try:
+        async with aclosing(stream):
+            async for frame in stream:
+                for delivered in messages.feed(frame):
+                    yield delivered
+    except Exception:
+        for frame in messages.finish():
+            yield frame
+        raise
+    else:
+        for frame in messages.finish():
+            yield frame
 
 
 def _closing_phase(close: dict, last_call_index: int, following: Any = None) -> str | None:

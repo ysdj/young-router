@@ -142,6 +142,100 @@ class CodexResponsesFragmentTests(HookTestCase):
         self.assertEqual("", frames[-1]["response"].get("output_text", ""))
         self.assertEqual("response.completed", frames[-1]["type"])
 
+    async def test_empty_assistant_message_before_a_tool_does_not_create_a_blank_row(self):
+        events = []
+        empty = _message("msg_empty", "")
+        _item(events, empty)
+        call = {
+            "id": "fc_check", "type": "function_call", "call_id": "call_check",
+            "name": "check", "arguments": "{}", "status": "completed",
+        }
+        _item(events, call)
+
+        frames = await self._deliver(events, tool_history=True, output_text="")
+
+        self.assertFalse(any(
+            frame.get("item_id") == empty["id"]
+            or (frame.get("item") or {}).get("id") == empty["id"]
+            for frame in frames
+        ))
+        call_events = [
+            frame for frame in frames
+            if (frame.get("item") or {}).get("id") == call["id"]
+        ]
+        self.assertTrue(call_events)
+        self.assertTrue(all(frame["output_index"] == 0 for frame in call_events))
+        self.assertEqual([call], frames[-1]["response"]["output"])
+
+    async def test_tool_events_are_released_when_an_empty_message_never_closes(self):
+        empty = _message("msg_empty", "")
+        call = {
+            "id": "fc_check", "type": "function_call", "call_id": "call_check",
+            "name": "check", "arguments": "{}", "status": "completed",
+        }
+        events = [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**empty, "content": [], "status": "in_progress"}},
+            {"type": "response.output_item.added", "output_index": 1,
+             "item": {**call, "arguments": "", "status": "in_progress"}},
+            {"type": "response.function_call_arguments.delta", "item_id": call["id"],
+             "output_index": 1, "delta": call["arguments"]},
+            {"type": "response.function_call_arguments.done", "item_id": call["id"],
+             "output_index": 1, "arguments": call["arguments"]},
+            {"type": "response.output_item.done", "output_index": 1, "item": call},
+        ]
+
+        frames = await self._deliver(events, tool_history=True, output_text="")
+
+        call_added = next(
+            frame for frame in frames
+            if frame["type"] == "response.output_item.added" and frame["item"]["id"] == call["id"]
+        )
+        self.assertEqual(0, call_added["output_index"])
+        self.assertFalse(any(
+            frame.get("item_id") == empty["id"]
+            or (frame.get("item") or {}).get("id") == empty["id"]
+            for frame in frames
+        ))
+        self.assertEqual([call], frames[-1]["response"]["output"])
+
+    async def test_whitespace_prefix_is_preserved_when_an_empty_item_becomes_text(self):
+        events = []
+        answer = _message("msg_answer", "\n\nReady.")
+        _item(events, answer, ["\n\n", "Ready."])
+
+        frames = await self._deliver(events, output_text=answer["content"][0]["text"])
+
+        self.assertEqual(
+            answer["content"][0]["text"],
+            "".join(frame["delta"] for frame in frames if frame["type"] == "response.output_text.delta"),
+        )
+        self.assertEqual([answer], frames[-1]["response"]["output"])
+
+    async def test_empty_assistant_message_is_unchanged_for_other_responses_clients(self):
+        events = []
+        empty = _message("msg_empty", "")
+        _item(events, empty)
+        call = {
+            "id": "fc_check", "type": "function_call", "call_id": "call_check",
+            "name": "check", "arguments": "{}", "status": "completed",
+        }
+        _item(events, call)
+
+        frames = await self._deliver(events, codex=False, tool_history=True, output_text="")
+
+        self.assertTrue(any(
+            frame.get("item_id") == empty["id"]
+            or (frame.get("item") or {}).get("id") == empty["id"]
+            for frame in frames
+        ))
+        call_added = next(
+            frame for frame in frames
+            if frame["type"] == "response.output_item.added" and frame["item"]["id"] == call["id"]
+        )
+        self.assertEqual(1, call_added["output_index"])
+        self.assertEqual([empty, call], frames[-1]["response"]["output"])
+
     async def test_relay_control_prelude_is_held_until_a_structured_call_follows(self):
         receipts = "[Tool result for check]: simulated receipt\n[Tool result for inspect]: simulated image\n[Assistant]:\n"
         calls = [

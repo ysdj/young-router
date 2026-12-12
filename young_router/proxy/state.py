@@ -51,6 +51,16 @@ _CLIENT_CANCELLED_REQUESTS_LOCK = threading.Lock()
 _CLIENT_CANCELLED_REQUEST_TTL_SECONDS = 15 * 60.0
 _CLIENT_CANCELLED_REQUEST_LIMIT = 4096
 
+# A terminal stream/failover path can still trigger LiteLLM's normal success
+# callback after the proxy has already closed the attempt. Keep the terminal
+# identity long enough for that callback to be recognised as late instead of
+# being treated as a second delivery. The entry is keyed by request id and
+# carries the deployment/call identity because one turn may have several hops.
+_TERMINAL_ATTEMPT_OUTCOMES: dict[str, list[dict[str, Any]]] = {}
+_TERMINAL_ATTEMPT_OUTCOMES_LOCK = threading.Lock()
+_TERMINAL_ATTEMPT_OUTCOME_TTL_SECONDS = 15 * 60.0
+_TERMINAL_ATTEMPT_OUTCOME_LIMIT = 4096
+
 # Every in-flight start gets a serial number.  A settlement watch is scheduled
 # for the attempt that was published when it was created, and a later attempt
 # under the same request id (a retry, a fallback round) must not be closed by
@@ -88,6 +98,109 @@ def _request_heartbeat_seconds(stale_seconds: float) -> float:
     )
 
 
+def _remember_terminal_attempt(record: Mapping[str, Any], outcome: str) -> None:
+    """Remember the identity of an attempt whose outcome is already final."""
+
+    request_id = record.get("request_id")
+    if not isinstance(request_id, str) or not request_id.strip():
+        return
+    entry = {
+        "deployment_id": record.get("deployment_id"),
+        "attempt_call_id": record.get("attempt_call_id"),
+        "outcome": outcome,
+        "settled_at": time.monotonic(),
+    }
+    request_id = request_id.strip()
+    now = float(entry["settled_at"])
+    with _TERMINAL_ATTEMPT_OUTCOMES_LOCK:
+        for key, entries in list(_TERMINAL_ATTEMPT_OUTCOMES.items()):
+            fresh = [
+                item
+                for item in entries
+                if now - float(item.get("settled_at") or 0.0)
+                <= _TERMINAL_ATTEMPT_OUTCOME_TTL_SECONDS
+            ]
+            if fresh:
+                _TERMINAL_ATTEMPT_OUTCOMES[key] = fresh
+            else:
+                _TERMINAL_ATTEMPT_OUTCOMES.pop(key, None)
+        entries = _TERMINAL_ATTEMPT_OUTCOMES.setdefault(request_id, [])
+        entries.append(entry)
+        if len(entries) > 16:
+            del entries[:-16]
+        while sum(len(items) for items in _TERMINAL_ATTEMPT_OUTCOMES.values()) > _TERMINAL_ATTEMPT_OUTCOME_LIMIT:
+            oldest_key = min(
+                _TERMINAL_ATTEMPT_OUTCOMES,
+                key=lambda key: min(
+                    float(item.get("settled_at") or 0.0)
+                    for item in _TERMINAL_ATTEMPT_OUTCOMES[key]
+                ),
+            )
+            _TERMINAL_ATTEMPT_OUTCOMES.pop(oldest_key, None)
+
+
+def _terminal_attempt_outcome(
+    request_id: Any,
+    deployment_id: Any = None,
+    attempt_call_id: Any = None,
+) -> Optional[str]:
+    """Return a prior terminal outcome when a callback belongs to that attempt.
+
+    A new attempt has a live entry in _PENDING_RECENT_REQUESTS. That entry lets
+    us distinguish a new call on the same deployment from an old callback whose
+    call id arrived after the timeout/failover. When LiteLLM omits call ids, a
+    deployment mismatch is still enough to identify the old hop; a matching
+    live deployment remains eligible for the current attempt.
+    """
+
+    if not isinstance(request_id, str) or not request_id.strip():
+        return None
+    request_id = request_id.strip()
+    deployment = str(deployment_id).strip() if deployment_id not in (None, "") else ""
+    call_id = str(attempt_call_id).strip() if attempt_call_id not in (None, "") else ""
+    now = time.monotonic()
+    with _TERMINAL_ATTEMPT_OUTCOMES_LOCK:
+        entries = [
+            item
+            for item in _TERMINAL_ATTEMPT_OUTCOMES.get(request_id, [])
+            if now - float(item.get("settled_at") or 0.0)
+            <= _TERMINAL_ATTEMPT_OUTCOME_TTL_SECONDS
+        ]
+        if entries:
+            _TERMINAL_ATTEMPT_OUTCOMES[request_id] = entries
+        else:
+            _TERMINAL_ATTEMPT_OUTCOMES.pop(request_id, None)
+    if not entries:
+        return None
+
+    matching = [
+        item
+        for item in entries
+        if not deployment
+        or not str(item.get("deployment_id") or "").strip()
+        or str(item.get("deployment_id") or "").strip() == deployment
+    ]
+    if not matching:
+        return None
+    if call_id:
+        for item in matching:
+            if str(item.get("attempt_call_id") or "").strip() == call_id:
+                return str(item.get("outcome") or "terminal")
+
+    with _PENDING_RECENT_REQUESTS_LOCK:
+        current = _PENDING_RECENT_REQUESTS.get(request_id)
+        current_record = current.get("record") if isinstance(current, dict) else None
+    if not isinstance(current_record, Mapping):
+        return str(matching[-1].get("outcome") or "terminal")
+    current_deployment = str(current_record.get("deployment_id") or "").strip()
+    if deployment and current_deployment and deployment != current_deployment:
+        return str(matching[-1].get("outcome") or "terminal")
+    current_call_id = str(current_record.get("attempt_call_id") or "").strip()
+    if call_id and current_call_id and call_id != current_call_id:
+        return str(matching[-1].get("outcome") or "terminal")
+    return None
+
+
 def _aborted_recent_request_record(
     record: Mapping[str, Any],
     reason: str,
@@ -116,6 +229,8 @@ def _aborted_recent_request_record(
     }
     aborted["status"] = "aborted"
     aborted["aborted"] = {"reason": reason, "settled_at": _utc_now_iso()}
+    if reason == "head_hedge_lost":
+        aborted["attempt_outcome"] = "hedge_loser"
     return aborted
 
 
@@ -162,6 +277,7 @@ def _failed_recent_request_record(
     if duration is not None:
         failed["duration_ms"] = duration
     failed["error"] = dict(error)
+    failed["attempt_outcome"] = "failed"
     return failed
 
 
@@ -828,6 +944,9 @@ def _append_recent_request(
     """
 
     request_id = _track_recent_request(record, attempt=attempt)
+    status = str(record.get("status") or "").strip().casefold()
+    if status in {"failure", "stuck", "aborted"}:
+        _remember_terminal_attempt(record, status)
     path = _recent_requests_log_path()
     if not path:
         return request_id

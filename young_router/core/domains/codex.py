@@ -1138,11 +1138,27 @@ class CodexSettingsDomain:
         if not names:
             return 503, unavailable
         payload = self._served_payload
-        if not isinstance(payload, Mapping):
+        payload_models = payload.get("models") if isinstance(payload, Mapping) else None
+        payload_names = (
+            [
+                str(model.get("slug") or "").strip()
+                for model in payload_models
+                if isinstance(model, Mapping)
+            ]
+            if isinstance(payload_models, Sequence)
+            and not isinstance(payload_models, (str, bytes, bytearray))
+            else None
+        )
+        if payload_names != names:
             # The refresh lane keeps this warm; a fetch before its first pass
-            # builds it here rather than answering nothing.
+            # builds it here rather than answering nothing. Also compare the
+            # warm body's names with the latest observed exposure so a route
+            # removed between refresh passes is no longer offered.
+            native_models = self._catalog_native_models()
+            if native_models is None:
+                return 503, unavailable
             payload = self._catalog_payload_for(
-                names, self._catalog_native_models(), None
+                names, native_models, self._catalog_base_profile(native_models)
             )
         body = served_catalog_body(payload, pretty=pretty)
         return (200, body) if body else (503, unavailable)

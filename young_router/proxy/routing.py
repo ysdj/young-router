@@ -5084,6 +5084,10 @@ def _request_log_record(
         "upstream_model": _state_module._safe_log_text(upstream_model, limit=180),
         "api_base_host": _state_module._safe_log_text(_responses_request_module._api_base_host(api_base), limit=180),
         "request_id": _state_module._safe_log_text(request_id, limit=180),
+        # LiteLLM may call the same turn's logging hooks with several rebuilt
+        # dictionaries. Keep the per-deployment call id so a late callback can
+        # be tied to the attempt that already timed out or was cancelled.
+        "attempt_call_id": _state_module._safe_log_text(_litellm_call_id(request_kwargs), limit=180),
         "session": _trace_session_context(request_kwargs),
         "tool_types": tools_summary["types"],
         "tool_names": tools_summary["names"],
@@ -5144,6 +5148,18 @@ def _request_log_record(
         - {deployment_id}
     ):
         record["dispatch_mode"] = "fallback"
+    if status in {"pending", "stream"}:
+        if record.get("internal_attempt") == "head_hedge":
+            record["attempt_outcome"] = "hedge_in_flight"
+        elif record.get("dispatch_mode") == "fallback":
+            record["attempt_outcome"] = "fallback_in_flight"
+    elif status in {"success", "succeeded"}:
+        if record.get("internal_attempt") == "head_hedge":
+            record["attempt_outcome"] = "hedge_winner"
+        elif record.get("dispatch_mode") == "fallback":
+            record["attempt_outcome"] = "fallback_winner"
+        else:
+            record["attempt_outcome"] = "direct_delivery"
     if status == "pending":
         started_at = _event_time(request_started_at or start_time)
         if started_at:

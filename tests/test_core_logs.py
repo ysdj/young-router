@@ -1664,6 +1664,39 @@ model_list:
                 ),
             )
 
+    def test_late_success_callback_does_not_replace_a_terminal_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            records = [
+                {
+                    "ts": stamp,
+                    "request_id": "late-turn",
+                    "deployment_id": "slow-route",
+                    "attempt_call_id": "call-slow",
+                    "status": "stuck",
+                    "error": {"reason": "stream_idle_timeout", "status_code": 504},
+                },
+                {
+                    "ts": stamp,
+                    "request_id": "late-turn",
+                    "deployment_id": "slow-route",
+                    "attempt_call_id": "call-slow",
+                    "status": "success",
+                    "first_stream_output_at": "2026-12-13T00:02:00Z",
+                },
+            ]
+            (root / "recent-requests.jsonl").write_text(
+                "\n".join(json.dumps(record) for record in records) + "\n",
+                encoding="utf-8",
+            )
+
+            projected = LogsDomain(root).view("requests")["log"]["records"]
+
+            self.assertEqual(1, len(projected))
+            self.assertEqual("stuck", projected[0]["status"])
+            self.assertEqual("success", projected[0]["late_callback"]["status"])
+
     def test_hedge_rows_only_name_a_parallel_route_while_both_are_active(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1702,6 +1735,7 @@ model_list:
             active = {record["request_id"]: record for record in projected}
             self.assertTrue(active["primary-row"]["parallel_attempt_active"])
             self.assertTrue(active["hedge-row"]["parallel_attempt_active"])
+            self.assertTrue(active["primary-row"]["hedge_target"])
 
             runtime_store.append_record(
                 path,

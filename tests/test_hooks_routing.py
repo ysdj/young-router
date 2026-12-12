@@ -1810,6 +1810,48 @@ class HookRoutingTests(HookTestCase):
             )
             self.assertEqual(0, record.call_count)
 
+    async def test_a_late_success_callback_is_not_a_second_delivery(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        hook = hooks.YoungRouterHook()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "recent-requests.jsonl"
+            self.set_log_env(log_path)
+            hooks._append_recent_request(
+                {
+                    "request_id": "late-callback-turn",
+                    "deployment_id": "slow-route",
+                    "attempt_call_id": "call-slow",
+                    "status": "stuck",
+                    "error": {"reason": "stream_idle_timeout", "status_code": 504},
+                }
+            )
+            request = {
+                "model": "default-chat",
+                "_young_router_request_log_id": "late-callback-turn",
+                "litellm_params": {
+                    "model": "openai/slow-route",
+                    "litellm_call_id": "call-slow",
+                },
+                "model_info": {"id": "slow-route"},
+                "stream": True,
+                "async_complete_streaming_response": True,
+            }
+            with mock.patch.object(routing, "_record_deployment_success_for_cooldown") as success:
+                await hook.async_log_success_event(
+                    request,
+                    {"ok": True},
+                    datetime.now(timezone.utc),
+                    datetime.now(timezone.utc),
+                )
+            rows = [
+                json.loads(line)
+                for line in runtime_store.read_records(log_path, limit=20)
+                if line.strip()
+            ]
+            self.assertEqual(["stuck"], [row["status"] for row in rows])
+            self.assertEqual(0, success.call_count)
+
     def test_only_a_client_stop_marks_an_attempt_cancelled(self) -> None:
         hooks, _ = load_hook_module()
         hooks._CLIENT_CANCELLED_REQUESTS.clear()

@@ -14956,14 +14956,47 @@ function requestStatusLabel(value: string, translate: Translate, record?: Record
     const retryAfter = compactLogValue(error.retry_after_seconds);
     if (retryAfter) details.push(translate("logs.requestRetryAfter", { value: retryAfter }));
   }
-  if (record.internal_attempt === "head_hedge") {
-    details.push(translate("logs.siblingDispatch"));
+  const attemptOutcome = compactLogValue(record.attempt_outcome);
+  if (attemptOutcome === "hedge_winner") {
+    details.push(translate("logs.attemptHedgeWinner"));
+  } else if (attemptOutcome === "hedge_in_flight") {
+    details.push(translate("logs.attemptHedgeInFlight"));
+  } else if (attemptOutcome === "hedge_loser") {
+    details.push(translate("logs.attemptHedgeLoser"));
+  } else if (attemptOutcome === "fallback_winner") {
+    details.push(translate("logs.attemptFallbackWinner"));
+  } else if (attemptOutcome === "fallback_in_flight") {
+    details.push(translate("logs.attemptFallbackInFlight"));
+  } else if (record.internal_attempt === "head_hedge") {
+    // Older rows predate attempt_outcome. Infer only the lifecycle state that
+    // the row itself proves, so a historical hedge success is not shown as a
+    // generic dispatch and a cancelled loser is not called successful.
+    details.push(
+      key === "logs.success"
+        ? translate("logs.attemptHedgeWinner")
+        : key === "logs.aborted"
+          ? translate("logs.attemptHedgeLoser")
+          : key === "logs.sending" || key === "logs.streaming"
+            ? translate("logs.attemptHedgeInFlight")
+            : translate("logs.siblingDispatch"),
+    );
   } else if (record.dispatch_mode === "fallback") {
-    details.push(translate("logs.fallbackSending"));
+    details.push(
+      key === "logs.success"
+        ? translate("logs.attemptFallbackWinner")
+        : translate("logs.fallbackSending"),
+    );
   } else if (record.dispatch_mode === "recovery") {
     details.push(translate("logs.recoverySending"));
   }
-  if (record.parallel_attempt_active === true) details.push(translate("logs.siblingSending"));
+  if (Object.keys(asRecord(record.late_callback)).length > 0) {
+    details.push(translate("logs.lateCallback"));
+  }
+  if (record.hedge_target === true || (record.parallel_attempt_active === true && record.internal_attempt !== "head_hedge")) {
+    details.push(translate("logs.siblingIncoming"));
+  } else if (record.parallel_attempt_active === true) {
+    details.push(translate("logs.siblingSending"));
+  }
   return details.filter(Boolean).join(" · ");
 }
 
@@ -15566,7 +15599,7 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
       ? routeTraceDetailLabel(directDetail, translate)
       : tab === "recovery" ? recoveryDetailLabel(directDetail, translate) : directDetail,
   );
-  const used = new Set(["ts", "timestamp", "time", "created_at", "updated_at", "checked_at", "started_at", "heartbeat_at", "source", "provider", "api_key_name", "model_group", "public_model", "route_key", "routing_state", "status", "result", "detail", "message", "event", "action", "error", "aborted", "heartbeat", "upstream_model", "model", "client_surface", "upstream_surface", "stream", "duration_ms", "usage", "total_tokens", "request_id", "requestId", "session", "session_id", "deployment_id", "deployment_order", "target_order", "route", "failed_route", "failed_route_key", "failed_deployment_id", "candidate_routes", "candidates", "after_constraints", "selected_candidates", "cooldown_deployments", "internal_attempt", "dispatch_mode", "hedge_parent", "parallel_attempt_active"]);
+  const used = new Set(["ts", "timestamp", "time", "created_at", "updated_at", "checked_at", "started_at", "heartbeat_at", "source", "provider", "api_key_name", "model_group", "public_model", "route_key", "routing_state", "status", "result", "detail", "message", "event", "action", "error", "aborted", "late_callback", "heartbeat", "attempt_call_id", "attempt_outcome", "hedge_target", "upstream_model", "model", "client_surface", "upstream_surface", "stream", "duration_ms", "usage", "total_tokens", "request_id", "requestId", "session", "session_id", "deployment_id", "deployment_order", "target_order", "route", "failed_route", "failed_route_key", "failed_deployment_id", "candidate_routes", "candidates", "after_constraints", "selected_candidates", "cooldown_deployments", "internal_attempt", "dispatch_mode", "hedge_parent", "parallel_attempt_active"]);
   for (const [key, item] of Object.entries(value)) {
     if (used.has(key)) continue;
     const display = compactLogValue(item);

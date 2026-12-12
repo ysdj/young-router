@@ -46,6 +46,35 @@ from .base import (
 
 
 class YoungRouterHook(CustomLogger):
+    @staticmethod
+    def _late_terminal_callback_outcome(kwargs: Optional[dict]) -> Optional[str]:
+        """Return the terminal outcome when this callback belongs to an old hop."""
+
+        if not isinstance(kwargs, dict):
+            return None
+        request_ids: list[str] = []
+        for request_id in (
+            _routing_module._trace_request_id(kwargs),
+            _routing_module._pending_request_log_id_from_marker(
+                _routing_module._selected_deployment_marker_from_box()
+            ),
+        ):
+            if isinstance(request_id, str) and request_id.strip() and request_id not in request_ids:
+                request_ids.append(request_id.strip())
+        if not request_ids:
+            return None
+        deployment_id = _routing_module._deployment_id_from_request(kwargs)
+        call_id = _routing_module._litellm_call_id(kwargs)
+        for request_id in request_ids:
+            outcome = _state_module._terminal_attempt_outcome(
+                request_id,
+                deployment_id,
+                call_id,
+            )
+            if outcome:
+                return outcome
+        return None
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: Any,
@@ -238,6 +267,12 @@ class YoungRouterHook(CustomLogger):
         # hours), and enough of them parked the whole route.  Releasing is a
         # no-op for a turn that holds nothing (a listing, a health read).
         _routing_module._release_request_concurrency_slots(kwargs, deployment_only=True)
+        if self._late_terminal_callback_outcome(kwargs) is not None:
+            # Timeout/failover/cancellation already settled this attempt. The
+            # transport can still invoke its normal-close callback, but that
+            # close is not a second client-visible answer and must not clear the
+            # route's failure state.
+            return
         # A model-list or health read is not a turn: it selects no route, so the
         # row it would add has no model, cost, or usage.  See
         # ``_is_local_control_plane_read``.
@@ -400,6 +435,8 @@ class YoungRouterHook(CustomLogger):
         # turn is no exception: a recovery round claims the slot its next
         # attempt needs, and the stream releases again when the body ends.
         _routing_module._release_request_concurrency_slots(kwargs, deployment_only=True)
+        if self._late_terminal_callback_outcome(kwargs) is not None:
+            return
         # A listing or health read that failed never became a turn.  Left
         # logged, every ``/v1/models`` read a client or this app's own
         # client-model loop made while a worker was still loading its key became
@@ -431,6 +468,9 @@ class YoungRouterHook(CustomLogger):
         if _images_wire_bridge_module._is_inner_bridge_call(kwargs):
             return
         if _routing_module._is_local_control_plane_read(kwargs):
+            return
+        if self._late_terminal_callback_outcome(kwargs) is not None:
+            _routing_module._release_request_concurrency_slots(kwargs, deployment_only=True)
             return
         failed = _codex_fast_tier_module._response_indicates_failure(response_obj)
         completed = _streaming_module._responses_stream_chunk_is_completed(
@@ -870,6 +910,7 @@ class YoungRouterHook(CustomLogger):
         )
         if _codex_contract_module._is_codex_responses_request(request_data):
             delivery = _responses_fragments_module.rejoin(delivery, request_data)
+            delivery = _codex_message_phase_module.drop_empty_activity_messages(delivery)
             workspace_retry = _codex_workspace_module.receipt_state(request_data)
             if workspace_retry is not None:
                 delivery = _codex_workspace_module.recover_handoff(delivery, request_data, workspace_retry)

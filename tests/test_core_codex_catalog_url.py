@@ -763,12 +763,16 @@ class ServedRouteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             core, domain = self._core(root)
+            domain._served_payload = domain._catalog_payload_for(
+                ["public-a", "removed-model"], [], None
+            )
             domain.model_catalog_path.write_text(
                 json.dumps({"models": [{"slug": "public-a"}, {"slug": "removed-model"}]}),
                 encoding="utf-8",
             )
             self._expose(domain, ["public-a"])
-            status, body = core.codex_catalog_response()
+            with mock.patch.object(domain, "_catalog_native_models", return_value=[]):
+                status, body = core.codex_catalog_response()
             self.assertEqual(200, status)
             self.assertEqual(["public-a"], [model["slug"] for model in json.loads(body)["models"]])
 
