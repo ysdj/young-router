@@ -1226,7 +1226,6 @@ def _with_chat_loop_checkpoint(
     """
 
     next_messages = [dict(message) if isinstance(message, dict) else message for message in messages]
-    checkpoint = _LOOP_RECOVERY_MESSAGE
     for index, message in enumerate(next_messages):
         if not isinstance(message, dict) or str(message.get("role") or "").lower() != "system":
             continue
