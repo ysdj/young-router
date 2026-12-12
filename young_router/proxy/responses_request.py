@@ -2862,6 +2862,23 @@ _CODEX_EXEC_RECEIPT_HEADER = re.compile(
     r"\AChunk ID: [0-9a-fA-F]+\r?\nWall time: [^\r\n]+\r?\n"
     r"(?=Process exited with code -?\d+\r?\n)"
 )
+_CODEX_HISTORY_ARCHAEOLOGY_STREAK_LIMIT = 8
+_CODEX_HISTORY_MUTATION = re.compile(
+    r"\bgit\s+(?:add|commit|push|reset|checkout|switch|rebase|merge|clean|"
+    r"stash\s+(?:push|pop|drop|clear)|worktree\s+(?:add|remove))\b|"
+    r"\b(?:apply_patch|patch)\b|\b(?:rm|mv|cp|mkdir|touch)\b|"
+    r"\b(?:cat|tee|sed|perl|python(?:3)?|node)\b[^\n]*(?:>|>>|"
+    r"\bwrite_text\b|\bwriteFile\b|\brename\b|\bunlink\b)",
+    re.IGNORECASE,
+)
+_CODEX_HISTORY_READ = re.compile(
+    r"(?:\bgit\s+(?:fsck|show|cat-file|rev-list|ls-tree|reflog)|"
+    r"\bgit\s+stash\b|\bgit\s+worktree\b|"
+    r"\bgit\s+log\b[^\n]*(?:-S|-G)|"
+    r"\bgit\s+diff\b[^\n]*(?:[0-9a-f]{7,}|HEAD:)|"
+    r"\b(?:dangling|lost-found|head[-_ ]objects?)\b)",
+    re.IGNORECASE,
+)
 
 
 class _ToolLoopEvidence(NamedTuple):
@@ -2874,6 +2891,69 @@ class _ToolLoopEvidence(NamedTuple):
     @property
     def confirmed(self) -> bool:
         return max(self.active_repeated_pairs, self.active_edit_revisits) >= 3
+
+
+def _codex_shell_tool_command(item: dict) -> Optional[str]:
+    """Return a shell command carried by a Responses tool call, if any."""
+
+    if item.get("type") not in _CODEX_TOOL_LOOP_CALL_TYPES:
+        return None
+    name = str(item.get("name") or "").strip().lower()
+    if name not in {"bash", "exec", "exec_command", "functions__exec_command"}:
+        return None
+    raw = item.get("arguments") if item.get("type") == "function_call" else item.get("input")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError, RecursionError):
+            return raw
+    if isinstance(raw, dict):
+        for key in ("cmd", "command", "input"):
+            value = raw.get(key)
+            if isinstance(value, str):
+                return value
+    return raw if isinstance(raw, str) else None
+
+
+def _codex_replay_history_archaeology_streak(request_kwargs: Optional[dict]) -> int:
+    """Count consecutive git-history inspections in the active user turn.
+
+    A model can avoid the exact-pair loop detector by changing the commit hash,
+    diff path, or shell wrapper on every call while still doing the same
+    unbounded stash archaeology. Only the narrow history commands below count;
+    an actual repository mutation resets the streak.
+    """
+
+    input_value = (request_kwargs or {}).get("input")
+    if not isinstance(input_value, list):
+        return 0
+    start = len(input_value)
+    while start and not (
+        isinstance(input_value[start - 1], dict)
+        and input_value[start - 1].get("role") == "user"
+    ):
+        start -= 1
+    streak = 0
+    for item in input_value[start:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").lower()
+        if role == "user":
+            streak = 0
+            continue
+        if role == "developer" and _codex_message_text(item) in _edit_replay.LOOP_RECOVERY_MESSAGES:
+            streak = 0
+            continue
+        command = _codex_shell_tool_command(item)
+        if command is None:
+            continue
+        if _CODEX_HISTORY_MUTATION.search(command):
+            streak = 0
+        elif _CODEX_HISTORY_READ.search(command):
+            streak += 1
+        # Ordinary inspection commands between two history reads do not make
+        # the archaeology productive; keep the bounded history count alive.
+    return streak
 
 
 def _codex_replay_tool_loop_pairs(request_kwargs: dict) -> int:

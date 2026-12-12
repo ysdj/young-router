@@ -50,6 +50,7 @@ from urllib.parse import SplitResult, urlsplit
 from .. import runtime_store as _runtime_store_module
 from . import request_context as _request_context_module
 from .codex_edit_replay import (
+    HISTORY_ARCHAEOLOGY_RECOVERY_MESSAGE as _HISTORY_ARCHAEOLOGY_RECOVERY_MESSAGE,
     LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE,
     PROGRESS_LOOP_RECOVERY_MESSAGE as _PROGRESS_LOOP_RECOVERY_MESSAGE,
 )
@@ -226,6 +227,28 @@ def _is_codex_responses_request(request_kwargs: Optional[dict]) -> bool:
     if _responses_request_module._request_is_codex_compaction(request_kwargs):
         return False
     return _responses_request_module._request_has_codex_client_evidence(request_kwargs)
+
+
+def _is_bash_agent_responses_request(request_kwargs: Optional[dict]) -> bool:
+    """Recognize Pi/coding-agent Responses turns without Codex headers.
+
+    Pi uses the same Responses wire but identifies its shell tool as ``bash``;
+    it does not send Codex's additional-tools namespace or headers. Keep this
+    narrow so only the history-loop recovery is shared with that client.
+    """
+
+    if not _responses_request_module._request_has_responses_shape(request_kwargs):
+        return False
+    items = (request_kwargs or {}).get("input")
+    if not isinstance(items, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and item.get("type") in {"function_call", "custom_tool_call"}
+        and str(item.get("name") or "").strip().lower()
+        in {"bash", "exec_command", "functions__exec_command"}
+        for item in items
+    )
 
 
 def declared_tool_names(request_kwargs: Optional[dict]) -> set[str]:
@@ -885,7 +908,12 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
         return _with_chat_repeated_tool_loop_contract(request_kwargs, messages)
 
     items = request_kwargs.get("input")
-    if not isinstance(items, list) or not items or not _is_codex_responses_request(request_kwargs):
+    if not isinstance(items, list) or not items:
+        return None
+    if not (
+        _is_codex_responses_request(request_kwargs)
+        or _is_bash_agent_responses_request(request_kwargs)
+    ):
         return None
     # A caller or the agent lifecycle can require a particular next action.
     # Repetition does not give the router authority to change that choice.
@@ -896,7 +924,14 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     patch_context_failure = bool(
         _responses_request_module._codex_replay_apply_patch_context_failure(request_kwargs)
     )
-    if not evidence.confirmed and not patch_context_failure:
+    history_archaeology_streak = (
+        _responses_request_module._codex_replay_history_archaeology_streak(request_kwargs)
+    )
+    history_archaeology_loop = (
+        history_archaeology_streak
+        >= _responses_request_module._CODEX_HISTORY_ARCHAEOLOGY_STREAK_LIMIT
+    )
+    if not evidence.confirmed and not patch_context_failure and not history_archaeology_loop:
         return None
     if evidence.tail_tool in (_responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"}):
         if _responses_request_module._codex_descendant_cleanup_runtime_state(request_kwargs) is not None:
@@ -907,11 +942,23 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     _trace_module._request_route_trace(
         "codex_tool_loop_recovery", request_kwargs,
         repeated_tool_pairs=evidence.repeated_pairs, edit_revisits=evidence.edit_revisits,
-        recovery_reason=("apply_patch_context_failure" if patch_context_failure else "repeated_tool_loop"),
+        history_archaeology_streak=history_archaeology_streak,
+        recovery_reason=(
+            "git_history_archaeology_streak"
+            if history_archaeology_loop
+            else "apply_patch_context_failure"
+            if patch_context_failure
+            else "repeated_tool_loop"
+        ),
+    )
+    note_text = (
+        _HISTORY_ARCHAEOLOGY_RECOVERY_MESSAGE
+        if history_archaeology_loop
+        else _LOOP_RECOVERY_MESSAGE
     )
     note = {
         "type": "message", "role": "developer",
-        "content": [{"type": "input_text", "text": _LOOP_RECOVERY_MESSAGE}],
+        "content": [{"type": "input_text", "text": note_text}],
     }
     return {**request_kwargs, "input": [*items, note]}
 

@@ -68,6 +68,6 @@
 - 严禁为验证抢占前台：不激活或前置窗口、不移动或点击鼠标、不切换用户焦点、不用 AppleScript/`open` 把应用带到前台。构建、同步、重启都在后台完成；必须前台交互才能验证的部分先征得同意，否则用隔离实例或无头方式验证，并在交付说明里写明哪部分未在真实界面验证。
 - 后台重启实测是默认动作，不是待批准事项：改动能由 devloop 承载时（`scripts/dev-loop-macos.sh`、`--check`、`scripts/restart-app.sh`、后台启动应用、读回客户端文档、curl 本机端点）直接执行，不逐次征询；停在那里等一句「要不要重启」只等于交付未实测。仍然不碰前台，也不再单独把「未在运行中验证」当作合格交付。同样，交付说明不以「要不要我做 X / 是否需要 Y」收尾：能由源码、上游实现或本次实测裁决的，直接做或直接否掉，并写明依据；只有真正需要人做产品取舍且无法从既有约定推出的事项，才留作待定项。
 - 提交前人工检查未跟踪文件和 diff 中的凭据、私有端点、provider/model 名、请求或任务 id、机器路径和抄入的配置。不要用 `--no-verify` 绕过已有检查。
-- 上传前确认没有只存在于本地的残留工作：`git stash list` 无条目、`git branch -vv` 只有要推的分支、`git worktree list` 只有当前 checkout、`git remote prune origin` 后无过期的 remote-tracking ref。逐个判断残留是否还值得留下，值得的并进它该在的提交历史。`git fsck --lost-found` 里的 dangling 是已 drop 的 stash：仍需要的先捞回再 prune——不可达提交形式的 stash 仍是那份工作的第二份副本。
+- 上传前做一次有界的残留检查：`git stash list`、`git branch -vv`、`git worktree list`、`git remote prune origin`。只有当前工作树仍有无法解释的文件，才查看对应路径是否出现在 dangling commit；不要逐个比较所有 dangling object，也不要把旧 stash 考古当成上传前置条件。与当前 diff 无关的 dangling WIP 记录为 superseded 后继续提交、推送和核对远端。
 - 公开远端只用预期的公开或 noreply Git 身份：它记在每个克隆里，后来的提交改不了，所以要在对象存在之前检查。
 - 排查 Codex 任务时先用精确 task/thread id 查看最近状态，再查对应 rollout 和窄时间窗日志；不要扫整个日志目录或 `~/.codex/sessions`。
