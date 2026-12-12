@@ -2608,6 +2608,53 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         self.assertEqual(["openai/images"], model["probe_surfaces"])
         self.assertEqual("images", model["deep_probe"].get("reason"))
 
+    def test_a_generator_s_next_version_keeps_its_images_surface(self) -> None:
+        """A version bump is not a new modality.
+
+        The route asked to ``gemini-nano-banana-3`` while the shipped cost map
+        still stops at ``-2.1``.  Read by exact spelling only, the pane drew a
+        公开上下文 row and sent the probe to the three chat wires for a model
+        the listing already hid as ``conversation: false``.
+        """
+
+        config = textwrap.dedent(
+            """
+            providers:
+              relay:
+                api_base: "https://relay.test/v1"
+                api_keys:
+                  - name: images
+                    value: "replace-me-secret"
+            model_list:
+              - model_name: gemini-nano-banana-3
+                litellm_params:
+                  model: openai/gemini-nano-banana-3
+                  api_base: "https://relay.test/v1"
+                  api_key: "replace-me-secret"
+                model_info:
+                  id: "00000092"
+                  provider: relay
+                  upstream_url_surface: openai/chat
+            general_settings:
+              master_key: sk-synthetic-master
+            """
+        ).lstrip()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".litellm-runtime" / "config.yaml"
+            path.parent.mkdir(parents=True)
+            path.write_text(config, encoding="utf-8")
+            domain = ProvidersModelsDomain(path)
+            with mock.patch(
+                "young_router.core.model_contexts._cost_map",
+                return_value={"gemini-nano-banana-2.1": {"mode": "image_generation"}},
+            ):
+                model = domain.snapshot()["providers"][0]["models"][0]
+
+        self.assertTrue(model["serves_images"])
+        self.assertEqual(["openai/images"], model["probe_surfaces"])
+        self.assertEqual("images", model["deep_probe"].get("reason"))
+
     def test_a_text_route_is_still_measured_on_the_three_chat_wires(self) -> None:
         """The Images question is asked only where the modality says so."""
 

@@ -2680,6 +2680,35 @@ class SharedContextCacheTests(unittest.TestCase):
                 )
             )
 
+    def test_a_version_bump_is_still_a_generator_in_the_picker_filter(self) -> None:
+        """A released version is not a new modality.
+
+        ``gemini-nano-banana-3`` has no row of its own while the shipped table
+        states ``gemini-nano-banana-2.1`` as ``image_generation`` beside it;
+        read by exact spelling only, the new edition came back into every
+        client picker as a chat model.
+        """
+
+        registry = mock.Mock()
+        registry.route_model_ids.return_value = ["openai/gemini-nano-banana-3"]
+        registry.states_image_generation.return_value = False
+        registry.reasoning_for_model_id.return_value = None
+
+        with mock.patch(
+            "young_router.core.model_contexts._cost_map",
+            return_value={"gemini-nano-banana-2.1": {"mode": "image_generation"}},
+        ):
+            self.assertTrue(
+                route_serves_only_images("gemini-nano-banana-3", registry=registry)
+            )
+            # A name no table and no family states stays a route this filter
+            # cannot classify; an unknown name is not evidence of a generator.
+            self.assertFalse(
+                route_serves_only_images(
+                    "relay-chat-with-no-table-row", registry=registry
+                )
+            )
+
     def test_the_listing_mode_filter_names_both_media_modalities(self) -> None:
         for mode in (
             "image_generation",

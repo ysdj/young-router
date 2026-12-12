@@ -75,6 +75,21 @@ class CostMapSourceTests(unittest.TestCase):
         self.assertEqual("litellm", record.get("source"))
         self.assertEqual("image_generation", mode)
 
+    def test_the_shipped_map_reads_the_next_nano_banana(self) -> None:
+        """The map stops at ``-2.1``; the route asked for ``-3`` is the same model."""
+
+        with mock.patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "true"}), \
+                mock.patch.dict(sys.modules, {"litellm": None}):
+            model_contexts._packaged_cost_map = False
+            cost_map = model_contexts._cost_map()
+            mode = model_contexts.litellm_mode("gemini-nano-banana-3")
+        self.assertIsNotNone(cost_map)
+        row = cost_map.get("gemini-nano-banana-2.1")
+        if not isinstance(row, dict):
+            self.skipTest("the installed cost map no longer carries nano-banana-2.1")
+        self.assertEqual("image_generation", row.get("mode"))
+        self.assertEqual("image_generation", mode)
+
     def test_a_loaded_litellm_map_is_the_live_one(self) -> None:
         """A runtime already in this process is what the answers come from."""
 
@@ -106,6 +121,91 @@ class CostMapSourceTests(unittest.TestCase):
             model_contexts._packaged_cost_map = False
             record = model_contexts._litellm_record(["model-under-test"])
         self.assertEqual(256_000, record["context_window"])
+
+
+class ModeFamilyTests(unittest.TestCase):
+    """A version bump is not a new modality.
+
+    LiteLLM 1.113.2 states ``gemini-nano-banana-2.1`` as ``image_generation``
+    and carries no row for ``gemini-nano-banana-3``.  Read by exact spelling
+    only, the newer edition fell through as a chat route in the provider pane,
+    the Images probe and every client picker; the family is what the table
+    already answered.
+    """
+
+    def _mode(self, rows: dict[str, object], model_ids: object) -> str | None:
+        with mock.patch.object(model_contexts, "_cost_map", return_value=rows):
+            return model_contexts.litellm_mode(model_ids)  # type: ignore[arg-type]
+
+    def test_a_version_the_map_has_not_caught_up_with_answers_its_family(self) -> None:
+        rows = {"gemini-nano-banana-2.1": {"mode": "image_generation"}}
+        self.assertEqual("image_generation", self._mode(rows, "gemini-nano-banana-3"))
+        self.assertEqual(
+            "image_generation", self._mode(rows, ["openai/gemini-nano-banana-3"])
+        )
+        # A provider prefix is the transport, not the model.
+        self.assertEqual(
+            "image_generation", self._mode(rows, "openrouter/google/gemini-nano-banana-3")
+        )
+
+    def test_a_relay_s_short_spelling_answers_through_the_same_family(self) -> None:
+        """``nano-banana-3`` is the id a station serves the family under."""
+
+        rows = {"fal_ai/google/nano-banana-2.1": {"mode": "image_generation"}}
+        self.assertEqual("image_generation", self._mode(rows, "nano-banana-3"))
+        self.assertEqual("image_generation", self._mode(rows, "openai/nano-banana-3"))
+
+    def test_the_ids_own_row_wins_over_its_family(self) -> None:
+        rows = {
+            "acme-cog-2": {"mode": "image_generation"},
+            "acme-cog-3": {"mode": "chat"},
+        }
+        self.assertEqual("chat", self._mode(rows, "acme-cog-3"))
+
+    def test_a_family_the_map_states_two_ways_answers_nothing(self) -> None:
+        """One row calling it chat and one calling it a generator is no answer."""
+
+        rows = {
+            "acme-cog-2": {"mode": "image_generation"},
+            "acme/cog-3": {"mode": "chat"},
+        }
+        self.assertIsNone(self._mode(rows, "acme-cog-9"))
+
+    def test_a_renamed_edition_is_its_own_family(self) -> None:
+        rows = {"gemini-nano-banana-2.1": {"mode": "image_generation"}}
+        self.assertIsNone(self._mode(rows, "gemini-nano-banana-3-pro"))
+
+    def test_an_endpoint_word_is_not_a_model_family(self) -> None:
+        """``.../flux-2/edit`` must not make every route named ``edit`` a generator."""
+
+        rows = {"fal_ai/fal-ai/flux-2/edit": {"mode": "image_generation"}}
+        self.assertEqual("image_generation", self._mode(rows, "flux-3/edit"))
+        self.assertIsNone(self._mode(rows, "edit"))
+
+    def test_a_video_family_answers_its_next_edition_too(self) -> None:
+        rows = {"sora-2": {"mode": "video_generation"}}
+        self.assertEqual("video_generation", self._mode(rows, "sora-3"))
+
+    def test_a_tail_that_starts_at_a_version_names_no_family(self) -> None:
+        """``.../v2/pro`` is a statement about that edition, not about ``v5-pro``."""
+
+        rows = {
+            "fal_ai/fal-ai/kling-video/ai-avatar/v2/pro": {"mode": "video_generation"}
+        }
+        self.assertEqual(
+            "video_generation", self._mode(rows, "kling-video-ai-avatar-3-pro")
+        )
+        self.assertIsNone(self._mode(rows, "v5-pro"))
+        self.assertIsNone(self._mode(rows, "v5-turbo"))
+
+    def test_a_row_without_a_mode_does_not_join_the_family(self) -> None:
+        """A registration entry carries flags, not a modality."""
+
+        rows = {
+            "gemini-nano-banana-2.1": {"mode": "image_generation"},
+            "gemini-nano-banana-3": {"supports_reasoning": True},
+        }
+        self.assertEqual("image_generation", self._mode(rows, "gemini-nano-banana-3"))
 
 
 if __name__ == "__main__":

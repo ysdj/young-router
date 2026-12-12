@@ -3061,6 +3061,44 @@ class HookHeadHedgeTests(HookTestCase):
         self.assertEqual("primary-response", response)
         self.assertEqual([], calls)
 
+    async def test_a_generator_s_next_version_is_not_raced_for_a_head(self) -> None:
+        """A version bump is not a new modality.
+
+        The shipped cost map states ``gemini-nano-banana-2.1`` and has no row
+        for ``-3``.  Asked by exact spelling only, a chat turn at the newer
+        edition was raced, and the sibling generated a second image -- billed
+        whether or not the loser was cancelled.
+        """
+
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        request = self._chat_request()
+        request["model"] = "gemini-nano-banana-3"
+        calls: list = []
+
+        async def slow_dispatch():
+            await asyncio.sleep(0.2)
+            return "primary-response"
+
+        async def dispatch(request_data, *, stage="first_frame"):
+            calls.append(stage)
+            return self._hedge_response("order1-b")
+
+        with mock.patch(
+            "young_router.core.model_contexts._cost_map",
+            return_value={"gemini-nano-banana-2.1": {"mode": "image_generation"}},
+        ), mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    slow_dispatch(), request
+                ),
+                2,
+            )
+
+        self.assertEqual("primary-response", response)
+        self.assertEqual([], calls)
+
     async def test_an_image_generation_turn_keeps_its_first_frame_unraced(self) -> None:
         """The silence while an image is generated is the image working.
 

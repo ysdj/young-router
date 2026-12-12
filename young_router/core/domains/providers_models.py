@@ -4522,9 +4522,12 @@ class ProvidersModelsDomain:
         Read from LiteLLM's cost map, the one modality table refreshed with
         every install: ``gpt-image-2.6-flare`` is ``image_generation`` there
         while no public catalog has listed that spelling yet.  A name the table
-        does not carry is ``False`` -- an unknown name is not evidence of an
-        image route, and ``_PROBE_SURFACES`` stays the answer for every route
-        this app cannot classify.
+        states under no row is read through its family -- ``gemini-nano-banana-3``
+        beside the map's ``gemini-nano-banana-2.1`` -- because a released
+        version is not a new modality.  A family the table does not state at
+        all is ``False`` -- an unknown name is not evidence of an image route,
+        and ``_PROBE_SURFACES`` stays the answer for every route this app
+        cannot classify.
 
         The public catalog's modality is deliberately not consulted.  It names
         models such as ``gemini-3.1-flash-image`` that generate *and* converse,

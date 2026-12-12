@@ -1225,9 +1225,142 @@ def _litellm_record(model_ids: Sequence[str]) -> dict[str, Any] | None:
 #: catalog covers yet: ``gpt-image-2.6-flare`` is in it as ``image_generation``
 #: while pi.dev and models.dev have nothing under that spelling, and ``sora-2``
 #: is there as ``video_generation``.  A route whose name is new is exactly the
-#: one a picker must not offer as a chat model.
+#: one a picker must not offer as a chat model.  The table states a family, not
+#: one spelling: it stops at ``gemini-nano-banana-2.1`` while the route serves
+#: ``gemini-nano-banana-3``, and a released version is not a new modality, so
+#: ``litellm_mode`` reads an id the map has not caught up with through the rows
+#: of its family.
 _IMAGE_GENERATION_MODE = "image_generation"
 _VIDEO_GENERATION_MODE = "video_generation"
+
+#: A version group in a model id: a number, optionally written as ``vN``.
+_VERSION_TOKEN_RE = re.compile(r"^v?\d+$")
+
+
+def _mode_family(model_id: str) -> tuple[str, ...]:
+    """The family a model id names, with its version written as one wildcard.
+
+    ``gemini-nano-banana-2.1``, ``gemini-nano-banana-3`` and
+    ``gemini-nano-banana`` are one family: a table that stopped at one of them
+    still describes the next edition, and a version number is not a new model.
+    A run of numeric tokens becomes ``<version>``; a run at the tail is the
+    edition itself and is dropped, so a base name and its numbered editions
+    meet (``gemini-nano-banana`` beside ``gemini-nano-banana-2.1``).  Every
+    other token stays, so a renamed edition (``-pro``, ``-flash``, ``-preview``)
+    remains its own family: it is a different release, not a different version
+    number of the same one.
+    """
+
+    tokens = [
+        token
+        for token in re.split(r"[^a-z0-9]+", model_id.strip().casefold())
+        if token
+    ]
+    family: list[str] = []
+    index = 0
+    while index < len(tokens):
+        if _VERSION_TOKEN_RE.match(tokens[index]):
+            end = index
+            while end < len(tokens) and _VERSION_TOKEN_RE.match(tokens[end]):
+                end += 1
+            family.append("<version>")
+            index = end
+            continue
+        family.append(tokens[index])
+        index += 1
+    if family and family[-1] == "<version>":
+        family.pop()
+    return tuple(family)
+
+
+def _mode_family_candidates(model_id: str) -> list[tuple[str, ...]]:
+    """The families one id can name, as the spellings a relay may serve it under.
+
+    The whole id answers for itself; every trailing path segment answers for a
+    provider- or adapter-qualified spelling of the same model
+    (``google/gemini-nano-banana-3``, ``gemini/gemini-nano-banana-3``), because
+    the prefix is the transport, never the model.  A one-word tail is skipped:
+    ``.../edit`` and ``.../preview`` are endpoint and edition words, not a model
+    name, and indexing them would make every route named ``edit`` a generator.
+    The test is the tail's own word count before the version is folded away, so
+    ``fal-ai/flux-2`` still names ``flux`` while ``nano-banana-2/edit`` does not.
+    A family that begins with a version -- ``v5-pro`` -- is dropped: the number
+    leads because the model's name was not written, and reading such a tail as
+    a family made every route named ``v5-turbo`` an image generator.
+    """
+
+    raw = model_id.strip().casefold()
+    if not raw:
+        return []
+    raw = raw.split("@", 1)[0]
+    if raw.startswith("models/"):
+        raw = raw[len("models/"):]
+    parts = [part for part in raw.split("/") if part]
+    candidates = [_mode_family(raw)]
+    for index in range(1, len(parts)):
+        tail = "/".join(parts[index:])
+        family = _mode_family(tail)
+        if len([token for token in re.split(r"[^a-z0-9]+", tail) if token]) >= 2:
+            candidates.append(family)
+    return [
+        family
+        for family in dict.fromkeys(candidates)
+        if family and family[0] != "<version>"
+    ]
+
+
+#: The family index and the map it was built from.  Building it walks every
+#: row once; a pane asks about a family per route, so the walk is memoized and
+#: re-derived when the map moves -- the proxy replaces ``litellm.model_cost``
+#: after an update, and a test that states its own rows patches a new mapping.
+#: The map object itself is held rather than its ``id``: a released map can be
+#: reallocated at the same address with the same row count, which is exactly how
+#: one test's rows would answer the next test's question.  The row count is the
+#: staleness test, which is enough because the only writer -- the proxy's
+#: reasoning registration -- adds or replaces a row's routing flags and never
+#: rewrites a ``mode`` under an unchanged count.
+_MODE_FAMILY_LOCK = threading.RLock()
+_MODE_FAMILY_INDEX: tuple[
+    Mapping[str, Any], int, Mapping[tuple[str, ...], frozenset[str]]
+] | None = None
+
+
+def _mode_family_index(cost_map: Mapping[str, Any]) -> Mapping[tuple[str, ...], frozenset[str]]:
+    """Families the cost map speaks about, and every mode it states for each."""
+
+    global _MODE_FAMILY_INDEX
+    with _MODE_FAMILY_LOCK:
+        cached = _MODE_FAMILY_INDEX
+        if cached is not None and cached[0] is cost_map and cached[1] == len(cost_map):
+            return cached[2]
+        modes: dict[tuple[str, ...], set[str]] = {}
+        for model_id, row in cost_map.items():
+            if not isinstance(model_id, str) or not isinstance(row, Mapping):
+                continue
+            mode = row.get("mode")
+            if not isinstance(mode, str) or not mode.strip():
+                continue
+            normalized = mode.strip().casefold()
+            for family in _mode_family_candidates(model_id):
+                modes.setdefault(family, set()).add(normalized)
+        index = {family: frozenset(values) for family, values in modes.items()}
+        _MODE_FAMILY_INDEX = (cost_map, len(cost_map), index)
+        return index
+
+
+def _exact_litellm_mode(cost_map: Mapping[str, Any], model_ids: Sequence[str] | str) -> str | None:
+    """The mode the map states under one of these ids' own spellings."""
+
+    if isinstance(model_ids, str):
+        model_ids = [model_ids]
+    for model_id in model_ids:
+        for candidate in _candidate_ids(model_id):
+            value = cost_map.get(candidate)
+            if isinstance(value, Mapping) and isinstance(value.get("mode"), str):
+                mode = value["mode"].strip().casefold()
+                if mode:
+                    return mode
+    return None
 
 
 def litellm_mode(model_ids: Sequence[str] | str) -> str | None:
@@ -1242,20 +1375,31 @@ def litellm_mode(model_ids: Sequence[str] | str) -> str | None:
     A single name is accepted as well as a list: a string is a sequence of
     characters, and iterating one here asked the cost map about ``g``, ``p``,
     ``t``... and answered ``None`` for a model it does state.
+
+    The id's own row answers first.  When the table carries no row for this
+    spelling, the model's *family* answers, because a released version is not a
+    new modality: the map shipped with this install states
+    ``gemini-nano-banana-2.1`` as ``image_generation`` and has no row for
+    ``gemini-nano-banana-3``, and reading only the exact spelling published that
+    generator as a chat route in the pane, the probe and every client picker.
+    The family answer is used only when every row of that family states the same
+    mode -- one row calling it a conversation and another calling it a generator
+    leaves the question unanswered rather than picking a side.
     """
 
-    if isinstance(model_ids, str):
-        model_ids = [model_ids]
     cost_map = _cost_map()
     if cost_map is None:
         return None
-    for model_id in model_ids:
-        for candidate in _candidate_ids(model_id):
-            value = cost_map.get(candidate)
-            if isinstance(value, Mapping) and isinstance(value.get("mode"), str):
-                mode = value["mode"].strip().casefold()
-                if mode:
-                    return mode
+    exact = _exact_litellm_mode(cost_map, model_ids)
+    if exact is not None:
+        return exact
+    index = _mode_family_index(cost_map)
+    names = [model_ids] if isinstance(model_ids, str) else list(model_ids)
+    for model_id in names:
+        for family in _mode_family_candidates(str(model_id or "")):
+            modes = index.get(family)
+            if modes is not None and len(modes) == 1:
+                return next(iter(modes))
     return None
 
 
@@ -2628,7 +2772,10 @@ class ModelContextRegistry:
         Three statements settle the question, in the order they are trusted:
         the public catalogs' modality, LiteLLM's cost-map ``mode``, and finally
         this app's own probe result (``remember_image_generator``), which is the
-        only one that can name a model no table has caught up with yet.
+        only one that can name a model no table has caught up with yet.  The
+        cost map answers for an id it states or for its family, so the next
+        edition of a listed generator (``gemini-nano-banana-3`` beside
+        ``gemini-nano-banana-2.1``) needs neither a refresh nor a probe.
 
         A name none of the three carries keeps the historical answer
         (``False``): an unreadable table is not evidence that a route generates

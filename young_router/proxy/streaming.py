@@ -4278,7 +4278,10 @@ async def _dispatch_stream_hedge(
     return response, payload
 
 
-#: Model names that generate an image as the answer.  A name is a weaker
+#: Model names that spell an image generator.  This is the last fallback, for
+#: a spelling no installed modality table states: the cost map is asked first
+#: (``model_contexts.litellm_mode``), so a family's next edition is a generator
+#: here exactly as it is in the pane and the pickers.  A name is a weaker
 #: signal than an explicit tool or modality, but a chat turn sent straight at
 #: one of these models has no ``image_generation`` tool to detect.
 _IMAGE_GENERATION_MODEL_MARKERS = (
@@ -4318,6 +4321,18 @@ def _request_is_image_generation(request_data: dict) -> bool:
     ):
         return True
     model = str(request_data.get("model") or "").strip().lower()
+    if model:
+        # One producer answers this everywhere else -- listing, catalog and the
+        # provider pane -- so a version the table has not caught up with
+        # (``gemini-nano-banana-3`` beside the map's ``-2.1``) is a generator
+        # here for the same reason it is one there.
+        try:
+            from ..core.model_contexts import litellm_mode
+
+            if litellm_mode(model) == "image_generation":
+                return True
+        except Exception:
+            pass
     if any(marker in model for marker in _IMAGE_GENERATION_MODEL_MARKERS):
         return True
     return "-image" in model or model.startswith("image-")
