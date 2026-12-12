@@ -2876,6 +2876,37 @@ class _ToolLoopEvidence(NamedTuple):
         return max(self.active_repeated_pairs, self.active_edit_revisits) >= 3
 
 
+_CODEX_TOOL_CALL_BUDGET_LIMIT = 64
+
+
+def _codex_replay_tool_call_budget(request_kwargs: Optional[dict]) -> int:
+    """Count tool calls in the active user turn, across tool names and domains."""
+
+    input_value = (request_kwargs or {}).get("input")
+    if not isinstance(input_value, list):
+        return 0
+    start = len(input_value)
+    while start and not (
+        isinstance(input_value[start - 1], dict)
+        and input_value[start - 1].get("role") == "user"
+    ):
+        start -= 1
+    count = 0
+    for item in input_value[start:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").lower()
+        if role == "user":
+            count = 0
+            continue
+        if role == "developer" and _codex_message_text(item) in _edit_replay.LOOP_RECOVERY_MESSAGES:
+            count = 0
+            continue
+        if item.get("type") in _CODEX_TOOL_LOOP_CALL_TYPES:
+            count += 1
+    return count
+
+
 def _codex_replay_tool_loop_pairs(request_kwargs: dict) -> int:
     return _codex_replay_tool_loop_evidence(request_kwargs).repeated_pairs
 

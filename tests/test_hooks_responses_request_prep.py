@@ -880,6 +880,32 @@ class HookResponsesRequestPrepTests(HookTestCase):
 
         self.assertIsNone(contract.with_progress_message_contract(request))
 
+    def test_any_responses_agent_turn_gets_a_generic_tool_call_budget_checkpoint(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = {
+            "call_type": "aresponses",
+            "input": [{"role": "user", "content": "Finish the requested task."}],
+            "tools": [{"type": "function", "name": "exec_command"}],
+        }
+        for index in range(64):
+            request["input"].extend(
+                self._exec_pair(index, f"printf 'observation-{index}\\n'")
+            )
+
+        self.assertFalse(contract._is_codex_responses_request(request))
+        self.assertEqual(
+            64,
+            hooks._responses_request_module._codex_replay_tool_call_budget(request),
+        )
+        recovered = contract.with_repeated_tool_loop_contract(request)
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        message = recovered["input"][-1]["content"][0]["text"]
+        self.assertIn("many tool calls", message)
+        self.assertIn("one blocker", message)
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(recovered))
+
     # Each old/new pair generates a distinct command, even if the exact-pair
     # checker strips every volatile line from the output.
     _EDIT_REVISITS = ("AB", "BC", "CA", "AD", "DA", "AE", "EA")

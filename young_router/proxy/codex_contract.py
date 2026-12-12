@@ -49,9 +49,11 @@ from urllib.parse import SplitResult, urlsplit
 
 from .. import runtime_store as _runtime_store_module
 from . import request_context as _request_context_module
+from . import codex_edit_replay as _edit_replay
 from .codex_edit_replay import (
     LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE,
     PROGRESS_LOOP_RECOVERY_MESSAGE as _PROGRESS_LOOP_RECOVERY_MESSAGE,
+    TOOL_CALL_BUDGET_RECOVERY_MESSAGE as _TOOL_CALL_BUDGET_RECOVERY_MESSAGE,
 )
 from .base import (
     Any,
@@ -885,7 +887,16 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
         return _with_chat_repeated_tool_loop_contract(request_kwargs, messages)
 
     items = request_kwargs.get("input")
-    if not isinstance(items, list) or not items or not _is_codex_responses_request(request_kwargs):
+    if not isinstance(items, list) or not items:
+        return None
+    tool_call_budget = _responses_request_module._codex_replay_tool_call_budget(
+        request_kwargs
+    )
+    budget_recovery = (
+        _responses_request_module._request_has_responses_shape(request_kwargs)
+        and tool_call_budget >= _responses_request_module._CODEX_TOOL_CALL_BUDGET_LIMIT
+    )
+    if not _is_codex_responses_request(request_kwargs) and not budget_recovery:
         return None
     # A caller or the agent lifecycle can require a particular next action.
     # Repetition does not give the router authority to change that choice.
@@ -896,7 +907,7 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     patch_context_failure = bool(
         _responses_request_module._codex_replay_apply_patch_context_failure(request_kwargs)
     )
-    if not evidence.confirmed and not patch_context_failure:
+    if not evidence.confirmed and not patch_context_failure and not budget_recovery:
         return None
     if evidence.tail_tool in (_responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"}):
         if _responses_request_module._codex_descendant_cleanup_runtime_state(request_kwargs) is not None:
@@ -907,11 +918,23 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     _trace_module._request_route_trace(
         "codex_tool_loop_recovery", request_kwargs,
         repeated_tool_pairs=evidence.repeated_pairs, edit_revisits=evidence.edit_revisits,
-        recovery_reason=("apply_patch_context_failure" if patch_context_failure else "repeated_tool_loop"),
+        tool_call_budget=tool_call_budget,
+        recovery_reason=(
+            "tool_call_budget"
+            if budget_recovery
+            else "apply_patch_context_failure"
+            if patch_context_failure
+            else "repeated_tool_loop"
+        ),
+    )
+    note_text = (
+        _TOOL_CALL_BUDGET_RECOVERY_MESSAGE
+        if budget_recovery
+        else _LOOP_RECOVERY_MESSAGE
     )
     note = {
         "type": "message", "role": "developer",
-        "content": [{"type": "input_text", "text": _LOOP_RECOVERY_MESSAGE}],
+        "content": [{"type": "input_text", "text": note_text}],
     }
     return {**request_kwargs, "input": [*items, note]}
 
@@ -982,20 +1005,59 @@ def _chat_tool_loop_failure_count(messages: list[Any]) -> int:
 
 
 def _chat_loop_checkpoint_present(messages: list[Any]) -> bool:
+    recovery_messages = _edit_replay.LOOP_RECOVERY_MESSAGES
     for message in messages:
         if not isinstance(message, dict):
             continue
         if str(message.get("role") or "").strip().lower() not in {"system", "developer"}:
             continue
         content = message.get("content")
-        if isinstance(content, str) and _LOOP_RECOVERY_MESSAGE in content:
+        if isinstance(content, str) and any(text in content for text in recovery_messages):
             return True
         if isinstance(content, list) and any(
-            isinstance(part, dict) and _LOOP_RECOVERY_MESSAGE in str(part.get("text") or "")
+            isinstance(part, dict)
+            and any(text in str(part.get("text") or "") for text in recovery_messages)
             for part in content
         ):
             return True
     return False
+
+
+def _chat_tool_call_budget(messages: list[Any]) -> int:
+    """Count function calls in the active Chat user turn."""
+
+    start = len(messages)
+    while start and not (
+        isinstance(messages[start - 1], dict)
+        and str(messages[start - 1].get("role") or "").lower() == "user"
+    ):
+        start -= 1
+    count = 0
+    for message in messages[start:]:
+        if not isinstance(message, dict):
+            continue
+        role = str(message.get("role") or "").lower()
+        content = message.get("content")
+        content_text = content if isinstance(content, str) else ""
+        if isinstance(content, list):
+            content_text = "\n".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        if role in {"system", "developer"} and any(
+            text in content_text for text in _edit_replay.LOOP_RECOVERY_MESSAGES
+        ):
+            count = 0
+            continue
+        if role == "user":
+            count = 0
+            continue
+        if role == "assistant":
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list):
+                count += sum(1 for call in tool_calls if isinstance(call, dict))
+    return count
 
 
 def _chat_loop_transcript_key(request_kwargs: dict) -> Optional[str]:
@@ -1151,7 +1213,11 @@ def _claim_chat_loop_recovery(request_kwargs: dict) -> bool:
     return True
 
 
-def _with_chat_loop_checkpoint(request_kwargs: dict, messages: list[Any]) -> dict:
+def _with_chat_loop_checkpoint(
+    request_kwargs: dict,
+    messages: list[Any],
+    checkpoint: str = _LOOP_RECOVERY_MESSAGE,
+) -> dict:
     """Add one provider-neutral recovery checkpoint to a Chat replay.
 
     A system message is kept at the front because several OpenAI-compatible
@@ -1225,7 +1291,11 @@ def _with_chat_repeated_tool_loop_contract(
         {"input": projected, "messages": messages}
     )
     failure_count = _chat_tool_loop_failure_count(messages)
-    if not evidence.confirmed and failure_count < 2:
+    tool_call_budget = _chat_tool_call_budget(messages)
+    budget_recovery = (
+        tool_call_budget >= _responses_request_module._CODEX_TOOL_CALL_BUDGET_LIMIT
+    )
+    if not evidence.confirmed and failure_count < 2 and not budget_recovery:
         return None
     if not _claim_chat_loop_recovery(request_kwargs):
         return None
@@ -1237,11 +1307,20 @@ def _with_chat_repeated_tool_loop_contract(
         request_kwargs,
         repeated_tool_pairs=evidence.repeated_pairs,
         patch_context_failures=failure_count,
+        tool_call_budget=tool_call_budget,
         recovery_reason=(
-            "chat_patch_context_failure" if failure_count >= 2 else "repeated_tool_loop"
+            "chat_tool_call_budget"
+            if budget_recovery
+            else "chat_patch_context_failure"
+            if failure_count >= 2
+            else "repeated_tool_loop"
         ),
     )
-    return _with_chat_loop_checkpoint(request_kwargs, messages)
+    return _with_chat_loop_checkpoint(
+        request_kwargs,
+        messages,
+        _TOOL_CALL_BUDGET_RECOVERY_MESSAGE if budget_recovery else _LOOP_RECOVERY_MESSAGE,
+    )
 
 
 # The protocol-layer replacements for the three former prompt steps, in the

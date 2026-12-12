@@ -24,6 +24,12 @@ LOOP_RECOVERY_MESSAGE = (
     "current contents. The tools remain available to complete and verify the "
     "work. Once the requested deliverable is verified, return the result."
 )
+TOOL_CALL_BUDGET_RECOVERY_MESSAGE = (
+    "This turn has consumed many tool calls without a verified deliverable. Stop "
+    "the exploratory loop. Compare the current state with the user's request, "
+    "take the concrete final action or state one blocker, and do not begin "
+    "another inspection cycle before deciding."
+)
 PROGRESS_LOOP_RECOVERY_MESSAGE = (
     "The previous two responses contained only progress commentary and no tool "
     "call. Treat that as a stalled turn. Use the available tools to complete or "
@@ -41,6 +47,7 @@ PROGRESS_LOOP_RECOVERY_MESSAGES = frozenset({PROGRESS_LOOP_RECOVERY_MESSAGE})
 LOOP_RECOVERY_MESSAGES = frozenset(
     {
         LOOP_RECOVERY_MESSAGE,
+        TOOL_CALL_BUDGET_RECOVERY_MESSAGE,
         _LEGACY_LOOP_RECOVERY_MESSAGE,
         PROGRESS_LOOP_RECOVERY_MESSAGE,
     }
