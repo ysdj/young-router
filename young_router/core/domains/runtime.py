@@ -479,8 +479,7 @@ class RuntimeSettingsDomain:
             result[key] = "" if key in {"YOUNG_ROUTER_DSH_VISION_ROUTER_TIMEOUT_SECONDS", "YOUNG_ROUTER_DSH_VISION_ROUTER_MAX_TOKENS"} else "inherit"
         return result
 
-    def _field_projection(self, key: str, spec: Any, value: str) -> dict[str, Any]:
-        default = self._defaults({key: spec})[key]
+    def _field_projection(self, key: str, spec: Any, value: str, default: str) -> dict[str, Any]:
         # dsh quick fields are projections of the JSON document. Expose the
         # effective JSON defaults to the UI instead of the legacy storage
         # marker (``inherit``/empty), so the field metadata has the same
@@ -533,12 +532,10 @@ class RuntimeSettingsDomain:
             "will_clear": is_secret and baseline_value != default and value == default,
             "secret": is_secret,
             "hidden": bool(metadata.get("hidden", False)),
-            "retain_existing": str(metadata.get("retain_existing", "")),
-            # The page draws a stated value without offering to replace it: a
-            # port this host publishes is not a preference of the document.
-            # Stated only when this machine states one, so a desktop pane is
-            # unchanged.
-            "host_stated": stated_port is not None,
+            **({"retain_existing": str(metadata["retain_existing"])} if metadata.get("retain_existing") else {}),
+            # Only the port can be fixed by its host. The port editor needs
+            # both true and false when switching between installations.
+            **({"host_stated": stated_port is not None} if key == PORT_SETTING else {}),
         }
 
     def _is_secret_setting(self, key: str) -> bool:
@@ -546,8 +543,8 @@ class RuntimeSettingsDomain:
 
     def snapshot(self) -> dict[str, Any]:
         projected = _dsh_effective_quick_values(self._draft_values)
-        fields = [self._field_projection(key, spec, projected.get(key, "")) for key, spec in self.specs.items()]
         defaults = self._defaults(self.specs)
+        fields = [self._field_projection(key, spec, projected.get(key, ""), defaults[key]) for key, spec in self.specs.items()]
         # One redaction rule for every secret: the set this class names and the
         # ones the schema marks.  Reading only the class set leaked the page's
         # key into the snapshot, because its spec is the one that says it.

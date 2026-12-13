@@ -58,7 +58,14 @@ class CodexSettingsDomainEdgeTests(unittest.TestCase):
             with mock.patch.object(_shared, "local_proxy_endpoint", return_value=(first, "sk-first")):
                 domain = CodexSettingsDomain(runtime, codex_home=home)
             with mock.patch.object(_shared, "local_proxy_endpoint", return_value=(second, "sk-second")):
-                self.assertTrue(domain.follow_local_api_endpoint())
+                with mock.patch.object(domain, "_sync", wraps=domain._sync) as sync:
+                    self.assertTrue(domain.follow_local_api_endpoint())
+                    self.assertEqual(1, sync.call_count)
+                document = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+                row = document["model_providers"][document["model_provider"]]
+                self.assertEqual(second, row["base_url"])
+                self.assertTrue(row["supports_standalone_web_search"])
+                self.assertEqual("live", document["web_search"])
                 self.assertFalse(domain.follow_local_api_endpoint())
             self.assertIn(second, domain.export(include_sensitive=True)["config_text"])
 

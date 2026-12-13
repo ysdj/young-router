@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import sys
 import unittest
+from unittest import mock
 
 # Import the installed packages at module scope: the hook suites replace
 # ``litellm`` and ``young_router.proxy`` in ``sys.modules`` while they run, and
@@ -9,6 +11,7 @@ import litellm
 from litellm.proxy._types import UserAPIKeyAuth
 
 try:
+    from litellm.proxy import proxy_server
     from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
     from litellm.proxy.utils import ProxyLogging
 except Exception:  # pragma: no cover - exercised only without a bundled runtime
@@ -55,6 +58,8 @@ class HookResponseHeaderTests(unittest.IsolatedAsyncioTestCase):
     """
 
     def setUp(self) -> None:
+        # The header builder imports the proxy settings inside the call.
+        self.enterContext(mock.patch.dict(sys.modules, {"litellm.proxy.proxy_server": proxy_server}))
         self._previous_callbacks = litellm.callbacks
         litellm.callbacks = [young_router_callbacks.image_generation_routing_hook]
         self.addCleanup(setattr, litellm, "callbacks", self._previous_callbacks)

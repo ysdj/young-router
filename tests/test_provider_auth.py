@@ -440,6 +440,7 @@ class ProviderAuthManagerTests(unittest.TestCase):
                     manager, "_refresh_chatgpt_tokens", return_value=None
                 ):
                     manager.start("openai_login", ref)
+                    worker = manager._threads[ref]
                     self.assertTrue(started.wait(2))
                     manager._set_state(
                         ref,
@@ -452,14 +453,12 @@ class ProviderAuthManagerTests(unittest.TestCase):
                     state = manager.status("openai_login", ref)
                     self.assertEqual("authorizing", state["status"])
                     self.assertEqual("RELG-CODE", state["user_code"])
+                    release.set()
+                    worker.join(timeout=2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual("expired", manager.status("openai_login", ref)["status"])
             finally:
                 release.set()
-            # Once no worker owns the flow, the credential's own state is what
-            # the row reads again.  The worker that was patched out never
-            # registered its thread, so there is nothing to wait for: the test
-            # only asserts the projection no longer claims the challenge.
-            state = manager.status("openai_login", ref)
-            self.assertNotEqual("authorizing", state["status"])
 
 if __name__ == "__main__":
     unittest.main()

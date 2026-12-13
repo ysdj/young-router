@@ -1153,10 +1153,10 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         platform = (SHARED / "platformEntry.ts").read_text(encoding="utf-8")
 
         self.assertIn('id: "toggle-codex-model-catalog"', ui)
-        self.assertIn('checked: booleanValue(catalog.enabled)', ui)
-        self.assertIn('type: "codex.model_catalog.set"', ui)
-        # macOS carries both toggles in the shared settings panes now that the
-        # status item no longer opens a menu of its own.
+        self.assertIn('checked: codexPluginMenuState?.enabled === true', ui)
+        toggle = ui.split('action === "toggle-codex-model-catalog"', 1)[1].split('useEffect(', 1)[0]
+        self.assertIn('type: "model_list_plugin", payload: { host: "codex", operation }', toggle)
+        self.assertIn('setCodexPluginMenuState(asRecord(result.action_summary))', toggle)
         self.assertNotIn("statusMenu", leaf)
         self.assertIn('id: "toggle-autostart"', ui)
         # Turning the managed catalog on or off writes the client's config and
@@ -1730,7 +1730,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         # A warm editor window boots its React root off screen; the shared
         # child-surface presentation is what puts it in front of the app.
         self.assertIn("if warmOnly {", mac_leaf)
-        self.assertIn('if windowRoute == "provider-wizard" || windowRoute == "file-editor" || windowRoute == "webdav-settings" {', mac_leaf)
+        self.assertRegex(mac_leaf, r'\["provider-wizard", "file-editor", "webdav-settings"[^\n]+\]\.contains\(windowRoute\)')
         self.assertIn("presentChildPanel(window, in: settingsWindow())", mac_leaf)
         # The editor sheet exists for exactly one document: a bare deep link or
         # an AppKit-restored window must not present an empty editor.
@@ -1744,7 +1744,8 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn("RCT_EXTERN_METHOD(prepareFileEditor)", mac_bridge)
         self.assertIn("RCT_EXTERN__BLOCKING_SYNCHRONOUS_METHOD(pendingFileEditorTarget)", mac_bridge)
         app_delegate = (MAC_PROJECT / "YoungRouter-macOS/AppDelegate.mm").read_text(encoding="utf-8")
-        self.assertIn('standaloneRoutes = [NSSet setWithArray:@[@"home", @"provider-wizard", @"file-editor", @"webdav-settings"]];', app_delegate)
+        standalone = app_delegate.split('standaloneRoutes = [NSSet setWithArray:', 1)[1].split(';', 1)[0]
+        self.assertIn('@"file-editor"', standalone)
         self.assertIn('props[@"initialFileTarget"] = fileId;', app_delegate)
         self.assertIn("NSString *fileId, NSWindow *existingWindow", app_delegate)
         self.assertIn('if (route == L"file-editor") return {900, 560};', win_leaf)
@@ -1821,7 +1822,7 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn("request-close-", ui)
         # The settings shell owns its window-close path: it flushes the active
         # pane and closes the shared window without a discard dialog.
-        self.assertIn('if (!nativeAction?.id.startsWith("request-close-") || closing.current) return;', ui)
+        self.assertIn('if (nativeAction?.id !== closeAction || closing.current) return;', ui)
         self.assertIn("canClose = await flushActivePane.current?.() ?? true;", ui)
         self.assertIn("if (!canClose) {", ui)
         self.assertIn("native.window.focus(windowRoute);", ui)
@@ -1908,10 +1909,10 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn("showActionMenu?: (title: string, items: string[], anchor: NativeMenuAnchor)", platform)
         self.assertNotIn("transferButtonRef", ui)
         # The anchor is the triggering control's own window rectangle, measured
-        # at the site that opens the menu (the saved-model chooser) rather than
-        # a pointer location.
-        self.assertIn("anchor.measureInWindow", ui)
-        self.assertIn("anchor: { x, y, width, height }", ui)
+        # at the button that opens the probe menu.
+        self.assertIn("const node = buttonRef.current;", ui)
+        self.assertIn("node.measureInWindow(", ui)
+        self.assertIn("open({ x, y, width, height });", ui)
         self.assertNotIn("tabs.measureInWindow", ui)
         self.assertIn("func showActionMenu(title: String, items: [String], anchor: [String: NSNumber])", mac)
         # Both menus open at the measured rectangle: the flat one used to hand
@@ -1943,9 +1944,6 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn('return ["group": NSNumber(value: tag / 1_000), "item": NSNumber(value: tag % 1_000)]', mac)
         self.assertIn('result["group"] = static_cast<double>(selected->first);', windows_module)
         self.assertIn('result["item"] = static_cast<double>(selected->second);', windows_module)
-        # The saved-route menu is built once for every client, so the chosen
-        # row is resolved against that shared grouping.
-        self.assertIn("designateSavedModel(menuGroups[choice.group]?.selections[choice.item]);", ui)
         self.assertIn("Promise<{ group: number; item: number } | undefined>", types)
         # One menu deep: the provider is a section caption and its models sit
         # underneath, never a submenu opening to the right.

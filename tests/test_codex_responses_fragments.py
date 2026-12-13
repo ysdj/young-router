@@ -262,6 +262,39 @@ class CodexResponsesFragmentTests(HookTestCase):
         )
         self.assertEqual([answer], frames[-1]["response"]["output"])
 
+    async def test_interleaved_tool_frames_do_not_drop_a_streamed_refusal(self):
+        text = "I cannot fulfill that request."
+        part = {"type": "refusal", "refusal": text}
+        message = {**_message("msg_refusal", ""), "content": [part]}
+        key = {"item_id": message["id"], "output_index": 0, "content_index": 0}
+        call = {
+            "id": "fc_check", "type": "function_call", "call_id": "call_check",
+            "name": "check", "arguments": "{}", "status": "completed",
+        }
+        events = [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**message, "content": [], "status": "in_progress"}},
+            {"type": "response.content_part.added", **key,
+             "part": {**part, "refusal": ""}},
+            {"type": "response.refusal.delta", **key, "delta": text},
+            {"type": "response.output_item.added", "output_index": 1,
+             "item": {**call, "arguments": "", "status": "in_progress"}},
+            {"type": "response.refusal.done", **key, "refusal": text},
+            {"type": "response.content_part.done", **key, "part": part},
+            {"type": "response.output_item.done", "output_index": 0, "item": message},
+            {"type": "response.function_call_arguments.delta", "item_id": call["id"],
+             "output_index": 1, "delta": call["arguments"]},
+            {"type": "response.function_call_arguments.done", "item_id": call["id"],
+             "output_index": 1, "arguments": call["arguments"]},
+            {"type": "response.output_item.done", "output_index": 1, "item": call},
+        ]
+
+        frames = await self._deliver(events)
+
+        self.assertEqual([text], [f["delta"] for f in frames if f["type"] == "response.refusal.delta"])
+        self.assertEqual([text], [f["refusal"] for f in frames if f["type"] == "response.refusal.done"])
+        self.assertEqual([message, call], frames[-1]["response"]["output"])
+
     async def test_empty_assistant_message_is_unchanged_for_other_responses_clients(self):
         events = []
         empty = _message("msg_empty", "")

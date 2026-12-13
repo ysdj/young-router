@@ -8243,6 +8243,25 @@ def _is_upstream_http_route_error(exception: Exception) -> bool:
     status = _exception_status_code(exception)
     if status is None:
         status = _nested_upstream_status_code(exception)
+    if status == 404:
+        text = _exception_text(exception).lower()
+        generic_not_found = re.search(r"\bnot found\b", text)
+        route_context = any(
+            marker in text
+            for marker in (
+                "account",
+                "api",
+                "channel",
+                "deployment",
+                "endpoint",
+                "model",
+                "provider",
+                "resource",
+                "route",
+            )
+        )
+        if generic_not_found and not route_context:
+            return False
     return status is not None and status >= 400 and status not in {400, 409, 422}
 
 

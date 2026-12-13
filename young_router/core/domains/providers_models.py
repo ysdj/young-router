@@ -62,7 +62,7 @@ from ...public_names import display_upstream_model, import_name_case, imported_p
 from ...values import explicit_bool
 from ...values import int_or_none as _int_or_none
 from ...api_base import api_base_for_surface, infer_api_surface, isolated_http_opener, normalize_configured_api_base, service_root
-from ..entity_ops import EntityOp, entity_key, index_entities
+from ..entity_ops import EntityOp, index_entities
 from .. import account_credits
 from ..oplog import note
 from ..security import (
@@ -362,28 +362,6 @@ def _projection_beside_rows(projection: Mapping[str, Any]) -> dict[str, Any]:
         for key, value in projection.items()
         if key not in _PROJECTION_ROW_FIELDS
     }
-
-
-def _model_entities(projection: Mapping[str, Any]) -> dict[tuple[str, str], Mapping[str, Any]]:
-    """Every route in this projection, keyed by its provider and its own id.
-
-    A provider's routes are nested in its row, so they are collected from
-    there.  The provider is part of the key because two rows may serve the same
-    public model name: the pair keeps one provider's route from standing in
-    for another's when only one of them changed.
-    """
-
-    entities: dict[tuple[str, str], Mapping[str, Any]] = {}
-    providers = projection.get("providers")
-    if not isinstance(providers, (list, tuple)):
-        return entities
-    for provider in providers:
-        if not isinstance(provider, Mapping):
-            continue
-        provider_key = entity_key(provider, "id", "name")
-        for model in index_entities(provider.get("models"), "id", "editor_id").values():
-            entities[(provider_key, entity_key(model, "id", "editor_id"))] = model
-    return entities
 
 
 #: The ``tiktoken`` encoder the speed test counts output with.  Built once per
@@ -1409,11 +1387,9 @@ class ProvidersModelsDomain:
 
         This is the one domain whose rows have their own identity, and the one
         an ``add`` lands in: a new provider is one ``provider:`` upsert instead
-        of the whole projection.  A changed provider row carries its routes
-        with it, and each changed route is also named on its own so a window
-        that applies ops entity by entity never has to re-read the domain.  A
-        removed provider names no value; a window that kept the row would
-        otherwise show a provider the store deleted.
+        of the whole projection. Each provider row already carries all of its
+        routes. A separate model removal would target a public name that can
+        still belong to a different provider after this row is replaced.
 
         Fields beside the rows -- ``model_contexts``, ``binding_issues``, the
         session window, whether the document exists -- are not carried by any
@@ -1433,14 +1409,6 @@ class ProvidersModelsDomain:
         for key in previous_providers:
             if key not in current_providers:
                 ops.append(EntityOp(self.name, "remove", f"provider:{key}"))
-        previous_models = _model_entities(previous)
-        current_models = _model_entities(current)
-        for key, value in current_models.items():
-            if previous_models.get(key) != value:
-                ops.append(EntityOp(self.name, "upsert", f"model:{key[1]}", value))
-        for key in previous_models:
-            if key not in current_models:
-                ops.append(EntityOp(self.name, "remove", f"model:{key[1]}"))
         return ops
 
     def beside_row_changes(
@@ -6260,7 +6228,8 @@ class ProvidersModelsDomain:
         except KeyError:
             return {}
         try:
-            entry = self._managed_account_runtime(module).provider_status(provider)
+            with self._io_gate():
+                entry = self._managed_account_runtime(module).provider_status(provider)
         except Exception:
             return {}
         return dict(entry) if isinstance(entry, Mapping) else {}
@@ -7806,23 +7775,17 @@ class ProvidersModelsDomain:
             kind in workbuddy_module.WORKBUDDY_AUTH_KINDS
         ):
             raise DomainError("The selected provider publishes no catalog of its own")
-        if catalog_picks is not None:
-            # An empty pick states none, exactly as an empty row list does: the
-            # wizard refuses its own create before this, and Core keeps the
-            # same meaning for a caller that does not.
-            raw_models = (
-                self._managed_catalog_models(kind, selected=catalog_picks)
-                if catalog_picks
-                else []
-            )
-        elif raw_models is None and (
-            kind in workbuddy_module.WORKBUDDY_AUTH_KINDS
-        ):
-            # A managed account owns no free-text roster: its integration's
-            # live catalog is the source of truth.  A create that states its
-            # models lists exactly those; one that omits the field asks for the
-            # account's whole roster.
-            raw_models = self._managed_catalog_models(kind)
+        if kind in workbuddy_module.WORKBUDDY_AUTH_KINDS:
+            if raw_models is None and catalog_picks != []:
+                # The roster read also supplies the account observation.
+                raw_models = self._managed_catalog_models(kind, selected=catalog_picks)
+            else:
+                # Explicit rows (including an empty selection) need no roster.
+                # Observe the account once before publishing the new row.
+                if catalog_picks == []:
+                    raw_models = []
+                auth = self._provider_auth_state(provider)
+                self._managed_projection_status(auth, allow_live=True)
         if raw_models is None and kind in our_free_model_module.OUR_FREE_MODEL_AUTH_KINDS:
             # The lane serves two channels behind one login, and each is a
             # provider of its own.  Which one this add creates is the caller's,
@@ -7889,13 +7852,7 @@ class ProvidersModelsDomain:
             # create answered with a display name the selection could not match.
             "editor_id": added["editor_id"],
             "auth_kind": kind,
-            # Creating the entry just read the account live (the catalog import
-            # above, or the signed-in check that refuses a signed-out app), so
-            # this summary states the answer to the question the pane asked
-            # rather than a projection that has not observed anything yet.
-            "auth_status": self._provider_auth_status(
-                provider, self._provider_auth_state(provider)
-            ),
+            "auth_status": added["auth_status"],
         }
 
     def _dispatch_service_provider_patch(self, data: Mapping[str, Any]) -> None:

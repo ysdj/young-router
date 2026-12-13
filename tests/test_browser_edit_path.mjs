@@ -221,7 +221,19 @@ async function openTarget(port, url, shaping) {
           if (body.ok && request?.params?.action?.type === 'provider.select_relay_station') window.accountProviderLinked = true;
           if (body.ok && request?.method === 'apply' && window.accountProviderLinked) window.accountBootstrapApplied = true;
         }
-        if (mutation) window.rowDispatchAnswered = true;
+        if (mutation) {
+          const body = await response.clone().json();
+          window.rowDispatchAnswered = true;
+          if (body.ok) {
+            window.rowMutationRevision = body.result.revision;
+            if (body.result.action_summary?.applied === true) window.rowChangeApplied = true;
+          }
+        }
+        if (actionStarted && request?.method === 'apply' && Number.isInteger(window.rowMutationRevision)
+          && request.params.revision >= window.rowMutationRevision) {
+          const body = await response.clone().json();
+          if (body.ok && body.result.applied) window.rowChangeApplied = true;
+        }
         const holdReply = mutation && !${Boolean(answerFirst)};
         const holdProjection = ${Boolean(answerFirst)} && actionStarted && request?.method === 'snapshot';
         let holdEvent = false;
@@ -372,7 +384,7 @@ async function checkRowChange(cdp, name) {
     const labels = [...document.querySelectorAll('#root button[aria-selected="true"][aria-label]')]
       .map((row) => row.getAttribute('aria-label'));
     const model = labels.find((label) => label.startsWith('upstream-') || label.startsWith('public-') || label === 'renamed-model');
-    const provider = labels.find((label) => /^provider[0-9]$/.test(label));
+    const provider = labels.map((label) => label.split(' · ')[0]).find((label) => /^provider[0-9]$/.test(label));
     if (${name === "delete-account"}) return labels.find((label) => label.startsWith('fixture-account-') && label.includes(','))?.split(',')[0] ?? null;
     if (${Boolean(routes)}) return model?.split(', ').slice(0, 2).join(', ') ?? null;
     if (${name === "move-model"}) return [provider, model?.split(',')[0]].join('/');
@@ -424,6 +436,7 @@ async function checkRowChange(cdp, name) {
   // The recorded sequence below checks both possible arrival orders.
   await evaluate(cdp, "window.releaseRowChange()");
   await waitForValue(cdp, `${current} === ${JSON.stringify(after)}`);
+  await waitForValue(cdp, "window.rowChangeApplied === true");
   await waitForValue(cdp, `document.body.innerText.includes("Saved")`);
   const selections = await evaluate(cdp, "window.rowSelections");
   assert.deepEqual(selections, [before, after]);

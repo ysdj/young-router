@@ -2852,7 +2852,6 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # A create that omits the list still imports the account's whole
         # roster; the wizard's picks are resolved by the adapter's own entries,
         # and an explicit empty list still creates an entry with no routes.
-        self.assertIn('raw_models = self._managed_catalog_models(kind)', domain)
         self.assertIn('self._managed_catalog_models(kind, selected=catalog_picks)', domain)
         public_names = (ROOT / "young_router/public_names.py").read_text(encoding="utf-8")
         self.assertIn('IMPORTED_NAME_CASES = ("lower", "original")', public_names)

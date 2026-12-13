@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left, insort
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
@@ -64,13 +63,18 @@ def _empty_assistant_message(item: Any) -> bool:
     if not isinstance(content, list):
         return False
     for part in content:
-        if (
-            not isinstance(part, dict)
-            or part.get("type") not in {"output_text", "refusal"}
-            or set(part) - {"type", "text", "annotations", "logprobs"}
-        ):
+        if not isinstance(part, dict):
             return False
-        text = part.get("text")
+        kind = part.get("type")
+        if kind == "refusal":
+            field = "refusal"
+        elif kind == "output_text":
+            field = "text"
+        else:
+            return False
+        if set(part) - {"type", field, "annotations", "logprobs"}:
+            return False
+        text = part.get(field)
         if text is not None and (not isinstance(text, str) or _text_has_visible_content(text)):
             return False
         if part.get("annotations") or part.get("logprobs"):
@@ -89,17 +93,19 @@ def _frame_item_id(frame: Any) -> str | None:
 
 def _frame_has_visible_text(frame: dict) -> bool:
     kind = frame.get("type")
-    if kind == "response.output_text.delta":
+    if kind in {"response.output_text.delta", "response.refusal.delta"}:
         return _text_has_visible_content(frame.get("delta"))
     if kind == "response.output_text.done":
         return _text_has_visible_content(frame.get("text"))
+    if kind == "response.refusal.done":
+        return _text_has_visible_content(frame.get("refusal"))
     if kind in {"response.content_part.added", "response.content_part.done"}:
         part = frame.get("part")
-        return (
-            isinstance(part, dict)
-            and part.get("type") in {"output_text", "refusal"}
-            and _text_has_visible_content(part.get("text"))
-        )
+        if isinstance(part, dict):
+            if part.get("type") == "output_text":
+                return _text_has_visible_content(part.get("text"))
+            if part.get("type") == "refusal":
+                return _text_has_visible_content(part.get("refusal"))
     return False
 
 
@@ -126,14 +132,14 @@ class _EmptyMessageStream:
     def __init__(self) -> None:
         self.pending: list[Any] = []
         self.candidates: dict[str, int | None] = {}
-        self.removed_indices: list[int] = []
+        self.removed_indices: set[int] = set()
         self.removed_ids: set[str] = set()
         self.output_indices: dict[int, int] = {}
 
     def _remove(self, item_id: str, output_index: Any) -> None:
         self.removed_ids.add(item_id)
         if isinstance(output_index, int) and not isinstance(output_index, bool):
-            insort(self.removed_indices, output_index)
+            self.removed_indices.add(output_index)
 
     def _terminal_item(self, frame: dict, item_id: str) -> Any:
         response = frame.get("response")
@@ -177,11 +183,7 @@ class _EmptyMessageStream:
             return None
         output_index = frame.get("output_index")
         if isinstance(output_index, int) and not isinstance(output_index, bool):
-            removed_at = bisect_left(self.removed_indices, output_index)
-            if (
-                removed_at < len(self.removed_indices)
-                and self.removed_indices[removed_at] == output_index
-            ):
+            if output_index in self.removed_indices:
                 return None
             compacted_index = self.output_indices.get(output_index)
             if compacted_index is None:

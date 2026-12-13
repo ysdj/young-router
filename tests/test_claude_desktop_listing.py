@@ -395,6 +395,9 @@ class ClaudeCodeSelectorTests(unittest.TestCase):
             claude_desktop_listing.claude_code_model_selector_payload("bad", {"data": []})
 
     def test_selector_route_registration_is_idempotent(self) -> None:
+        from types import SimpleNamespace
+        from litellm.proxy._types import UserAPIKeyAuth
+
         class App:
             def __init__(self) -> None:
                 self.middlewares = []
@@ -407,8 +410,10 @@ class ClaudeCodeSelectorTests(unittest.TestCase):
                 self.routes.append((path, endpoint, kwargs))
 
         app = App()
-        claude_desktop_listing.register(app)
-        claude_desktop_listing.register(app)
+        fixture = SimpleNamespace(user_api_key_auth=lambda: None, UserAPIKeyAuth=UserAPIKeyAuth)
+        with mock.patch("litellm.proxy.proxy_server", fixture, create=True):
+            claude_desktop_listing.register(app)
+            claude_desktop_listing.register(app)
         self.assertEqual(1, len(app.middlewares))
         self.assertEqual(1, len(app.routes))
         self.assertEqual("/api/model_selector/{surface}", app.routes[0][0])

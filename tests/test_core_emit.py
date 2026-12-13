@@ -211,7 +211,8 @@ class CoreEmitTests(unittest.TestCase):
             self.assertEqual(1, len(provider_upserts), f"the added provider was not named: {event['ops']}")
             self.assertEqual("provider:primary", provider_upserts[0]["id"])
             self.assertEqual("primary", provider_upserts[0]["value"]["name"])
-            # The ops are the edit: two rows with their whole values, ~2.9 KB.
+            self.assertEqual(1, len(upserts))
+            self.assertEqual("public-route", provider_upserts[0]["value"]["models"][0]["model_name"])
             # The action summary beside them is the answer to the action, not
             # the domain's projection (see ``test_patch_stays_small_at_scale``),
             # so the patch is the rows plus the envelope.
@@ -301,18 +302,17 @@ class CoreEmitTests(unittest.TestCase):
 
             event = events[-1]
             self.assertEqual("patch", event["event"])
-            self.assertNotIn(
-                "action_summaries",
-                event,
-                "an unchanged action summary was restated",
-            )
-            first = events[1]
-            self.assertEqual("patch", first["event"])
-            self.assertEqual(
-                {"providers_models": {}},
-                first["action_summaries"],
-                "the action summary carried the provider projection instead of the answer",
-            )
+            # The wizard needs the new editor id. Each add changes that id,
+            # but its summary must never carry another copy of the row.
+            for added in (events[1], event):
+                self.assertEqual("patch", added["event"])
+                row, = added["ops"]
+                self.assertEqual(
+                    {"providers_models": {"operation_summary": {
+                        "operation": "provider_add", "provider_id": row["value"]["editor_id"],
+                    }}},
+                    added["action_summaries"],
+                )
             payload = json.dumps(event, separators=(",", ":")).encode("utf-8")
             self.assertLess(len(payload), 4 * 1024, f"the add patch is {len(payload)} bytes at 14 providers")
 
@@ -406,6 +406,18 @@ class CoreEmitTests(unittest.TestCase):
             self.assertEqual("high", slot["confidence"])
             self.assertNotIn("accounts", slot)
             self.assertNotIn("stations", slot)
+
+    def test_deleting_a_provider_does_not_remove_a_siblings_identical_model_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            domain = ProvidersModelsDomain(Path(directory) / "config.yaml")
+            first = {"id": "first", "models": [{"id": "same", "provider": "first"}]}
+            other = {"id": "other", "models": [{"id": "same", "provider": "other"}]}
+            before = {"providers": [first, other]}
+            changes = domain.diff(before, {"providers": [other]})
+            self.assertEqual([("remove", "provider:first")], [(op.kind, op.id) for op in changes])
+            emptied = {**first, "models": []}
+            changes = domain.diff(before, {"providers": [emptied, other]})
+            self.assertEqual([("upsert", "provider:first", emptied)], [(op.kind, op.id, op.value) for op in changes])
 
     def test_patch_contains_remove(self) -> None:
         """A deleted row is named, so no window keeps drawing it."""

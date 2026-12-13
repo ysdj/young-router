@@ -150,13 +150,15 @@ class WorkBuddyProviderTests(unittest.TestCase):
         return directory, domain, config
 
     def test_service_provider_add_imports_the_live_catalog(self) -> None:
-        directory, domain, config = self._domain()
+        runtime = StubRuntime()
+        directory, domain, config = self._domain(runtime)
         with directory:
             summary = domain.dispatch(
                 "service_provider.add", {"kind": "workbuddy_login"}
             )["operation_summary"]
             self.assertEqual(summary["auth_kind"], "workbuddy_login")
             self.assertEqual(summary["auth_status"], "signed_in")
+            self.assertEqual([("models", "workbuddy"), ("provider_status", "workbuddy")], runtime.calls)
 
             provider = domain.snapshot()["providers"][0]
             self.assertEqual(provider["name"], "WorkBuddy")
@@ -773,15 +775,15 @@ class WorkBuddyProviderTests(unittest.TestCase):
         the account and the catalog on every visit, which is exactly the
         sequence that produced that message.
 
-        The two facts are separate: a read that learns the account (this create
-        stated no models, so nothing observed it) advances the *projection*
+        The two facts are separate: a read that learns the account after the
+        worker was unavailable during creation advances the *projection*
         revision, because the row it answers is memoized on that number -- the
         pane's 获取模型 depends on it, and a cached projection that omits the
         read keeps the button hidden forever.  A poll that re-answers the same
         account is not news, and no read claims a settings change.
         """
 
-        runtime = StubRuntime()
+        runtime = StubRuntime(available=False)
         directory, domain, config = self._domain(runtime)
         with directory:
             core = CoreStore(
@@ -794,7 +796,8 @@ class WorkBuddyProviderTests(unittest.TestCase):
             )
             revision = core.revision
             settings_floor = core._settings_advanced_at
-            # The pane's entry read learns the account the create never read.
+            self.assertEqual({}, domain.snapshot()["providers"][0]["auth_observed"])
+            runtime.available = True
             first = core.dispatch(
                 {"domain": "providers_models", "type": "workbuddy_status", "payload": {"refresh": True}},
                 expected_revision=revision,
@@ -897,7 +900,7 @@ class WorkBuddyProviderTests(unittest.TestCase):
         with directory:
             domain.dispatch("service_provider.add", {"kind": "workbuddy_login", "models": []})
             # The create is the one place that legitimately asks the worker.
-            self.assertTrue(runtime.calls)
+            self.assertEqual([("provider_status", "workbuddy")], runtime.calls)
             before = len(runtime.calls)
             for _ in range(3):
                 provider = domain.snapshot()["providers"][0]

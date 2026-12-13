@@ -6126,6 +6126,10 @@ class HookRoutingTests(HookTestCase):
     async def test_filter_deployments_keeps_a_reference_this_process_resolved(self) -> None:
         """The desktop side of the same rule: a published reference is a route."""
 
+        # A local account named wb can have an independent credit observation.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.set_env("LITELLM_CONFIG_FILE", str(Path(directory.name) / "config.yaml"))
         hooks, _ = load_hook_module()
         hook = hooks.YoungRouterHook()
         self.set_env("YOUNG_ROUTER_TEST_SET_BASE", "http://127.0.0.1:45870/v1")

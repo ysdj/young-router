@@ -61,6 +61,10 @@ _SCHEMA = (
     " at REAL NOT NULL"
     ")",
     "CREATE INDEX IF NOT EXISTS records_name_seq ON records(name, seq)",
+    "CREATE TABLE IF NOT EXISTS record_counts ("
+    " name TEXT PRIMARY KEY,"
+    " size INTEGER NOT NULL"
+    " ) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS record_imports ("
     " name TEXT PRIMARY KEY,"
     " imported_at REAL NOT NULL"
@@ -389,7 +393,7 @@ def _import_records(connection: sqlite3.Connection, path: Path | str, name: str,
         # unmarked so the next call tries again, instead of recording a history
         # that was never read as imported.
         return
-    if payload:
+    if payload and keep:
         # The tail may start mid-line; every complete line after it is a row.
         text = payload.decode("utf-8", "replace")
         lines = [line for line in text.splitlines() if line.strip()][-keep:]
@@ -403,6 +407,8 @@ def _import_records(connection: sqlite3.Connection, path: Path | str, name: str,
     connection.execute(
         "INSERT OR REPLACE INTO record_imports(name, imported_at) VALUES(?,?)", (name, now)
     )
+    if lines:
+        connection.execute("UPDATE record_counts SET size=size+? WHERE name=?", (len(lines), name))
 
 
 def append_record(path: Path | str, body: str, *, keep: int = DEFAULT_RECORD_RETENTION) -> int:
@@ -414,19 +420,31 @@ def append_record(path: Path | str, body: str, *, keep: int = DEFAULT_RECORD_RET
     """
 
     name = _name(path)
+    keep = max(0, int(keep))
     connection = _handle(path).connection()
     with _records_lock:
         connection.execute("BEGIN IMMEDIATE")
         try:
             _import_records(connection, path, name, keep)
+            count = connection.execute("SELECT size FROM record_counts WHERE name=?", (name,)).fetchone()
+            if count is None:
+                # Existing databases only need one full count per log.
+                count = connection.execute("SELECT COUNT(*) FROM records WHERE name=?", (name,)).fetchone()
             cursor = connection.execute(
                 "INSERT INTO records(name, body, at) VALUES(?,?,?)", (name, body.rstrip("\n"), time.time())
             )
             seq = int(cursor.lastrowid or 0)
+            size = count[0] + 1
+            if size > keep:
+                connection.execute(
+                    "DELETE FROM records WHERE name=? AND seq <= "
+                    "(SELECT seq FROM records WHERE name=? ORDER BY seq LIMIT 1 OFFSET ?)",
+                    (name, name, size - keep - 1),
+                )
             connection.execute(
-                "DELETE FROM records WHERE name=? AND seq <= "
-                "(SELECT MAX(seq) FROM records WHERE name=?) - ?",
-                (name, name, int(keep)),
+                "INSERT INTO record_counts(name, size) VALUES(?,?) "
+                "ON CONFLICT(name) DO UPDATE SET size=excluded.size",
+                (name, min(size, keep)),
             )
             connection.execute("COMMIT")
         except BaseException:

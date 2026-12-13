@@ -146,6 +146,45 @@ class RuntimeStoreTests(unittest.TestCase):
         bodies = [json.loads(body)["request_id"] for body in runtime_store.read_records(log, limit=10)]
         self.assertEqual(["first", "second"], bodies)
 
+    def test_record_retention_keeps_the_newest_rows_of_each_log(self) -> None:
+        first = self.path.with_name("first.jsonl")
+        second = self.path.with_name("second.jsonl")
+        for index in range(5):
+            runtime_store.append_record(first, f"a{index}", keep=3)
+            runtime_store.append_record(second, f"b{index}", keep=2)
+
+        self.assertEqual(["a2", "a3", "a4"], runtime_store.read_records(first, limit=10))
+        self.assertEqual(["b3", "b4"], runtime_store.read_records(second, limit=10))
+
+    def test_record_retention_counts_existing_rows_and_accepts_a_smaller_limit(self) -> None:
+        log = self.path.with_name("existing.jsonl")
+        connection = runtime_store._handle(log).connection()
+        connection.executemany(
+            "INSERT INTO records(name, body, at) VALUES(?, ?, 0)",
+            [(log.name, f"old{index}") for index in range(6)],
+        )
+
+        runtime_store.append_record(log, "new", keep=4)
+        self.assertEqual(["old3", "old4", "old5", "new"], runtime_store.read_records(log, limit=10))
+        runtime_store.append_record(log, "last", keep=2)
+        self.assertEqual(["new", "last"], runtime_store.read_records(log, limit=10))
+
+    def test_concurrent_appends_count_only_rows_in_the_same_log(self) -> None:
+        logs = [self.path.with_name(f"log{index}.jsonl") for index in range(2)]
+        start = threading.Barrier(2)
+
+        def append(log: Path) -> None:
+            start.wait(timeout=5)
+            for index in range(10):
+                runtime_store.append_record(log, str(index), keep=4)
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            list(executor.map(append, logs))
+        for log in logs:
+            self.assertEqual(["6", "7", "8", "9"], runtime_store.read_records(log, limit=10))
+
     def test_a_store_that_cannot_be_reached_is_an_oserror(self) -> None:
         blocker = Path(self.directory.name) / "blocker"
         blocker.write_text("not a directory", encoding="utf-8")

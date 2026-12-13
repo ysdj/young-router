@@ -2910,6 +2910,7 @@ class CodexSettingsDomain:
         # actually answers on instead of the number the document already names.
         base_url, key = local_proxy_endpoint(self.runtime_config_path)
         self._local_api_base_url = base_url
+        self._local_api_key = key
         structured = self._draft.get("structured")
         structured = structured if isinstance(structured, Mapping) else {}
         active = str(structured.get("model_provider") or "").strip()
@@ -2933,23 +2934,14 @@ class CodexSettingsDomain:
         # an explicit ``false`` is the operator's own decision
         # (``codex_search_set``), and reviving it on every restart would undo
         # that.
-        search_missing = not isinstance(
-            next(
-                (
-                    item.get("supports_standalone_web_search")
-                    for item in structured.get("providers") or []
-                    if isinstance(item, Mapping)
-                    and str(item.get("id") or "").strip() == active
-                ),
-                None,
-            ),
-            bool,
-        )
-        # The built-in OpenAI provider has no editable table, so no row here
-        # can ever carry the opt-in; treating it as missing would rewrite the
-        # client on every restart.
-        if active == "openai":
-            search_missing = False
+        # A built-in client with a current endpoint needs no provider row.
+        # When its endpoint moves, inspect the row adoption actually selected
+        # so the first write also respects any previous search preference.
+        if endpoint_current and active == "openai":
+            return False
+        patch = self._active_provider_patch(base_url=base_url, key=key)
+        target = self._active_provider(patch, patch["model_provider"])
+        search_missing = not isinstance(target.get("supports_standalone_web_search"), bool)
         # ``web_search`` is the switch Codex actually reads, so an operator who
         # turned search off at the top level is just as decided as one who
         # wrote ``false`` on the row: leaving the opt-in absent cannot turn that
@@ -2958,21 +2950,13 @@ class CodexSettingsDomain:
             search_missing = False
         if endpoint_current and not search_missing:
             return False
-        patch = self._active_provider_patch(
-            base_url=base_url,
-            key=key,
-            standalone_web_search=True if search_missing else None,
-        )
         if search_missing:
+            target["supports_standalone_web_search"] = True
             patch["web_search"] = structured.get("web_search") or "live"
         written = self._sync(config_text, auth_text, patch)
-        if isinstance(self._draft.get("config_text"), str) and isinstance(self._draft.get("auth_text"), str):
-            staged = self._sync(str(self._draft["config_text"]), str(self._draft["auth_text"]), patch)
-        else:
-            staged = written
         self._write_documents(written)
         self._raw = copy.deepcopy(written)
-        self._draft = copy.deepcopy(staged)
+        self._draft = copy.deepcopy(written)
         self._baseline = (str(written.get("config_text", "")), str(written.get("auth_text", "{}\n")))
         self.revision += 1
         return True

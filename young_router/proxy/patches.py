@@ -2291,6 +2291,9 @@ def _install_generic_deployment_failover_patch() -> None:
                 )
                 if marker is None:
                     marker = _routing_module._selected_deployment_marker_from_box()
+                    response = _routing_module._wrap_response_with_selected_deployment_marker(
+                        response, marker
+                    )
                 _routing_module._merge_request_routing_state_into_selected_deployment_marker(
                     marker,
                     kwargs,
