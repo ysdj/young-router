@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -10613,7 +10612,7 @@ class ProvidersModelsDomain:
         providers = self._draft["providers"]
         provider_index = self._provider_index(data)
         original = providers[provider_index]
-        rate_edits: Iterable[object] = ()
+        rate_edits: Sequence[object] = ()
         if action in {"model_patch", "patch_model"}:
             rate_edits = (self._changes(data, "model"),)
         elif action in {"model_add_many", "add_models"} and isinstance(data.get("models"), list):
