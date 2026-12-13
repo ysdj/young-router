@@ -27,6 +27,7 @@ class ModelCatalogEdgeTests(unittest.TestCase):
         registry.record_for.return_value = mock.Mock(context_window=0)
         registry.search_tool_capability_for.return_value = None
         registry.route_model_ids.side_effect = lambda name: [name]
+        registry.route_responses_deployments.side_effect = lambda name: ((name, {}),)
         registry.states_image_generation.return_value = False
         registry.catalog_reasoning_for.return_value = ReasoningCapability(None, (), None)
         original = copy.deepcopy

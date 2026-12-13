@@ -950,7 +950,6 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'isProbeSurface(nextSurface)',
             'dispatchModelPick("model.add_many", {',
             'const apiKeyID = stringValue(summary.slot_id);',
-            'models: picked.map((upstreamModel) => ({ name: upstreamModel, upstream_model: upstreamModel, imported: true, imported_name_case: nameCase, api_key_name: apiKeyName, ...(apiKeyID ? { provider_key_id: apiKeyID } : {}), enabled: true, order: 0 }))',
             '<ProtocolPicker providerId={providerId}',
             'function ProtocolPicker(',
             'const mode = stringValue(model.upstream_protocol_mode, "fallback");',
@@ -2593,7 +2592,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # ＋ creates the row enabled, so the user does not have to enable what
         # they just made; the placeholder name is what the pane marks.
         self.assert_ui_has('model: { name, upstream_model: name, enabled: true, order: 0, ...(inheritedKey ?')
-        self.assert_ui_has('models: picked.map((upstreamModel) => ({ name: upstreamModel, upstream_model: upstreamModel, imported: true, imported_name_case: nameCase, api_key_name: apiKeyName, ...(apiKeyID ? { provider_key_id: apiKeyID } : {}), enabled: true, order: 0 }))')
+        self.assertRegex(self.ui, r'models: picked\.map\(\(upstreamModel\) => \(\{[^;]+enabled: true,\s*order: 0,')
         self.assert_ui_has('value={String(displayedOrder)}')
         self.assert_ui_has('label={translate("providers.order")}')
         self.assert_ui_has('label={translate("providers.followMultiplier")}')
@@ -2876,7 +2875,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
 
         self.assert_ui_has('.map((name) => ({ name, upstream_model: name, imported: true, imported_name_case: importNameCase })),')
         self.assert_ui_has('.map(({ name, upstream_model }) => ({ name, upstream_model })),')
-        self.assert_ui_has('models: picked.map((upstreamModel) => ({ name: upstreamModel, upstream_model: upstreamModel, imported: true, imported_name_case: nameCase,')
+        self.assertRegex(self.ui, r'models: picked\.map\(\(upstreamModel\) => \(\{\s*name: upstreamModel,\s*upstream_model: upstreamModel,\s*imported: true,\s*imported_name_case: nameCase,')
         domain = (ROOT / "young_router/core/domains/providers_models.py").read_text(encoding="utf-8")
         self.assertIn('if explicit_bool(model.pop("imported", None)):', domain)
         self.assertIn('name_case=model.pop("imported_name_case", "lower"),', domain)

@@ -28,13 +28,23 @@ class AccountRosterTests(unittest.TestCase):
         domain = self.make()
         answer = mock.MagicMock()
         answer.__enter__.return_value.status = 200
-        answer.__enter__.return_value.read.return_value = json.dumps({"models": [{"slug": "gpt-5.4"}, {"slug": "gpt-5.1"}]}).encode()
+        budget = {"instructions": "Verify the result.", "deadline_template": "Finish by {{ deadline }}.", "budget_seconds": 3600}
+        answer.__enter__.return_value.read.return_value = json.dumps({"models": [
+            {"slug": "gpt-5.4"},
+            {"slug": "gpt-5.1", "supported_reasoning_levels": [{"effort": "high"}]},
+            {"slug": "new-upstream", "supported_reasoning_levels": [{"effort": "persistent"}],
+             "model_messages": {"persistent_turn_budget": budget}},
+        ]}).encode()
         opener = mock.MagicMock()
         opener.open.return_value = answer
         with mock.patch.object(pm, "isolated_http_opener", return_value=opener):
             out = domain.dispatch("providers.fetch_models", {"provider_id": "OpenAI", "account_ref": "provider-auth-x"})
         summary = out["operation_summary"]
-        self.assertEqual(["gpt-5.4", "gpt-5.1"], summary["models"])
+        self.assertEqual(["gpt-5.4", "gpt-5.1", "new-upstream"], summary["models"])
+        self.assertEqual({
+            "gpt-5.1": {"supports_codex_persistent_mode": False},
+            "new-upstream": {"supports_codex_persistent_mode": True, "codex_persistent_turn_budget": budget},
+        }, summary["model_capabilities"])
         self.assertEqual("provider-auth-x", summary["account_ref"])
         sent = opener.open.call_args.args[0]
         # The roster endpoint refuses a caller that does not name its client.

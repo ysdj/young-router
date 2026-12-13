@@ -423,7 +423,7 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertNotIn("base_instructions", unpinned)
 
     def test_only_the_message_family_the_client_cannot_default_is_carried(self) -> None:
-        """Everything else in ``model_messages`` has a bundled fallback."""
+        """A regular model only needs the base template from its profile."""
 
         native = [
             {
@@ -444,6 +444,134 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual(
             {"instructions_template": "Client prompt"}, model["model_messages"]
         )
+
+    def test_persistent_mode_follows_a_routes_upstream_and_carries_its_native_budget(self) -> None:
+        budget = {
+            "instructions": "Verify the result before finishing.",
+            "deadline_template": "Finish by {{ deadline }}.",
+            "budget_seconds": 86400,
+            "refresh_interval_seconds": 43200,
+        }
+        preset = {"effort": "persistent", "description": "Keep working on long-running tasks"}
+        astra = {
+            "slug": "gpt-6.3-astra",
+            "supported_reasoning_levels": [{"effort": "low"}, preset],
+            "default_reasoning_level": "low",
+            "model_messages": {
+                "instructions_template": "Astra instructions",
+                "persistent_instructions": "Use the running client's own instructions.",
+                "persistent_turn_budget": budget,
+            },
+        }
+        base = {
+            "slug": "gpt-6.2-sol",
+            "model_messages": {"instructions_template": "Pinned instructions"},
+            "supported_reasoning_levels": [{"effort": "ultra"}],
+        }
+
+        def route(name: str, upstream: str, surface: str = "openai/responses") -> str:
+            return (
+                f"  - model_name: {name}\n"
+                f"    litellm_params: {{model: {upstream}}}\n"
+                f"    model_info: {{upstream_url_surface: {surface}, upstream_protocol_mode: fixed}}\n"
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / "config.yaml"
+            runtime.write_text(
+                "model_list:\n"
+                + route("My Agent", "openai/gpt-6.3-astra")
+                + route("My Agent", "chatgpt/gpt-6.3-astra")
+                + route("my agent", "openai/gpt-6.2-sol")
+                + route("mixed", "openai/gpt-6.3-astra")
+                + route("mixed", "openai/gpt-6.2-sol")
+                + route("chat-only", "openai/gpt-6.3-astra", "openai/chat")
+                + route("gpt-6.3-astra", "openai/gpt-6.2-sol")
+                + route("cloud-other", "vertex_ai/gpt-6.3-astra"),
+                encoding="utf-8",
+            )
+            registry = ModelContextRegistry(runtime_config_path=runtime, refresh_enabled=False)
+            with mock.patch("litellm.model_cost", {}):
+                models = catalog_payload(
+                    registry.public_names(), registry=registry, native_models=[astra, base],
+                    base_slug="gpt-6.2-sol",
+                )["models"]
+
+        alias, *other_models = models
+        self.assertEqual("My Agent", alias["slug"])
+        self.assertIn(preset, alias["supported_reasoning_levels"])
+        self.assertNotEqual("persistent", alias["default_reasoning_level"])
+        self.assertEqual(
+            {"instructions_template": "Pinned instructions", "persistent_turn_budget": budget},
+            alias["model_messages"],
+        )
+        for model in other_models:
+            with self.subTest(slug=model["slug"]):
+                self.assertNotIn("persistent", [level["effort"] for level in model["supported_reasoning_levels"]])
+                self.assertNotIn("persistent_turn_budget", model["model_messages"])
+
+    def test_persistent_mode_uses_what_each_responses_deployment_declares(self) -> None:
+        budget = {
+            "instructions": "Verify the result.",
+            "deadline_template": "Finish by {{ deadline }}.",
+            "budget_seconds": 3600,
+        }
+        preset = {"effort": "persistent", "description": "Persistent mode"}
+        native = {
+            "slug": "native-upstream",
+            "supported_reasoning_levels": [preset, {"effort": "high"}, {"effort": "ultra"}],
+            "model_messages": {
+                "instructions_template": "Native instructions",
+                "persistent_turn_budget": {**budget, "budget_seconds": 86400},
+            },
+        }
+        on = {"supports_codex_persistent_mode": True, "codex_persistent_turn_budget": budget}
+        off = {"supports_codex_persistent_mode": False}
+        no_budget = {"supports_codex_persistent_mode": True}
+        malformed = {**on, "codex_persistent_turn_budget": {**budget, "budget_seconds": True}}
+
+        def route(name: str, upstream: str, info: dict, wire: str = "openai/responses") -> dict:
+            return {
+                "model_name": name,
+                "litellm_params": {"model": f"openai/{upstream}"},
+                "model_info": {"upstream_url_surface": wire, **info},
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(json.dumps({"model_list": [
+                route("New Alias", "new-upstream", on),
+                route("new alias", "new-upstream", {}),
+                route("agree", "new-upstream", on),
+                route("agree", "different-upstream", on),
+                route("by-credential", "new-upstream", on),
+                route("by-credential", "new-upstream", {}),
+                route("different-budgets", "new-upstream", on),
+                route("different-budgets", "native-upstream", {}),
+                route("native-upstream", "native-upstream", off),
+                route("no-budget", "new-upstream", no_budget),
+                route("malformed-budget", "new-upstream", malformed),
+                route("chat-only", "new-upstream", on, "openai/chat"),
+            ]}), encoding="utf-8")
+            registry = ModelContextRegistry(runtime_config_path=path, refresh_enabled=False)
+            models = {
+                model["slug"]: model for model in catalog_payload(
+                    registry.public_names(), registry=registry, native_models=[native]
+                )["models"]
+            }
+
+        for name in ("New Alias", "agree", "different-budgets", "no-budget", "malformed-budget"):
+            with self.subTest(name=name):
+                model = models[name]
+                efforts = [row["effort"] for row in model["supported_reasoning_levels"]]
+                self.assertIn("persistent", efforts)
+                self.assertNotEqual("persistent", model.get("default_reasoning_level"))
+                self.assertEqual(budget if name in ("New Alias", "agree") else None,
+                                 model["model_messages"].get("persistent_turn_budget"))
+        for name in ("new alias", "by-credential", "native-upstream", "chat-only"):
+            with self.subTest(name=name):
+                self.assertNotIn("persistent", [row["effort"] for row in models[name]["supported_reasoning_levels"]])
+                self.assertNotIn("persistent_turn_budget", models[name]["model_messages"])
 
     def test_the_legacy_instruction_mirror_is_never_written(self) -> None:
         """Nothing this app writes needs the deprecated top-level field."""

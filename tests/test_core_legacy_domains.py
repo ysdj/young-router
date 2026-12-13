@@ -1382,6 +1382,55 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             )
             self.assertEqual({}, reloaded_models["unmarked"]["model_info_extra"])
 
+    def test_imported_persistent_capability_is_saved_for_the_listed_deployment(self) -> None:
+        budget = {"instructions": "Verify the result.", "deadline_template": "Finish by {{ deadline }}.", "budget_seconds": 3600}
+        data = {"data": [
+            {"id": "new-upstream", "supported_reasoning_levels": [{"effort": "persistent"}],
+             "model_messages": {"persistent_turn_budget": budget}},
+            {"id": "gpt-native", "model_info": {"supports_codex_persistent_mode": False}},
+            {"id": "undeclared", "supported_efforts": ["high", "ultra"], "reasoning": True},
+        ]}
+        answer = mock.MagicMock()
+        answer.__enter__.return_value.status = 200
+        answer.__enter__.return_value.read.return_value = json.dumps(data).encode()
+        opener = mock.MagicMock()
+        opener.open.return_value = answer
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(textwrap.dedent(PROVIDER_CONFIG).lstrip(), encoding="utf-8")
+            domain = ProvidersModelsDomain(path)
+            with mock.patch("young_router.core.domains.providers_models.isolated_http_opener", return_value=opener):
+                summary = domain.dispatch("providers.fetch_models", {
+                    "provider_id": "primary", "api_key_name": "default",
+                })["operation_summary"]
+            capabilities = summary["model_capabilities"]
+            self.assertEqual({
+                "new-upstream": {"supports_codex_persistent_mode": True, "codex_persistent_turn_budget": budget},
+                "gpt-native": {"supports_codex_persistent_mode": False},
+            }, capabilities)
+            domain.dispatch("model.add_many", {"provider_id": "primary", "models": [
+                {"name": "New alias", "upstream_model": "new-upstream", "api_key_name": "default",
+                 **capabilities["new-upstream"]},
+            ]})
+            domain.apply()
+
+            def saved_info() -> dict:
+                return next(row["model_info"] for row in yaml.safe_load(path.read_text())["model_list"]
+                            if row["model_name"] == "New alias")
+
+            self.assertEqual(budget, saved_info()["codex_persistent_turn_budget"])
+            self.assertIs(True, saved_info()["supports_codex_persistent_mode"])
+            self.assertEqual("openai/responses", saved_info()["upstream_url_surface"])
+            self.assertEqual("fixed", saved_info()["upstream_protocol_mode"])
+
+            # Retargeting keeps the public name, but the new upstream did not make the declaration.
+            domain = ProvidersModelsDomain(path)
+            domain.dispatch("model.patch", {"provider_id": "primary", "model_id": "New alias",
+                                             "changes": {"upstream_model": "undeclared"}})
+            domain.apply()
+            self.assertNotIn("supports_codex_persistent_mode", saved_info())
+            self.assertNotIn("codex_persistent_turn_budget", saved_info())
+
     def test_fetch_models_uses_only_the_requested_named_api_key(self) -> None:
         requests: list[str] = []
 

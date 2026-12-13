@@ -786,6 +786,33 @@ class ServedRouteTests(unittest.TestCase):
             self.assertEqual(503, status)
             self.assertNotIn("models", json.loads(body))
 
+    def test_a_same_name_route_change_refreshes_the_persistent_option(self) -> None:
+        native = {
+            "slug": "gpt-6.3-astra",
+            "supported_reasoning_levels": [{"effort": "persistent", "description": "Keep working"}],
+            "model_messages": {"instructions_template": "Client prompt"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, domain = self._core(root)
+            self._expose(domain, ["public-a"])
+            domain._keep_served_catalog_current()
+            config = root / "config.yaml"
+            config.write_text(CONFIG.replace("openai/upstream-a", "openai/gpt-6.3-astra"), encoding="utf-8")
+            with mock.patch.object(domain, "_catalog_native_models", return_value=[native]):
+                domain._keep_served_catalog_current()
+                status, body = core.codex_catalog_response()
+                self.assertEqual(200, status)
+                [model] = json.loads(body)["models"]
+                self.assertIn("persistent", [level["effort"] for level in model["supported_reasoning_levels"]])
+
+                config.write_text(CONFIG, encoding="utf-8")
+                domain._keep_served_catalog_current()
+                status, body = core.codex_catalog_response()
+                self.assertEqual(200, status)
+                [model] = json.loads(body)["models"]
+                self.assertNotIn("persistent", [level["effort"] for level in model["supported_reasoning_levels"]])
+
     def test_the_route_requires_the_router_key(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -922,9 +949,23 @@ class ServedCatalogBodyTests(unittest.TestCase):
 
     def test_an_oversized_catalog_drops_the_prompt_text_before_the_client_sees_it(self) -> None:
         filler = "x" * (600 * 1024)
+        budget = {
+            "instructions": "Check your result.",
+            "deadline_template": "Finish by {{ deadline }}.",
+            "budget_seconds": 86400,
+            "refresh_interval_seconds": 43200,
+        }
         payload = {
             "models": [
-                {"slug": "a", "base_instructions": filler, "model_messages": {"x": filler}},
+                {
+                    "slug": "a",
+                    "base_instructions": filler,
+                    "supported_reasoning_levels": [{"effort": "persistent"}],
+                    "model_messages": {
+                        "instructions_template": filler,
+                        "persistent_turn_budget": budget,
+                    },
+                },
                 {"slug": "b", "base_instructions": filler, "model_messages": {"x": filler}},
             ]
         }
@@ -934,7 +975,8 @@ class ServedCatalogBodyTests(unittest.TestCase):
         document = json.loads(body)
         self.assertEqual(["a", "b"], [model["slug"] for model in document["models"]])
         self.assertNotIn("base_instructions", document["models"][0])
-        self.assertNotIn("model_messages", document["models"][0])
+        self.assertEqual({"persistent_turn_budget": budget}, document["models"][0]["model_messages"])
+        self.assertNotIn("model_messages", document["models"][1])
 
 
 class ForwardedPrefixTests(unittest.TestCase):

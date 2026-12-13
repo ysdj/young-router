@@ -63,6 +63,11 @@ from ...values import int_or_none as _int_or_none
 from ...api_base import api_base_for_surface, infer_api_surface, isolated_http_opener, normalize_configured_api_base, service_root
 from ..entity_ops import EntityOp, index_entities
 from .. import account_credits
+from ..codex_persistent import (
+    CODEX_PERSISTENT_TURN_BUDGET,
+    SUPPORTS_CODEX_PERSISTENT_MODE,
+    codex_persistent_declaration,
+)
 from ..oplog import note
 from ..security import (
     REDACT_TEXT,
@@ -474,6 +479,7 @@ class ProvidersModelsDomain:
             "api_key",
             "api_key_name",
             "provider_key_id",
+            "account_ref",
             "upstream_url_surface",
             "upstream_protocol_mode",
         }
@@ -854,6 +860,30 @@ class ProvidersModelsDomain:
 
         self._probe_overlay.pop(str(provider.get("name", "")).strip(), None)
 
+    @staticmethod
+    def _forget_codex_persistent(model: dict[str, Any]) -> None:
+        """A declaration belongs to the upstream and credential of this deployment."""
+
+        extra = model.get("model_info_extra")
+        if not isinstance(extra, Mapping):
+            return
+        if SUPPORTS_CODEX_PERSISTENT_MODE in extra or CODEX_PERSISTENT_TURN_BUDGET in extra:
+            model["model_info_extra"] = {
+                key: value for key, value in extra.items()
+                if key not in (SUPPORTS_CODEX_PERSISTENT_MODE, CODEX_PERSISTENT_TURN_BUDGET)
+            }
+
+    def _forget_provider_codex_persistent(
+        self, provider: Mapping[str, Any], *, key_id: str = "",
+    ) -> None:
+        for model in provider.get("models", ()):
+            if isinstance(model, dict):
+                if key_id:
+                    selected = self._model_provider_key(provider, model)
+                    if selected is None or selected["id"] != key_id:
+                        continue
+                self._forget_codex_persistent(model)
+
     def _forget_key_probe_results(self, provider: Mapping[str, Any], key: Mapping[str, Any]) -> None:
         """Drop the results of the routes that answer with one provider key.
 
@@ -895,6 +925,8 @@ class ProvidersModelsDomain:
     def _default_upstream_surface(
         provider: Mapping[str, Any],
         model: Mapping[str, Any],
+        *,
+        codex_persistent: bool = False,
     ) -> str:
         """The surface a route is given when it states none of its own.
 
@@ -918,6 +950,8 @@ class ProvidersModelsDomain:
         )
         if base_surface:
             return base_surface
+        if codex_persistent:
+            return "openai/responses"
         return infer_upstream_fallback_surface(model.get("litellm_model"))
 
     @staticmethod
@@ -2062,6 +2096,7 @@ class ProvidersModelsDomain:
                 {
                     **cls._model_web_search_capabilities(item),
                     **cls._model_responses_compaction_capabilities(item),
+                    **cls._model_codex_persistent_capabilities(item),
                 }
                 if isinstance(item, Mapping)
                 else {}
@@ -2090,6 +2125,17 @@ class ProvidersModelsDomain:
         if data and not candidates:
             return None
         return candidates, capabilities, windows
+
+    @staticmethod
+    def _model_codex_persistent_capabilities(item: Mapping[str, Any]) -> dict[str, Any]:
+        declared = codex_persistent_declaration(item)
+        if declared:
+            return declared
+        for key in ("model_info", "capabilities"):
+            nested = item.get(key)
+            if isinstance(nested, Mapping) and (declared := codex_persistent_declaration(nested)):
+                return declared
+        return {}
 
     @classmethod
     def _model_listing_window(cls, item: Mapping[str, Any]) -> int | None:
@@ -2351,8 +2397,7 @@ class ProvidersModelsDomain:
         """List the models one signed-in ChatGPT account may serve.
 
         A ChatGPT login does not answer ``/v1/models`` with an API key; it
-        answers its own roster endpoint as that account.  The token stays in
-        Core, and only the names it lists reach the draft.
+        answers its own roster endpoint as that account.
         """
 
         summary: dict[str, Any] = {
@@ -2428,14 +2473,18 @@ class ProvidersModelsDomain:
             }
         entries = payload.get("models") if isinstance(payload, Mapping) else None
         names: list[str] = []
+        capabilities: dict[str, dict[str, Any]] = {}
         for entry in entries if isinstance(entries, list) else []:
             if not isinstance(entry, Mapping):
                 continue
             for field in ("slug", "id", "model"):
                 value = entry.get(field)
                 if isinstance(value, str) and value.strip():
-                    if value.strip() not in names:
-                        names.append(value.strip())
+                    name = value.strip()
+                    if name not in names:
+                        names.append(name)
+                    if declared := codex_persistent_declaration(entry, codex_roster=True):
+                        capabilities.setdefault(name, declared)
                     break
         return {
             **summary,
@@ -2443,6 +2492,7 @@ class ProvidersModelsDomain:
             "detail": "Account model list fetched" if names else "This account lists no models",
             "models": names,
             "model_count": len(names),
+            **({"model_capabilities": capabilities} if capabilities else {}),
         }
 
     def _fetch_pending_provider_models(self, pending: Mapping[str, Any]) -> dict[str, Any]:
@@ -7513,6 +7563,8 @@ class ProvidersModelsDomain:
         # nobody added its name to a predicate.
         if self._key_slot_is_managed(keys[key_index].get("value")):
             raise DomainError("Provider key is owned by this deployment")
+        if value != keys[key_index]["value"]:
+            self._forget_provider_codex_persistent(provider, key_id=keys[key_index].get("id", ""))
         keys[key_index]["value"] = value
         self._forget_key_probe_results(provider, keys[key_index])
         self._sync_primary_api_key(provider, keys)
@@ -7576,6 +7628,8 @@ class ProvidersModelsDomain:
         # Station origins omit a trailing /v1 API path. Preserve that API
         # surface while replacing an old www spelling with the station value.
         provider["api_base"] = next_base
+        if next_base != current_base or current_source.get("station_id") != station_id:
+            self._forget_provider_codex_persistent(provider)
         self._cosmetic_binding = (
             str(provider["name"]) == current_name
             and str(provider["api_base"]) == current_base
@@ -7617,6 +7671,8 @@ class ProvidersModelsDomain:
             parsed = urlsplit(current_base if "://" in current_base else f"https://{current_base}")
             has_v1 = parsed.path.rstrip("/").lower().endswith("/v1")
             provider["api_base"] = f"{origin}/v1" if has_v1 else origin
+            if provider["api_base"] != current_base or target_id != source_id:
+                self._forget_provider_codex_persistent(provider)
             if target_name:
                 provider["name"] = target_name
             self._set_provider_source(provider, {"kind": "relay", "station_id": target_id})
@@ -8156,8 +8212,10 @@ class ProvidersModelsDomain:
                 if keys and isinstance(keys[0], Mapping):
                     # The credential the probed routes answered with is gone.
                     self._forget_key_probe_results(provider, keys[0])
+                    self._forget_provider_codex_persistent(provider, key_id=str(keys[0].get("id", "")))
                 else:
                     self._forget_provider_probe_results(provider)
+                    self._forget_provider_codex_persistent(provider)
             if "name" in changes and self._provider_name_exists(
                 providers, changes["name"], exclude_index=index
             ):
@@ -8189,6 +8247,8 @@ class ProvidersModelsDomain:
                 # Every route of this provider was probed against the old
                 # address; a moved URL is a different route.
                 self._forget_provider_probe_results(provider)
+                if self._provider_api_base(provider) != self._provider_api_base(providers[index]):
+                    self._forget_provider_codex_persistent(provider)
             if "api_keys" in changes:
                 normalized_keys = self._provider_api_keys(provider)
                 self._sync_primary_api_key(provider, normalized_keys)
@@ -8198,9 +8258,13 @@ class ProvidersModelsDomain:
                     for model in models:
                         if not isinstance(model, dict):
                             continue
+                        previous_key = self._model_provider_key(providers[index], model)
                         key = keys_by_name.get(str(model.get("api_key_name", "")).strip())
                         if key is not None:
                             model["provider_key_id"] = key["id"]
+                        next_key = self._model_provider_key(provider, model)
+                        if previous_key != next_key:
+                            self._forget_codex_persistent(model)
             providers[index] = provider
             return
         if action in {"provider_clear_key", "clear_provider_key"}:
@@ -8210,6 +8274,7 @@ class ProvidersModelsDomain:
                 raise DomainError("Provider keys are unavailable for account login")
             self._sync_primary_api_key(provider, [])
             self._forget_provider_probe_results(provider)
+            self._forget_provider_codex_persistent(provider)
             providers[index] = provider
             return
         if action in {"provider_move", "move_provider"}:
@@ -8383,6 +8448,7 @@ class ProvidersModelsDomain:
                 continue
             if str(model.get("account_ref", "")).strip() != credential_ref:
                 continue
+            self._forget_codex_persistent(model)
             if fallback:
                 model["account_ref"] = fallback
             else:
@@ -8757,8 +8823,21 @@ class ProvidersModelsDomain:
             model["catalog_mode"] = "independent"
         if "order_mode" not in model:
             model["order_mode"] = "manual"
+        # A listing's Codex declaration belongs to the deployment the user is
+        # importing, not to every model with the same name.
+        persistent = codex_persistent_declaration(model)
+        if persistent:
+            extra = _copy_mapping(model.get("model_info_extra", {}), "model info")
+            extra.pop(CODEX_PERSISTENT_TURN_BUDGET, None)
+            extra.update(persistent)
+            model["model_info_extra"] = extra
+        for key in (SUPPORTS_CODEX_PERSISTENT_MODE, CODEX_PERSISTENT_TURN_BUDGET):
+            model.pop(key, None)
+        has_persistent_responses = persistent.get(SUPPORTS_CODEX_PERSISTENT_MODE) is True
         if not str(model.get("upstream_url_surface", "")).strip():
-            model["upstream_url_surface"] = self._default_upstream_surface(provider, model)
+            model["upstream_url_surface"] = self._default_upstream_surface(
+                provider, model, codex_persistent=has_persistent_responses,
+            )
         if not str(model.get("upstream_protocol_mode", "")).strip():
             # The mode follows the route's own surface when its provider states
             # none: an Anthropic-wire route starts pinned to the wire it serves,
@@ -8766,8 +8845,8 @@ class ProvidersModelsDomain:
             # shape and the fallback only pays that refused round trip first.
             account_surface, account_mode = self._account_route_defaults(provider)
             model["upstream_protocol_mode"] = (
-                account_mode
-                if account_surface
+                account_mode if account_surface
+                else "fixed" if has_persistent_responses and model["upstream_url_surface"] == "openai/responses"
                 else default_upstream_protocol_mode(
                     model.get("upstream_url_surface"),
                     model.get("litellm_model"),
@@ -8911,6 +8990,8 @@ class ProvidersModelsDomain:
         target_key = keys[self._provider_key_index(keys, target_key_id)]
         if target_key["source"].get("kind") != "relay":
             raise DomainError("The selected provider key is not linked to a relay")
+        if self._model_provider_key(provider, model) != target_key:
+            self._forget_codex_persistent(model)
         model.update(
             {
                 "api_key_name": target_key["name"],
@@ -10359,6 +10440,7 @@ class ProvidersModelsDomain:
                 if not isinstance(models, list):
                     models = []
                     target_provider["models"] = models
+                self._forget_codex_persistent(model)
                 order_mode = str(model.get("order_mode", "manual")).strip() or "manual"
                 if order_mode == "relay_multiplier":
                     # A rebind keeps the mode but requires the coordinator to
@@ -10644,6 +10726,7 @@ class ProvidersModelsDomain:
                 return
             model_index = self._model_index(provider, data)
             model = self._copy_model_for_edit(models.pop(model_index))
+            self._forget_codex_persistent(model)
             source_provider_name = str(provider.get("name", "")).strip()
             probe_key = self._probe_model_key(model)
             destination_provider = self._copy_provider_for_edit(providers[destination_index])
@@ -10745,7 +10828,7 @@ class ProvidersModelsDomain:
                 if isinstance(candidate, Mapping)
                 and str(candidate.get("deployment_id", "")).strip()
             }
-            # One route is one (public name, upstream, key) on its provider.  The
+            # One route is one (public name, upstream, credential) on its provider. The
             # picker a fetch opens lists the *catalog*, not the rows the provider
             # already carries, so picking a model that is already there appended
             # a second, identical deployment: two rows in the pane, two orders for
@@ -10754,11 +10837,12 @@ class ProvidersModelsDomain:
             # so it is skipped.  Two routes that differ in any of those three
             # fields are still separate routes (the same upstream on two keys, or
             # an alias for it).
-            def identity_of(candidate: Mapping[str, Any]) -> tuple[str, str, str]:
+            def identity_of(candidate: Mapping[str, Any]) -> tuple[str, str, str, str]:
                 return (
                     str(candidate.get("model_name", candidate.get("name", ""))).strip(),
                     str(candidate.get("litellm_model", "")).strip(),
                     str(candidate.get("provider_key_id", "")).strip(),
+                    self._model_account_ref(provider, candidate),
                 )
 
             existing_identities = {
@@ -10786,7 +10870,8 @@ class ProvidersModelsDomain:
                 }
         elif action in {"model_patch", "patch_model"}:
             index = self._model_index(provider, data)
-            model = self._copy_model_for_edit(models[index])
+            original_model = models[index]
+            model = self._copy_model_for_edit(original_model)
             previous_upstream_model = model.get("litellm_model")
             previous_fallback_surface = str(
                 model.get("upstream_url_surface", "")
@@ -10945,11 +11030,20 @@ class ProvidersModelsDomain:
                 model["litellm_model"] = self._canonical_upstream_model(
                     model.get("litellm_model"), model, provider
                 )
-            if self._PROBE_INPUT_KEYS.intersection(changes):
+            route_edited = bool(self._PROBE_INPUT_KEYS.intersection(changes))
+            if route_edited:
                 # A result measured on the old address, model, protocol, or key
                 # is not evidence for the route the user just made.
                 self._forget_probe_result(provider, model)
             self._normalize_model_binding(provider, model)
+            if route_edited and "model_info_extra" not in changes and (
+                display_upstream_model(previous_upstream_model) != display_upstream_model(model.get("litellm_model"))
+                or self._model_api_base(provider, original_model) != self._model_api_base(provider, model)
+                or self._model_provider_key(provider, original_model) != self._model_provider_key(provider, model)
+                or self._model_account_ref(provider, original_model) != self._model_account_ref(provider, model)
+                or original_model.get("api_key") != model.get("api_key")
+            ):
+                self._forget_codex_persistent(model)
             models[index] = model
         elif action in {"model_delete", "delete_model", "model_discard_added"}:
             if action == "model_discard_added":

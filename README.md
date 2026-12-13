@@ -44,6 +44,8 @@ Also included: route-trace HTML reports, online usage, and optional WebDAV confi
    - **Antigravity** → **External settings → Antigravity → Use Young Router API**, then reopen the app
    - **Anything OpenAI-compatible** → Base URL `http://127.0.0.1:12390/v1` (actual port in **General**), with your local gateway key
 
+In ChatGPT desktop, turn on **Settings → General → Persistent mode**, then choose ∞ beside the reasoning slider in Codex. Young Router checks each Responses deployment behind a public name. It recognizes the actual upstream's Codex profile and discovers new model IDs through the selected account or key's catalog when it advertises `supported_reasoning_levels` with `{"effort":"persistent"}`, or `supports_codex_persistent_mode: true`. Import the model with **Fetch models** to save the declaration on that deployment. For an existing route or a provider that only lists names, add `supports_codex_persistent_mode: true` to the route's `model_info` once the provider confirms Codex compatibility and set `upstream_url_surface: openai/responses`. An explicit `false` overrides a native match. A shared turn budget is published only when all of the deployments report the same budget; a new model never borrows Astra's budget from an unrelated profile.
+
 ## Installation
 
 Requirements: macOS 14+ (prebuilt Cask: Apple silicon); Windows via source build.
@@ -178,6 +180,8 @@ MIT License. See [LICENSE](./LICENSE).
    - **Claude** → **Claude 设置…** → **使用本机 API**
    - **Antigravity** → **外部 → Antigravity → 使用漾路由 API**，然后重新打开应用
    - **其他 OpenAI 兼容工具** → Base URL `http://127.0.0.1:12390/v1`（实际端口见**常规**），密钥使用本地网关密钥
+
+在 ChatGPT 桌面版的**设置 → 常规**打开**持续模式**，然后在 Codex 中选择模型并点击推理滑块旁的 ∞。漾路由按公开名背后的每条 Responses 线路检查：可继承实际上游的 Codex 原生档案，也可从当前账号或密钥的模型目录识别新模型。若目录的 `supported_reasoning_levels` 包含 `{"effort":"persistent"}`，或明确返回 `supports_codex_persistent_mode: true`，用**获取模型**导入即可保存该线路的声明。对现有线路或只返回名称的供应商，确认兼容 Codex 后，可在该线路的 `model_info` 设 `supports_codex_persistent_mode: true` 和 `upstream_url_surface: openai/responses`；显式 `false` 会覆盖原生档案。所有线路都确认支持才显示 ∞；只有它们声明的时限一致时才发布该时限。
 
 ## 安装
 

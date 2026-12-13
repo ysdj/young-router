@@ -570,11 +570,20 @@ class BrowserEditCostTests(_CorePageFixture):
 
     def _check_model_import(self, delivery_order: str) -> None:
         requested = []
+        budget = {
+            "instructions": "Verify your work.",
+            "deadline_template": "Finish by {{ deadline }}.",
+            "budget_seconds": 3600,
+        }
 
         class ModelCatalog(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 requested.append((self.path, self.headers.get("Authorization")))
-                body = b'{"object":"list","data":[{"id":"added-model"}]}'
+                body = json.dumps({"object": "list", "data": [{
+                    "id": "added-model",
+                    "supported_reasoning_levels": [{"effort": "persistent"}],
+                    "model_messages": {"persistent_turn_budget": budget},
+                }]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -595,10 +604,11 @@ class BrowserEditCostTests(_CorePageFixture):
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
         self.assertEqual(requested, [("/v1/models", "Bearer sk-synthetic-second")])
         saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))["model_list"]
-        self.assertEqual(
-            ["sk-synthetic-second"],
-            [row["litellm_params"]["api_key"] for row in saved if row["model_name"] == "added-model"],
-        )
+        added, = (row for row in saved if row["model_name"] == "added-model")
+        self.assertEqual("sk-synthetic-second", added["litellm_params"]["api_key"])
+        self.assertIs(True, added["model_info"]["supports_codex_persistent_mode"])
+        self.assertEqual(budget, added["model_info"]["codex_persistent_turn_budget"])
+        self.assertEqual("openai/responses", added["model_info"]["upstream_url_surface"])
 
 
 class _CutDispatchProxy(BaseHTTPRequestHandler):

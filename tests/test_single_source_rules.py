@@ -132,6 +132,16 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"def _apply_codex_reasoning_levels\(",
         ),
         Producer(
+            "whether a public model can offer Codex Persistent mode",
+            ROOT / "young_router/core/model_catalog.py",
+            r"def codex_persistent_mode_for\(",
+        ),
+        Producer(
+            "the Codex Persistent mode declaration a model advertises",
+            ROOT / "young_router/core/codex_persistent.py",
+            r"def codex_persistent_declaration\(",
+        ),
+        Producer(
             "the closest supported reasoning level on a request",
             ROOT / "young_router/proxy/reasoning.py",
             r"def _clamp_reasoning_level\(",

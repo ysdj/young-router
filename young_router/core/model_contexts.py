@@ -26,7 +26,7 @@ import urllib.request
 from urllib.parse import urlparse
 
 from ..browser_identity import browser_request_headers
-from ..public_names import public_name_key
+from ..public_names import display_upstream_model, public_name_key
 from ..values import positive_int as _positive_int
 from .persistence import PersistenceError, atomic_write_json, read_json
 
@@ -1456,10 +1456,8 @@ class ModelContextRegistry:
     def cache_identity(self) -> tuple[object, ...]:
         """What a memo of this registry's answers must be invalidated on.
 
-        Records can arrive from three places -- the cache file, a refresh, and
-        the caller's own stated windows -- so the identity is the file's stat
-        plus the record count: a same-size rewrite still moves the count when a
-        model is added, and the object identity of the map moves on every load.
+        Catalog metadata depends on the route document as well as the context
+        records. A deployment can change under the same public model name.
         """
 
         identity: object = id(self._records)
@@ -1469,7 +1467,7 @@ class ModelContextRegistry:
                 identity = (identity, details.st_mtime_ns, details.st_size)
             except OSError:
                 pass
-        return (identity, len(self._records))
+        return (identity, len(self._records), self._route_config_identity())
 
     def __init__(
         self,
@@ -2023,16 +2021,7 @@ class ModelContextRegistry:
 
         if self.runtime_config_path is None:
             return {}
-        text: str | None = None
-        try:
-            details = self.runtime_config_path.stat()
-            key: tuple[int, int, int] | None = (
-                details.st_ino,
-                details.st_mtime_ns,
-                details.st_size,
-            )
-        except OSError:
-            key = None
+        key = self._route_config_identity()
         if key is not None and key == self._route_index_key:
             # The identity moved with the bytes: an inode, a nanosecond mtime
             # and a size that all match the copy this index was built from.  A
@@ -2041,8 +2030,7 @@ class ModelContextRegistry:
             return self._route_index_cache
         index: dict[str, list[dict[str, Any]]] = {}
         try:
-            if text is None:
-                text = self.runtime_config_path.read_text(encoding="utf-8")
+            text = self.runtime_config_path.read_text(encoding="utf-8")
             from ..config.schema import safe_load_yaml_text
 
             data = safe_load_yaml_text(text, self.runtime_config_path.name)
@@ -2060,6 +2048,15 @@ class ModelContextRegistry:
         self._route_index_key = key
         self._route_index_cache = index
         return index
+
+    def _route_config_identity(self) -> tuple[int, int, int] | None:
+        if self.runtime_config_path is None:
+            return None
+        try:
+            details = self.runtime_config_path.stat()
+        except OSError:
+            return None
+        return details.st_ino, details.st_mtime_ns, details.st_size
 
     def public_names(self) -> list[str]:
         """The public model names this registry's route document declares.
@@ -2153,6 +2150,34 @@ class ModelContextRegistry:
         """
 
         return self._load_route_model_ids(public_name)
+
+    def route_responses_deployments(
+        self, public_name: str,
+    ) -> tuple[tuple[str, Mapping[str, Any]], ...] | None:
+        """Return each upstream id and its metadata when all routes use Responses.
+
+        An empty tuple means the group has an incompatible deployment. None
+        means there is no configured group for this name.
+        """
+
+        from ..config.schema import UPSTREAM_URL_SURFACE_KEY, infer_upstream_fallback_surface
+
+        deployments = self._load_route_deployments(public_name)
+        if not deployments:
+            return None
+        resolved: list[tuple[str, Mapping[str, Any]]] = []
+        for deployment in deployments:
+            model_id = self._deployment_model_id(deployment)
+            info = deployment.get("model_info")
+            info = info if isinstance(info, Mapping) else {}
+            surface = info.get(UPSTREAM_URL_SURFACE_KEY) or infer_upstream_fallback_surface(model_id)
+            supported = info.get("supported_upstream_url_surfaces")
+            if not model_id or surface != "openai/responses" or (
+                isinstance(supported, list) and supported and "openai/responses" not in supported
+            ):
+                return ()
+            resolved.append((display_upstream_model(model_id), info))
+        return tuple(resolved)
 
     @staticmethod
     def _deployment_model_id(deployment: Mapping[str, Any]) -> str:

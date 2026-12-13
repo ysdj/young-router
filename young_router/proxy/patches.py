@@ -4454,6 +4454,13 @@ def _install_codex_catalog_reasoning_patch() -> None:
     try:
         from litellm.proxy.common_utils import codex_model_catalog
         from litellm.proxy.common_utils.codex_model_translation import codex_reasoning_levels
+        from litellm.proxy.common_utils.codex_version import codex_version_at_least
+        from ..core.model_catalog import (
+            PERSISTENT_EFFORT,
+            PERSISTENT_TURN_BUDGET_FIELD,
+            apply_codex_persistent_preset,
+            codex_persistent_mode_for,
+        )
     except Exception:
         return
 
@@ -4496,6 +4503,44 @@ def _install_codex_catalog_reasoning_patch() -> None:
     setattr(patched_codex_fallback_entry, _CODEX_CATALOG_REASONING_PATCH_ATTR, True)
     setattr(patched_codex_fallback_entry, "_original_codex_fallback_entry", original_entry)
     codex_model_catalog.codex_fallback_entry = patched_codex_fallback_entry
+
+    original_entry_for_row = codex_model_catalog._entry
+
+    def patched_entry_for_row(index, row, stock, served, instructions, alias_defaults, client_version):
+        entry = original_entry_for_row(index, row, stock, served, instructions, alias_defaults, client_version)
+
+        def native_profile(slug: str) -> dict[str, Any] | None:
+            candidate = stock.get(slug)
+            if candidate is None or not any(
+                level.effort == PERSISTENT_EFFORT for level in candidate.supported_reasoning_levels
+            ):
+                return None
+            if not codex_model_catalog._readable_by(candidate, client_version):
+                return None
+            return candidate.model_dump(mode="json", exclude_unset=True)
+
+        # Before 0.154, the client didn't map Persistent to the Responses mode.
+        mode = (
+            codex_persistent_mode_for(row.id, _reasoning_module._reasoning_registry(), native_profile)
+            if codex_version_at_least(client_version, "0.154.0") else None
+        )
+        if mode is None and not any(
+            level.effort == PERSISTENT_EFFORT for level in entry.supported_reasoning_levels
+        ):
+            return entry
+        preset, budget = mode if mode is not None else (None, None)
+        model = entry.model_dump(mode="json", exclude_unset=isinstance(entry, codex_model_catalog.CodexStockModel))
+        apply_codex_persistent_preset(model, preset)
+        messages = model.get("model_messages")
+        if isinstance(messages, dict):
+            messages.pop(PERSISTENT_TURN_BUDGET_FIELD, None)
+        if budget is not None:
+            model["model_messages"] = {**(messages or {}), PERSISTENT_TURN_BUDGET_FIELD: budget}
+        # The fallback entry's schema drops extra fields. The stock entry keeps
+        # model_messages and the other catalog fields understood by the client.
+        return codex_model_catalog.CodexStockModel.model_validate(model)
+
+    codex_model_catalog._entry = patched_entry_for_row
 
     original_can_drive = getattr(codex_model_catalog, "_codex_can_drive", None)
     if not callable(original_can_drive) or getattr(

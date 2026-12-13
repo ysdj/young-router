@@ -10,6 +10,17 @@ from pathlib import Path
 import threading
 from typing import Any, Final
 
+from ..public_names import public_name_key
+from .codex_persistent import (
+    CODEX_PERSISTENT_TURN_BUDGET,
+    PERSISTENT_DESCRIPTION,
+    PERSISTENT_EFFORT,
+    PERSISTENT_TURN_BUDGET_FIELD,
+    SUPPORTS_CODEX_PERSISTENT_MODE,
+    codex_persistent_declaration,
+    persistent_preset,
+    persistent_turn_budget,
+)
 from .model_contexts import ModelContextRegistry
 from .model_contexts import (
     SEARCH_TOOL_CAPABILITY_BRIDGE,
@@ -62,9 +73,7 @@ SERVED_CATALOG_ROUTE = "/codex/models"
 MAX_SERVED_CATALOG_BYTES = 1024 * 1024
 #: Room for JSON framing the byte count above is checked against.
 SERVED_CATALOG_RESERVE_BYTES = 8 * 1024
-#: Fields that make an entry large without making it selectable: the client's
-#: own prompt text.  Only a catalog that would otherwise exceed the bound is
-#: reduced to this shape, where the client falls back to its bundled text.
+#: Fields trimmed when a catalog exceeds the client's download limit.
 SERVED_CATALOG_OMIT_FIELDS = ("model_messages", "base_instructions")
 #: The deprecated top-level instruction field.  Clients from 0.163 on read
 #: ``model_messages.instructions_template``; ``ModelsResponse`` still accepts
@@ -103,7 +112,6 @@ CATALOG_DESCRIPTION = "Young Router exposed model"
 #: TOML.  ``auto`` is the value both clients treat as "show the thinking", while
 #: ``detailed``/``concise``/``raw`` stay the user's own choice.
 DEFAULT_REASONING_SUMMARY = "auto"
-
 _REASONING_DESCRIPTIONS = {
     "none": "No reasoning",
     "minimal": "Minimal reasoning for faster responses",
@@ -206,7 +214,7 @@ def _fallback_catalog_model(name: str, priority: int) -> dict[str, Any]:
 
 
 def _name_candidates(name: str) -> tuple[str, ...]:
-    normalized = name.strip().casefold()
+    normalized = public_name_key(name)
     if not normalized:
         return ()
     result = [normalized]
@@ -286,24 +294,20 @@ def _native_profiles_by_name(
         slug = raw_model.get("slug")
         if not isinstance(slug, str) or not slug.strip():
             continue
-        by_name.setdefault(slug.strip().casefold(), raw_model)
+        by_name.setdefault(public_name_key(slug), raw_model)
     return by_name
 
 
 def _native_profile_for_name(
     name: str,
     native_models: Sequence[Mapping[str, Any]],
+    native_profiles: Mapping[str, Mapping[str, Any]],
     base_slug: str | None = None,
-    native_profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Find an exact native profile, or an agent profile for a custom route."""
 
-    by_name = native_profiles
-    if by_name is None:
-        by_name = _native_profiles_by_name(native_models)
-
     for candidate in _name_candidates(name):
-        exact = by_name.get(candidate)
+        exact = native_profiles.get(candidate)
         if exact is not None:
             return copy.deepcopy(dict(exact)), True
 
@@ -312,9 +316,9 @@ def _native_profile_for_name(
     # the client's current highest-priority visible agent profile. Either way
     # the profile object is copied as supplied by the installed CLI: v1/v2/v3
     # and any future native fields pass through without a compatibility branch.
-    pinned = str(base_slug or "").strip().casefold()
+    pinned = public_name_key(base_slug)
     if pinned:
-        chosen = by_name.get(pinned)
+        chosen = native_profiles.get(pinned)
         if chosen is not None and profile_has_instructions(chosen):
             return copy.deepcopy(dict(chosen)), False
     selected = select_inherited_profile(native_models)
@@ -594,6 +598,66 @@ def _apply_own_reasoning_top(model: dict[str, Any]) -> None:
     model.pop("multi_agent_reasoning_effort", None)
 
 
+def codex_persistent_mode_for(
+    name: str,
+    registry: ModelContextRegistry,
+    native_profile: Callable[[str], Mapping[str, Any] | None],
+) -> tuple[dict[str, str], dict[str, Any] | None] | None:
+    """Offer Persistent only when every deployment of this name supports it."""
+
+    deployments = registry.route_responses_deployments(name)
+    if deployments is None:
+        deployments = ((public_name_key(name), {}),)
+    if not deployments:
+        return None
+    presets: list[dict[str, str]] = []
+    budgets: list[dict[str, Any] | None] = []
+    for upstream, model_info in deployments:
+        declaration = codex_persistent_declaration(model_info)
+        declared = declaration.get(SUPPORTS_CODEX_PERSISTENT_MODE)
+        if declared is False:
+            return None
+        profile = native_profile(upstream) or {}
+        preset = persistent_preset(profile)
+        if preset is None and declared is not True:
+            return None
+        if preset is not None:
+            presets.append(preset)
+        budget = declaration.get(CODEX_PERSISTENT_TURN_BUDGET)
+        if budget is None and preset is not None:
+            budget = persistent_turn_budget(profile)
+        budgets.append(budget)
+    if _route_is_generation_model(registry, name):
+        return None
+    preset = presets[0] if presets else {"effort": PERSISTENT_EFFORT, "description": PERSISTENT_DESCRIPTION}
+    # The budget belongs to the public turn, before the router picks a deployment.
+    # A deployment's own budget cannot stand in for a different or absent one.
+    return preset, budgets[0] if all(budget == budgets[0] for budget in budgets) else None
+
+
+def apply_codex_persistent_preset(model: dict[str, Any], preset: dict[str, str] | None) -> None:
+    """Update the mode without changing Ultra's fixed effort fallback."""
+
+    levels = model.get("supported_reasoning_levels") or []
+    fixed_levels = [level for level in levels if level.get("effort") != PERSISTENT_EFFORT]
+    if preset is None:
+        if len(fixed_levels) != len(levels):
+            model["supported_reasoning_levels"] = fixed_levels
+        if model.get("default_reasoning_level") == PERSISTENT_EFFORT:
+            model.pop("default_reasoning_level")
+        return
+    efforts = {level.get("effort") for level in fixed_levels}
+    # Without Max, Codex resolves unpinned Ultra to the last non-Ultra choice.
+    if "ultra" in efforts and "max" not in efforts and not model.get("multi_agent_reasoning_effort"):
+        position = 0
+    else:
+        position = next(
+            (index for index, level in enumerate(levels) if level.get("effort") == PERSISTENT_EFFORT),
+            len(fixed_levels),
+        )
+    model["supported_reasoning_levels"] = [*fixed_levels[:position], preset, *fixed_levels[position:]]
+
+
 def _apply_search_tool_capability(
     model: dict[str, Any],
     registry: ModelContextRegistry,
@@ -622,11 +686,11 @@ def _catalog_model(
     priority: int,
     registry: ModelContextRegistry,
     native_models: Sequence[Mapping[str, Any]],
+    native_profiles: Mapping[str, Mapping[str, Any]],
     base_slug: str | None = None,
-    native_profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     native_model, exact_native_match = _native_profile_for_name(
-        name, native_models, base_slug, native_profiles
+        name, native_models, native_profiles, base_slug
     )
     if native_model is None:
         # The native profile is an enhancement, not a second hard-coded model
@@ -686,7 +750,8 @@ def _catalog_model(
     # carries that mode alongside its own efforts. An image route states
     # only its disabled step whether or not it has a native namesake, because
     # the profile it inherited advertises thinking this route cannot do.
-    if _route_is_image_model(registry, name):
+    image_model = _route_is_image_model(registry, name)
+    if image_model:
         model["supported_reasoning_levels"] = [
             {
                 "effort": "none",
@@ -696,7 +761,10 @@ def _catalog_model(
         model["default_reasoning_level"] = "none"
     elif not exact_native_match:
         _apply_codex_reasoning_levels(model, registry.catalog_reasoning_for(name))
-    return model
+    persistent = codex_persistent_mode_for(name, registry, native_profiles.get) if not image_model else None
+    preset, budget = persistent if persistent is not None else (None, None)
+    apply_codex_persistent_preset(model, preset)
+    return _with_required_messages_only(model, budget)
 
 
 def catalog_payload(
@@ -716,16 +784,14 @@ def catalog_payload(
     # reproduces that order rather than inventing a second one.
     return {
         "models": [
-            _with_required_messages_only(
-                _without_duplicated_instructions(
-                        _catalog_model(
-                        name,
-                        index + 1,
-                        context_registry,
-                        resolved_native,
-                        base_slug,
-                        native_profiles,
-                    )
+            _without_duplicated_instructions(
+                _catalog_model(
+                    name,
+                    index + 1,
+                    context_registry,
+                    resolved_native,
+                    native_profiles,
+                    base_slug,
                 )
             )
             for index, name in enumerate(names)
@@ -733,31 +799,36 @@ def catalog_payload(
     }
 
 
-#: The one message family a catalog entry must state.
+#: The message field every catalog entry needs to render its base instructions.
 #:
 #: ``render_model_instructions`` reads only ``model_messages.instructions_template``
 #: and answers an *empty* system prompt when it is absent (it logs a warning and
-#: returns "").  Every other family -- approvals, permissions, collaboration
-#: modes, auto review, multi agent, persistent instructions, token budget,
-#: confirmation policies, apps, plugins -- resolves through
+#: returns ""). The persistent turn budget is also read only from the catalog.
+#: Other families such as approvals, permissions, and persistent instructions resolve through
 #: ``ResolvedMessage::new(catalog, bundled)`` or an ``unwrap_or`` default, so
 #: leaving it out hands the client its own version-matched text.  Carrying those
 #: 40 KB per entry only pins an older client's wording into every alias.
 REQUIRED_MESSAGE_FIELD = "instructions_template"
 
 
-def _with_required_messages_only(model: dict[str, Any]) -> dict[str, Any]:
-    """Keep the one message family the client cannot default."""
+def _with_required_messages_only(
+    model: dict[str, Any], persistent_budget: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Keep the template and an eligible model's budget, which has no bundled default."""
 
     messages = model.get("model_messages")
-    if not isinstance(messages, Mapping):
-        return model
-    template = messages.get(REQUIRED_MESSAGE_FIELD)
-    if not isinstance(template, str) or not template.strip():
-        # Nothing to keep and nothing to default: leave the entry as it came, so
-        # an intentional override (or a diagnostic) is not silently removed.
-        return model
-    model["model_messages"] = {REQUIRED_MESSAGE_FIELD: template}
+    template = messages.get(REQUIRED_MESSAGE_FIELD) if isinstance(messages, Mapping) else None
+    if isinstance(template, str) and template.strip():
+        required: dict[str, Any] = {REQUIRED_MESSAGE_FIELD: template}
+    elif isinstance(messages, Mapping):
+        # Keep the original message families when the profile has no base template.
+        required = {key: value for key, value in messages.items() if key != PERSISTENT_TURN_BUDGET_FIELD}
+    else:
+        required = {}
+    if persistent_budget is not None:
+        required[PERSISTENT_TURN_BUDGET_FIELD] = copy.deepcopy(dict(persistent_budget))
+    if required or isinstance(messages, Mapping):
+        model["model_messages"] = required
     return model
 
 
@@ -782,7 +853,7 @@ def _served_catalog_limits() -> int:
 
 
 def _slim_catalog_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Drop the fields that only carry the client's own prompt text."""
+    """Trim prompt text while keeping the native budget for Persistent mode."""
 
     models = payload.get("models")
     if not isinstance(models, Sequence) or isinstance(models, (str, bytes, bytearray)):
@@ -792,7 +863,10 @@ def _slim_catalog_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(model, Mapping):
             slimmed.append(model)
             continue
-        slimmed.append({key: value for key, value in model.items() if key not in SERVED_CATALOG_OMIT_FIELDS})
+        trimmed = {key: value for key, value in model.items() if key not in SERVED_CATALOG_OMIT_FIELDS}
+        if (budget := persistent_turn_budget(model)) is not None:
+            trimmed["model_messages"] = {PERSISTENT_TURN_BUDGET_FIELD: budget}
+        slimmed.append(trimmed)
     return {**payload, "models": slimmed}
 
 
@@ -802,11 +876,8 @@ def served_catalog_body(payload: Mapping[str, Any], *, pretty: bool = False) -> 
     Codex rejects an explicitly configured catalog response above 1 MiB and
     then holds no models at all, because an explicit catalog replaces its
     bundled list instead of falling back to it.  The full entries are served
-    while they fit; only a catalog that would be rejected loses
-    ``model_messages``/``base_instructions``, where Codex uses its own bundled
-    text.  A body that still does not fit is answered with ``b""`` so the
-    caller can refuse the request rather than publish something the client
-    will discard.
+    while they fit. For an oversized catalog, trim the base prompt text and
+    keep the budget for Persistent mode. Return ``b""`` if it still does not fit.
     """
 
     limit = _served_catalog_limits()

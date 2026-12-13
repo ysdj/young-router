@@ -5094,7 +5094,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // Kept apart from `laneRoutes`: that one is the availability split, this one
   // is the source, and a row has both.
   const [laneChannels, setLaneChannels] = useState<Record<string, string>>({});
-  const [fetchedModelCapabilities, setFetchedModelCapabilities] = useState<Record<string, UnknownRecord>>({});
+  const [fetchedModelCapabilities, setFetchedModelCapabilities] = useState<UnknownRecord>({});
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [manualModels, setManualModels] = useState<Array<{ id: string; name: string; upstream_model: string }>>([]);
   const [selectedManualModelIDs, setSelectedManualModelIDs] = useState<string[]>([]);
@@ -6079,12 +6079,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       }
       const candidates = [...new Set(stringList(summary.models).map((value) => value.trim()).filter(Boolean))];
       setFetchedModelCandidates(candidates);
-      const capabilityRecords: Record<string, UnknownRecord> = {};
-      for (const [modelID, value] of Object.entries(asRecord(summary.model_capabilities))) {
-        const capabilities = modelRecordCapabilityChanges(value);
-        if (Object.keys(capabilities).length > 0) capabilityRecords[modelID] = capabilities;
-      }
-      setFetchedModelCapabilities(capabilityRecords);
+      setFetchedModelCapabilities(asRecord(summary.model_capabilities));
       const available = new Set(candidates);
       setSelectedModels((current) => current.filter((model) => available.has(model)));
       setModelFetchState(candidates.length > 0 ? "ready" : "empty");
@@ -6115,6 +6110,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     const request = ++modelFetchRequest.current;
     modelFetchInFlight.current = true;
     setModelFetchState("loading");
+    setFetchedModelCapabilities({});
     try {
       const next = await stageWithOutcome("providers.fetch_models", { provider_id: providerID, account_ref: officialAccountRef }, "providers_models", true);
       if (request !== modelFetchRequest.current) return;
@@ -6130,6 +6126,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // never re-ticks what the user removed.
       const firstListing = fetchedModelCandidates.length === 0;
       setFetchedModelCandidates(candidates);
+      setFetchedModelCapabilities(asRecord(summary.model_capabilities));
       setSelectedModels((current) => firstListing ? candidates : current.filter((name) => candidates.includes(name)));
       setModelFetchState(candidates.length > 0 ? "ready" : "empty");
     } catch {
@@ -6907,6 +6904,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
             enabled: true,
             order: 0,
             account_ref: officialAccountRef,
+            ...modelRecordCapabilityChanges(fetchedModelCapabilities[name]),
           })),
         });
         if (!next) return;
@@ -8202,9 +8200,8 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
     const modelCapabilities = asRecord(summary.model_capabilities);
     const providerName = provider ? providerDisplayName(provider) : providerId;
     const apiKeyName = stringValue(summary.api_key_name);
-    // An account answers without a key name: its roster is filed as models of
-    // the row, and the row serves each of them on every credential it owns.
-    if (!apiKeyName && !stringValue(summary.account_ref)) {
+    const accountRef = stringValue(summary.account_ref);
+    if (!apiKeyName && !accountRef) {
       onStatus(translate("providers.fetchFailed", { detail: translate("providers.fetchKeyUnavailable") }));
       return;
     }
@@ -8230,9 +8227,17 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
         const nameCase = await importNameCaseAnswer(native, translate, picked);
         return dispatchModelPick("model.add_many", {
           provider_id: providerId,
-          models: picked.map((upstreamModel) => ({ name: upstreamModel, upstream_model: upstreamModel, imported: true, imported_name_case: nameCase, api_key_name: apiKeyName, ...(apiKeyID ? { provider_key_id: apiKeyID } : {}), enabled: true, order: 0 })).map((model) => ({
-            ...model,
-            ...modelRecordCapabilityChanges(modelCapabilities[model.upstream_model]),
+          models: picked.map((upstreamModel) => ({
+            name: upstreamModel,
+            upstream_model: upstreamModel,
+            imported: true,
+            imported_name_case: nameCase,
+            api_key_name: apiKeyName,
+            ...(apiKeyID ? { provider_key_id: apiKeyID } : {}),
+            ...(accountRef ? { account_ref: accountRef } : {}),
+            enabled: true,
+            order: 0,
+            ...modelRecordCapabilityChanges(modelCapabilities[upstreamModel]),
           })),
         });
       });
@@ -18363,7 +18368,17 @@ function responsesCompactionCapabilityChanges(value: unknown): UnknownRecord {
     : {};
 }
 function modelRecordCapabilityChanges(value: unknown): UnknownRecord {
-  return { ...webSearchCapabilityChanges(value), ...responsesCompactionCapabilityChanges(value) };
+  const source = asRecord(value);
+  return {
+    ...webSearchCapabilityChanges(source),
+    ...responsesCompactionCapabilityChanges(source),
+    ...(typeof source.supports_codex_persistent_mode === "boolean"
+      ? { supports_codex_persistent_mode: source.supports_codex_persistent_mode }
+      : {}),
+    ...(source.codex_persistent_turn_budget === undefined
+      ? {}
+      : { codex_persistent_turn_budget: source.codex_persistent_turn_budget }),
+  };
 }
 /** The spelling one import files: lower case unless the user kept the roster's own. */
 type ImportNameCase = "lower" | "original";

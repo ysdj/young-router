@@ -58,7 +58,7 @@ class CodexTranslatedCatalogTests(HookTestCase):
 
         previous = {
             name: getattr(codex_model_catalog, name)
-            for name in ("codex_fallback_entry", "_codex_can_drive")
+            for name in ("codex_fallback_entry", "_entry", "_codex_can_drive")
             if hasattr(codex_model_catalog, name)
         }
 
@@ -237,6 +237,50 @@ class CodexTranslatedCatalogTests(HookTestCase):
             ["low", "medium", "high", "xhigh", "max", "ultra"],
             [level["effort"] for level in entry["supported_reasoning_levels"]],
         )
+
+    def test_persistent_declarations_also_reach_automatic_codex_discovery(self) -> None:
+        from litellm.proxy.common_utils.codex_model_catalog import (
+            CodexCatalogRow,
+            CodexStockModel,
+            codex_models_response_json,
+        )
+
+        hooks, _ = load_hook_module()
+        root = self._runtime({})
+        budget = {"instructions": "Verify the result.", "deadline_template": "Finish by {{ deadline }}.", "budget_seconds": 3600}
+        enabled = {"supports_codex_persistent_mode": True, "codex_persistent_turn_budget": budget}
+        stock = CodexStockModel.model_validate({
+            "slug": "known-model", "display_name": "Known Model", "priority": 1, "visibility": "list",
+            "default_reasoning_level": "low",
+            "supported_reasoning_levels": [{"effort": "low", "description": "Low"},
+                                           {"effort": "persistent", "description": "Persistent"}],
+            "model_messages": {"persistent_turn_budget": budget},
+        })
+
+        def route(name: str, upstream: str, **info: object) -> dict:
+            return {"model_name": name, "litellm_params": {"model": f"openai/{upstream}"},
+                    "model_info": {"upstream_url_surface": "openai/responses", **info}}
+
+        (root / "config.yaml").write_text(json.dumps({"model_list": [
+            route("new-alias", "unbundled-model", **enabled),
+            route("known-model", "known-model", supports_codex_persistent_mode=False),
+            route("alias", "known-model"),
+        ]}), encoding="utf-8")
+        self._install_patch(hooks)
+        rows = [CodexCatalogRow(id=name, upstream_model=upstream) for name, upstream in (
+            ("new-alias", "unbundled-model"), ("known-model", "known-model"), ("alias", "known-model"),
+        )]
+        recent = self._entries(codex_models_response_json(rows, stock={stock.slug: stock}, client_version="0.177.3").json)
+        old = self._entries(codex_models_response_json(rows, stock={stock.slug: stock}, client_version="0.150.0").json)
+
+        for name in ("new-alias", "alias"):
+            self.assertIn("persistent", [value["effort"] for value in recent[name]["supported_reasoning_levels"]])
+            self.assertEqual(budget, recent[name]["model_messages"]["persistent_turn_budget"])
+        self.assertEqual("low", recent["known-model"]["default_reasoning_level"])
+        self.assertEqual(["low"], [value["effort"] for value in recent["known-model"]["supported_reasoning_levels"]])
+        self.assertNotIn("persistent_turn_budget", recent["known-model"]["model_messages"])
+        for model in old.values():
+            self.assertNotIn("persistent", [value["effort"] for value in model["supported_reasoning_levels"]])
 
     def test_a_generator_is_not_offered_as_a_codex_model(self) -> None:
         """An image route has no conversation to drive.
