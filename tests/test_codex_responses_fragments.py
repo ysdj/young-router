@@ -234,7 +234,7 @@ class CodexResponsesFragmentTests(HookTestCase):
             if frame["type"] == "response.output_item.added" and frame["item"]["id"] == call["id"]
         )
         self.assertEqual(1, call_added["output_index"])
-        self.assertEqual([empty, call], frames[-1]["response"]["output"])
+        self.assertEqual([call], frames[-1]["response"]["output"])
 
     async def test_relay_control_prelude_is_held_until_a_structured_call_follows(self):
         receipts = "[Tool result for check]: simulated receipt\n[Tool result for inspect]: simulated image\n[Assistant]:\n"

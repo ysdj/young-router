@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
 
+from . import responses_output as _responses_output_module
 from .base import _JSONStreamEvent
 from .tool_history import _CALL_TYPES
 
@@ -111,6 +112,7 @@ class _EmptyMessageStream:
         self.candidates: dict[str, int | None] = {}
         self.removed_indices: list[int] = []
         self.removed_ids: set[str] = set()
+        self.output_indices: dict[int, int] = {}
 
     def _remove(self, item_id: str, output_index: Any) -> None:
         self.removed_ids.add(item_id)
@@ -138,6 +140,8 @@ class _EmptyMessageStream:
             kept = [item for item in updated["output"] if _message_id(item) not in self.removed_ids]
             changed = len(kept) != len(updated["output"])
             updated["output"] = kept
+        _responses_output_module._strip_empty_message_items_when_structured_output_present(updated)
+        changed = changed or updated["output"] != output
         if not changed:
             return frame
         return _JSONStreamEvent({**frame, "response": updated})
@@ -150,15 +154,19 @@ class _EmptyMessageStream:
             return None
         output_index = frame.get("output_index")
         if isinstance(output_index, int) and not isinstance(output_index, bool):
-            removed_before = bisect_left(self.removed_indices, output_index)
+            removed_at = bisect_left(self.removed_indices, output_index)
             if (
-                removed_before < len(self.removed_indices)
-                and self.removed_indices[removed_before] == output_index
+                removed_at < len(self.removed_indices)
+                and self.removed_indices[removed_at] == output_index
             ):
                 return None
-            if removed_before:
+            compacted_index = self.output_indices.get(output_index)
+            if compacted_index is None:
+                compacted_index = len(self.output_indices)
+                self.output_indices[output_index] = compacted_index
+            if compacted_index != output_index:
                 return _JSONStreamEvent(
-                    {**frame, "output_index": output_index - removed_before}
+                    {**frame, "output_index": compacted_index}
                 )
         if frame.get("type") in _EMPTY_MESSAGE_TERMINALS:
             return self._terminal_frame(frame)
