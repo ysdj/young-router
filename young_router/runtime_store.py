@@ -191,10 +191,6 @@ def _legacy_payload(path: Path | str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _canonical(payload: Mapping[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
-
-
 def _encoded(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
 
@@ -217,21 +213,28 @@ def _import(connection: sqlite3.Connection, path: Path | str, name: str) -> tupl
     return _row(connection, name)
 
 
-def read_document(path: Path | str, *, default: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The document as it stands, from a snapshot read (no write lock)."""
-
+def _read_row(path: Path | str) -> tuple[str, int] | None:
     name = _name(path)
     connection = _handle(path).connection()
     row = _row(connection, name)
-    if row is None:
-        # Importing is a write; take the write lock only when it is needed.
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            row = _row(connection, name) or _import(connection, path, name)
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
+    if row is not None or not os.path.isfile(os.path.expanduser(os.fspath(path))):
+        return row
+    # Recheck both sources under the lock. A concurrent delete must not
+    # resurrect a document read from the old file before the transaction.
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        row = _row(connection, name) or _import(connection, path, name)
+        connection.execute("COMMIT")
+        return row
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+
+
+def read_document(path: Path | str, *, default: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The document as it stands, from a snapshot read (no write lock)."""
+
+    row = _read_row(path)
     if row is None:
         return dict(default or {})
     try:
@@ -244,20 +247,7 @@ def read_document(path: Path | str, *, default: Mapping[str, Any] | None = None)
 def read_text(path: Path | str) -> str | None:
     """The document's canonical text, or ``None`` when it does not exist."""
 
-    name = _name(path)
-    if not has_document(path):
-        return None
-    connection = _handle(path).connection()
-    row = _row(connection, name)
-    if row is None:
-        # Importing is a write; take the write lock only when it is needed.
-        connection.execute("BEGIN IMMEDIATE")
-        try:
-            row = _row(connection, name) or _import(connection, path, name)
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
+    row = _read_row(path)
     return row[0] if row is not None else None
 
 
@@ -265,16 +255,12 @@ def document_version(path: Path | str) -> int | None:
     """A number that moves on every committed change (a cursor, not a clock)."""
 
     connection = _handle(path).connection()
-    row = _row(connection, _name(path))
-    return row[1] if row is not None else None
+    row = connection.execute("SELECT revision FROM documents WHERE name=?", (_name(path),)).fetchone()
+    return int(row[0]) if row is not None else None
 
 
 def has_document(path: Path | str) -> bool:
-    connection = _handle(path).connection()
-    row = _row(connection, _name(path))
-    if row is not None:
-        return True
-    return _legacy_payload(path) is not None
+    return document_version(path) is not None or _legacy_payload(path) is not None
 
 
 def update_document(
@@ -316,24 +302,24 @@ def update_document(
             row = _import(connection, path, name)
         if row is None:
             payload: dict[str, Any] = {}
-            before = None
         else:
             try:
                 loaded = json.loads(row[0])
             except ValueError:
                 loaded = {}
             payload = loaded if isinstance(loaded, dict) else {}
-            before = _canonical(payload)
         result = callback(payload)
-        after = _canonical(payload)
-        if before is None or after != before:
+        # Imports and updates both persist the same sorted JSON, including
+        # its trailing newline. Compare once and write those exact bytes.
+        after = _encoded(payload)
+        if row is None or after != row[0]:
             connection.execute(
                 "INSERT INTO documents(name, body, revision, updated_at) VALUES(?,?,?,?)"
                 " ON CONFLICT(name) DO UPDATE SET"
                 "  body=excluded.body,"
                 "  revision=documents.revision+1,"
                 "  updated_at=excluded.updated_at",
-                (name, _encoded(payload), (row[1] if row is not None else 0) + 1, time.time()),
+                (name, after, 1, time.time()),
             )
         connection.execute("COMMIT")
         return result
@@ -411,6 +397,15 @@ def _import_records(connection: sqlite3.Connection, path: Path | str, name: str,
         connection.execute("UPDATE record_counts SET size=size+? WHERE name=?", (len(lines), name))
 
 
+def _record_count(connection: sqlite3.Connection, name: str) -> int:
+    count = connection.execute("SELECT size FROM record_counts WHERE name=?", (name,)).fetchone()
+    if count is None:
+        # A log imported by a reader or created before counters were added
+        # has no stored count until its first append.
+        count = connection.execute("SELECT COUNT(*) FROM records WHERE name=?", (name,)).fetchone()
+    return int(count[0])
+
+
 def append_record(path: Path | str, body: str, *, keep: int = DEFAULT_RECORD_RETENTION) -> int:
     """Append one record; returns its sequence number.
 
@@ -426,15 +421,12 @@ def append_record(path: Path | str, body: str, *, keep: int = DEFAULT_RECORD_RET
         connection.execute("BEGIN IMMEDIATE")
         try:
             _import_records(connection, path, name, keep)
-            count = connection.execute("SELECT size FROM record_counts WHERE name=?", (name,)).fetchone()
-            if count is None:
-                # Existing databases only need one full count per log.
-                count = connection.execute("SELECT COUNT(*) FROM records WHERE name=?", (name,)).fetchone()
+            count = _record_count(connection, name)
             cursor = connection.execute(
                 "INSERT INTO records(name, body, at) VALUES(?,?,?)", (name, body.rstrip("\n"), time.time())
             )
             seq = int(cursor.lastrowid or 0)
-            size = count[0] + 1
+            size = count + 1
             if size > keep:
                 connection.execute(
                     "DELETE FROM records WHERE name=? AND seq <= "
@@ -567,10 +559,7 @@ def latest_record_seq(path: Path | str) -> int:
 
 def record_count(path: Path | str) -> int:
     _ensure_records_imported(path)
-    name = _name(path)
-    connection = _handle(path).connection()
-    row = connection.execute("SELECT COUNT(*) FROM records WHERE name=?", (name,)).fetchone()
-    return int(row[0]) if row else 0
+    return _record_count(_handle(path).connection(), _name(path))
 
 
 def has_records(path: Path | str) -> bool:

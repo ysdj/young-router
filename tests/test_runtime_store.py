@@ -18,6 +18,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from unittest import mock
 
 from young_router import runtime_store
@@ -51,6 +52,15 @@ class RuntimeStoreTests(unittest.TestCase):
         self.assertEqual(first, runtime_store.document_version(self.path))
         runtime_store.update_document(self.path, lambda payload: payload["leases"].update({"b": 2}))
         self.assertNotEqual(first, runtime_store.document_version(self.path))
+
+    def test_missing_document_can_be_read_while_another_connection_writes(self) -> None:
+        connection = runtime_store._handle(self.path).connection()
+        connection.execute("PRAGMA busy_timeout=0")
+        with closing(sqlite3.connect(runtime_store.database_path(self.path))) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertEqual({"empty": True}, runtime_store.read_document(self.path, default={"empty": True}))
+            self.assertIsNone(runtime_store.read_text(self.path))
+            self.assertFalse(runtime_store.has_document(self.path))
 
     def test_a_read_only_update_answers_from_a_snapshot(self) -> None:
         runtime_store.update_document(self.path, lambda payload: payload.update({"leases": {"a": {}}}))
@@ -164,10 +174,16 @@ class RuntimeStoreTests(unittest.TestCase):
             [(log.name, f"old{index}") for index in range(6)],
         )
 
+        self.assertEqual(6, runtime_store.record_count(log))
         runtime_store.append_record(log, "new", keep=4)
+        self.assertEqual(4, runtime_store.record_count(log))
         self.assertEqual(["old3", "old4", "old5", "new"], runtime_store.read_records(log, limit=10))
         runtime_store.append_record(log, "last", keep=2)
+        self.assertEqual(2, runtime_store.record_count(log))
         self.assertEqual(["new", "last"], runtime_store.read_records(log, limit=10))
+        runtime_store.append_record(log, "discard", keep=0)
+        self.assertEqual(0, runtime_store.record_count(log))
+        self.assertEqual([], runtime_store.read_records(log, limit=10))
 
     def test_concurrent_appends_count_only_rows_in_the_same_log(self) -> None:
         logs = [self.path.with_name(f"log{index}.jsonl") for index in range(2)]
