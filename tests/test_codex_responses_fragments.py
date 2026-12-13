@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 
 from hook_test_utils import HookTestCase, jsonable_stream_chunk, load_hook_module
@@ -64,9 +65,9 @@ class CodexResponsesFragmentTests(HookTestCase):
     async def _deliver(self, events, *, codex=True, tool_history=False, output_text=None):
         hooks, _ = load_hook_module()
         response = {"id": "resp_fixture", "object": "response", "status": "completed", "model": "fixture", "output": [e["item"] for e in events if e["type"] == "response.output_item.done"], "usage": {"input_tokens": 32, "output_tokens": 64, "total_tokens": 96}}
+        created = {**response, "status": "in_progress", "output": [], "usage": None}
         if output_text is not None:
             response["output_text"] = output_text
-        created = {**response, "status": "in_progress", "output": [], "usage": None}
 
         async def upstream():
             frames = [{"type": "response.created", "response": created}, *events, {"type": "response.completed", "response": response}]
@@ -199,10 +200,59 @@ class CodexResponsesFragmentTests(HookTestCase):
         ))
         self.assertEqual([call], frames[-1]["response"]["output"])
 
+    async def test_zero_width_message_before_a_tool_does_not_create_a_blank_row(self):
+        events = []
+        blank = _message("msg_ft_placeholder", "\u200b")
+        _item(events, blank)
+        call = {
+            "id": "fc_check", "type": "function_call", "call_id": "call_check",
+            "name": "check", "arguments": '{"path":"sample.md"}', "status": "completed",
+        }
+        _item(events, call)
+
+        frames = await self._deliver(events, output_text="\u200b")
+
+        self.assertFalse(any(
+            frame.get("item_id") == blank["id"] or (frame.get("item") or {}).get("id") == blank["id"]
+            for frame in frames
+        ))
+        self.assertEqual([0] * 4, [f["output_index"] for f in frames if "output_index" in f])
+        self.assertEqual([call], frames[-1]["response"]["output"])
+        self.assertEqual("", frames[-1]["response"]["output_text"])
+        self.assertEqual("response.completed", frames[-1]["type"])
+
+    async def test_zero_width_message_cannot_complete_a_sample_cut_during_shutdown(self):
+        hooks, _ = load_hook_module()
+        events = []
+        _item(events, _message("msg_ft_placeholder", "\u200b"))
+
+        async def upstream():
+            yield {"type": "response.created", "response": {"id": "resp_cut"}}
+            for event in events:
+                yield event
+            hooks._begin_proxy_shutdown()
+            self.addCleanup(hooks._end_proxy_shutdown)
+            await asyncio.Event().wait()
+
+        request = {
+            "model": "fixture", "input": [{"role": "user", "content": "Continue reviewing."}],
+            "stream": True, "stream_idle_timeout_seconds": 0.02,
+            "proxy_server_request": {"path": "/v1/responses", "headers": {"originator": "Codex Desktop"}},
+            "litellm_metadata": {"stream_keepalive_interval_seconds": 0},
+        }
+        async with asyncio.timeout(2):
+            frames = [jsonable_stream_chunk(e) async for e in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(None, upstream(), request)]
+
+        self.assertEqual(["response.failed"], [
+            frame["type"] for frame in frames if frame["type"] in {"response.completed", "response.failed"}
+        ])
+        self.assertEqual("router_restarting", frames[-1]["response"]["error"]["code"])
+        self.assertFalse(any(frame["type"] == "response.output_item.added" for frame in frames))
+
     async def test_whitespace_prefix_is_preserved_when_an_empty_item_becomes_text(self):
         events = []
-        answer = _message("msg_answer", "\n\nReady.")
-        _item(events, answer, ["\n\n", "Ready."])
+        answer = _message("msg_answer", "\n\n\u200b清单：\n\n- 保留 👩‍💻")
+        _item(events, answer, ["\n\n", "\u200b", "清单：\n\n", "- 保留 👩‍💻"])
 
         frames = await self._deliver(events, output_text=answer["content"][0]["text"])
 

@@ -21,6 +21,8 @@ IMAGE_CONTEXT_SWITCHES: Final = {
     "antigravity": "YOUNG_ROUTER_ANTIGRAVITY_IMAGE_CONTEXT_ENABLED",
 }
 IMAGE_CONTEXT_ENABLED_DEFAULT: Final = "1"
+ALTERNATING_TOOL_LOOP_HINT_KEY: Final = "YOUNG_ROUTER_ALTERNATING_TOOL_LOOP_HINT_ENABLED"
+ALTERNATING_TOOL_LOOP_HINT_DEFAULT: Final = "1"
 
 
 def relay_balance_observation_epoch(observed_at: object) -> float | None:
@@ -81,6 +83,7 @@ RUNTIME_SETTINGS_SCHEMA: Final[tuple[dict[str, object], ...]] = (
     {'key': 'YOUNG_ROUTER_STREAM_CONTINUATION_MAX_ROUNDS', 'category': 'Recovery', 'label': 'Continuation rounds', 'unit': 'rounds', 'kind': 'int', 'default': '8', 'minimum': 0, 'maximum': 32, 'help': 'How many times one answer may be extended after its route hits its own output ceiling. Each round is a full upstream call that resumes from what was already delivered. 0 keeps the truncated answer as the route left it.'},
     {'key': 'YOUNG_ROUTER_REPLAY_REASONING_ELISION_ENABLED', 'category': 'Recovery', 'label': 'Trim oversized replays', 'kind': 'bool', 'default': '1', 'help': 'After an upstream refuses a replay as too large, retry once with the oldest reasoning items removed. Messages, tool calls and outputs, images, and hosted tools stay in order; only reasoning is trimmed, and only after the refusal. Off leaves the replay unchanged.'},
     {'key': 'YOUNG_ROUTER_REPLAY_REASONING_ELISION_KEEP', 'category': 'Recovery', 'label': 'Reasoning items kept', 'unit': 'items', 'kind': 'int', 'default': '8', 'minimum': 0, 'maximum': 64, 'help': 'How many of the newest reasoning items a trimmed replay keeps. 0 removes every reasoning item from the retry.'},
+    {'key': ALTERNATING_TOOL_LOOP_HINT_KEY, 'category': 'Recovery', 'label': 'Alternating tool loop reminder', 'kind': 'bool', 'default': ALTERNATING_TOOL_LOOP_HINT_DEFAULT, 'help': 'When the same two tool calls alternate three times in a row with unchanged results, remind the model once to change its approach and continue the task. Wait calls do not count.'},
     {'key': 'YOUNG_ROUTER_CODEX_DESCENDANT_CLEANUP', 'category': 'Recovery', 'label': 'Codex parent completion barrier', 'kind': 'bool', 'default': '1', 'help': 'Require a fresh full descendant snapshot before a root Codex task can end. Required implementation and test work is awaited; descendants that no longer affect the deliverable are interrupted deepest-first. Disable to use the native Codex lifecycle only.'},
     {'key': 'YOUNG_ROUTER_RECOVERY_MAX_SECONDS', 'category': 'Recovery', 'label': 'Recovery max', 'unit': 'seconds', 'kind': 'float', 'default': '14400', 'minimum': 0, 'maximum': 86400, 'help': 'Maximum route recovery polling time. The same connection stays alive with progress heartbeats while every route is cooling down, then retries after the first cooldown ends. 0 disables polling.'},
     {'key': 'YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS', 'category': 'Recovery', 'label': 'Recovery interval', 'unit': 'seconds', 'kind': 'float', 'default': '5', 'minimum': 0.001, 'maximum': 3600, 'help': 'Delay between real route recovery probes.'},

@@ -87,6 +87,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"def is_descendant_final_message\(",
         ),
         Producer(
+            "a new alternating tool loop in the request replay",
+            ROOT / "young_router/proxy/codex_edit_replay.py",
+            r"class AlternatingToolRun\b",
+        ),
+        Producer(
             "a relay key catalog's reuse window",
             ROOT / "young_router/core/domains/relay_accounts.py",
             r"def _catalog_confirmed_recently\(",

@@ -2858,6 +2858,9 @@ _CODEX_TOOL_LOOP_CALL_TYPES = frozenset({"function_call", "custom_tool_call"})
 _CODEX_TOOL_LOOP_OUTPUT_TYPES = frozenset(
     {"function_call_output", "custom_tool_call_output"}
 )
+_ALTERNATING_LOOP_WAIT_TOOLS = _CODEX_DESCENDANT_LIFECYCLE_TOOLS | {
+    "list_agents", "sleep", "wait", "wait_agent", "wait_threads", "write_stdin",
+}
 _CODEX_EXEC_RECEIPT_HEADER = re.compile(
     r"\AChunk ID: [0-9a-fA-F]+\r?\nWall time: [^\r\n]+\r?\n"
     r"(?=Process exited with code -?\d+\r?\n)"
@@ -2870,48 +2873,20 @@ class _ToolLoopEvidence(NamedTuple):
     tail_tool: Optional[str] = None
     active_repeated_pairs: int = 0
     active_edit_revisits: int = 0
+    new_alternating_loop: bool = False
 
     @property
     def confirmed(self) -> bool:
         return max(self.active_repeated_pairs, self.active_edit_revisits) >= 3
 
 
-_CODEX_TOOL_CALL_BUDGET_LIMIT = 64
-
-
-def _codex_replay_tool_call_budget(request_kwargs: Optional[dict]) -> int:
-    """Count tool calls in the active user turn, across tool names and domains."""
-
-    input_value = (request_kwargs or {}).get("input")
-    if not isinstance(input_value, list):
-        return 0
-    start = len(input_value)
-    while start and not (
-        isinstance(input_value[start - 1], dict)
-        and input_value[start - 1].get("role") == "user"
-    ):
-        start -= 1
-    count = 0
-    for item in input_value[start:]:
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "").lower()
-        if role == "user":
-            count = 0
-            continue
-        if role == "developer" and _codex_message_text(item) in _edit_replay.LOOP_RECOVERY_MESSAGES:
-            count = 0
-            continue
-        if item.get("type") in _CODEX_TOOL_LOOP_CALL_TYPES:
-            count += 1
-    return count
-
-
 def _codex_replay_tool_loop_pairs(request_kwargs: dict) -> int:
     return _codex_replay_tool_loop_evidence(request_kwargs).repeated_pairs
 
 
-def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoopEvidence:
+def _codex_replay_tool_loop_evidence(
+    request_kwargs: Optional[dict], *, detect_alternating: bool = False,
+) -> _ToolLoopEvidence:
     """Keep the strongest completed run since the latest user message."""
 
     input_value = (request_kwargs or {}).get("input")
@@ -2979,6 +2954,7 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
         start -= 1
     codex_client = _request_has_codex_client_evidence(request_kwargs)
     edits = _edit_replay.EditRun()
+    alternating = _edit_replay.AlternatingToolRun() if detect_alternating else None
     pending: dict[str, dict] = {}
     parallel = False
     repeated = maximum_repeated = maximum_edits = 0
@@ -2992,19 +2968,21 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
             continue
         item_type = item.get("type")
         role = str(item.get("role") or "").lower()
-        if (
-            role == "developer"
-            and _codex_message_text(item) in _edit_replay.LOOP_RECOVERY_MESSAGES
-        ):
+        checkpoint = _codex_message_text(item) if role == "developer" else ""
+        if checkpoint in _edit_replay.LOOP_RECOVERY_MESSAGES:
             # A recovery checkpoint starts a fresh active segment. Keep the
-            # historical maximum for trace metrics, but let a new successful
-            # action proceed without inheriting the old loop budget.
+            # historical maximum for trace metrics without inheriting the old streak.
             pending.clear()
             parallel = False
             repeated = 0
             previous_pair = None
             active_edits = 0
             edits.observe(None)
+            if alternating is not None:
+                if checkpoint == _edit_replay.ALTERNATING_TOOL_LOOP_HINT:
+                    alternating.mark_reminded()
+                else:
+                    alternating.reset()
             continue
         if role == "assistant" and _codex_message_text(item).strip():
             # A progress sentence is not a new task. Unanswered calls,
@@ -3014,6 +2992,8 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
                 active_edits = 0
                 repeated = 0
                 previous_pair = None
+                if alternating is not None:
+                    alternating.reset()
             pending.clear()
             parallel = False
             tail_tool = None
@@ -3026,6 +3006,9 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
                 pending[identifier] = item
             continue
         if item_type not in _CODEX_TOOL_LOOP_OUTPUT_TYPES:
+            if alternating is not None and item_type not in (None, "message", "reasoning"):
+                # Hosted tools and new evidence from other agents break the run.
+                alternating.reset()
             continue
         identifier = item_identifier(item)
         call = pending.pop(identifier, None)
@@ -3039,6 +3022,8 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
             repeated = 0
             active_edits = 0
             edits.observe(None)
+            if alternating is not None:
+                alternating.reset()
             continue
         output = item.get("output")
         active_edits = edits.observe(
@@ -3050,6 +3035,16 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
             call.get("namespace"), name, canonical(call.get(argument_key)),
             canonical(output, tool_output=True),
         )
+        if alternating is not None:
+            if output is None or name.rsplit("__", 1)[-1] in _ALTERNATING_LOOP_WAIT_TOOLS:
+                alternating.reset()
+            else:
+                # Treat reordered JSON keys as the same function arguments;
+                # raw custom tool input is compared without parsing it.
+                arguments = _codex_call_arguments(call) if argument_key == "arguments" else None
+                alternating.observe(
+                    (pair[0], name, canonical(arguments), pair[3]) if arguments is not None else pair
+                )
         repeated = repeated + 1 if pair == previous_pair else 1
         previous_pair = pair
         maximum_repeated = max(maximum_repeated, repeated)
@@ -3063,6 +3058,7 @@ def _codex_replay_tool_loop_evidence(request_kwargs: Optional[dict]) -> _ToolLoo
         tail_tool,
         repeated,
         active_edits,
+        alternating is not None and alternating.just_detected,
     )
 
 

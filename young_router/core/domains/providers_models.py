@@ -2620,6 +2620,7 @@ class ProvidersModelsDomain:
         model_name: str,
         timeout: float,
         account_id: str = "",
+        image_via_chat: bool = False,
     ) -> dict[str, Any]:
         """Ask one surface whether this route answers there.
 
@@ -2758,7 +2759,14 @@ class ProvidersModelsDomain:
         # status and the envelope -- the picture itself is never held, so an
         # answer longer than that chunk is expected here rather than an error.
         image_surface = surface == cls._IMAGE_PROBE_SURFACE
-        body_limit = cls._MAX_MODEL_PROBE_BYTES + 1 if not image_surface else cls._IMAGE_PROBE_READ_BYTES + 1
+        image_via_chat = bool(image_via_chat) and surface == "openai/chat"
+        body_limit = (
+            cls._IMAGE_PROBE_READ_BYTES + 1
+            if image_surface
+            else cls._IMAGE_CHAT_PROBE_READ_BYTES + 1
+            if image_via_chat
+            else cls._MAX_MODEL_PROBE_BYTES + 1
+        )
         for attempt in range(cls._MODEL_PROBE_ATTEMPTS):
             try:
                 with isolated_http_opener().open(
@@ -2777,7 +2785,7 @@ class ProvidersModelsDomain:
                 if attempt + 1 >= cls._MODEL_PROBE_ATTEMPTS or not cls._probe_transport_retryable(exc):
                     return result(False, failure)
                 time.sleep(cls._MODEL_PROBE_RETRY_DELAY_SECONDS)
-        oversized = len(body) > body_limit - 1 and not image_surface
+        oversized = len(body) > body_limit - 1 and not image_surface and not image_via_chat
         if not isinstance(status, int) or not 200 <= status < 300 or oversized:
             return result(False, "http_error")
         if account_backed:
@@ -2797,6 +2805,14 @@ class ProvidersModelsDomain:
             if '"error"' in head[:512]:
                 return result(False, "invalid_response")
             usable = '"data"' in head or '"b64_json"' in head or '"url"' in head
+            return result(usable, "ok" if usable else "invalid_response")
+        if image_via_chat:
+            # The picture itself is the payload; the envelope every chat
+            # implementation starts with is what this question asks about.
+            head = body.decode("utf-8", "replace")
+            if '"error"' in head[:512]:
+                return result(False, "invalid_response")
+            usable = '"choices"' in head
             return result(usable, "ok" if usable else "invalid_response")
         try:
             decoded = json.loads(body.decode("utf-8"))
@@ -4316,6 +4332,11 @@ class ProvidersModelsDomain:
     #: implementation sends first (``"data":[{"b64_json":"...`` or a URL),
     #: and far short of the picture beside it.
     _IMAGE_PROBE_READ_BYTES = 2 * 1024
+    #: How much of a generator's *chat* answer is read.  A relay that sells the
+    #: model on its conversation wire puts the picture in the message content as
+    #: a data URL -- hundreds of kilobytes for one small image -- so the envelope
+    #: is judged from its head and the document is never required whole.
+    _IMAGE_CHAT_PROBE_READ_BYTES = 64 * 1024
     #: The address LiteLLM's own ChatGPT adapter sends a turn to.  An
     #: account-backed route has no base in the document; the adapter owns it,
     #: and the probe must ask the same door the route is served through.
@@ -4516,6 +4537,27 @@ class ProvidersModelsDomain:
             return False
 
     @classmethod
+    def _image_route_conversation_surface(cls, model: Mapping[str, Any]) -> str:
+        """The conversation wire a generator's relay sells it on, if any.
+
+        A relay can answer the Images endpoint with a capability refusal while
+        serving the same model's pictures on its chat (or Responses) wire --
+        the exact shape ``proxy/images_wire_bridge.py`` bridges at request
+        time.  The route's own declaration comes first for a pinned route and
+        stays the backup for one that follows the client, which is the same
+        order the pane draws under 指定协议 and 备用协议.
+        """
+
+        declared = str(model.get("upstream_url_surface", "")).strip()
+        inferred = infer_upstream_fallback_surface(model.get("litellm_model"))
+        mode = str(model.get("upstream_protocol_mode", "fallback")).strip().lower()
+        candidates = (declared, inferred) if mode == "fixed" else (inferred, declared)
+        for surface in candidates:
+            if surface in cls._PROBE_SURFACES:
+                return surface
+        return "openai/chat"
+
+    @classmethod
     def _route_generates_images(cls, model: Mapping[str, Any]) -> bool:
         """Whether this route's model generates images and answers no text turn.
 
@@ -4659,7 +4701,9 @@ class ProvidersModelsDomain:
             # about; removing one leaves the rest to answer for themselves.
             surfaces = [surface for surface in surfaces if surface != speed_protocol]
 
-        def run_surfaces(targets: Sequence[str]) -> dict[str, dict[str, Any]]:
+        def run_surfaces(
+            targets: Sequence[str], *, image_via_chat: bool = False
+        ) -> dict[str, dict[str, Any]]:
             timeout = self._model_probe_timeout_seconds()
             with ThreadPoolExecutor(max_workers=max(1, len(targets))) as executor:
                 futures = {
@@ -4671,6 +4715,7 @@ class ProvidersModelsDomain:
                         model_name=model_name,
                         timeout=timeout,
                         account_id=account_id,
+                        image_via_chat=image_via_chat and surface == "openai/chat",
                     )
                     for surface in targets
                 }
@@ -4681,6 +4726,11 @@ class ProvidersModelsDomain:
         # printing "2/3 可用" beside the reading spends the user's requests on
         # a question nobody pressed.
         matrix_requested = "reachability" in layers
+        # A generator is normally asked only on the Images endpoint.  Remember
+        # that plan: a relay that refuses the endpoint may still sell the model
+        # on its conversation wire, and that is the one case where a second
+        # question is worth spending.
+        planned_images_only = surfaces == [self._IMAGE_PROBE_SURFACE]
         surface_results = run_surfaces(surfaces) if matrix_requested else {}
         if self._probe_superseded(stop_check):
             # Another press owns this route now.  Stop before the layers that
@@ -4731,6 +4781,33 @@ class ProvidersModelsDomain:
         # a chat model: only a route that refused *every* chat wire is asked the
         # Images question, and only its own declaration-free "not supported on
         # this endpoint" silence is what sends it there.
+        # A relay may sell a generator on its conversation wire while answering
+        # the Images endpoint with a capability refusal ("Images API is not
+        # supported for this platform").  The data plane already bridges such a
+        # call onto the declared wire (``proxy/images_wire_bridge.py``); asking
+        # only the endpoint the relay refuses reported a working route as "no
+        # such protocol".  The same refusal that buys the bridge buys this
+        # second question, and nothing else does.
+        conversation_probed = False
+        if (
+            matrix_requested
+            and planned_images_only
+            and self._IMAGE_PROBE_SURFACE in surface_results
+            and surface_results[self._IMAGE_PROBE_SURFACE].get("available") is not True
+            and str(surface_results[self._IMAGE_PROBE_SURFACE].get("status", ""))
+            in {"http_error", "unsupported", "invalid_response", "egress_blocked"}
+        ):
+            conversation_probed = True
+            conversation_surface = self._image_route_conversation_surface(model)
+            conversation_result = run_surfaces(
+                [conversation_surface], image_via_chat=True
+            )
+            if conversation_result[conversation_surface].get("available") is True:
+                surface_results = conversation_result
+                surfaces = [conversation_surface]
+            else:
+                surface_results = {**surface_results, **conversation_result}
+                surfaces = [*surfaces, conversation_surface]
         answered_images: bool | None = None
         if (
             matrix_requested
@@ -4767,7 +4844,7 @@ class ProvidersModelsDomain:
                 # the one statement that settles the other direction: a chat
                 # route that also refuses the Images wire.
                 answered_images = False
-        elif self._IMAGE_PROBE_SURFACE in surface_results:
+        elif self._IMAGE_PROBE_SURFACE in surface_results and not conversation_probed:
             answered_images = (
                 surface_results[self._IMAGE_PROBE_SURFACE].get("available") is True
             )
@@ -4837,7 +4914,7 @@ class ProvidersModelsDomain:
         # route measured on it never produces a protocol recommendation: there
         # is no other surface to move it to, and reporting one would make the
         # pane offer a write that changes nothing.
-        image_only_route = priority == [self._IMAGE_PROBE_SURFACE]
+        image_only_route = planned_images_only or priority == [self._IMAGE_PROBE_SURFACE]
         recommended = (
             None
             if image_only_route or recommendation_blocked

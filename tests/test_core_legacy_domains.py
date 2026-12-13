@@ -2443,6 +2443,58 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         # request that asked for it, and an Images answer is not one.
         self.assertFalse(result["degradation"]["status"] == "error")
 
+    def test_a_generator_refused_on_images_is_asked_on_its_conversation_wire(self) -> None:
+        """A relay that refuses the Images endpoint may still sell the model on chat.
+
+        Live: sisct2 answered ``/v1/images/generations`` for
+        ``gemini-nano-banana-2.1`` with 404 "Images API is not supported for
+        this platform" while the same model generated on its chat wire.  Asking
+        only the refused endpoint reported a working route as "no such
+        protocol"; the data plane already bridges such a call, so the probe
+        asks the declared conversation wire the same question.
+        """
+
+        asked: list[tuple[str, bool]] = []
+
+        def surface_probe(
+            *, surface: str, image_via_chat: bool = False, **_kwargs: object
+        ) -> dict[str, object]:
+            asked.append((surface, image_via_chat))
+            if surface == "openai/images":
+                return {"surface": surface, "available": False, "status": "unsupported"}
+            return {
+                "surface": surface,
+                "available": image_via_chat,
+                "status": "ok" if image_via_chat else "http_error",
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            # The real route declares its conversation wire; the shared fixture
+            # pins every route to Anthropic, so state the chat declaration.
+            path.write_text(
+                deep_test_config(model_name="gemini-nano-banana-2.1").replace(
+                    "upstream_url_surface: anthropic",
+                    "upstream_url_surface: openai/chat\n      upstream_protocol_mode: fallback",
+                ),
+                encoding="utf-8",
+            )
+            domain = ProvidersModelsDomain(path)
+            with mock.patch.object(
+                ProvidersModelsDomain, "_serves_images", return_value=True
+            ), mock.patch.object(
+                ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe
+            ):
+                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+
+        self.assertEqual(
+            [("openai/images", False), ("openai/chat", True)],
+            asked,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual({"openai/chat": "ok"}, result["summary"]["statuses"])
+        self.assertIsNone(result["recommended_surface"])
+
     def test_a_generator_the_cost_map_omits_is_found_by_asking_the_images_wire(self) -> None:
         """The modality is not always readable before the first request.
 

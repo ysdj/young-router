@@ -47,7 +47,11 @@ from .persistence import (
     read_json,
     read_text,
 )
-from .runtime_settings_schema import IMAGE_CONTEXT_SWITCHES, RELAY_NEGATIVE_BALANCE_INTERVAL_KEY
+from .runtime_settings_schema import (
+    ALTERNATING_TOOL_LOOP_HINT_KEY,
+    IMAGE_CONTEXT_SWITCHES,
+    RELAY_NEGATIVE_BALANCE_INTERVAL_KEY,
+)
 from .security import REDACT_TEXT
 from .domains.logs import active_cooldown_states, active_recovery_states
 
@@ -105,6 +109,7 @@ SERVICE_STARTUP_GRACE_SECONDS = 240.0
 _RUNTIME_SETTINGS_PROCESS_AUTHORITATIVE_KEYS = frozenset(
     {
         RELAY_NEGATIVE_BALANCE_INTERVAL_KEY,
+        ALTERNATING_TOOL_LOOP_HINT_KEY,
         "YOUNG_ROUTER_CODEX_DESCENDANT_CLEANUP",
         "YOUNG_ROUTER_DSH_VISION_ROUTER_CONFIG_JSON",
         # The image-context pass is the one request rewrite whose *switch* the

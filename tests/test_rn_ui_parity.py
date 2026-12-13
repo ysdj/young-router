@@ -4912,15 +4912,19 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.ui,
         )
 
-    def test_the_direct_api_form_is_warmed_and_refreshes_when_presented(self) -> None:
-        """Opening a small form must not boot its root on the click.
+    def test_the_direct_api_form_boots_on_its_own_click_and_refreshes_when_presented(self) -> None:
+        """An unrelated settings action must never present an API form.
 
-        macOS builds both API forms hidden while the settings shell mounts, and
-        a presented warm window tells its root to re-read the live connection
-        instead of showing the values captured at startup.
+        The forms used to be built hidden while the settings shell mounted.  A
+        live root inside an ordered-out window can still take focus and order
+        its window front, so adding a model or fetching a catalog popped
+        编辑 API over the pane.  The shell never warms them; the click that
+        opens one builds it, and a presented window still re-reads the live
+        connection instead of showing the values it booted with.
         """
 
-        self.assertIn("native.prepareDirectApiWindows?.();", self.ui)
+        self.assertNotIn("native.prepareDirectApiWindows?.();", self.ui)
+        self.assertIn("They are created by their own\n    // button only.", self.ui)
         self.assertIn('nativeAction={nativeAction}', self.ui)
         self.assertIn("const presented = nativeAction?.id === `present-${client}-api-settings` ? nativeAction.sequence : 0;", self.ui)
         self.assertIn("}, [client, ipc, translate, presented]);", self.ui)

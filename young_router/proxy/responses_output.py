@@ -61,17 +61,23 @@ def _payload_has_tool_activity(value: Any) -> bool:
     return False
 
 
+def _text_has_visible_content(value: Any) -> bool:
+    # Some Responses relays use a zero-width space as a first-token marker.
+    # Judge the whole value without changing any characters in actual text.
+    return isinstance(value, str) and bool(value.replace("\u200b", "").strip())
+
+
 def _payload_has_visible_text(value: Any) -> bool:
     if value is None:
         return False
     if isinstance(value, str):
-        return bool(value.strip())
+        return _text_has_visible_content(value)
     if isinstance(value, list):
         return any(_payload_has_visible_text(item) for item in value)
     if isinstance(value, dict):
         for key in ("output_text", "text", "content", "delta"):
             text = value.get(key)
-            if isinstance(text, str) and text.strip():
+            if _text_has_visible_content(text):
                 return True
             if isinstance(text, list) and _payload_has_visible_text(text):
                 return True

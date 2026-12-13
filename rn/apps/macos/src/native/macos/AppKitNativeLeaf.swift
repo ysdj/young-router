@@ -552,14 +552,17 @@ private enum NativeRelayOriginPolicy {
         pendingFileEditorTargetValue ?? ""
     }
 
-    /// Create both API edit windows without presenting them, so their React
-    /// roots boot before the user asks for one. Safe to call repeatedly.
+    /// Does nothing, on purpose.
+    ///
+    /// The API forms used to be built hidden while the settings shell mounted,
+    /// so the first click only presented an already-booted root.  A live form
+    /// inside an ordered-out AppKit window can still take focus and order its
+    /// window front, though, and then an unrelated settings action (adding a
+    /// model, fetching a catalog) popped an 编辑 API window nobody opened.  The
+    /// form boots on the click that asks for it; a window is never created
+    /// behind the person's back.  The entry point stays so every host keeps the
+    /// same bridge shape.
     func prepareDirectApiWindows() {
-        for route in ["codex-api-settings", "claude-api-settings"] where routeWindows[route] == nil {
-            guard let title = routeWindowTitle(route) else { continue }
-            open(route: route, title: title, warmOnly: true)
-        }
-        updateActivationPolicy()
     }
 
     /// Create the editor window without presenting it, so its embedded editor
@@ -630,7 +633,6 @@ private enum NativeRelayOriginPolicy {
         let selectedRoute = route.map(canonicalRoute)
             ?? NSApp.keyWindow.flatMap(routeForWindow)
         guard let selectedRoute, let window = routeWindows[selectedRoute] else { return }
-        let reWarmDirectApi = ["codex-api-settings", "claude-api-settings"].contains(selectedRoute)
         approvedCloseRoutes.insert(selectedRoute)
         defer { approvedCloseRoutes.remove(selectedRoute) }
         let restoreProviderModels = selectedRoute == "provider-wizard"
@@ -649,13 +651,6 @@ private enum NativeRelayOriginPolicy {
             restoreProviderModels.makeKeyAndOrderFront(nil)
         }
         updateActivationPolicy()
-        if reWarmDirectApi {
-            // The next click should present a booted form, not pay for this
-            // close's discarded root. Warm it again behind the workspace.
-            DispatchQueue.main.async { [weak self] in
-                self?.prepareDirectApiWindows()
-            }
-        }
     }
 
     func setWindowContentSize(route: String, width: Double, height: Double) -> Bool {
@@ -3026,7 +3021,15 @@ private enum NativeRelayOriginPolicy {
         if let keyWindow = NSApp.keyWindow, routeForWindow(keyWindow) != nil {
             return keyWindow
         }
-        return routeWindows.values.first ?? hostWindow
+        // A warm route window is registered but ordered out.  It must never
+        // anchor a child panel: attaching a model chooser to a hidden window
+        // makes AppKit show that window, which presented 编辑 API or 编辑文件
+        // over whatever pane the person was actually using.  Only a window on
+        // screen can be the parent of a surface being opened from it.
+        if let visible = routeWindows.values.first(where: { $0.isVisible }) {
+            return visible
+        }
+        return hostWindow
     }
 
     private func updateActivationPolicy() {

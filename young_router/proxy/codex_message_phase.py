@@ -7,8 +7,8 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from typing import Any
 
-from . import responses_output as _responses_output_module
 from .base import _JSONStreamEvent
+from .responses_output import _text_has_visible_content
 from .tool_history import _CALL_TYPES
 
 _ITEM_ADDED = "response.output_item.added"
@@ -57,10 +57,10 @@ def _empty_assistant_message(item: Any) -> bool:
     ):
         return False
     content = item.get("content")
-    if content is None or content == [] or content == "":
+    if content is None:
         return True
     if isinstance(content, str):
-        return not content
+        return not _text_has_visible_content(content)
     if not isinstance(content, list):
         return False
     for part in content:
@@ -71,11 +71,11 @@ def _empty_assistant_message(item: Any) -> bool:
         ):
             return False
         text = part.get("text")
-        if text is not None and (not isinstance(text, str) or text):
+        if text is not None and (not isinstance(text, str) or _text_has_visible_content(text)):
             return False
         if part.get("annotations") or part.get("logprobs"):
             return False
-    return bool(content)
+    return True
 
 
 def _frame_item_id(frame: Any) -> str | None:
@@ -90,18 +90,34 @@ def _frame_item_id(frame: Any) -> str | None:
 def _frame_has_visible_text(frame: dict) -> bool:
     kind = frame.get("type")
     if kind == "response.output_text.delta":
-        return isinstance(frame.get("delta"), str) and bool(frame["delta"])
+        return _text_has_visible_content(frame.get("delta"))
     if kind == "response.output_text.done":
-        return isinstance(frame.get("text"), str) and bool(frame["text"])
+        return _text_has_visible_content(frame.get("text"))
     if kind in {"response.content_part.added", "response.content_part.done"}:
         part = frame.get("part")
         return (
             isinstance(part, dict)
             and part.get("type") in {"output_text", "refusal"}
-            and isinstance(part.get("text"), str)
-            and bool(part["text"])
+            and _text_has_visible_content(part.get("text"))
         )
     return False
+
+
+def _output_text_mirror(output: list[Any]) -> str:
+    parts: list[str] = []
+    for item in output:
+        if _message_id(item) is None:
+            continue
+        content = item.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            parts.extend(
+                part["text"] for part in content
+                if isinstance(part, dict) and part.get("type") == "output_text"
+                and isinstance(part.get("text"), str)
+            )
+    return "".join(parts)
 
 
 class _EmptyMessageStream:
@@ -134,16 +150,23 @@ class _EmptyMessageStream:
         output = response.get("output") if isinstance(response, dict) else None
         if not isinstance(response, dict) or not isinstance(output, list):
             return frame
-        updated = {**response, "output": list(output)}
-        changed = False
-        if self.removed_ids:
-            kept = [item for item in updated["output"] if _message_id(item) not in self.removed_ids]
-            changed = len(kept) != len(updated["output"])
-            updated["output"] = kept
-        _responses_output_module._strip_empty_message_items_when_structured_output_present(updated)
-        changed = changed or updated["output"] != output
-        if not changed:
+        kept = [
+            item for item in output
+            if _message_id(item) not in self.removed_ids and not _empty_assistant_message(item)
+        ]
+        # Only rebuild a mirror of the output list. A relay can carry real
+        # answer text separately when it never included that text in the list.
+        text = mirror = response.get("output_text")
+        if isinstance(mirror, str):
+            if not _text_has_visible_content(mirror):
+                text = ""
+            elif kept != output and mirror == _output_text_mirror(output):
+                text = _output_text_mirror(kept)
+        if kept == output and text == mirror:
             return frame
+        updated = {**response, "output": kept}
+        if text != mirror:
+            updated["output_text"] = text
         return _JSONStreamEvent({**frame, "response": updated})
 
     def _deliver(self, frame: Any) -> Any | None:
@@ -220,16 +243,10 @@ class _EmptyMessageStream:
                         self.candidates.pop(item_id, None)
 
         if kind in _EMPTY_MESSAGE_TERMINALS:
-            response = frame.get("response")
-            output = response.get("output") if isinstance(response, dict) else None
-            if isinstance(output, list):
-                for item_id, output_index in list(self.candidates.items()):
-                    item = self._terminal_item(frame, item_id)
-                    if item is None or _empty_assistant_message(item):
-                        self._remove(item_id, output_index)
-                    self.candidates.pop(item_id, None)
-            else:
-                self.candidates.clear()
+            for item_id, output_index in self.candidates.items():
+                item = self._terminal_item(frame, item_id)
+                if item is None or _empty_assistant_message(item):
+                    self._remove(item_id, output_index)
             return self._drain()
 
         item_id = _frame_item_id(frame)
@@ -246,6 +263,8 @@ class _EmptyMessageStream:
         return []
 
     def finish(self) -> list[Any]:
+        for item_id, output_index in self.candidates.items():
+            self._remove(item_id, output_index)
         return self._drain() if self.pending else []
 
 

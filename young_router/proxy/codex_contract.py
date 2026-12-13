@@ -27,7 +27,8 @@ what this module builds:
 * Repeated identical results or literal edits that repeatedly return to a prior
   value are a no-progress loop. The next request receives a recovery checkpoint
   while keeping the normal tool surface available, so the model can inspect the
-  current state and finish the original task.
+  current state and finish the original task. Two calls that alternate without
+  new results can also earn a reminder to change approach and keep working.
 
 Request-side helpers return ``None`` when the request does not need the
 adaptation, so the ordered step lists in :mod:`young_router.proxy.hook` and
@@ -48,12 +49,16 @@ from contextvars import ContextVar
 from urllib.parse import SplitResult, urlsplit
 
 from .. import runtime_store as _runtime_store_module
+from ..core.runtime_settings_schema import (
+    ALTERNATING_TOOL_LOOP_HINT_DEFAULT,
+    ALTERNATING_TOOL_LOOP_HINT_KEY,
+)
 from . import request_context as _request_context_module
 from . import codex_edit_replay as _edit_replay
 from .codex_edit_replay import (
+    ALTERNATING_TOOL_LOOP_HINT as _ALTERNATING_TOOL_LOOP_HINT,
     LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE,
     PROGRESS_LOOP_RECOVERY_MESSAGE as _PROGRESS_LOOP_RECOVERY_MESSAGE,
-    TOOL_CALL_BUDGET_RECOVERY_MESSAGE as _TOOL_CALL_BUDGET_RECOVERY_MESSAGE,
 )
 from .base import (
     Any,
@@ -879,6 +884,13 @@ def with_progress_message_contract(
     return modified_kwargs
 
 
+def _alternating_tool_loop_hint_enabled() -> bool:
+    return _routing_module._env_bool(
+        ALTERNATING_TOOL_LOOP_HINT_KEY,
+        ALTERNATING_TOOL_LOOP_HINT_DEFAULT == "1",
+    )
+
+
 def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     """Steer a stuck sample, without deciding that the user's task is over."""
 
@@ -889,25 +901,31 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     items = request_kwargs.get("input")
     if not isinstance(items, list) or not items:
         return None
-    tool_call_budget = _responses_request_module._codex_replay_tool_call_budget(
-        request_kwargs
-    )
-    budget_recovery = (
-        _responses_request_module._request_has_responses_shape(request_kwargs)
-        and tool_call_budget >= _responses_request_module._CODEX_TOOL_CALL_BUDGET_LIMIT
-    )
-    if not _is_codex_responses_request(request_kwargs) and not budget_recovery:
+    codex_client = _is_codex_responses_request(request_kwargs)
+    detect_alternating = _alternating_tool_loop_hint_enabled()
+    if not codex_client and (
+        not detect_alternating
+        or _responses_request_module._request_is_codex_compaction(request_kwargs)
+    ):
         return None
     # A caller or the agent lifecycle can require a particular next action.
     # Repetition does not give the router authority to change that choice.
     for fields in (request_kwargs, request_kwargs.get("extra_body"), request_kwargs.get("litellm_params")):
         if isinstance(fields, dict) and fields.get("tool_choice") not in (None, "auto"):
             return None
-    evidence = _responses_request_module._codex_replay_tool_loop_evidence(request_kwargs)
-    patch_context_failure = bool(
+    evidence = _responses_request_module._codex_replay_tool_loop_evidence(
+        request_kwargs, detect_alternating=detect_alternating,
+    )
+    patch_context_failure = codex_client and (
         _responses_request_module._codex_replay_apply_patch_context_failure(request_kwargs)
     )
-    if not evidence.confirmed and not patch_context_failure and not budget_recovery:
+    if patch_context_failure:
+        reason = "apply_patch_context_failure"
+    elif codex_client and evidence.confirmed:
+        reason = "repeated_tool_loop"
+    elif evidence.new_alternating_loop and _responses_request_module._codex_declared_tool_names(request_kwargs):
+        reason = "alternating_tool_loop"
+    else:
         return None
     if evidence.tail_tool in (_responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"}):
         if _responses_request_module._codex_descendant_cleanup_runtime_state(request_kwargs) is not None:
@@ -918,19 +936,10 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     _trace_module._request_route_trace(
         "codex_tool_loop_recovery", request_kwargs,
         repeated_tool_pairs=evidence.repeated_pairs, edit_revisits=evidence.edit_revisits,
-        tool_call_budget=tool_call_budget,
-        recovery_reason=(
-            "tool_call_budget"
-            if budget_recovery
-            else "apply_patch_context_failure"
-            if patch_context_failure
-            else "repeated_tool_loop"
-        ),
+        recovery_reason=reason,
     )
     note_text = (
-        _TOOL_CALL_BUDGET_RECOVERY_MESSAGE
-        if budget_recovery
-        else _LOOP_RECOVERY_MESSAGE
+        _ALTERNATING_TOOL_LOOP_HINT if reason == "alternating_tool_loop" else _LOOP_RECOVERY_MESSAGE
     )
     note = {
         "type": "message", "role": "developer",
@@ -1021,43 +1030,6 @@ def _chat_loop_checkpoint_present(messages: list[Any]) -> bool:
         ):
             return True
     return False
-
-
-def _chat_tool_call_budget(messages: list[Any]) -> int:
-    """Count function calls in the active Chat user turn."""
-
-    start = len(messages)
-    while start and not (
-        isinstance(messages[start - 1], dict)
-        and str(messages[start - 1].get("role") or "").lower() == "user"
-    ):
-        start -= 1
-    count = 0
-    for message in messages[start:]:
-        if not isinstance(message, dict):
-            continue
-        role = str(message.get("role") or "").lower()
-        content = message.get("content")
-        content_text = content if isinstance(content, str) else ""
-        if isinstance(content, list):
-            content_text = "\n".join(
-                str(part.get("text") or "")
-                for part in content
-                if isinstance(part, dict)
-            )
-        if role in {"system", "developer"} and any(
-            text in content_text for text in _edit_replay.LOOP_RECOVERY_MESSAGES
-        ):
-            count = 0
-            continue
-        if role == "user":
-            count = 0
-            continue
-        if role == "assistant":
-            tool_calls = message.get("tool_calls")
-            if isinstance(tool_calls, list):
-                count += sum(1 for call in tool_calls if isinstance(call, dict))
-    return count
 
 
 def _chat_loop_transcript_key(request_kwargs: dict) -> Optional[str]:
@@ -1274,7 +1246,7 @@ def _with_chat_repeated_tool_loop_contract(
     request_kwargs: dict,
     messages: list[Any],
 ) -> Optional[dict]:
-    """Recover a native Chat transcript that repeats a failed tool call."""
+    """Remind the model when a native Chat transcript shows a tool loop."""
 
     if _chat_loop_recovery_marked(request_kwargs) or _chat_loop_checkpoint_present(messages):
         return None
@@ -1287,14 +1259,17 @@ def _with_chat_repeated_tool_loop_contract(
     if not projected:
         return None
     evidence = _responses_request_module._codex_replay_tool_loop_evidence(
-        {"input": projected, "messages": messages}
+        {"input": projected, "messages": messages},
+        detect_alternating=_alternating_tool_loop_hint_enabled(),
     )
     failure_count = _chat_tool_loop_failure_count(messages)
-    tool_call_budget = _chat_tool_call_budget(messages)
-    budget_recovery = (
-        tool_call_budget >= _responses_request_module._CODEX_TOOL_CALL_BUDGET_LIMIT
-    )
-    if not evidence.confirmed and failure_count < 2 and not budget_recovery:
+    if failure_count >= 2:
+        reason = "chat_patch_context_failure"
+    elif evidence.confirmed:
+        reason = "repeated_tool_loop"
+    elif evidence.new_alternating_loop:
+        reason = "alternating_tool_loop"
+    else:
         return None
     if not _claim_chat_loop_recovery(request_kwargs):
         return None
@@ -1306,19 +1281,12 @@ def _with_chat_repeated_tool_loop_contract(
         request_kwargs,
         repeated_tool_pairs=evidence.repeated_pairs,
         patch_context_failures=failure_count,
-        tool_call_budget=tool_call_budget,
-        recovery_reason=(
-            "chat_tool_call_budget"
-            if budget_recovery
-            else "chat_patch_context_failure"
-            if failure_count >= 2
-            else "repeated_tool_loop"
-        ),
+        recovery_reason=reason,
     )
     return _with_chat_loop_checkpoint(
         request_kwargs,
         messages,
-        _TOOL_CALL_BUDGET_RECOVERY_MESSAGE if budget_recovery else _LOOP_RECOVERY_MESSAGE,
+        _ALTERNATING_TOOL_LOOP_HINT if reason == "alternating_tool_loop" else _LOOP_RECOVERY_MESSAGE,
     )
 
 

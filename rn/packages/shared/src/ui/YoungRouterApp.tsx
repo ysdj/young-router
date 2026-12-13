@@ -3219,11 +3219,14 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // in a native child window of its own, which needs the host to show it.
   const [inlineEditorFile, setInlineEditorFile] = useState<ClientFile>();
   useEffect(() => {
-    // Warm the host's editor and API-form windows while the pane is open:
-    // creating a window boots its React root, so opening it only presents the
-    // warm surface instead of paying that boot on the click.
+    // Warm the host's editor window while the pane is open: creating a window
+    // boots its React root, so opening it only presents the warm surface
+    // instead of paying that boot on the click.  The API forms are deliberately
+    // not warmed: a live form root inside an ordered-out window can still take
+    // focus and bring its window front, so any unrelated settings action could
+    // pop an 编辑 API dialog nobody opened.  They are created by their own
+    // button only.
     native.prepareFileEditor?.();
-    native.prepareDirectApiWindows?.();
   }, [native]);
   const [dataManagementStatuses, setDataManagementStatuses] = useState<Partial<Record<DataManagementTab, string>>>({});
   // Which backup & sync tab is showing, so the window's one status strip

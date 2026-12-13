@@ -24,11 +24,10 @@ LOOP_RECOVERY_MESSAGE = (
     "current contents. The tools remain available to complete and verify the "
     "work. Once the requested deliverable is verified, return the result."
 )
-TOOL_CALL_BUDGET_RECOVERY_MESSAGE = (
-    "This turn has consumed many tool calls without a verified deliverable. Stop "
-    "the exploratory loop. Compare the current state with the user's request, "
-    "take the concrete final action or state one blocker, and do not begin "
-    "another inspection cycle before deciding."
+ALTERNATING_TOOL_LOOP_HINT = (
+    "The same two tool calls have alternated three times with unchanged results. "
+    "Try a different approach for this step and continue the user's original task. "
+    "All tools remain available."
 )
 PROGRESS_LOOP_RECOVERY_MESSAGE = (
     "The previous two responses contained only progress commentary and no tool "
@@ -47,7 +46,7 @@ PROGRESS_LOOP_RECOVERY_MESSAGES = frozenset({PROGRESS_LOOP_RECOVERY_MESSAGE})
 LOOP_RECOVERY_MESSAGES = frozenset(
     {
         LOOP_RECOVERY_MESSAGE,
-        TOOL_CALL_BUDGET_RECOVERY_MESSAGE,
+        ALTERNATING_TOOL_LOOP_HINT,
         _LEGACY_LOOP_RECOVERY_MESSAGE,
         PROGRESS_LOOP_RECOVERY_MESSAGE,
     }
@@ -179,3 +178,37 @@ class EditRun:
         # A fresh value is progress even when the file and edit chain are the
         # same. Remember earlier revisits, but don't prompt on this action.
         return max(self._noops, self._revisits if revisited else 0)
+
+
+class AlternatingToolRun:
+    """Recognize the first A/B/A/B/A/B in an uninterrupted run of tool pairs."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._previous: tuple[str | None, str, str, str] | None = None
+        self._before_previous: tuple[str | None, str, str, str] | None = None
+        self._length = 0
+        self._reminded = False
+
+    def mark_reminded(self) -> None:
+        self._reminded = True
+
+    def observe(self, pair: tuple[str | None, str, str, str]) -> None:
+        if self._previous is None or pair[:3] == self._previous[:3]:
+            # A single call whose results change (a poll, for example) is not A/B.
+            self._length = 1
+            self._reminded = False
+        elif pair == self._before_previous:
+            self._length += 1
+        else:
+            self._length = 2
+            self._reminded = False
+        self._before_previous, self._previous = self._previous, pair
+
+    @property
+    def just_detected(self) -> bool:
+        # The client normally replays tool pairs but not the router's note.
+        # A longer run has already crossed this point; don't nudge on every request.
+        return self._length == 6 and not self._reminded

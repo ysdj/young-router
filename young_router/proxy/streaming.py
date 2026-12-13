@@ -1584,7 +1584,9 @@ def _response_carries_client_output(response: Any) -> bool:
     if isinstance(payload, list):
         return any(_response_carries_client_output(item) for item in payload)
     if not isinstance(payload, dict):
-        return bool(_responses_output_module._response_text(response).strip())
+        return _responses_output_module._text_has_visible_content(
+            _responses_output_module._response_text(response)
+        )
     for container_key in ("response", "item", "message"):
         nested = payload.get(container_key)
         if isinstance(nested, (dict, list)):
@@ -1592,7 +1594,7 @@ def _response_carries_client_output(response: Any) -> bool:
     if _responses_output_module._payload_has_tool_activity(payload):
         return True
     output_text = payload.get("output_text")
-    if isinstance(output_text, str) and output_text.strip():
+    if _responses_output_module._text_has_visible_content(output_text):
         return True
     output = payload.get("output")
     if isinstance(output, list):
@@ -1601,8 +1603,8 @@ def _response_carries_client_output(response: Any) -> bool:
             for item in output
         )
     name = payload.get("type")
-    if name == "output_text" and isinstance(payload.get("text"), str):
-        return bool(payload["text"].strip())
+    if name == "output_text":
+        return _responses_output_module._text_has_visible_content(payload.get("text"))
     if name == "message":
         return _response_item_has_assistant_text(payload)
     return False
@@ -1957,7 +1959,7 @@ def _synthesized_completed_response_event(
     terminal: Any = None,
 ) -> Optional[_JSONStreamEvent]:
     text = fallback_text if isinstance(fallback_text, str) else ""
-    if not completed_output_items and not text.strip():
+    if not completed_output_items and not _responses_output_module._text_has_visible_content(text):
         return None
     response = copy.deepcopy(created_response) if isinstance(created_response, dict) else {}
     response.setdefault("id", "resp_synthesized")
@@ -3561,7 +3563,7 @@ def _stream_chunk_has_visible_text_output(chunk: Any) -> bool:
     # text.  That is not usable output: treat it the same as an empty
     # completion so the buffered-stream wrapper fails over instead of
     # forwarding a silent, message-less turn to the client.
-    if not text or not text.strip():
+    if not _responses_output_module._text_has_visible_content(text):
         return False
     types = [item_type.lower() for item_type in _responses_output_module._response_types(chunk)]
     return not any("reasoning" in item_type for item_type in types)
@@ -3671,6 +3673,8 @@ def _stream_event_delta_is_text(chunk: Any) -> bool:
         return any(delta.get(key) for key in _DELIVERED_TEXT_DELTA_KEYS)
     if isinstance(delta, str) and delta:
         event_type = chunk.get("type")
+        if event_type == "response.output_text.delta":
+            return _responses_output_module._text_has_visible_content(delta)
         return isinstance(event_type, str) and event_type.endswith(".delta")
     return False
 
@@ -3767,7 +3771,9 @@ def _response_item_has_assistant_text(item: Any) -> bool:
     item_type = _web_search_native_module._response_item_get(json_item, "type")
     if item_type == "reasoning" or _stream_output_item_is_tool_call(item_type):
         return False
-    return bool(_responses_output_module._response_text(json_item).strip())
+    return _responses_output_module._text_has_visible_content(
+        _responses_output_module._response_text(json_item)
+    )
 
 def _responses_completed_chunk_is_web_search_only(chunk: Any) -> bool:
     if not _responses_stream_chunk_is_completed(chunk):
@@ -5833,6 +5839,10 @@ def _stream_chunk_has_meaningful_delta(chunk: Any) -> bool:
         chunk_type = _stream_chunk_type(dumped)
         if isinstance(chunk_type, str) and chunk_type.endswith(".delta"):
             delta = dumped.get("delta") if isinstance(dumped, dict) else None
+            if chunk_type == "response.output_text.delta" and isinstance(delta, str):
+                if _responses_output_module._text_has_visible_content(delta):
+                    return True
+                continue
             if isinstance(delta, str) and delta.strip():
                 return True
             if delta not in (None, "", [], {}):
@@ -6914,7 +6924,7 @@ def _completed_response_payload(response: Any, request_data: Optional[dict]) -> 
     output = payload.get("output")
     text = _responses_output_module._response_text(payload) or _responses_output_module._response_text(response)
     if not isinstance(output, list) or not output:
-        if text.strip():
+        if _responses_output_module._text_has_visible_content(text):
             message_id = f"msg_completed_{time.time_ns()}"
             payload["output"] = [
                 {
@@ -7205,9 +7215,9 @@ class _ResponsesStreamCompletionState:
         self.synthetic_text = (self.synthetic_text + text)[-_STREAM_SYNTHETIC_TEXT_MAX_CHARS:]
 
     def synthesized_text(self) -> str:
-        if isinstance(self.synthetic_done_text, str) and self.synthetic_done_text.strip():
+        if _responses_output_module._text_has_visible_content(self.synthetic_done_text):
             return self.synthetic_done_text
-        return self.synthetic_text
+        return self.synthetic_text if _responses_output_module._text_has_visible_content(self.synthetic_text) else ""
 
     def completed_payload(self, request_data: Optional[dict]) -> dict[str, Any]:
         arguments_by_item_id = self.arguments_by_item_id.copy()
@@ -10158,12 +10168,15 @@ async def _yield_start_buffered_stream_with_error_fallback(
             if _is_route_recovery_sse_keepalive(chunk):
                 yield chunk
                 continue
-            if (
-                not saw_visible_output
-                and _stream_chunk_type(chunk) == "response.output_text.delta"
-                and not str(_stream_chunk_dump(chunk).get("delta") or "").strip()
-            ):
-                continue
+            if not saw_visible_output and _stream_chunk_type(chunk) == "response.output_text.delta":
+                text_frame = _stream_chunk_dump(chunk)
+                # Ignore unattached padding. A blank prefix within an item
+                # may be Markdown indentation or the start of a paragraph.
+                if (
+                    not text_frame.get("item_id") and text_frame.get("output_index") is None
+                    and not _responses_output_module._text_has_visible_content(text_frame.get("delta"))
+                ):
+                    continue
             if _is_young_router_terminal_failure_event(chunk):
                 for delivered_frame in _delivered_frames(
                     [*buffer, chunk],

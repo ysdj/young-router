@@ -880,60 +880,119 @@ class HookResponsesRequestPrepTests(HookTestCase):
 
         self.assertIsNone(contract.with_progress_message_contract(request))
 
-    def test_any_responses_agent_turn_gets_a_generic_tool_call_budget_checkpoint(self) -> None:
-        hooks, _ = load_hook_module()
-        contract = hooks._codex_contract_module
-        request = {
-            "call_type": "aresponses",
-            "input": [{"role": "user", "content": "Finish the requested task."}],
-            "tools": [{"type": "function", "name": "exec_command"}],
-        }
-        for index in range(64):
-            request["input"].extend(
-                self._exec_pair(index, f"printf 'observation-{index}\\n'")
+    def _tool_loop_request(self, wire, pairs):
+        if wire != "chat":
+            request = self._edit_request(
+                (item for pair in pairs for item in pair), codex=wire == "codex",
             )
-
-        self.assertFalse(contract._is_codex_responses_request(request))
-        self.assertEqual(
-            64,
-            hooks._responses_request_module._codex_replay_tool_call_budget(request),
-        )
-        recovered = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(recovered)
-        assert recovered is not None
-        message = recovered["input"][-1]["content"][0]["text"]
-        self.assertIn("many tool calls", message)
-        self.assertIn("one blocker", message)
-        self.assertIsNone(contract.with_repeated_tool_loop_contract(recovered))
-
-    def test_any_chat_agent_turn_gets_the_same_generic_tool_call_budget_checkpoint(self) -> None:
-        hooks, _ = load_hook_module()
-        contract = hooks._codex_contract_module
-        messages = [{"role": "user", "content": "Finish the requested task."}]
-        for index in range(64):
-            call_id = f"probe-{index}"
+            return {**request, "tool_choice": "auto"}
+        messages = [{"role": "user", "content": "Keep investigating."}]
+        for call, result in pairs:
             messages.extend(
                 [
                     {
                         "role": "assistant",
                         "tool_calls": [{
-                            "id": call_id,
+                            "id": call["call_id"],
                             "type": "function",
-                            "function": {"name": "inspect", "arguments": "{}"},
+                            "function": {"name": call["name"], "arguments": call["arguments"]},
                         }],
                     },
-                    {"role": "tool", "tool_call_id": call_id, "content": "observation"},
+                    {"role": "tool", "tool_call_id": call["call_id"], "content": result["output"]},
                 ]
             )
-        request = {
+        return {
             "messages": messages,
-            "tools": [{"type": "function", "function": {"name": "inspect"}}],
+            "tools": [{"type": "function", "function": {"name": "exec_command"}}],
             "tool_choice": "auto",
         }
-        recovered = contract.with_repeated_tool_loop_contract(request)
-        self.assertIsNotNone(recovered)
-        assert recovered is not None
-        self.assertIn("many tool calls", recovered["messages"][0]["content"])
+
+    def _alternating_pairs(self, count=6, *, start=0):
+        return [self._exec_pair(i, f"read {'AB'[i % 2]}", stdout="AB"[i % 2]) for i in range(start, start + count)]
+
+    def test_long_agent_turn_with_new_tool_results_does_not_get_cued_to_finish(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        self.set_env(contract.ALTERNATING_TOOL_LOOP_HINT_KEY, None)
+        pairs = [self._exec_pair(i, f"read source-{i}", stdout=f"evidence {i}") for i in range(70)]
+        for wire in ("responses", "codex", "chat"):
+            with self.subTest(wire=wire):
+                self._assert_no_loop_recovery(contract, self._tool_loop_request(wire, pairs))
+
+    def test_alternating_tool_loop_reminds_once_and_keeps_tools_available(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        self.set_env(contract.ALTERNATING_TOOL_LOOP_HINT_KEY, None)
+        pairs = self._alternating_pairs(10)
+        # Reformat the JSON while keeping the call unchanged.
+        pairs[4][0]["arguments"] = json.dumps(json.loads(pairs[4][0]["arguments"]), sort_keys=True, indent=2)
+        for wire in ("responses", "codex", "chat"):
+            with self.subTest(wire=wire):
+                for count in (5, 7, 8, 10):
+                    self._assert_no_loop_recovery(contract, self._tool_loop_request(wire, pairs[:count]))
+                request = self._tool_loop_request(wire, pairs[:6])
+                before = deepcopy(request)
+                with self.assertLogs("young_router.route_trace", level="WARNING") as logs:
+                    recovered = contract.with_repeated_tool_loop_contract(request)
+                assert recovered is not None
+                record = json.loads(logs.records[0].getMessage().removeprefix("litellm_route_trace "))
+                self.assertEqual(record["recovery_reason"], "alternating_tool_loop")
+                self.assertEqual(request, before)
+                self.assertEqual(recovered["tool_choice"], "auto")
+                self.assertEqual(recovered.get("tools"), before.get("tools"))
+                if wire == "chat":
+                    self.assertEqual(recovered["messages"][1:], before["messages"])
+                    note = recovered["messages"][0]["content"]
+                else:
+                    self.assertEqual(recovered["input"][:-1], before["input"])
+                    note = recovered["input"][-1]["content"][0]["text"]
+                self.assertIn("continue the user's original task", note)
+                self._assert_no_loop_recovery(contract, recovered)
+                if wire != "chat":
+                    recovered["input"].extend(item for pair in pairs[6:] for item in pair)
+                    self._assert_no_loop_recovery(contract, recovered)
+
+                # After fresh work breaks the run, a new loop can earn a reminder.
+                fresh = self._exec_pair(10, "read C", stdout="C")
+                another_run = self._tool_loop_request(wire, [*pairs, fresh, *self._alternating_pairs(start=11)])
+                self.assertIsNotNone(contract.with_repeated_tool_loop_contract(another_run))
+
+    def test_alternating_tool_loop_excludes_new_results_and_waits(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        self.set_env(contract.ALTERNATING_TOOL_LOOP_HINT_KEY, "1")
+        fresh = [self._exec_pair(i, f"read {'AB'[i % 2]}", stdout=f"evidence {i}") for i in range(6)]
+        status = [self._exec_pair(i, "status", stdout="AB"[i % 2]) for i in range(6)]
+        waits = self._alternating_pairs()
+        for i in (1, 3, 5):
+            waits[i][0]["name"] = "collaboration__wait_agent"
+        for wire in ("responses", "chat"):
+            for pairs in (fresh, status, waits):
+                with self.subTest(wire=wire, pairs=pairs[0][0]["arguments"]):
+                    self._assert_no_loop_recovery(contract, self._tool_loop_request(wire, pairs))
+        pairs = self._alternating_pairs()
+        first_half = self._tool_loop_request("codex", pairs[:3])
+        for intervening in (
+            {"role": "user", "content": "Check the next item."},
+            {"type": "agent_message", "content": [{"type": "input_text", "text": "New evidence."}]},
+        ):
+            with self.subTest(intervening=intervening):
+                request = {**first_half, "input": [*first_half["input"], intervening, *sum(pairs[3:], ())]}
+                self._assert_no_loop_recovery(contract, request)
+        calls, results = zip(*pairs)
+        self._assert_no_loop_recovery(contract, self._edit_request([*calls, *results]))
+        request = self._tool_loop_request("codex", pairs)
+        self._assert_no_loop_recovery(contract, {**request, "tool_choice": "required"})
+
+    def test_disabling_alternating_loop_keeps_identical_pair_recovery(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        self.set_env(contract.ALTERNATING_TOOL_LOOP_HINT_KEY, "0")
+        repeats = [self._exec_pair(i, "read draft", stdout="same text") for i in range(3)]
+        for wire in ("codex", "chat"):
+            with self.subTest(wire=wire):
+                self._assert_no_loop_recovery(contract, self._tool_loop_request(wire, self._alternating_pairs()))
+                self.assertIsNotNone(contract.with_repeated_tool_loop_contract(self._tool_loop_request(wire, repeats)))
 
     # Each old/new pair generates a distinct command, even if the exact-pair
     # checker strips every volatile line from the output.

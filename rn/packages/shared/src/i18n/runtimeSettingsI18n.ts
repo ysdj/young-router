@@ -52,6 +52,7 @@ const zh: Record<string, RuntimeCopy> = {
   YOUNG_ROUTER_STREAM_CONTINUATION_MAX_ROUNDS: { label: "续写轮数上限", help: "一条回答因路由撞到自身输出上限而最多可被续写的次数。每轮都是一次完整的上游调用，从已交付内容继续。设为 0 时保留路由留下的截断结果。" },
   YOUNG_ROUTER_REPLAY_REASONING_ELISION_ENABLED: { label: "裁剪过大的重放", help: "上游以「重放太大」拒绝后，删掉最老的推理项再试一次。消息、工具调用与结果、图片和托管工具都按原序保留；只裁推理，且只在被拒绝之后。关闭后重放保持原样。" },
   YOUNG_ROUTER_REPLAY_REASONING_ELISION_KEEP: { label: "保留推理条数", help: "裁剪重放时保留最新多少条推理项。设为 0 表示重试时删掉全部推理项。" },
+  YOUNG_ROUTER_ALTERNATING_TOOL_LOOP_HINT_ENABLED: { label: "交替工具循环提醒", help: "同样的两个工具调用连续交替三轮、各自返回的结果始终相同时，提醒模型换一种方法继续任务。每段循环只提醒一次，等待类调用不计入。" },
   YOUNG_ROUTER_CODEX_DESCENDANT_CLEANUP: { label: "Codex 父线程屏障", help: "根任务结束前必须取得最新的完整后代线程快照。仍承担必要实现或测试的后代会被等待；已不影响交付的后代按最深层优先中断。关闭后仅使用 Codex 原生生命周期。" },
   YOUNG_ROUTER_RECOVERY_MAX_SECONDS: { label: "恢复最长时间", help: "路由恢复轮询的最长时间。所有路由冷却时保持连接和进度心跳，首个冷却结束后重试。设为 0 可关闭轮询。" },
   YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS: { label: "恢复探测间隔", help: "两次实际路由恢复探测之间的等待时间。" },
