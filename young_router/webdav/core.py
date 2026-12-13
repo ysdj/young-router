@@ -3194,7 +3194,8 @@ class WebDAVClient:
         key = (collection, self.settings.username)
         now = time.monotonic()
         with _LOGIN_ARTIFACT_SWEEP_LOCK:
-            if now - _LOGIN_ARTIFACT_SWEEPS.get(key, 0.0) < _LOGIN_ARTIFACT_SWEEP_SECONDS:
+            last_sweep = _LOGIN_ARTIFACT_SWEEPS.get(key)
+            if last_sweep is not None and now - last_sweep < _LOGIN_ARTIFACT_SWEEP_SECONDS:
                 return
             # Recorded before the request so two threads cannot list the
             # collection at once; a failed listing moves it to the retry window.
@@ -3263,7 +3264,7 @@ class WebDAVClient:
                     "PUT", probe_url, data=first,
                     headers={"Content-Type": "application/json", "If-None-Match": "*"},
                 )
-            except WebDAVHTTPError as exc:
+            except WebDAVHTTPError:
                 raise WebDAVLoginLeaseError("WebDAV does not provide conditional login coordination") from None
             if status != 201:
                 raise WebDAVLoginLeaseError("WebDAV does not provide conditional login coordination")

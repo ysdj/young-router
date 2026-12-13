@@ -231,6 +231,7 @@ def dav_server(*, lock_status=200, phantom_lock=False, bare_lock_token=False, be
         do_HEAD = do_GET
 
         def do_PROPFIND(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
             with guard:
                 prefix = urlsplit(self.path).path.rstrip("/") + "/"
                 rows = []
@@ -1095,7 +1096,8 @@ def test_an_unavailable_sync_server_gets_a_bounded_fast_recheck(tmp_path):
 
 
 def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files(tmp_path, monkeypatch):
-    monkeypatch.setattr(webdav_core, "_LOGIN_ARTIFACT_SWEEP_SECONDS", 0.0)
+    # The first sweep is due even on a machine with less than one hour of uptime.
+    monkeypatch.setattr(webdav_core, "_LOGIN_ARTIFACT_SWEEP_SECONDS", time.monotonic() + 3600)
     stale = {
         ".young-router-login-probe-old.json": b'{"probe": "first"}',
         ".young-router-login-probe-old-a.json": b"{}",
@@ -1118,7 +1120,8 @@ def test_a_lease_acquisition_sweeps_stale_probe_and_owner_files(tmp_path, monkey
         lease.release()
 
         names = {path.rsplit("/", 1)[-1] for path in files}
-        assert any(method == "PROPFIND" for method, _, _ in calls), calls
+        client._sweep_login_artifacts()
+        assert sum(method == "PROPFIND" for method, _, _ in calls) == 1, calls
         assert not names.intersection(stale), (names, calls)
         assert ".young-router-login-probe-fresh.json" in names
         assert webdav_core.DEFAULT_REMOTE_NAME in names

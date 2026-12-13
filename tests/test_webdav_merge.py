@@ -248,6 +248,30 @@ class MergeDocumentTests(unittest.TestCase):
             self.merge(CONFIG, set_order(CONFIG, "00000002", 2), set_order(CONFIG, "00000002", 9))
         )
 
+    def test_nested_boolean_edit_survives_a_change_on_another_route(self) -> None:
+        base = yaml.safe_load(CONFIG)
+        params = base["model_list"][0]["litellm_params"]
+        for number, flag in ((1, True), (0, False)):
+            with self.subTest(number=number):
+                params["extra_body"] = {"features": [number]}
+                original = dump(base)
+                params["extra_body"]["features"] = [flag]
+                local = dump(base)
+                merged = self.merge(original, local, set_order(original, "00000002", 3))
+                self.assertIsNotNone(merged)
+                self.assertEqual(3, route_order(merged, "00000002"))
+                changed = yaml.safe_load(merged)["model_list"][0]["litellm_params"]
+                self.assertIs(changed["extra_body"]["features"][0], flag)
+
+    def test_nested_boolean_and_number_edits_to_one_field_collide(self) -> None:
+        def edit(value: object) -> str:
+            document = yaml.safe_load(CONFIG)
+            document["model_list"][0]["litellm_params"]["extra_body"] = {"feature": value}
+            return dump(document)
+
+        self.assertIsNone(self.merge(edit(0), edit(1), edit(True)))
+        self.assertIsNone(self.merge(edit(1), edit(True), edit(2)))
+
     def test_a_route_removed_here_and_edited_there_collides(self) -> None:
         self.assertIsNone(
             self.merge(CONFIG, remove_route(CONFIG, "00000002"), set_order(CONFIG, "00000002", 5))

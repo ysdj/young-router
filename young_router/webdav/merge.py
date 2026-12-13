@@ -504,10 +504,15 @@ def _sequence_key(value: Any) -> str:
 
 
 def _value_equal(left: Any, right: Any) -> bool:
-    if left is _MISSING or right is _MISSING:
-        return left is _MISSING and right is _MISSING
+    if left is right:
+        return True
     if isinstance(left, bool) or isinstance(right, bool):
-        # YAML's ``true`` and its ``1`` are different content even though
-        # Python compares them equal.
-        return isinstance(left, bool) and isinstance(right, bool) and left == right
+        # Native container equality also treats nested true and 1 as equal.
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        return len(left) == len(right) and all(
+            key in right and _value_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_value_equal(a, b) for a, b in zip(left, right))
     return left == right
