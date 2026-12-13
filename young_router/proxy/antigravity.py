@@ -72,8 +72,96 @@ def _tool_media_positions(bridge: Any) -> set[str]:
     return set((responses._header_value(bridge, _TOOL_MEDIA_HEADER) or "").split(","))
 
 
-def requires_bridge_call(data: dict[str, Any]) -> bool:
-    return data.get("tool_choice") == "required" and _bridge_headers(data) is not None
+def needs_complete_sample(data: dict[str, Any]) -> bool:
+    return (data.get("tool_choice") == "required" and _bridge_headers(data) is not None) or is_bridge_tool_followup(data)
+
+
+def is_bridge_tool_request(data: dict[str, Any]) -> bool:
+    if data.get("tools") and data.get("tool_choice") != "none":
+        return _bridge_headers(data) is not None
+    return needs_complete_sample(data)
+
+
+class BridgeOpening:
+    """Hold role and reasoning until ordinary text rules out a split tool marker."""
+
+    def __init__(self) -> None:
+        self.prefix = ""
+
+    def starts_with_prose(self, choices: list[dict]) -> bool | None:
+        from .responses_transcript import _TOOL_PREFIX
+
+        markers = ("```tool_call", "~~~tool_call", _TOOL_PREFIX)
+        for choice in choices:
+            delta = choice.get("delta") or choice.get("message") or {}
+            if delta.get("tool_calls"):
+                return False
+            text = delta.get("content")
+            if not isinstance(text, str):
+                continue
+            self.prefix = (self.prefix + text).lstrip()
+            if self.prefix.startswith(markers):
+                return False
+            if not any(marker.startswith(self.prefix) for marker in markers):
+                return True
+        return None
+
+
+# Match the envelope only. A long document can break JSON quoting inside
+# arguments, and even a well-formed code sample is never a native call.
+_TEXT_CALL = re.compile(
+    r'^\s*(?:```|~~~)tool_call[ \t]*\r?\n\s*\{\s*"name"\s*:\s*"[\w.:-]+"\s*,\s*"arguments"\s*:'
+)
+
+
+def bridge_completion_error(choices: list[dict], tools: list, *, required: bool) -> str | None:
+    """Check the same choice and assembled calls the native client will receive."""
+    from .responses_transcript import has_simulated_tool_result
+
+    text: list[str] = []
+    names: dict[int, str] = {}
+    arguments: dict[int, list[str]] = {}
+    for choice in choices:
+        delta = choice.get("delta") or choice.get("message") or {}
+        if isinstance(content := delta.get("content"), str):
+            text.append(content)
+        for offset, call in enumerate(delta.get("tool_calls") or []):
+            if not isinstance(call, dict):
+                continue
+            index = call.get("index", offset)
+            function = call.get("function") or {}
+            names[index] = names.get(index, "") + (function.get("name") or "")
+            arguments.setdefault(index, []).append(function.get("arguments") or "")
+
+    if not names:
+        if required:
+            return "Antigravity required a tool call, but the upstream model completed without one."
+        if any(choice.get("finish_reason") == "tool_calls" for choice in choices):
+            return "Antigravity received a tool_calls finish without a structured call."
+        # A relay can print a receipt, a directory listing and a convincing
+        # final answer in one sample. None of that text came from the client.
+        answer = "".join(text)
+        if _TEXT_CALL.match(answer):
+            return "Antigravity received a Markdown tool_call instead of a structured call."
+        if has_simulated_tool_result(answer):
+            return "Antigravity received a simulated tool result without a structured call."
+        if not answer.strip():
+            return "Upstream completed without assistant text or structured tool calls"
+        return None
+
+    declared = {tool["function"].get("name"): tool["function"] for tool in tools
+                if isinstance(tool, dict) and isinstance(tool.get("function"), dict)}
+    for index, name in names.items():
+        if not name or name not in declared:
+            return "Antigravity received a call outside the tools offered for this step."
+        try:
+            args = json.loads("".join(arguments[index]) or "{}")
+        except json.JSONDecodeError:
+            return "Antigravity received malformed tool arguments."
+        parameters = declared[name].get("parameters") or {}
+        if not isinstance(args, dict) or any(key not in args for key in parameters.get("required") or []):
+            return "Antigravity received invalid or missing required tool arguments."
+    return None
 
 
 def chat_image_replay(

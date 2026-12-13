@@ -17,7 +17,7 @@ const {
   mergeCatalog,
   resolveConfiguredSubagentModel,
 } = require('./catalog');
-const { mapGeminiToOpenAI, cleanAssistantText, isReceiptOnly, finishReason } = require('./translate');
+const { mapGeminiToOpenAI, cleanAssistantText, finishReason } = require('./translate');
 const { openRouter } = require('./router');
 const { fetchCatalog, proxyGoogle } = require('./google');
 
@@ -202,24 +202,10 @@ function streamGeneration(req, res, requestBody, options) {
 
   const emitFinal = () => {
     if (finished) return;
-    const cleaned = cleanAssistantText(rawText);
-    const calls = [...toolCalls.values()]
-      .sort((left, right) => left.index - right.index)
-      .map(call => {
-        let args = {};
-        try {
-          args = call.arguments ? JSON.parse(call.arguments) : {};
-        } catch {
-          args = {};
-        }
-        return { functionCall: { name: call.name, id: call.id, args } };
-      });
+    const text = cleanAssistantText(rawText, translated.payload.tools && translated.payload.tool_choice !== 'none');
     const reason = finishReason(finishValue);
-    const text = cleaned;
-    const receiptOnly = isReceiptOnly(rawText);
-    const hasContent = Boolean(text.trim()) || calls.length > 0;
 
-    if (!finishValue && (text || calls.length || thought)) {
+    if (!finishValue && (rawText || toolCalls.size || thought)) {
       endStream({ error: geminiError(502, 'Upstream stream ended before completion').error });
       return;
     }
@@ -238,22 +224,27 @@ function streamGeneration(req, res, requestBody, options) {
       endStream(candidate(partial, reason));
       return;
     }
-    if (!hasContent) {
-      if (receiptOnly && thought) {
-        closeWithError(502, 'The upstream returned a simulated tool.result without a real tool call');
-        return;
-      }
-      if (receiptOnly && !thought) {
-        endStream(candidate([{ text: rawText }], 'STOP'));
-        return;
-      }
+    if (!toolCalls.size && text !== rawText) {
+      closeWithError(502, 'The upstream returned a simulated tool result or Markdown tool_call without a structured call');
+      return;
+    }
+    if (!toolCalls.size && (!text.trim() || finishValue === 'tool_calls')) {
       closeWithError(502, 'The upstream returned without assistant text or structured tool calls');
       return;
     }
     const parts = [];
     if (thought) parts.push({ text: thought, thought: true });
     if (text) parts.push({ text });
-    parts.push(...calls);
+    for (const call of [...toolCalls.values()].sort((left, right) => left.index - right.index)) {
+      const args = call.arguments ? parseJson(call.arguments) : {};
+      const declaration = translated.payload.tools?.find(tool => tool.function.name === call.name)?.function;
+      if (!declaration || !args || typeof args !== 'object' || Array.isArray(args)
+          || declaration.parameters.required?.some(key => !Object.hasOwn(args, key))) {
+        closeWithError(502, 'The upstream returned an undeclared tool or invalid tool arguments');
+        return;
+      }
+      parts.push({ functionCall: { name: call.name, id: call.id, args } });
+    }
     endStream(candidate(parts, 'STOP'));
   };
 
@@ -271,7 +262,7 @@ function streamGeneration(req, res, requestBody, options) {
       closeWithError(error.code, error.message, error.reason);
       return;
     }
-    const choice = parsed.choices?.[0];
+    const choice = parsed.choices?.find(item => (item.index ?? 0) === 0);
     if (!choice) return;
     const delta = choice.delta || {};
     if (typeof delta.reasoning_content === 'string') thought += delta.reasoning_content;

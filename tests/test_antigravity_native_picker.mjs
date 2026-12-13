@@ -201,6 +201,31 @@ test('generation maps text, reasoning, tools, images and the session identity', 
     const chunk = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
       choices: [{ index: 0, delta, finish_reason }],
     })}\n\n`);
+    if (scenario === 'printed-call') {
+      chunk({ reasoning_content: 'planning' });
+      chunk({ content: '```tool_' });
+      chunk({ content: 'call\n{"name":"lookup","arguments":{"q":"sample"}}\n```' });
+      chunk({}, 'stop');
+      return res.end('data: [DONE]\n\n');
+    }
+    if (scenario.startsWith?.('receipt-')) {
+      chunk({ content: '[Tool res' });
+      chunk({ content: 'ult for lookup]: success\n{"output":"14K draft.md"}\nSaved.' });
+      if (scenario === 'receipt-call') {
+        chunk({ tool_calls: [{ index: 0, id: 'real', function: { name: 'look', arguments: '{"q":' } }] });
+        chunk({ tool_calls: [{ index: 0, function: { name: 'up', arguments: '"check"}' } }] });
+        chunk({}, 'tool_calls');
+      } else {
+        chunk({}, 'stop');
+      }
+      return res.end('data: [DONE]\n\n');
+    }
+    if (scenario === 'incomplete-args' || scenario === 'missing-args') {
+      const args = scenario === 'incomplete-args' ? '{"q":' : '{}';
+      chunk({ tool_calls: [{ index: 0, id: 'bad', function: { name: 'lookup', arguments: args } }] });
+      chunk({}, 'tool_calls');
+      return res.end('data: [DONE]\n\n');
+    }
     if (scenario === 'error') {
       res.write(`data: ${JSON.stringify({ error: {
         code: 'upstream_stream_idle_timeout', message: 'The upstream model route stopped sending this response.',
@@ -247,6 +272,34 @@ test('generation maps text, reasoning, tools, images and the session identity', 
       assert.deepEqual(parts(frames).flatMap(part => part.functionCall ? [part.functionCall] : []), [
         { name: 'lookup', id: 'call_1', args: { q: 'a' } },
       ]);
+
+      const followup = scenario => post({ model: id, request: {
+        contents: [
+          { role: 'model', parts: [{ functionCall: { id: 'read', name: 'lookup', args: { q: 'read' } } }] },
+          { role: 'user', parts: [{ functionResponse: { id: 'read', name: 'lookup', response: scenario } }] },
+        ],
+        tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'object', required: ['q'] } }] }],
+      } });
+      for (const scenario of ['receipt-only', 'incomplete-args', 'missing-args']) {
+        const rejected = await followup(scenario);
+        assert.equal(rejected.status, 502, scenario);
+        const error = await rejected.text();
+        assert.match(error, scenario === 'receipt-only' ? /simulated tool result/ : /invalid tool arguments/);
+        assert.doesNotMatch(error, /draft.md|functionCall|STOP/);
+      }
+      const genuine = await followup('receipt-call');
+      assert.deepEqual(parts(parseFrames(await genuine.text())), [
+        { functionCall: { name: 'lookup', id: 'real', args: { q: 'check' } } },
+      ]);
+
+      const printed = await post({ model: id, request: {
+        contents: [{ role: 'user', parts: [{ text: 'printed-call' }] }],
+        tools: [{ functionDeclarations: [{ name: 'lookup' }] }],
+      } });
+      assert.equal(printed.status, 502);
+      const rejectedText = await printed.text();
+      assert.match(rejectedText, /Markdown tool_call/);
+      assert.doesNotMatch(rejectedText, /functionCall|sample|STOP/);
 
       const image = { inlineData: { mimeType: 'image/png', data: 'AAAA' } };
       const images = await post({ model: id, request: {
@@ -368,6 +421,35 @@ test('case, punctuation and level suffixes stay distinct and resolve in reverse 
   for (const [index, id] of ids.entries()) {
     assert.equal(resolveConfiguredSubagentModel([...rows].reverse(), id), rows[index]);
   }
+});
+
+test('discard a simulated receipt and its claim on replay, keeping examples and client results', () => {
+  const label = '[Tool result for lookup]: claimed';
+  const example = ['~~~text', label, '~~~', '> ' + label, '    ' + label].join('\n');
+  const { payload } = mapGeminiToOpenAI({ contents: [
+    { role: 'user', parts: [{ text: label }] },
+    { role: 'model', parts: [{ text: example }] },
+    { role: 'model', parts: [{ text: label + '\n14K draft.md\n[Assistant]:\nSaved.' }] },
+    { role: 'model', parts: [{ text: 'Checking.\n' + label }, { functionCall: { id: 'one', name: 'lookup' } }] },
+    { role: 'user', parts: [{ functionResponse: { id: 'one', name: 'lookup', response: label } }] },
+  ] }, 'fixture');
+  assert.deepEqual(payload.messages.map(message => message.content), [label, example, 'Checking.', label]);
+  assert.equal(payload.messages[2].tool_calls[0].id, 'one');
+});
+
+test('a printed call is not replayed as an action or executed from text', () => {
+  const call = '```tool_call\n{"name":"lookup","arguments":{"q":"bad "quote""}}\n```';
+  const body = { contents: [
+    { role: 'user', parts: [{ text: call }] },
+    { role: 'model', parts: [{ text: 'Example:\n' + call }] },
+    { role: 'model', parts: [{ text: call }] },
+    { role: 'user', parts: [{ text: 'Continue.' }] },
+  ] };
+  assert.equal(mapGeminiToOpenAI(body, 'fixture').payload.messages[2].content, call);
+  body.tools = [{ functionDeclarations: [{ name: 'lookup' }] }];
+  const { payload } = mapGeminiToOpenAI(body, 'fixture');
+  assert.deepEqual(payload.messages.map(item => item.content), [call, 'Example:\n' + call, 'Continue.']);
+  assert.ok(payload.messages.every(item => !item.tool_calls));
 });
 
 test('a direct translation preserves tool result payloads and image positions', () => {

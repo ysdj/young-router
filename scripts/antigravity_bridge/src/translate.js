@@ -11,16 +11,13 @@ const { LEVELS } = require('./catalog');
 
 const TOOL_GUIDANCE = [
   'Antigravity executes the declared tools when they are the right way to complete the request,',
-  'even if the user does not name an output file. Use tools for file work;',
-  'explicit chat-only requests or read-only plans should stay in chat.',
+  'even if the user does not name an output file. Use tools for file work and',
+  'wait for a real tool response before reporting success. Never simulate a tool result.',
+  'Send calls through the tool interface. A Markdown tool_call block cannot invoke a tool.',
+  'Explicit chat-only requests or read-only plans should stay in chat.',
 ].join(' ');
 
 function textParts(parts) {
-  if (!Array.isArray(parts)) return '';
-  return parts.filter(part => part && typeof part.text === 'string' && !part.thought).map(part => part.text).join('');
-}
-
-function allText(parts) {
   if (!Array.isArray(parts)) return '';
   return parts.filter(part => part && typeof part.text === 'string' && !part.thought).map(part => part.text).join('');
 }
@@ -50,40 +47,29 @@ function collectImages(parts) {
   return images;
 }
 
-function unquotedLines(text) {
-  const lines = String(text ?? '').split('\n');
-  let fenced = false;
-  return lines.map(line => {
-    const fence = /^\s*```/.test(line);
-    const quote = fenced || fence || /^\s*>/.test(line) || /^\s{4,}/.test(line)
-      || /`[^`]*\[(?:Tool result|Assistant)\]/.test(line);
-    if (fence) fenced = !fenced;
-    return { line, quote };
-  });
-}
-
-function hasAssistantMarker(text) {
-  return unquotedLines(text).some(item => !item.quote && item.line.trim() === '[Assistant]:');
-}
-
-function isReceiptLine(line) {
-  return /^\[Tool result for [^\]]+\]:/.test(line.trim());
-}
-
-function cleanAssistantText(text) {
-  if (!hasAssistantMarker(text)) return text;
-  const output = [];
-  for (const item of unquotedLines(text)) {
-    if (!item.quote && item.line.trim() === '[Assistant]:') continue;
-    if (!item.quote && isReceiptLine(item.line)) continue;
-    output.push(item.line);
+function cleanAssistantText(text, toolsEnabled) {
+  // A printed call has no native call ID or result. Do not replay it as a
+  // completed assistant action, or interpret its text as executable arguments.
+  if (toolsEnabled && /^\s*(?:```|~~~)tool_call[ \t]*\r?\n\s*\{\s*"name"\s*:\s*"[\w.:-]+"\s*,\s*"arguments"\s*:/.test(text)) {
+    return '';
   }
-  return output.join('\n').replace(/^\n+|\n+$/g, '');
-}
-
-function isReceiptOnly(text) {
-  const lines = String(text ?? '').split('\n').map(line => line.trim()).filter(Boolean);
-  return lines.length > 0 && lines.every(isReceiptLine);
+  // The receipt's body and the answer based on it may span the rest of the
+  // message, even without an [Assistant] delimiter. Keep only prior prose.
+  if (!text.includes('[Tool result for ')) return text;
+  let fence = '';
+  let offset = 0;
+  for (const line of text.split('\n')) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ''));
+    if (marker) {
+      const [, run, info] = marker;
+      if (!fence && (run[0] !== '`' || !info.includes('`'))) fence = run;
+      else if (run[0] === fence[0] && run.length >= fence.length && !info.trim()) fence = '';
+    } else if (!fence && /^ {0,3}\[Tool result for [A-Za-z0-9_.:-]{1,128}\]:/.test(line)) {
+      return text.slice(0, offset).trimEnd();
+    }
+    offset += line.length + 1;
+  }
+  return text;
 }
 
 function openAIContent(parts) {
@@ -130,6 +116,8 @@ function callId(call, fallback) {
 
 function mapGeminiToOpenAI(body, model, effort, options = {}) {
   const contents = Array.isArray(body?.contents) ? body.contents : [];
+  const tools = convertTools(body?.tools);
+  const choice = toolChoice(body?.toolConfig);
   const messages = [];
   const toolMediaIndexes = [];
   let firstCallFallback = 0;
@@ -139,7 +127,7 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
     const role = turn?.role === 'model' ? 'assistant' : 'user';
     const functionCalls = parts.filter(part => part?.functionCall);
     const functionResponses = parts.filter(part => part?.functionResponse);
-    const text = role === 'assistant' ? cleanAssistantText(allText(parts)) : textParts(parts);
+    const text = role === 'assistant' ? cleanAssistantText(textParts(parts), tools && choice !== 'none') : textParts(parts);
 
     if (functionCalls.length) {
       const toolCalls = functionCalls.map(part => {
@@ -200,7 +188,6 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
     }
   }
 
-  const tools = convertTools(body?.tools);
   const system = systemText(body?.systemInstruction?.parts);
   if (system) {
     messages.unshift({
@@ -216,7 +203,6 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
   };
   if (effort && LEVELS.includes(effort)) payload.reasoning_effort = effort;
   if (tools) payload.tools = tools;
-  const choice = toolChoice(body?.toolConfig);
   if (choice) payload.tool_choice = choice;
 
   const generation = body?.generationConfig;
@@ -258,11 +244,9 @@ module.exports = {
   textParts,
   collectImages,
   cleanAssistantText,
-  isReceiptOnly,
   openAIContent,
   convertTools,
   toolChoice,
   mapGeminiToOpenAI,
   finishReason,
-  isReceiptLine,
 };
