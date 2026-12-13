@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import json
 import os
 import re
-import sys
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -709,30 +707,9 @@ def _install_anthropic_responses_tool_arguments_patch() -> None:
     patch's call.
     """
 
-    try:
-        try:
-            stream_module = importlib.import_module(
-                "litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator"
-            )
-        except Exception:
-            # LiteLLM renamed this package to ``experimental_pass_through``
-            # without keeping an import-compatible alias.  Keep the patch and
-            # callers that still import the old path on the same wrapper.
-            new_base = "litellm.llms.anthropic.experimental_pass_through"
-            old_base = "litellm.llms.anthropic.pass_through"
-            for suffix in (
-                "",
-                ".responses_adapters",
-                ".responses_adapters.streaming_iterator",
-            ):
-                new_name = new_base + suffix
-                old_name = old_base + suffix
-                module = importlib.import_module(new_name)
-                sys.modules.setdefault(old_name, module)
-            stream_module = sys.modules[old_base + ".responses_adapters.streaming_iterator"]
-        AnthropicResponsesStreamWrapper = stream_module.AnthropicResponsesStreamWrapper
-    except Exception:
-        return
+    from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import (
+        AnthropicResponsesStreamWrapper,
+    )
 
     original_process_event = getattr(
         AnthropicResponsesStreamWrapper, "_process_event", None

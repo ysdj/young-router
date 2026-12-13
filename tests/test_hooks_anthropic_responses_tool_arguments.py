@@ -42,7 +42,7 @@ PROBE = textwrap.dedent(
 
     patches.install_all()
 
-    from litellm.llms.anthropic.pass_through.responses_adapters.streaming_iterator import (
+    from litellm.llms.anthropic.messages.responses_adapters.streaming_iterator import (
         AnthropicResponsesStreamWrapper,
     )
 
