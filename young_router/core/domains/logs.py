@@ -422,6 +422,9 @@ def _trace_reason(raw: Mapping[str, Any], exception: Mapping[str, Any]) -> str:
     )
 
 
+_HEDGE_TRACE_STATUSES = {"head_hedge_lost": "not_used", "head_hedge_abandoned": "interrupted"}
+
+
 def _trace_detail(raw: Mapping[str, Any]) -> str:
     event = _string_record_value(raw.get("event"))
     request = _mapping_value(raw.get("request"))
@@ -439,6 +442,8 @@ def _trace_detail(raw: Mapping[str, Any]) -> str:
         )
 
     if event == "deployment_failover_marked":
+        if reason in _HEDGE_TRACE_STATUSES:
+            return _trace_detail_parts(("reason", reason, ""))
         return _trace_detail_parts(
             (
                 "failed_order",
@@ -1010,7 +1015,10 @@ def _safe_route_trace_record(
     ):
         public_model = configured_public_model
     status = _string_record_value(raw.get("status") or raw.get("result"))
-    if not status and (raw.get("exception") is not None or raw.get("error") is not None):
+    reason = _trace_reason(raw, exception)
+    if reason in _HEDGE_TRACE_STATUSES:
+        status = _HEDGE_TRACE_STATUSES[reason]
+    elif not status and (raw.get("exception") is not None or raw.get("error") is not None):
         status = "error"
     timestamp = next(
         (
@@ -1146,6 +1154,13 @@ def _restate_client_surface_from_call_type(record: dict[str, Any]) -> None:
         record["client_surface"] = named
 
 
+def _reported_wait_seconds(value: object) -> int | float | None:
+    # Upstream queue hints can be fractional. A missing wait is distinct from zero.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if 0 <= value < math.inf else None
+
+
 def _safe_request_record(
     raw: Mapping[str, Any],
     configured_public_models: Mapping[str, str] | None = None,
@@ -1205,6 +1220,14 @@ def _safe_request_record(
             key: _safe_scalar(hedge_parent.get(key))
             for key in ("request_id", "deployment_id")
         }
+    for key in ("has_image_input", "has_image_generation_tool"):
+        if isinstance(raw.get(key), bool):
+            result[key] = raw[key]
+    queue = raw.get("queue_wait")
+    if isinstance(queue, Mapping) and queue.get("reason") == "upstream-queued":
+        result["queue_wait"] = {"reason": "upstream-queued"}
+        if (delay := _reported_wait_seconds(queue.get("retry_after_seconds"))) is not None:
+            result["queue_wait"]["retry_after_seconds"] = delay
     _restate_client_surface_from_call_type(result)
     route_public_model = _public_model_from_route_key(result.get("route_key"))
     if route_public_model:
@@ -1292,6 +1315,10 @@ def _safe_request_record(
             )
             if (value := _safe_scalar(error.get(key), limit=260)) not in (None, "")
         }
+        if error.get("local") is True:
+            projected_error["local"] = True
+        if (delay := _reported_wait_seconds(error.get("retry_after_seconds"))) is not None:
+            projected_error["retry_after_seconds"] = delay
         result["error"] = projected_error or {"reason": "request-failed"}
     elif error not in (None, ""):
         result["error"] = {"reason": "request-failed"}
@@ -1301,7 +1328,7 @@ def _safe_request_record(
         # disconnect, service restart) instead of showing a bare status.
         projected_aborted = {
             key: value
-            for key in ("reason",)
+            for key in ("reason", "settled_at")
             if (value := _safe_scalar(aborted.get(key), limit=160)) not in (None, "")
         }
         if projected_aborted:
@@ -1388,37 +1415,6 @@ def _request_record_status(record: Mapping[str, Any]) -> str:
     return _string_record_value(record.get("status")).casefold()
 
 
-def _should_replace_request_record(
-    existing: Mapping[str, Any],
-    incoming: Mapping[str, Any],
-) -> bool:
-    incoming_status = _request_record_status(incoming)
-    if incoming_status in _REQUEST_PENDING_STATUSES:
-        # A retry on the same route republishes the attempt it belongs to (a
-        # recovery round, a second protocol pass), so that row reads as active
-        # again.  A hop on another route is a different row (see
-        # ``_request_projection_key``) and never lands here.
-        return True
-    existing_status = _request_record_status(existing)
-    # Once a route has been closed as failed/stuck/aborted, a later normal-close
-    # callback is transport cleanup for that same attempt. A new retry publishes
-    # its own pending row first, so keeping this terminal row is unambiguous and
-    # prevents a timeout from being rewritten as a success.
-    if existing_status in {"failure", "stuck", "aborted"} and incoming_status in {
-        "success",
-        "succeeded",
-    }:
-        return False
-    if incoming_status == "stream" and existing_status not in {
-        *_REQUEST_PENDING_STATUSES,
-        "stream",
-    }:
-        # Ignore an out-of-order non-terminal stream callback after a terminal
-        # callback. A subsequent pending record still starts a visible retry.
-        return False
-    return True
-
-
 def _collapse_request_records(records: list[object]) -> list[object]:
     """Keep one row per attempt while its progress reaches a terminal state.
 
@@ -1437,36 +1433,33 @@ def _collapse_request_records(records: list[object]) -> list[object]:
             standalone.append((index, value))
             continue
         existing = projected.get(request_id)
-        if existing is not None and _request_record_status(existing[1]) in {
-            "failure",
-            "stuck",
-            "aborted",
-        } and _request_record_status(value) in {"success", "succeeded"}:
-            late = {
-                key: value.get(key)
-                for key in ("status", "ts", "attempt_call_id")
-                if value.get(key) not in (None, "")
-            }
-            if late:
-                existing[1]["late_callback"] = late
-            continue
-        if existing is not None and not _should_replace_request_record(existing[1], value):
-            continue
-        if existing is not None and _request_record_status(value) not in _REQUEST_PENDING_STATUSES:
+        incoming_status = _request_record_status(value)
+        # A new pending row starts a retry. A late callback alone cannot
+        # reopen a closed attempt or change its failure into a success.
+        if existing is not None and incoming_status not in _REQUEST_PENDING_STATUSES:
+            previous = existing[1]
+            previous_status = _request_record_status(previous)
+            if incoming_status == "stream" and previous_status not in _REQUEST_PROGRESS_STATUSES:
+                continue
+            if previous_status in {"failure", "failed", "error", "stuck", "aborted"} and incoming_status in {"success", "succeeded"}:
+                previous["late_callback"] = {
+                    key: value[key] for key in ("status", "ts", "attempt_call_id")
+                    if value.get(key) not in (None, "")
+                }
+                continue
             # A stream/terminal callback can arrive with rebuilt kwargs. Keep
             # the dispatch recorded at the start of this attempt.
             for key in ("internal_attempt", "dispatch_mode", "hedge_parent", "attempt_call_id"):
-                if key in existing[1]:
-                    value.setdefault(key, existing[1][key])
-            previous_outcome = existing[1].get("attempt_outcome")
-            incoming_status = _request_record_status(value)
+                if key in previous:
+                    value.setdefault(key, previous[key])
+            previous_outcome = previous.get("attempt_outcome")
             if incoming_status in {"success", "succeeded"}:
                 if previous_outcome == "fallback_in_flight":
                     value["attempt_outcome"] = "fallback_winner"
                 elif previous_outcome == "hedge_in_flight":
                     value["attempt_outcome"] = "hedge_winner"
-            elif "attempt_outcome" in existing[1]:
-                value.setdefault("attempt_outcome", existing[1]["attempt_outcome"])
+            elif incoming_status == "stream" and previous_outcome:
+                value.setdefault("attempt_outcome", previous_outcome)
         projected[request_id] = (existing[0] if existing else index, value)
     result = list(projected.values()) + standalone
     return [record for _index, record in sorted(result, key=lambda x: x[0])]
@@ -1475,13 +1468,19 @@ def _collapse_request_records(records: list[object]) -> list[object]:
 def _mark_parallel_request_attempts(records: list[object]) -> None:
     by_key: dict[str, dict[str, Any]] = {}
     for record in records:
-        if isinstance(record, dict):
-            if key := _request_projection_key(record):
-                by_key[key] = record
+        if not isinstance(record, dict):
+            continue
+        # Older abort records copied the live flags from the pending row.
+        # The viewer can also have closed an abandoned row as stale just now.
+        if _request_record_status(record) not in _REQUEST_PROGRESS_STATUSES:
+            record.pop("queue_wait", None)
+            if record.get("attempt_outcome") in ("hedge_in_flight", "fallback_in_flight"):
+                record.pop("attempt_outcome")
+        if key := _request_projection_key(record):
+            by_key[key] = record
 
-    # Keep the relationship after the race has settled as well. The primary is
-    # the route being hedged, while the sibling row is the route doing the
-    # hedging; the two labels must not collapse into one generic state.
+    # The original route remains identifiable after completion. Only a pair
+    # with two live attempts can still be running in parallel.
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -1489,20 +1488,13 @@ def _mark_parallel_request_attempts(records: list[object]) -> None:
         if not isinstance(parent, dict):
             continue
         primary = by_key.get(_request_projection_key(parent))
-        if primary is not None and primary is not record:
-            primary["hedge_target"] = True
-
-    active: dict[str, dict[str, Any]] = {}
-    for record in records:
-        if isinstance(record, dict) and _request_record_status(record) in _REQUEST_PROGRESS_STATUSES:
-            if key := _request_projection_key(record):
-                active[key] = record
-    for record in active.values():
-        parent = record.get("hedge_parent")
-        if not isinstance(parent, dict):
+        if primary is None or primary is record:
             continue
-        primary = active.get(_request_projection_key(parent))
-        if primary is not None and primary is not record:
+        primary["hedge_target"] = True
+        if (
+            _request_record_status(primary) in _REQUEST_PROGRESS_STATUSES
+            and _request_record_status(record) in _REQUEST_PROGRESS_STATUSES
+        ):
             primary["parallel_attempt_active"] = True
             record["parallel_attempt_active"] = True
 

@@ -172,6 +172,16 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"claude-cli/2\.1\.309",
         ),
         Producer(
+            "the dispatch role and outcome shown for a request log row",
+            UI_DIR / "requestLog.ts",
+            r'"(?:head_hedge_lost|hedge_winner|hedge_in_flight|hedge_loser|fallback_winner|fallback_in_flight)"',
+        ),
+        Producer(
+            "route trace summary assembled from the recorded attempts",
+            UI_DIR / "YoungRouterApp.tsx",
+            r'routeSummary: attempts\.map\(',
+        ),
+        Producer(
             "the surviving neighbor when a selected row is removed",
             UI_DIR / "rowSelection.ts",
             r"function adjacentSelectionAfterRemoval\(",

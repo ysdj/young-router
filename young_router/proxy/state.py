@@ -225,6 +225,8 @@ def _aborted_recent_request_record(
             "usage",
             "error",
             "heartbeat",
+            "queue_wait",
+            "attempt_outcome",
         }
     }
     aborted["status"] = "aborted"
@@ -234,20 +236,13 @@ def _aborted_recent_request_record(
     return aborted
 
 
-def _elapsed_milliseconds(started: Any, ended: Any) -> Optional[int]:
-    """Milliseconds between two of this log's own ISO instants."""
-
-    try:
-        started_at = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
-        ended_at = datetime.fromisoformat(str(ended).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    elapsed = round((ended_at - started_at).total_seconds() * 1000)
-    return elapsed if elapsed >= 0 else None
+def _attempt_duration_ms(entry: Mapping[str, Any]) -> int:
+    # Wall-clock stamps in the request log are only precise to a second.
+    return round((time.monotonic() - entry["started_at"]) * 1000)
 
 
 def _failed_recent_request_record(
-    record: Mapping[str, Any],
+    entry: Mapping[str, Any],
     error: Mapping[str, Any],
     *,
     deployment_id: Any = None,
@@ -262,8 +257,8 @@ def _failed_recent_request_record(
 
     failed = {
         key: value
-        for key, value in record.items()
-        if key not in {"status", "heartbeat", "error", "duration_ms", "aborted"}
+        for key, value in entry["record"].items()
+        if key not in {"status", "heartbeat", "error", "duration_ms", "aborted", "queue_wait"}
     }
     failed["status"] = "failure"
     failed["ts"] = _utc_now_iso()
@@ -273,9 +268,7 @@ def _failed_recent_request_record(
         and deployment_id.strip()
     ):
         failed["deployment_id"] = deployment_id.strip()
-    duration = _elapsed_milliseconds(record.get("ts"), failed["ts"])
-    if duration is not None:
-        failed["duration_ms"] = duration
+    failed["duration_ms"] = _attempt_duration_ms(entry)
     failed["error"] = dict(error)
     failed["attempt_outcome"] = "failed"
     return failed
@@ -309,9 +302,11 @@ def _track_recent_request(
         # Re-inserting under the same key does not move a dict entry, so the
         # map is refreshed by popping first: the cap below evicts the *oldest*
         # entry, and an active stream must not be the one that is dropped.
-        _PENDING_RECENT_REQUESTS.pop(request_id, None)
+        previous = _PENDING_RECENT_REQUESTS.pop(request_id, None)
+        refresh = previous is not None and attempt == previous["attempt"]
         _PENDING_RECENT_REQUESTS[request_id] = {
             "record": dict(record),
+            "started_at": previous["started_at"] if refresh else now,
             "touched_at": now,
             # A row that starts after (or while) a client closed the previous
             # attempt says the client asked again, so the settlement clock
@@ -377,7 +372,7 @@ def _next_attempt_sequence() -> int:
         return _ATTEMPT_SEQUENCE
 
 
-def _in_flight_attempt(request_id: Any) -> Optional[int]:
+def _in_flight_attempt(request_id: Any, *, deployment_id: str | None = None) -> Optional[int]:
     """Serial number of the attempt this request id is currently reporting.
 
     A caller that just published a row reads it back here to say *which* start
@@ -389,7 +384,18 @@ def _in_flight_attempt(request_id: Any) -> Optional[int]:
         return None
     with _PENDING_RECENT_REQUESTS_LOCK:
         entry = _PENDING_RECENT_REQUESTS.get(request_id.strip())
-        return int(entry.get("attempt") or 0) if entry else None
+        if entry is None or (deployment_id and entry["record"].get("deployment_id") != deployment_id):
+            return None
+        return entry["attempt"]
+
+
+def _pending_hedge_parent_id(request_id: str) -> str | None:
+    """Join a sibling's callback to the turn that started its trace."""
+
+    with _PENDING_RECENT_REQUESTS_LOCK:
+        entry = _PENDING_RECENT_REQUESTS.get(request_id)
+        parent = entry["record"].get("hedge_parent") if entry else None
+    return parent.get("request_id") if isinstance(parent, Mapping) else None
 
 
 def _remember_client_cancelled_request(
@@ -440,6 +446,15 @@ def _request_was_client_cancelled(
         return True
 
 
+def _take_pending_attempt(request_id: str, attempt: int | None) -> dict[str, Any] | None:
+    """Only the same attempt may be closed after an asynchronous wait."""
+    with _PENDING_RECENT_REQUESTS_LOCK:
+        entry = _PENDING_RECENT_REQUESTS.get(request_id)
+        if entry is None or (attempt is not None and entry["attempt"] != attempt):
+            return None
+        return _PENDING_RECENT_REQUESTS.pop(request_id)
+
+
 def _settle_recent_request(
     request_id: str,
     reason: str,
@@ -453,13 +468,7 @@ def _settle_recent_request(
     row alone: only the attempt it was created for is its to close.
     """
 
-    with _PENDING_RECENT_REQUESTS_LOCK:
-        entry = _PENDING_RECENT_REQUESTS.get(request_id)
-        if entry is None:
-            return False
-        if attempt is not None and int(entry.get("attempt") or 0) != attempt:
-            return False
-        entry = _PENDING_RECENT_REQUESTS.pop(request_id, None)
+    entry = _take_pending_attempt(request_id, attempt)
     if entry is None:
         return False
     if reason == "client_disconnect":
@@ -470,7 +479,7 @@ def _settle_recent_request(
     return True
 
 
-def _settle_hedge_request(request_id: Any) -> bool:
+def _settle_hedge_request(request_id: Any, *, attempt: int | None = None) -> bool:
     """Close a cancelled attempt's row the moment its race is over.
 
     A losing hedge gets no terminal callback: the winner closes its iterator,
@@ -486,16 +495,26 @@ def _settle_hedge_request(request_id: Any) -> bool:
     if not isinstance(request_id, str) or not request_id.strip():
         return False
     request_id = request_id.strip()
-    with _PENDING_RECENT_REQUESTS_LOCK:
-        entry = _PENDING_RECENT_REQUESTS.pop(request_id, None)
+    entry = _take_pending_attempt(request_id, attempt)
     if entry is None:
         return False
-    record = entry.get("record") if isinstance(entry.get("record"), Mapping) else {}
+    record = entry["record"]
     aborted = _aborted_recent_request_record(record, "head_hedge_lost")
-    duration = _elapsed_milliseconds(record.get("ts"), aborted["aborted"]["settled_at"])
-    if duration is not None:
-        aborted["duration_ms"] = duration
+    aborted["duration_ms"] = _attempt_duration_ms(entry)
     _append_recent_request(aborted)
+    # A cancellation can happen before headers, or after both streams have
+    # opened. This is the one place that knows which attempt was retired.
+    from . import trace as _trace_module
+
+    parent = record.get("hedge_parent") or {}
+    _trace_module._route_trace(
+        "deployment_not_used",
+        request_id=parent.get("request_id") or request_id,
+        deployment_id=record.get("deployment_id"),
+        route_key=record.get("route_key"),
+        model_group=record.get("public_model") or record.get("model_group"),
+        reason=aborted["aborted"]["reason"],
+    )
     return True
 
 
@@ -523,16 +542,9 @@ def _settle_failed_request(
     if not isinstance(request_id, str) or not request_id.strip():
         return False
     request_id = request_id.strip()
-    with _PENDING_RECENT_REQUESTS_LOCK:
-        entry = _PENDING_RECENT_REQUESTS.get(request_id)
-        if entry is None:
-            return False
-        if attempt is not None and int(entry.get("attempt") or 0) != attempt:
-            return False
-        entry = _PENDING_RECENT_REQUESTS.pop(request_id, None)
+    entry = _take_pending_attempt(request_id, attempt)
     if entry is None:
         return False
-    record = entry.get("record")
     stashed = entry.get("failure")
     stashed = stashed if isinstance(stashed, Mapping) else {}
     stashed_error = stashed.get("error")
@@ -543,7 +555,7 @@ def _settle_failed_request(
     effective_deployment = deployment_id or stashed.get("deployment_id")
     _append_recent_request(
         _failed_recent_request_record(
-            record if isinstance(record, Mapping) else {},
+            entry,
             effective_error,
             deployment_id=effective_deployment,
         )

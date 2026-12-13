@@ -7550,7 +7550,14 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
     elif _is_local_stream_timeout_error(exception):
         # The local stream watchdog assigns 504 itself; reporting it as an
         # upstream status fabricates a gateway response that never arrived.
-        reason = _exception_body_reason(exception)
+        phase = getattr(exception, _STREAM_START_TIMEOUT_PHASE_ATTR, None)
+        if phase in (_STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE, _STREAM_START_TIMEOUT_HEDGE_ABANDONED_PHASE):
+            # The cooldown counter uses a timeout-shaped exception. Neither
+            # an earlier answer nor a disconnect spent the timeout budget.
+            reason = phase
+            status_code = None
+        else:
+            reason = _exception_body_reason(exception)
     elif _exception_indicates_network_connectivity_error(exception):
         reason = "upstream-network-connectivity"
     elif _is_upstream_body_read_failure(exception):
@@ -10475,6 +10482,8 @@ def _trace_deployment_success(request_kwargs: Optional[dict]) -> None:
     if not route_key and not deployment_id:
         return
     request_id = _trace_request_id(request_kwargs)
+    if request_id and _streaming_module._is_head_hedge_attempt(request_kwargs):
+        request_id = _state_module._pending_hedge_parent_id(request_id) or request_id
     if request_id and not _claim_traced_deployment_success(request_id):
         return
     image_request = _request_is_standalone_image_generation(request_kwargs)
@@ -12446,7 +12455,7 @@ def _strip_unreadable_encrypted_replay(
     if not isinstance(items, list) or not items:
         return False
     kept: List[Any] = []
-    dropped: Dict[str, int] = {}
+    dropped: dict[str, int] = {}
     repaired = 0
     for item in items:
         if not (isinstance(item, dict) and _value_has_encrypted_content(item)):

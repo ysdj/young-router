@@ -10,6 +10,10 @@ import { CodeEditorWebView, editorMenuLabels, readOnlyCodeEditorHtml, type CodeE
 import { modelGroupRowKey, modelIDFromRowKey, modelRowKey } from "./modelRowKeys";
 import { orderedModelGroupIDs } from "./modelGroupOrder";
 import { useRowSelection } from "./rowSelection";
+import {
+  PARALLEL_REASON_KEYS, requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState,
+  type TraceOutcome, type TraceState,
+} from "./requestLog";
 import { LIST_SELECTION_KEYS, listSelectionActionForKey, listSelectionEqual, listSelectionModifiers, normalizeListSelection, reduceListSelection, type ListSelectionKeyboardEvent } from "./listSelection";
 import { displayUpstreamModel, groupRoutesByPublicModel, importNeedsNameCase, publicModelKey } from "./publicModelNames";
 import { apiKeyDisplayName, providerKeyChoiceLabel, relaySourceName } from "./providerKeyLabels";
@@ -14427,16 +14431,10 @@ function WebDavPasswordField({ busy, placeholder, translate, onSecretState }: { 
 
 type RouteTraceAttempt = {
   label: string;
-  /**
-   * What the merge compares: the route, without the wire it left on.
-   *
-   * The selection and the success of one attempt are emitted by two different
-   * hooks, and only one of them knows the wire.  Merging on the rendered label
-   * therefore split one route into two steps ("… · Chat" then "…" failed)
-   * whenever the surface was known on one record and not the other.
-   */
+  // ID is stable across hooks even if the route label or wire is incomplete.
   identity: string;
-  state: "succeeded" | "selected" | "failed" | "attempted";
+  hasSurface: boolean;
+  state: TraceState;
   detail: string;
   time: string;
 };
@@ -14506,8 +14504,8 @@ type RouteTraceRequest = {
   model: string;
   attempts: RouteTraceAttempt[];
   rows: RenderedLogRecord[];
-  routePath: string;
-  outcome: "direct" | "fallback" | "failed";
+  routeSummary: string;
+  outcome: TraceOutcome;
 };
 
 type ActiveLogView = { tab: LogTab; log: LogView };
@@ -14603,7 +14601,7 @@ function formatLogDuration(value: string): string {
   if (!value) return "";
   const milliseconds = Number(value);
   if (!Number.isFinite(milliseconds)) return value;
-  return `${Math.round(milliseconds / 100) / 10}`;
+  return milliseconds > 0 && milliseconds < 100 ? "<0.1" : `${Math.round(milliseconds / 100) / 10}`;
 }
 
 function formatLogTokens(value: string): string {
@@ -14613,7 +14611,7 @@ function formatLogTokens(value: string): string {
   if (!value) return "";
   const tokens = Number(value);
   if (!Number.isFinite(tokens)) return value;
-  return `${Math.round(tokens / 100) / 10}`;
+  return tokens > 0 && tokens < 100 ? "<0.1" : `${Math.round(tokens / 100) / 10}`;
 }
 
 /**
@@ -14692,6 +14690,10 @@ function routeTraceEventLabel(value: string, translate: Translate): string {
   const labels: Record<string, Parameters<Translate>[0]> = {
     selected_deployment: "logs.routeEvent.selected",
     deployment_success: "logs.routeEvent.deploymentSuccess",
+    deployment_not_used: "logs.notUsed",
+    stream_hedge_start: "logs.routeEvent.parallelStarted",
+    stream_hedge_won: "logs.routeEvent.parallelChosen",
+    stream_hedge_error: "logs.routeEvent.parallelFailed",
     filter_deployments: "logs.routeEvent.filtered",
     generic_fallback_helper_start: "logs.routeEvent.fallback",
     generic_fallback_helper_error: "logs.routeEvent.fallbackFailed",
@@ -14832,6 +14834,8 @@ function logProtocolPair(client: string, upstream: string): string {
 }
 
 const ROUTE_REASON_KEYS: Record<string, Parameters<Translate>[0]> = {
+  ...PARALLEL_REASON_KEYS,
+  "upstream-client-identity-required": "logs.routeTrace.reasonClientIdentity",
   "local-proxy-shutdown": "logs.routeTrace.reasonProxyStopped",
   "upstream-relay-capacity": "logs.routeTrace.reasonRelayCapacity",
   "upstream-channel-refused": "logs.recoveryReason.stationChannelRefused",
@@ -14896,7 +14900,7 @@ function routeTraceReasonLabel(value: string, translate: Translate): string {
     ?? translate(ROUTE_REASON_KEYS[normalized.toLowerCase()] ?? "logs.routeTrace.reasonUnknown");
 }
 
-function requestErrorReasonLabel(value: string, translate: Translate, fallback = value.trim(), record?: Record<string, unknown>): string {
+function requestErrorReasonLabel(value: string, translate: Translate, record?: UnknownRecord): string {
   const normalized = value.trim();
   let key = ROUTE_REASON_KEYS[normalized.toLowerCase()];
   // Records written before the image classifier was narrowed stored this
@@ -14913,94 +14917,7 @@ function requestErrorReasonLabel(value: string, translate: Translate, fallback =
   ) {
     key = "logs.routeTrace.reasonRequestRefused";
   }
-  // Details retain unrecognized reasons verbatim; the status cell only uses
-  // a known label or the HTTP status the record actually carries.
-  return upstreamStatusReasonLabel(normalized, translate) ?? (key ? translate(key) : fallback);
-}
-
-function requestStatusLabel(value: string, translate: Translate, record?: Record<string, unknown>): string {
-  const labels: Record<string, Parameters<Translate>[0]> = {
-    pending: "logs.sending",
-    sending: "logs.sending",
-    stream: "logs.streaming",
-    success: "logs.success",
-    succeeded: "logs.success",
-    failure: "logs.failed",
-    failed: "logs.failed",
-    error: "logs.failed",
-    stuck: "logs.stuck",
-    aborted: "logs.aborted",
-  };
-  const key = labels[value.trim().toLowerCase() || (record?.error ? "failure" : "")];
-  if (!key) return value;
-  const status = translate(key);
-  if (!record) return status;
-  const details = [status];
-  // A row still in flight can be waiting out a queue the upstream itself
-  // stated.  Without this the cell said only 发送中 beside a turn whose request
-  // log had been naming 上游会话被拒绝; the queue and its wait are the fact the
-  // reader needs to tell "waiting for an answer" from "stuck".
-  const queueWait = asRecord(record.queue_wait);
-  if (Object.keys(queueWait).length > 0 && !record.error) {
-    details.push(translate("logs.routeTrace.reasonQueued"));
-    const queueSeconds = compactLogValue(queueWait.retry_after_seconds);
-    if (queueSeconds) details.push(translate("logs.requestRetryAfter", { value: queueSeconds }));
-  }
-  if (key === "logs.aborted") {
-    details.push(requestAbortedDetail(record.aborted, translate, ""));
-  } else if (key === "logs.failed" || key === "logs.stuck") {
-    const error = asRecord(record.error);
-    const reasonCode = compactLogValue(error.reason);
-    const httpStatus = compactLogValue(error.status_code);
-    details.push(requestErrorReasonLabel(reasonCode === "other" ? "" : reasonCode, translate, httpStatus ? `HTTP ${httpStatus}` : "", record));
-    // A queued upstream states its own wait.  The cell carries the delay the
-    // way the route trace does, so the reader sees the same number the router
-    // will obey instead of guessing from two rows thirty seconds apart.
-    const retryAfter = compactLogValue(error.retry_after_seconds);
-    if (retryAfter) details.push(translate("logs.requestRetryAfter", { value: retryAfter }));
-  }
-  const attemptOutcome = compactLogValue(record.attempt_outcome);
-  if (attemptOutcome === "hedge_winner") {
-    details.push(translate("logs.attemptHedgeWinner"));
-  } else if (attemptOutcome === "hedge_in_flight") {
-    details.push(translate("logs.attemptHedgeInFlight"));
-  } else if (attemptOutcome === "hedge_loser") {
-    details.push(translate("logs.attemptHedgeLoser"));
-  } else if (attemptOutcome === "fallback_winner") {
-    details.push(translate("logs.attemptFallbackWinner"));
-  } else if (attemptOutcome === "fallback_in_flight") {
-    details.push(translate("logs.attemptFallbackInFlight"));
-  } else if (record.internal_attempt === "head_hedge") {
-    // Older rows predate attempt_outcome. Infer only the lifecycle state that
-    // the row itself proves, so a historical hedge success is not shown as a
-    // generic dispatch and a cancelled loser is not called successful.
-    details.push(
-      key === "logs.success"
-        ? translate("logs.attemptHedgeWinner")
-        : key === "logs.aborted"
-          ? translate("logs.attemptHedgeLoser")
-          : key === "logs.sending" || key === "logs.streaming"
-            ? translate("logs.attemptHedgeInFlight")
-            : translate("logs.siblingDispatch"),
-    );
-  } else if (record.dispatch_mode === "fallback") {
-    details.push(
-      key === "logs.success"
-        ? translate("logs.attemptFallbackWinner")
-        : translate("logs.fallbackSending"),
-    );
-  } else if (record.dispatch_mode === "recovery") {
-    details.push(translate("logs.recoverySending"));
-  }
-  if (Object.keys(asRecord(record.late_callback)).length > 0) {
-    details.push(translate("logs.lateCallback"));
-  }
-  if (record.hedge_target === true || (record.parallel_attempt_active === true && record.internal_attempt !== "head_hedge")) {
-    details.push(translate("logs.siblingIncoming"));
-  } else if (record.parallel_attempt_active === true) {
-    details.push(translate("logs.siblingSending"));
-  }
-  return details.filter(Boolean).join(" · ");
+  return upstreamStatusReasonLabel(normalized, translate) ?? translate(key ?? "logs.routeTrace.reasonUnknown");
 }
 
 function logLevelLabel(value: string, translate: Translate): string {
@@ -15185,7 +15102,7 @@ function recoveryDetailLabel(value: string, translate: Translate): string {
   }).filter(Boolean).join(" | ");
 }
 
-function requestAbortedDetail(value: unknown, translate: Translate, fallback?: string): string {
+function requestAbortedDetail(value: unknown, translate: Translate): string {
   const aborted = asRecord(value);
   const reason = compactLogValue(aborted.reason);
   if (!reason) return "";
@@ -15201,41 +15118,28 @@ function requestAbortedDetail(value: unknown, translate: Translate, fallback?: s
     case "service_restart": return withSettledAt(translate("logs.aborted.reasonServiceRestart"));
     case "worker_reload": return withSettledAt(translate("logs.aborted.reasonWorkerReload"));
     case "stale": return translate("logs.aborted.reasonStale");
-    // The one ending a person caused: the client closed the turn, so the row
-    // says so instead of borrowing the runtime's own words for a stream that
-    // simply never reported back.
     case "client_disconnect": return translate("logs.aborted.reasonClientDisconnect");
-    // A head hedge that lost its race is not an interrupted turn: the turn
-    // went on, on the route that answered first.
-    case "head_hedge_lost": return translate("logs.aborted.reasonHeadHedgeLost");
-    default: return fallback ?? reason;
+    default: return "";
   }
 }
 
-function logErrorDetail(value: unknown, translate: Translate): string {
+function logErrorDetail(value: unknown, translate: Translate, record?: UnknownRecord): string {
   const error = asRecord(value);
   if (Object.keys(error).length === 0) return compactLogValue(value);
   const reason = compactLogValue(error.reason);
-  // ``local`` is the one fact a reader sorts on first: this proxy refused the
-  // turn, so no upstream answered.  Rendered as ``HTTP 503 | ServiceUnavailable``
-  // (which is how the sanitized stop reaches the client so it resends) a full
-  // concurrency pool was indistinguishable from a provider outage on the same
-  // model, and the 恢复/冷却 tab called the local cap an upstream rate limit.
   const local = error.local === true;
-  const parts = [
-    local
-      ? translate("logs.localRefusal")
-      : error.status_code === undefined
-        ? ""
-        : `HTTP ${compactLogValue(error.status_code)}`,
-    local ? "" : compactLogValue(error.type),
-    compactLogValue(error.code),
-    reason ? requestErrorReasonLabel(reason, translate) : "",
-    error.failed_deployment_order === undefined ? "" : `order=${compactLogValue(error.failed_deployment_order)}`,
-    error.failed_route_key === undefined ? "" : `route=${compactLogValue(error.failed_route_key)}`,
-    error.failed_deployment_id === undefined ? "" : `deployment=${compactLogValue(error.failed_deployment_id)}`,
-  ].filter(Boolean);
-  return parts.join(" | ");
+  // A stream watchdog assigns 504 locally. Only an actual upstream reply
+  // should give the reader an HTTP status to investigate.
+  const timeout = reason === "stream_start_timeout" || reason === "stream_idle_timeout";
+  const http = !local && !timeout ? compactLogValue(error.status_code) : "";
+  const explanation = reason && reason !== `upstream-status-${http}`
+    ? requestErrorReasonLabel(reason, translate, record) : "";
+  return [
+    explanation,
+    local && !explanation ? translate("logs.localRefusal") : "",
+    http ? `HTTP ${http}` : "",
+    !reason && !local ? compactLogValue(error.type ?? error.code) : "",
+  ].filter(Boolean).join(" | ");
 }
 
 function safeOriginalLogRecord(record: unknown): string {
@@ -15559,11 +15463,10 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
     ? translate("logs.service")
     : compactLogValue(value.source) || provider || logTitle(tab, translate);
   const rawStatus = compactLogValue(value.status ?? value.result);
+  const request = tab === "requests" ? requestLogPresentation(rawStatus, value, translate) : undefined;
   const status = tab === "recovery"
     ? recoveryStatusLabel(rawStatus, translate)
-    : tab === "requests"
-      ? requestStatusLabel(rawStatus, translate, value)
-      : rawStatus || (value.error ? translate("logs.failed") : "");
+    : request?.status ?? (rawStatus || (value.error ? translate("logs.failed") : ""));
   const rawEvent = compactLogValue(value.event);
   const event = tab === "route-trace" ? routeTraceEventLabel(rawEvent, translate) : rawEvent;
   const action = tab === "actions" ? menuActionLabel(compactLogValue(value.action), translate) : compactLogValue(value.action);
@@ -15592,17 +15495,17 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
   const cacheWriteTokens = compactLogValue(usage.cache_write_tokens ?? value.cache_write_tokens);
   const cacheHit = formatLogCacheHit(cacheReadTokens, sentTokens, cacheWriteTokens);
   const details: string[] = [];
-  const abortedDetail = tab === "requests" ? requestAbortedDetail(value.aborted, translate) : "";
-  if (abortedDetail) details.push(abortedDetail);
-  const directDetail = value.error === undefined
+  if (request?.aborted) details.push(requestAbortedDetail(value.aborted, translate));
+  const directDetail = value.error === undefined || (request && !request.failed)
     ? compactLogValue(value.detail ?? value.message)
-    : logErrorDetail(value.error, translate);
+    : logErrorDetail(value.error, translate, value);
   if (directDetail) details.push(
     tab === "route-trace"
       ? routeTraceDetailLabel(directDetail, translate)
       : tab === "recovery" ? recoveryDetailLabel(directDetail, translate) : directDetail,
   );
-  const used = new Set(["ts", "timestamp", "time", "created_at", "updated_at", "checked_at", "started_at", "heartbeat_at", "source", "provider", "api_key_name", "model_group", "public_model", "route_key", "routing_state", "status", "result", "detail", "message", "event", "action", "error", "aborted", "late_callback", "heartbeat", "attempt_call_id", "attempt_outcome", "hedge_target", "upstream_model", "model", "client_surface", "upstream_surface", "stream", "duration_ms", "usage", "total_tokens", "request_id", "requestId", "session", "session_id", "deployment_id", "deployment_order", "target_order", "route", "failed_route", "failed_route_key", "failed_deployment_id", "candidate_routes", "candidates", "after_constraints", "selected_candidates", "cooldown_deployments", "internal_attempt", "dispatch_mode", "hedge_parent", "parallel_attempt_active"]);
+  if (request) details.push(...request.details);
+  const used = new Set(["ts", "timestamp", "time", "created_at", "updated_at", "checked_at", "started_at", "heartbeat_at", "source", "provider", "api_key_name", "model_group", "public_model", "route_key", "routing_state", "status", "result", "detail", "message", "event", "action", "error", "aborted", "late_callback", "heartbeat", "attempt_call_id", "attempt_outcome", "hedge_target", "queue_wait", "has_image_input", "has_image_generation_tool", "call_type", "upstream_model", "model", "client_surface", "upstream_surface", "stream", "duration_ms", "usage", "total_tokens", "request_id", "requestId", "session", "session_id", "deployment_id", "deployment_order", "target_order", "route", "failed_route", "failed_route_key", "failed_deployment_id", "candidate_routes", "candidates", "after_constraints", "selected_candidates", "cooldown_deployments", "internal_attempt", "dispatch_mode", "hedge_parent", "parallel_attempt_active"]);
   for (const [key, item] of Object.entries(value)) {
     if (used.has(key)) continue;
     const display = compactLogValue(item);
@@ -15615,33 +15518,30 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
   const requestKey = requestId || sessionId || `${publicModel || model}:${time || "un-timed"}`;
   const fallbackRoute = { model: model || recoveryFallback, upstreamModel: compactUpstreamLogModel(upstreamModel), provider };
   const routeAttempts: RouteTraceAttempt[] = [];
-  const route = routeIdentityLabel(value.route, fallbackRoute, translate);
-  const failedRoute = routeIdentityLabel(value.failed_route, fallbackRoute, translate);
   if (tab === "route-trace") {
-    const hasError = value.error !== undefined && value.error !== null;
-    const failed = failedRoute === route || (!failedRoute && (hasError || /(?:error|failed|timeout)/i.test(rawEvent)));
+    // Resource bookkeeping, candidate lists and a sibling's dispatch use the
+    // parent request context. None is evidence that the parent route failed.
+    const contextOnly = ["concurrency_slot_release", "filter_deployments", "stream_hedge_start", "stream_hedge_won", "stream_hedge_error"].includes(rawEvent);
+    const route = contextOnly ? "" : routeIdentityLabel(value.route, fallbackRoute, translate);
+    const failedRoute = routeIdentityLabel(value.failed_route, fallbackRoute, translate);
+    const identity = compactLogValue(asRecord(value.route).deployment_id) || route;
+    const failedIdentity = compactLogValue(asRecord(value.failed_route).deployment_id) || failedRoute;
+    const sameRoute = !!failedRoute && identity === failedIdentity;
+    const failed = sameRoute || (!failedRoute && (value.error != null || rawStatus === "error" || /(?:error|failed|timeout)/i.test(rawEvent)));
+    const detail = details.filter(Boolean).join(" | ");
     if (route) {
+      const suffix = routeSurfaceSuffix(value.route, translate) || (sameRoute ? routeSurfaceSuffix(value.failed_route, translate) : "");
       routeAttempts.push({
-        label: `${route}${routeSurfaceSuffix(value.route, translate)}`,
-        identity: route,
-        state: failed
-          ? "failed"
-          : rawEvent === "deployment_success"
-            ? "succeeded"
-            : rawEvent === "selected_deployment"
-              ? "selected"
-              : "attempted",
-        detail: details.filter(Boolean).join(" | "),
-        time,
+        label: route + suffix, identity, hasSurface: !!suffix,
+        state: routeTraceState(rawEvent, rawStatus, failed),
+        detail: rawEvent === "deployment_success" ? "" : detail, time,
       });
     }
-    if (failedRoute && failedRoute !== route) {
+    if (failedRoute && (!route || !sameRoute)) {
+      const suffix = routeSurfaceSuffix(value.failed_route, translate);
       routeAttempts.push({
-        label: `${failedRoute}${routeSurfaceSuffix(value.failed_route, translate)}`,
-        identity: failedRoute,
-        state: "failed",
-        detail: details.filter(Boolean).join(" | "),
-        time,
+        label: failedRoute + suffix, identity: failedIdentity, hasSurface: !!suffix,
+        state: routeTraceState(rawEvent, rawStatus, true), detail, time,
       });
     }
   }
@@ -15758,13 +15658,14 @@ function groupRouteTraceRequests(rows: RenderedLogRecord[]): RouteTraceRequest[]
         // was picked again, which is not a reason to withdraw the success.
         if (attempt.state !== "attempted" && !(existing.state === "succeeded" && attempt.state === "selected")) {
           existing.state = attempt.state;
+          existing.detail = attempt.detail;
         }
         // A later record that knows the wire refines the label, but a record
         // that does not know it never withdraws what an earlier one stated.
-        if (attempt.label !== attempt.identity && existing.label === existing.identity) {
+        if (attempt.hasSurface && !existing.hasSurface) {
           existing.label = attempt.label;
+          existing.hasSurface = true;
         }
-        if (attempt.detail && (attempt.state !== "attempted" || !existing.detail)) existing.detail = attempt.detail;
         if (!existing.time && attempt.time) existing.time = attempt.time;
       }
     }
@@ -15772,32 +15673,24 @@ function groupRouteTraceRequests(rows: RenderedLogRecord[]): RouteTraceRequest[]
     // Keep pre-route failures in the request logs, but do not render them as
     // empty "not available" route-trace requests.
     if (attempts.length === 0) return [];
-    const failedCount = attempts.filter((attempt) => attempt.state === "failed").length;
-    // A request that served its answer is finished wherever an earlier hop
-    // failed, so the outcome reads from the last route that actually answered
-    // rather than from whichever route happened to be picked last.
-    const lastServed = attempts.map((attempt) => attempt.state).lastIndexOf("succeeded");
-    const outcome: RouteTraceRequest["outcome"] = lastServed >= 0
-      ? failedCount > 0 || attempts.length > 1 ? "fallback" : "direct"
-      : attempts[attempts.length - 1]?.state === "failed"
-        ? "failed"
-        : failedCount > 0 || attempts.length > 1 ? "fallback" : "direct";
+    const outcome = routeTraceOutcome(attempts);
     return {
       key,
       time: group.time,
       model: group.model,
       attempts,
       rows: group.rows,
-      routePath: attempts.map((attempt) => attempt.label).join(" → "),
+      routeSummary: attempts.map((attempt) => attempt.label).join("  |  "),
       outcome,
     };
   });
 }
 
-function routeTraceOutcomeLabel(outcome: RouteTraceRequest["outcome"], translate: Translate, attempts: number): string {
+function routeTraceOutcomeLabel(outcome: TraceOutcome, translate: Translate): string {
   if (outcome === "failed") return translate("logs.routeTrace.routeFailed");
-  if (outcome === "fallback") return translate("logs.routeTrace.fallbackCount", { count: Math.max(1, attempts - 1) });
-  return translate("logs.routeTrace.direct");
+  if (outcome === "interrupted") return translate("logs.aborted");
+  if (outcome === "succeeded") return translate("logs.success");
+  return translate("logs.routeTrace.unconfirmed");
 }
 
 // The detail column is declared at this width, and the flex rule is what grows
@@ -15930,9 +15823,8 @@ function logColumns(
     // names its provider and both models but cannot name the key it spent hides
     // the one fact that tells two routes of one provider apart.
     { label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },
-    // Fit the status to this page's longest recorded cause. A success-only
-    // page still spends only the width of its short labels.
-    { ...status, width: 440 },
+    // Route roles and causes belong to the flexible detail column.
+    { ...status, width: 160, tooltip: (row) => row.detail },
     // `耗时(s)` is 45.1 pt semibold in the header (48.5 by the estimator) and
     // the widest cell is `12.7`: the header decides at 66.
     { label: translate("logs.duration"), width: 66, value: (row) => row.duration },
@@ -16175,6 +16067,8 @@ function fitLogColumns(columns: LogColumn[], availableWidth: number): LogColumn[
 
 function routeTraceAttemptLabel(state: RouteTraceAttempt["state"], translate: Translate): string {
   if (state === "failed") return translate("logs.routeTrace.failedRoute");
+  if (state === "not_used") return translate("logs.notUsed");
+  if (state === "interrupted") return translate("logs.aborted");
   if (state === "succeeded") return translate("logs.success");
   if (state === "selected") return translate("logs.routeTrace.selectedRoute");
   return translate("logs.routeTrace.attemptedRoute");
@@ -16428,9 +16322,9 @@ function RouteTraceWorkspace({ requests, selectedKey, native, translate, onSelec
       describe={(request) => ({
         title: request.model || translate("common.notAvailable"),
         meta: request.time || translate("common.notAvailable"),
-        detail: request.routePath || translate("logs.routeTrace.noRoute"),
-        status: routeTraceOutcomeLabel(request.outcome, translate, request.attempts.length),
-        statusStyle: request.outcome === "failed" ? styles.logStatusFailed : request.outcome === "fallback" ? styles.logStatusWarning : undefined,
+        detail: request.routeSummary || translate("logs.routeTrace.noRoute"),
+        status: routeTraceOutcomeLabel(request.outcome, translate),
+        statusStyle: request.outcome === "failed" ? styles.logStatusFailed : undefined,
       })}
     />
     <View style={styles.routeTraceDetailPane}>
@@ -16438,15 +16332,15 @@ function RouteTraceWorkspace({ requests, selectedKey, native, translate, onSelec
         <View style={styles.routeTraceDetailHeader}>
           <View style={styles.routeTraceDetailTitleBlock}>
             <Text numberOfLines={1} style={styles.routeTraceDetailTitle}>{selected.model || translate("common.notAvailable")}</Text>
-            <Text style={styles.routeTraceDetailMeta}>{[selected.time, routeTraceOutcomeLabel(selected.outcome, translate, selected.attempts.length)].filter(Boolean).join(" · ")}</Text>
+            <Text style={styles.routeTraceDetailMeta}>{[selected.time, routeTraceOutcomeLabel(selected.outcome, translate)].filter(Boolean).join(" · ")}</Text>
           </View>
           <NativeButton title={translate("logs.originalRecord")} compact link onPress={openOriginalRecords} />
         </View>
         <View style={styles.routeTracePathHeader}>
-          <Text style={styles.routeTraceSectionTitle}>{translate("logs.routeTrace.actualPath")}</Text>
+          <Text style={styles.routeTraceSectionTitle}>{translate("logs.routeTrace.participatingRoutes")}</Text>
           <Text style={styles.routeTracePathCount}>{translate("logs.routeTrace.routeCount", { count: selected.attempts.length })}</Text>
         </View>
-        <Text numberOfLines={2} style={styles.routeTracePathSummary}>{selected.routePath || translate("logs.routeTrace.noRoute")}</Text>
+        <Text numberOfLines={2} style={styles.routeTracePathSummary}>{selected.routeSummary || translate("logs.routeTrace.noRoute")}</Text>
         <View style={styles.routeTraceTimelineFrame}>
           <PersistentScrollView
             ref={timelineScrollRef}
@@ -16475,7 +16369,7 @@ function RouteTraceWorkspace({ requests, selectedKey, native, translate, onSelec
             </View>
           </View>
           {selected.attempts.map((attempt, index) => {
-            const tone = ROUTE_TRACE_ATTEMPT_TONES[attempt.state];
+            const tone = ROUTE_TRACE_ATTEMPT_TONES[attempt.state === "not_used" || attempt.state === "interrupted" ? "attempted" : attempt.state];
             const active = attempt.state === "failed" || attempt.state === "succeeded";
             return <View key={`${attempt.label}:${index}`} style={styles.routeTraceTimelineRow}>
               <View style={styles.routeTraceTimelineRail}>
@@ -16486,7 +16380,7 @@ function RouteTraceWorkspace({ requests, selectedKey, native, translate, onSelec
               </View>
               <View style={[styles.routeTraceStepCard, tone.card]}>
                 <View style={styles.routeTraceStepMetaRow}>
-                  <Text style={styles.routeTraceStepNumber}>{translate("logs.routeTrace.stepProgress", { current: index + 1, total: selected.attempts.length })}</Text>
+                  <Text style={styles.routeTraceStepNumber}>{translate("logs.routeTrace.routeNumber", { current: index + 1, total: selected.attempts.length })}</Text>
                   <View style={styles.routeTraceStepState}>
                     <View style={[styles.routeTraceStepStateIcon, tone.icon]}>
                       <Text style={[styles.routeTraceStepStateIconText, tone.iconText]}>{routeTraceAttemptIcon(attempt.state)}</Text>
@@ -16983,7 +16877,9 @@ function LogsWorkspace({ snapshot, ipc, native, busy, translate, dispatch, reque
   // where every other route states its status.
   const statusLine = selected === "scheduled-tasks"
     ? (active ? translate("tasks.count", { count: active.records.length }) : "")
-    : translate(active && lineCount >= active.limit ? "logs.latestLinesAtLimit" : "common.lines", { count: lineCount });
+    : selected === "route-trace"
+      ? translate("logs.routeTrace.totals", { requests: routeTraceRequests.length, events: lineCount })
+      : translate(active && lineCount >= active.limit ? "logs.latestLinesAtLimit" : "common.lines", { count: lineCount });
   useEffect(() => { onStatus?.(statusLine); }, [onStatus, statusLine]);
 
   // The online-usage tab reads through Core's own log-format reader: the
@@ -19097,7 +18993,7 @@ inspectorProbeFinding: { flexShrink: 1, minWidth: 0, cursor: "pointer" }, inspec
  * would claim an outcome the request has not reported.
  */
 const ROUTE_TRACE_ATTEMPT_TONES: Record<
-  RouteTraceAttempt["state"],
+  Exclude<TraceState, "not_used" | "interrupted">,
   { node?: ViewStyle; card?: ViewStyle; icon?: ViewStyle; iconText?: TextStyle; text?: TextStyle }
 > = {
   succeeded: {

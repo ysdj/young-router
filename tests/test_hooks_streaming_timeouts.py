@@ -2576,6 +2576,48 @@ class HookStreamingHedgeTests(HookTestCase):
             hooks._request_model_info(request_data).get("id"), "order1-b"
         )
 
+    async def test_first_frame_winner_closes_only_the_primary_attempt_it_raced(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        state = sys.modules["young_router.proxy.state"]
+        self.addCleanup(state._PENDING_RECENT_REQUESTS.clear)
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        path = Path(scratch.name) / "recent-requests.jsonl"
+        self.set_env("LITELLM_RECENT_REQUESTS_LOG", str(path))
+
+        async def silent():
+            await asyncio.Future()
+            yield {}
+
+        async def dispatch(request_data):
+            if request_data["request_id"] == "retried":
+                state._append_recent_request({"request_id": "retried", "status": "pending", "deployment_id": "order1-a"})
+            stream = _HedgeStream([{"type": "response.output_text.delta", "delta": "answer"}])
+            stream._young_router_selected_deployment_marker = {"model_info": {"id": "order1-b"}}
+            return stream, {"model_info": {"id": "order1-b"}}
+
+        # The stream layer can rebuild the selected marker without its pinned
+        # row ID after headers arrive. The request still names the exact hop.
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
+            for name in ("original", "retried", "different-route"):
+                request = dict(self._request(), request_id=name)
+                hooks._remember_selected_deployment(request)
+                state._append_recent_request({
+                    "request_id": name, "status": "pending",
+                    "deployment_id": "other" if name == "different-route" else "order1-a",
+                })
+                reader, first, _ = await streaming._hedged_first_chunk(silent(), request, start_timeout_seconds=1)
+                await reader.aclose()
+                self.assertEqual("answer", first[0]["delta"])
+        rows = [json.loads(line) for line in runtime_store.read_records(path, limit=10)]
+        closed = [row for row in rows if row["status"] == "aborted"]
+        self.assertEqual(["original"], [row["request_id"] for row in closed])
+        self.assertEqual("head_hedge_lost", closed[0]["aborted"]["reason"])
+        self.assertIsNotNone(state._in_flight_attempt("retried"))
+        self.assertIsNotNone(state._in_flight_attempt("different-route"))
+
     async def test_codex_keepalive_keeps_the_hedge_active(self) -> None:
         hooks, proxy_server = load_hook_module()
         self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
@@ -3201,6 +3243,7 @@ class HookHeadHedgeTests(HookTestCase):
                 state = hooks._DEPLOYMENT_COOLDOWNS.get("id:order1-a")
                 self.assertIsNotNone(state, attempt)
                 self.assertEqual(attempt + 1, state["failures"])
+                self.assertEqual("head_hedge_lost", state["last_failure_reason"])
 
         self.assertGreater(float(state["cooldown_until"]), time.time())
         self.assertLessEqual(
@@ -3261,6 +3304,7 @@ class HookHeadHedgeTests(HookTestCase):
         state = hooks._DEPLOYMENT_COOLDOWNS.get("id:order1-a")
         self.assertIsNotNone(state)
         self.assertEqual(1, state["failures"])
+        self.assertEqual("head_hedge_abandoned", state["last_failure_reason"])
 
     async def test_the_head_race_runs_because_the_dispatch_budget_outlives_the_delay(
         self,

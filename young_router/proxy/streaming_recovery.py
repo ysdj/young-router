@@ -13,6 +13,7 @@ Importing either module first is safe: the helpers below resolve
 from __future__ import annotations
 
 import re
+from contextlib import aclosing
 
 from . import responses_request as _responses_request_module
 from . import request_context as _request_context_module
@@ -739,41 +740,27 @@ def _native_stream_incomplete_exception(
     )
     return exception
 
+def _bridge_choices(chunk: Any) -> list[dict]:
+    # The native bridge consumes choice zero, including coalesced SSE frames.
+    return [
+        choice for frame in _streaming_module._stream_chunk_dumps(chunk)
+        for choice in frame.get("choices") or [] if isinstance(choice, dict) and choice.get("index", 0) == 0
+    ]
+
+
 def _validate_antigravity_completion(
     chunks: list[Any], request_data: dict, selected_deployment_box: Optional[dict[str, Any]] = None,
 ) -> None:
     antigravity = _streaming_module._antigravity_module
-    required = antigravity.requires_bridge_call(request_data)
-    if not required and not antigravity.is_bridge_tool_followup(request_data):
+    if not antigravity.is_bridge_tool_request(request_data):
         return
-    # The native bridge consumes choice zero. A stop label alone does not say
-    # whether that choice supplied any actual function-call deltas.
-    choices = [
-        choice for chunk in chunks for frame in _streaming_module._stream_chunk_dumps(chunk)
-        for choice in frame.get("choices") or [] if isinstance(choice, dict) and choice.get("index", 0) == 0
-    ]
+    required = request_data.get("tool_choice") == "required"
+    choices = [choice for chunk in chunks for choice in _bridge_choices(chunk)]
     if not any(choice.get("finish_reason") in {"stop", "tool_calls"} for choice in choices):
         return
-    if required:
-        declared = {tool["function"].get("name") for tool in request_data.get("tools") or []
-                    if isinstance(tool, dict) and isinstance(tool.get("function"), dict)}
-        names: dict[int, str] = {}
-        for choice in choices:
-            delta = choice.get("delta") or choice.get("message") or {}
-            for offset, call in enumerate(delta.get("tool_calls") or []):
-                if not isinstance(call, dict):
-                    continue
-                index = call.get("index", offset)
-                function = call.get("function") or {}
-                names[index] = names.get(index, "") + (function.get("name") or "")
-        if names and all(name and name in declared for name in names.values()):
-            return
-        message = ("Antigravity received a call outside the tools offered for this step." if names else
-                   "Antigravity required a tool call, but the upstream model completed without one.")
-    elif any(_streaming_module._stream_chunk_has_visible_output(part) for part in chunks):
+    message = antigravity.bridge_completion_error(choices, request_data.get("tools") or [], required=required)
+    if message is None:
         return
-    else:
-        message = "Upstream completed without assistant text or structured tool calls"
     exception = RuntimeError(message)
     exception.status_code = 502  # type: ignore[attr-defined]
     failure_request = request_data.copy()
@@ -787,6 +774,7 @@ async def _yield_native_stream_after_terminal(
     request_data: dict,
     *,
     selected_deployment_box: Optional[dict[str, Any]] = None,
+    stream_bridge_prose: bool = False,
 ) -> AsyncIterator[Any]:
     """Validate a native SSE attempt before committing it to the client.
 
@@ -797,6 +785,7 @@ async def _yield_native_stream_after_terminal(
 
     buffered_chunks: List[Any] = []
     finished_choice_indices: set[int] = set()
+    opening = _streaming_module._antigravity_module.BridgeOpening() if stream_bridge_prose else None
     saw_terminal = False
     stream_options = request_data.get("stream_options")
     await_usage = (
@@ -825,6 +814,19 @@ async def _yield_native_stream_after_terminal(
                 )
                 raise chunk_exception
             buffered_chunks.append(chunk)
+            if opening is not None:
+                prose = opening.starts_with_prose(_bridge_choices(chunk))
+                if prose:
+                    # Ordinary user replies retain the native streaming and
+                    # output-limit handling once a tool envelope is ruled out.
+                    async with aclosing(_streaming_module._yield_guarded_original_stream(
+                        buffered_chunks, source, request_data, saw_visible_output=True, reading_upstream_stream=True,
+                    )) as delivery:
+                        async for part in delivery:
+                            yield part
+                    return
+                if prose is False:
+                    opening = None
             if not _native_stream_chunk_is_terminal(
                 chunk,
                 request_data,

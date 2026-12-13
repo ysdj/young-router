@@ -7890,8 +7890,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
         for marker in (
             "function formatLogDuration(",
             "function formatLogTokens(",
-            "Math.round(milliseconds / 100) / 10",
-            "Math.round(tokens / 100) / 10",
+            'milliseconds > 0 && milliseconds < 100 ? "<0.1"',
+            'tokens > 0 && tokens < 100 ? "<0.1"',
             "const duration = formatLogDuration(compactLogValue(value.duration_ms));",
             "`${formatLogTokens(sentTokens)} / ${formatLogTokens(receivedTokens)}`",
             "{ label: translate(\"logs.duration\"), width: 66, value: (row) => row.duration }",
@@ -8327,10 +8327,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('case "client_disconnect": return translate("logs.aborted.reasonClientDisconnect");')
         # Only request status cells carry the attempt whose stop is explained.
         # Online usage can report a status but has no local attempt to explain.
-        self.assert_ui_has('requestStatusLabel(rawStatus, translate, value)')
+        self.assert_ui_has('requestLogPresentation(rawStatus, value, translate)')
         self.assert_ui_has('const status = rawStatus ? requestStatusLabel(rawStatus, translate) : "";')
-        self.assertIn('"logs.aborted.reasonClientDisconnect": "Stopped in the client"', self.en)
-        self.assertIn('"logs.aborted.reasonClientDisconnect": "客户端已停止"', self.zh)
+        self.assertIn('"logs.aborted.reasonClientDisconnect": "Client disconnected"', self.en)
+        self.assertIn('"logs.aborted.reasonClientDisconnect": "客户端已断开连接"', self.zh)
         translation_keys = (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8")
         self.assertIn('| "logs.aborted.reasonClientDisconnect"', translation_keys)
 
@@ -8354,13 +8354,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             "const LOG_PROTOCOL_COLUMN_WIDTH = 90",
             '<NativeTable columns={nativeTableColumns} rows={nativeTableRows}',
             "translate(\"logs.failed\")",
-            "function requestStatusLabel(",
-            'pending: "logs.sending"',
-            'stream: "logs.streaming"',
-            'success: "logs.success"',
-            'failure: "logs.failed"',
-            'stuck: "logs.stuck"',
-            'aborted: "logs.aborted"',
+            'from "./requestLog";',
             "function requestErrorReasonLabel(",
             "function logLevelLabel(",
             "function menuActionLabel(",
@@ -8413,7 +8407,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # Every fixed log vocabulary the viewer renders must resolve through
         # i18n instead of printing the raw runtime token.
         for marker in (
-            "function requestStatusLabel(",
+            "requestStatusLabel(rawStatus, translate)",
             "function logLevelLabel(",
             "function menuActionLabel(",
             "function requestErrorReasonLabel(",
@@ -8421,23 +8415,21 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'const action = tab === "actions" ? menuActionLabel(',
             "status = logLevelLabel(servicePrefix[2], translate);",
             "status = logLevelLabel(proxyPrefix[2] || \"\", translate);",
-            ": logErrorDetail(value.error, translate);",
+            ": logErrorDetail(value.error, translate, value);",
         ):
             self.assert_ui_has(marker)
         for key, zh, en in (
             ("logs.success", "成功", "Success"),
-            ("logs.siblingDispatch", "抢发", "Hedge"),
-            ("logs.siblingSending", "另一路也在途", "Another route in flight"),
-            ("logs.siblingIncoming", "被抢发", "Being hedged"),
-            ("logs.fallbackSending", "备用线路", "Backup route"),
-            ("logs.attemptFallbackWinner", "备用线路接管", "Backup route delivered"),
-            ("logs.attemptHedgeWinner", "抢发胜出", "Hedge won"),
-            ("logs.attemptHedgeInFlight", "抢发中", "Hedge in flight"),
-            ("logs.attemptFallbackInFlight", "备用线路尝试中", "Backup route in flight"),
-            ("logs.attemptHedgeLoser", "抢发落败", "Hedge lost"),
-            ("logs.lateCallback", "迟到回调（未计为成功）", "Late callback (not counted as success)"),
-            ("logs.recoverySending", "恢复重试", "Recovery attempt"),
-            ("logs.stuck", "停滞", "Stalled"),
+            ("logs.originalRoute", "原线路", "Original route"),
+            ("logs.parallelRoute", "并行线路", "Parallel route"),
+            ("logs.parallelActive", "两条线路并行中", "Both routes are active"),
+            ("logs.backupRoute", "备用线路", "Backup route"),
+            ("logs.recoveryAttempt", "恢复重试", "Recovery attempt"),
+            ("logs.notUsed", "未采用", "Not used"),
+            ("logs.outcomeUnknown", "结果未知", "Unknown outcome"),
+            ("logs.queued", "上游排队中", "Queued upstream"),
+            ("logs.lateCallback", "已忽略迟到的成功回调", "Late success callback ignored"),
+            ("logs.stuck", "已超时", "Timed out"),
             ("logs.level.debug", "调试", "Debug"),
             ("logs.level.info", "信息", "Info"),
             ("logs.level.warning", "警告", "Warning"),
@@ -8451,7 +8443,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             ("logs.routeTrace.reasonImageCapability", "上游拒绝图像参数或能力", "Upstream rejected an image parameter or capability"),
             ("logs.routeTrace.reasonRequestRefused", "上游拒绝了该请求", "Upstream rejected the request"),
             ("logs.routeTrace.reasonUnprocessable", "上游无法处理该请求", "Upstream could not process the request"),
-            ("logs.aborted.reasonWorkerReload", "工作进程轮换", "Worker recycled"),
+            ("logs.aborted.reasonWorkerReload", "工作进程已重启", "Worker restarted"),
             ("logs.routeTrace.reasonCompactionUnsupported", "上游不支持 Codex 压缩", "Upstream does not support Codex compaction"),
             ("logs.routeTrace.reasonImageFallback", "图像工具运行时回退", "Image tool runtime fallback"),
             ("logs.routeTrace.reasonGatewayAuth", "本机网关拒绝了调用方的密钥", "The local gateway rejected the caller key"),
@@ -8550,7 +8542,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'onScroll={deferLiveRequestRefresh}',
             'scrollEventThrottle={16}',
             '{ height: rowHeight }',
-            'translate("logs.routeTrace.actualPath")',
+            'translate("logs.routeTrace.participatingRoutes")',
             'selected.attempts.map((attempt, index)',
             'routeTraceWorkspace:',
             'logSidebar:',
@@ -8570,7 +8562,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'onResponderMove={({ nativeEvent }) => scrollTimelineToIndicatorPosition(nativeEvent.locationX)}',
             'routeTraceTimelineHorizontalScrollbarTrack: { position: "absolute", left: 14, right: 14, bottom: 4',
             'alwaysBounceHorizontal={false}\n      showsHorizontalScrollIndicator={false}\n      showsVerticalScrollIndicator',
-            'translate("logs.routeTrace.stepProgress", { current: index + 1, total: selected.attempts.length })',
+            'translate("logs.routeTrace.routeNumber", { current: index + 1, total: selected.attempts.length })',
             'routeTraceAttemptIcon(attempt.state)',
             'routeTraceTimelineNodeSelected:',
             'routeTraceTimelineNodeFailed:',
@@ -8581,7 +8573,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         ):
             self.assert_ui_has(marker)
         self.assertIn('"logs.routeTrace.startPoint": "起点"', self.zh)
-        self.assertIn('"logs.routeTrace.stepProgress": "第 {current}/{total} 步"', self.zh)
+        self.assertIn('"logs.routeTrace.routeNumber": "线路 {current}/{total}"', self.zh)
         self.assertNotIn('if (tab === "route-trace") return [', self.ui)
         self.assertNotIn('translate("logs.routePath")', self.ui)
         self.assertNotIn('logs.routeTrace.requestList', self.ui)
@@ -8619,12 +8611,13 @@ class ReactNativeUiParityTests(unittest.TestCase):
         """
 
         for marker in (
-            'state: "succeeded" | "selected" | "failed" | "attempted";',
-            ': rawEvent === "deployment_success"',
-            '? "succeeded"',
+            'state: TraceState;',
+            'state: routeTraceState(rawEvent, rawStatus, failed)',
+            'if (state === "not_used") return translate("logs.notUsed");',
+            'if (state === "interrupted") return translate("logs.aborted");',
             "if (state === \"succeeded\") return translate(\"logs.success\");",
             'if (state === "succeeded") return "✓";',
-            "const lastServed = attempts.map((attempt) => attempt.state).lastIndexOf(\"succeeded\");",
+            "const outcome = routeTraceOutcome(attempts);",
             "!(existing.state === \"succeeded\" && attempt.state === \"selected\")",
             "const ROUTE_TRACE_ATTEMPT_TONES: Record<",
             'deployment_success: "logs.routeEvent.deploymentSuccess",',
@@ -10827,9 +10820,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
         for marker in (
             "identity: string;",
             "const existing = attempts.find((candidate) => candidate.identity === attempt.identity);",
-            "if (attempt.label !== attempt.identity && existing.label === existing.identity) {",
-            "label: `${route}${routeSurfaceSuffix(value.route, translate)}`,",
-            "label: `${failedRoute}${routeSurfaceSuffix(value.failed_route, translate)}`,",
+            "if (attempt.hasSurface && !existing.hasSurface) {",
+            "const identity = compactLogValue(asRecord(value.route).deployment_id) || route;",
+            "label: route + suffix, identity, hasSurface: !!suffix,",
+            "label: failedRoute + suffix, identity: failedIdentity, hasSurface: !!suffix,",
         ):
             self.assert_ui_has(marker)
         # Only an attempt-written ``surface`` is evidence about the wire; the

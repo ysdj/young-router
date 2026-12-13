@@ -1426,7 +1426,11 @@ const WindowsTableRow = React.memo(function WindowsTableRow({
   // before drawing, and the name a screen reader reads has to drop it too —
   // otherwise every model row is announced with a tab in the middle of it.
   const rowLabel = row.cells
-    .map((cell, cellIndex) => (row.tooltips?.[cellIndex] || cell).replace(/^\t/u, ""))
+    .map((cell, cellIndex) => {
+      const hover = row.tooltips?.[cellIndex];
+      // A hover can repeat the visible detail for a distant column.
+      return (hover && !row.cells.includes(hover) ? hover : cell).replace(/^\t/u, "");
+    })
     .filter((cell) => cell.length > 0)
     .join(", ");
   const rowStyle = [

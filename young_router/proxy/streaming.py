@@ -4121,6 +4121,14 @@ def _stream_route_group(request_data: dict) -> Optional[str]:
     return _explicit_route_model_group(request_data) or _routing_module._request_public_model(request_data)
 
 
+def _hedge_primary_request_id(request_data: dict) -> str | None:
+    # After headers the stream layer may rebuild the selected marker. The
+    # request still carries the row ID pinned by the pre-call hook.
+    return _routing_module._pending_request_log_id_from_marker(
+        _routing_module._selected_deployment_marker_from_box()
+    ) or _routing_module._trace_request_id(request_data)
+
+
 async def _dispatch_stream_hedge(
     request_data: dict,
     *,
@@ -4213,9 +4221,7 @@ async def _dispatch_stream_hedge(
         stage=stage,
         excluded_deployment_ids=sorted(excluded),
     )
-    primary_id = _routing_module._pending_request_log_id_from_marker(
-        _routing_module._selected_deployment_marker_from_box()
-    ) or _routing_module._trace_request_id(request_data)
+    primary_id = _hedge_primary_request_id(request_data)
     parent = {"request_id": primary_id, "deployment_id": current_id} if primary_id else {}
     # The turn's names travel with the selection so the route this hedge picks
     # is reserved while it is in flight; without that the turn's own walk can
@@ -5100,7 +5106,7 @@ def _charge_lost_head_race(
         exception.status_code = 504  # type: ignore[attr-defined]
         exception.body = {  # type: ignore[attr-defined]
             "reason": "stream_start_timeout",
-            "phase": _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE,
+            "phase": phase,
             "start_seconds": delay_seconds,
             "saw_chunk": False,
             "buffered_chunks": 0,
@@ -5162,15 +5168,13 @@ async def _hedged_first_chunk(
     delay = _routing_module._stream_hedge_delay_seconds()
     current_deployment_id = _routing_module._deployment_id_from_request(request_data)
     primary_request = request_data.copy()
-    primary_marker = _routing_module._selected_deployment_marker_from_box()
+    primary_id = _hedge_primary_request_id(request_data)
+    primary_attempt = _state_module._in_flight_attempt(primary_id, deployment_id=current_deployment_id)
     started_at = time.monotonic()
     chat = _streaming_error_fallback_method_name(request_data) == "acompletion"
     buffered_antigravity_sample = (
         _request_uses_native_event_stream(request_data)
-        and (
-            _antigravity_module.requires_bridge_call(request_data)
-            or _antigravity_module.is_bridge_tool_followup(request_data)
-        )
+        and _antigravity_module.needs_complete_sample(request_data)
     )
     idle_seconds = _resolved_stream_timeout_seconds(
         request_data, "stream_idle_timeout_seconds", _routing_module._stream_idle_timeout_seconds_for_request,
@@ -5364,7 +5368,8 @@ async def _hedged_first_chunk(
                     _routing_module._release_request_concurrency_slots(
                         primary_request, deployment_only=True
                     )
-                    _settle_head_hedge_row(primary_marker)
+                    if primary_attempt is not None:
+                        _state_module._settle_hedge_request(primary_id, attempt=primary_attempt)
                     hedge_handed_over = True
                     _trace_module._request_route_trace(
                         "stream_hedge_won", request_data,
@@ -10013,20 +10018,23 @@ async def _yield_streaming_error_fallback_or_raise(
         )
     raise exception
 
-async def _yield_antigravity_tool_followup(
+async def _yield_antigravity_tool_stream(
     response: Any,
     request_data: dict,
 ) -> AsyncIterator[Any]:
-    # The native client stores any delivered prose as a completed planner step
-    # when a stream-level error arrives after it. Validate the whole sample
-    # before handing it over, as we already do for native fallback attempts.
+    # A bridge may receive a Markdown imitation of a tool even in the first
+    # reply to a user. No reasoning or partial call may escape before retry.
+    delivered = False
     try:
-        async with aclosing(_yield_native_stream_after_terminal(response, request_data)) as stream:
+        async with aclosing(_yield_native_stream_after_terminal(
+            response, request_data, stream_bridge_prose=not _antigravity_module.needs_complete_sample(request_data),
+        )) as stream:
             async for chunk in stream:
+                delivered = True
                 yield chunk
         return
     except Exception as exception:
-        if not _routing_module._is_streaming_error_fallback_eligible(exception, request_data):
+        if delivered or not _routing_module._is_streaming_error_fallback_eligible(exception, request_data):
             raise
 
         from litellm.proxy.proxy_server import llm_router
@@ -10048,7 +10056,6 @@ async def _yield_antigravity_tool_followup(
         # remaining routes without reopening the failed one in recovery polls.
         _routing_module._mark_same_deployment_retry_exhausted(exception)
         _write_request_excluded_deployment_ids(request_data, excluded)
-        delivered = False
         try:
             async with aclosing(_stream_streaming_error_fallback(request_data, exception)) as fallback:
                 async for chunk in fallback:
@@ -10087,9 +10094,9 @@ async def _yield_start_buffered_stream_with_error_fallback(
     if (
         _request_uses_native_event_stream(request_data)
         and not _request_is_anthropic_messages_stream(request_data)
-        and (_antigravity_module.requires_bridge_call(request_data) or _antigravity_module.is_bridge_tool_followup(request_data))
+        and _antigravity_module.is_bridge_tool_request(request_data)
     ):
-        async with aclosing(_yield_antigravity_tool_followup(response, request_data)) as stream:
+        async with aclosing(_yield_antigravity_tool_stream(response, request_data)) as stream:
             async for chunk in stream:
                 yield chunk
         return

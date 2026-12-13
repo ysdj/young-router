@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest import mock
+
 from hook_test_utils import *
 
 from young_router import runtime_store
@@ -862,6 +864,7 @@ class HookTraceLoggingTests(HookTestCase):
             self.assertEqual("failure", rows[-1]["status"])
             self.assertEqual("upstream-queued", rows[-1]["error"]["reason"])
             self.assertEqual(30.0, rows[-1]["error"]["retry_after_seconds"])
+            self.assertNotIn("queue_wait", rows[-1])
 
     async def test_a_client_that_stops_reading_closes_its_row_at_once(self) -> None:
         """Pressing stop is an ending no callback reports.
@@ -1409,6 +1412,42 @@ class HookTraceLoggingTests(HookTestCase):
             self.assertEqual("aborted", rows[-1]["status"])
             self.assertEqual("service_restart", rows[-1]["aborted"]["reason"])
 
+    def test_a_reloaded_worker_does_not_turn_a_parallel_attempt_into_a_lost_race(self) -> None:
+        hooks, _ = load_hook_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recent-requests.jsonl"
+            self.set_log_env(path)
+            hooks._append_recent_request({
+                "request_id": "worker-reload", "status": "pending", "internal_attempt": "head_hedge",
+                "attempt_outcome": "hedge_in_flight", "queue_wait": {"reason": "upstream-queued"},
+            })
+            hooks.settle_stale_recent_requests(reason="worker_reload")
+            final = json.loads(runtime_store.read_records(path, limit=1)[0])
+            self.assertEqual("worker_reload", final["aborted"]["reason"])
+            self.assertEqual("head_hedge", final["internal_attempt"])
+            self.assertNotIn("attempt_outcome", final)
+            self.assertNotIn("queue_wait", final)
+
+    def test_attempt_duration_uses_the_start_before_a_heartbeat(self) -> None:
+        hooks, _ = load_hook_module()
+        state = sys.modules["young_router.proxy.state"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recent-requests.jsonl"
+            self.set_log_env(path)
+            with mock.patch.object(state, "time", wraps=state.time) as clock:
+                for kind in ("unused", "failed"):
+                    clock.monotonic.return_value = 3.0
+                    hooks._append_recent_request({"request_id": kind, "status": "pending"})
+                    clock.monotonic.return_value = 3.25
+                    hooks._touch_recent_request(kind, interval_seconds=0)
+                    clock.monotonic.return_value = 3.375
+                    if kind == "unused":
+                        self.assertTrue(hooks._settle_hedge_request(kind))
+                    else:
+                        self.assertTrue(state._settle_failed_request(kind, {"reason": "upstream-queued"}))
+                    final = json.loads(runtime_store.read_records(path, limit=1)[0])
+                    self.assertEqual(375, final["duration_ms"])
+
     def test_a_losing_hedge_row_is_closed_with_the_race_outcome(self) -> None:
         """A sibling that never answers still ends with a truth, not a clock.
 
@@ -1426,15 +1465,22 @@ class HookTraceLoggingTests(HookTestCase):
                 {
                     "ts": "2026-06-09T12:00:00Z",
                     "request_id": "hedge-1",
+                    "hedge_parent": {"request_id": "parent-1"},
+                    "deployment_id": "second-route",
                     "status": "pending",
                     "internal_attempt": "head_hedge",
                 }
             )
 
-            self.assertTrue(hooks._settle_hedge_request("hedge-1"))
-            # A terminal callback or the boot settlement may already own the
-            # entry; the second close is a no-op, never a duplicate row.
-            self.assertFalse(hooks._settle_hedge_request("hedge-1"))
+            with self.assertLogs("young_router.route_trace", level="WARNING") as captured:
+                self.assertTrue(hooks._settle_hedge_request("hedge-1"))
+                self.assertFalse(hooks._settle_hedge_request("hedge-1"))
+            self.assertEqual(1, len(captured.output))
+            trace = json.loads(captured.output[0].split("litellm_route_trace ", 1)[1])
+            self.assertEqual("deployment_not_used", trace["event"])
+            self.assertEqual("parent-1", trace["request_id"])
+            self.assertEqual("second-route", trace["deployment_id"])
+            self.assertEqual("head_hedge_lost", trace["reason"])
 
             rows = [
                 json.loads(line)
@@ -2451,6 +2497,30 @@ class HookTraceLoggingTests(HookTestCase):
             " / host=relay.example / key=team / order=2",
             record["route_key"],
         )
+
+    def test_hedge_success_and_delivery_share_the_parent_trace(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = sys.modules["young_router.proxy.routing"]
+        streaming = sys.modules["young_router.proxy.streaming"]
+        self.addCleanup(hooks._PENDING_RECENT_REQUESTS.clear)
+        self.addCleanup(routing._TRACED_DEPLOYMENT_SUCCESSES.clear)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.set_log_env(Path(tmp) / "recent-requests.jsonl")
+            hooks._append_recent_request({
+                "request_id": "sibling-win", "status": "pending", "internal_attempt": "head_hedge",
+                "hedge_parent": {"request_id": "parent-win"}, "deployment_id": "route-b",
+            })
+            kwargs = {"model": "public-agent", "model_info": {"id": "route-b"}}
+            with self.assertLogs("young_router.route_trace", level="WARNING") as captured:
+                routing._trace_deployment_success({
+                    **kwargs, "request_id": "sibling-win",
+                    "litellm_metadata": {streaming._HEAD_HEDGE_METADATA_KEY: True},
+                })
+                routing._trace_deployment_success({**kwargs, "request_id": "parent-win"})
+            self.assertEqual(1, len(captured.output))
+            trace = json.loads(captured.output[0].split("litellm_route_trace ", 1)[1])
+            self.assertEqual("parent-win", trace["request_id"])
+            self.assertEqual("route-b", trace["deployment_id"])
 
     def test_a_request_without_a_route_traces_no_success(self) -> None:
         """A success with no route behind it names no route."""

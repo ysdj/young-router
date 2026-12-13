@@ -2685,13 +2685,10 @@ def _close_cancelled_dispatch_attempt(
     from . import state as _state_module
 
     if hedge_lost:
-        reason = "head_hedge_lost"
-        if not _state_module._settle_hedge_request(request_id):
-            return False
-    else:
-        reason = "worker_reload" if local_restart else "client_disconnect"
-        if not _state_module._settle_recent_request(request_id, reason):
-            return False
+        return _state_module._settle_hedge_request(request_id)
+    reason = "worker_reload" if local_restart else "client_disconnect"
+    if not _state_module._settle_recent_request(request_id, reason):
+        return False
     _trace_module._request_route_trace(
         "request_log_closed_for_cancelled_dispatch",
         cancelled_request,

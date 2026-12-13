@@ -779,6 +779,27 @@ model_list:
             self.assertNotIn("candidates", record)
             self.assertNotIn("private request body", json.dumps(record))
 
+    def test_route_trace_separates_parallel_endings_from_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            records = [
+                {"event": "deployment_not_used", "reason": "head_hedge_lost"},
+                *({"event": "deployment_failover_marked",
+                   "exception": {"reason": reason, "failed_deployment_order": 2}}
+                  for reason in ("head_hedge_lost", "head_hedge_abandoned", "stream_start_timeout")),
+            ]
+            (root / "server.log").write_text("".join(
+                f"litellm_route_trace {json.dumps(dict(row, request_id=str(index)))}\n"
+                for index, row in enumerate(records)
+            ), encoding="utf-8")
+            trace = LogsDomain(root).view("route-trace")["log"]["records"]
+            self.assertEqual({
+                "0": ("not_used", "reason=head_hedge_lost"),
+                "1": ("not_used", "reason=head_hedge_lost"),
+                "2": ("interrupted", "reason=head_hedge_abandoned"),
+                "3": ("error", "failed_order=2 · reason=stream_start_timeout"),
+            }, {row["request_id"]: (row["status"], row["detail"]) for row in trace})
+
     def test_route_trace_projects_failure_details(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1752,6 +1773,67 @@ model_list:
             active = {record["request_id"]: record for record in settled}
             self.assertNotIn("parallel_attempt_active", active["primary-row"])
             self.assertNotIn("parallel_attempt_active", active["hedge-row"])
+            self.assertTrue(active["primary-row"]["hedge_target"])
+            self.assertEqual("success", active["primary-row"]["status"])
+
+    def test_terminal_attempts_never_keep_a_live_dispatch_or_queue(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "recent-requests.jsonl"
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            stamp = now.isoformat()
+            for role, fields in (("hedge", {"internal_attempt": "head_hedge"}), ("fallback", {"dispatch_mode": "fallback"})):
+                for status in ("success", "failure", "failed", "error", "stuck", "aborted", "stale"):
+                    start = {
+                        "ts": (now - timedelta(hours=2)).isoformat() if status == "stale" else stamp,
+                        "request_id": f"{role}-{status}", "deployment_id": role,
+                        "status": "pending", "attempt_outcome": f"{role}_in_flight", **fields,
+                    }
+                    runtime_store.append_record(path, json.dumps(start))
+                    if status == "stale":
+                        continue
+                    final = {"ts": stamp, "request_id": start["request_id"], "deployment_id": role, "status": status}
+                    if status == "aborted":
+                        final.update(attempt_outcome=start["attempt_outcome"], aborted={"reason": "client_disconnect"},
+                                     queue_wait={"reason": "upstream-queued", "retry_after_seconds": 12})
+                    runtime_store.append_record(path, json.dumps(final))
+                    if status in {"failed", "error"}:
+                        runtime_store.append_record(path, json.dumps({**final, "status": "success"}))
+
+            records = LogsDomain(root).view("requests")["log"]["records"]
+            self.assertEqual(14, len(records))
+            for row in records:
+                role, status = row["request_id"].split("-")
+                with self.subTest(role=role, status=status):
+                    self.assertEqual("aborted" if status == "stale" else status, row["status"])
+                    self.assertNotIn("queue_wait", row)
+                    self.assertNotEqual(f"{role}_in_flight", row.get("attempt_outcome"))
+                    if status == "success":
+                        self.assertEqual(f"{role}_winner", row["attempt_outcome"])
+                    if status in {"failed", "error"}:
+                        self.assertEqual("success", row["late_callback"]["status"])
+
+    def test_request_details_keep_only_the_reported_wait_and_reason_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            wait = {"reason": "upstream-queued", "retry_after_seconds": 0.5, "message": "private"}
+            rows = [
+                {"request_id": "queue", "status": "pending", "queue_wait": wait},
+                {"request_id": "refusal", "status": "failure", "error": {**wait, "local": True}},
+                {"request_id": "restart", "status": "aborted", "aborted": {"reason": "service_restart", "settled_at": stamp, "other": "private"}},
+                {"request_id": "image", "status": "failure", "has_image_input": True, "has_image_generation_tool": False},
+            ]
+            for row in rows:
+                runtime_store.append_record(root / "recent-requests.jsonl", json.dumps({"ts": stamp, **row}))
+            by_id = {row["request_id"]: row for row in LogsDomain(root).view("requests")["log"]["records"]}
+            self.assertEqual({"reason": "upstream-queued", "retry_after_seconds": 0.5}, by_id["queue"]["queue_wait"])
+            self.assertEqual(0.5, by_id["refusal"]["error"]["retry_after_seconds"])
+            self.assertTrue(by_id["refusal"]["error"]["local"])
+            self.assertEqual(stamp, by_id["restart"]["aborted"]["settled_at"])
+            self.assertIs(True, by_id["image"]["has_image_input"])
+            self.assertIs(False, by_id["image"]["has_image_generation_tool"])
+            self.assertNotIn("private", json.dumps(by_id))
 
     def test_request_stale_window_follows_runtime_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
