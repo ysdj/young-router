@@ -1,4 +1,4 @@
-"""Keep a relay's simulated tool transcript out of Codex assistant text."""
+"""Recognize simulated tool transcripts in assistant text and filter Codex streams."""
 
 from __future__ import annotations
 
@@ -219,6 +219,15 @@ class _TranscriptText:
         self.fence = ""
 
 
+def has_simulated_tool_result(text: str) -> bool:
+    """Apply the same Markdown boundaries to a complete Chat message."""
+    if _TOOL_PREFIX not in text:
+        return False
+    scanner = _TranscriptText()
+    scanner.consume(text)
+    return scanner.results > 0
+
+
 @dataclass
 class _TextPart:
     received: list[str] = field(default_factory=list)
@@ -335,7 +344,9 @@ class StreamTranscript:
 
     def _flush_partial_control(self) -> Iterator[tuple[Any, dict]]:
         for message in self.messages.values():
-            if not message.open and message.control_probe:
+            # Release an opening before an interleaved call. The empty-item
+            # filter needs to see both in wire order to assign output indexes.
+            if message.pending:
                 yield from self._open(message)
 
     def finish(self) -> Iterator[tuple[Any, dict]]:

@@ -262,6 +262,35 @@ class CodexResponsesFragmentTests(HookTestCase):
         )
         self.assertEqual([answer], frames[-1]["response"]["output"])
 
+    async def test_tool_opening_before_first_text_keeps_message_and_output_order(self):
+        message = _message("msg_late", "Checking the result.")
+        call = {
+            "id": "fc_check", "type": "function_call", "call_id": "call_check",
+            "name": "check", "arguments": "{}", "status": "completed",
+        }
+        events = []
+        _item(events, message, ["", "Checking the result."])
+        call_index = len(events)
+        _item(events, call)
+        opening = events.pop(call_index)
+        for history in (False, True):
+            for before in (1, 2, 3):
+                with self.subTest(tool_history=history, before=before):
+                    frames = await self._deliver(
+                        [*events[:before], opening, *events[before:]], tool_history=history,
+                    )
+                    self.assertEqual("Checking the result.", "".join(
+                        f["delta"] for f in frames if f["type"] == "response.output_text.delta"
+                    ))
+                    self.assertEqual([message, call], frames[-1]["response"]["output"])
+                    self.assertEqual([message["id"], call["id"]], [
+                        f["item"]["id"] for f in frames if f["type"] == "response.output_item.added"
+                    ])
+                    for frame in frames:
+                        if "output_index" in frame:
+                            item_id = frame.get("item_id") or frame["item"]["id"]
+                            self.assertEqual(frames[-1]["response"]["output"][frame["output_index"]]["id"], item_id)
+
     async def test_interleaved_tool_frames_do_not_drop_a_streamed_refusal(self):
         text = "I cannot fulfill that request."
         part = {"type": "refusal", "refusal": text}

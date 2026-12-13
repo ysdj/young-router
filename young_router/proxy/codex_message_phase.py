@@ -141,16 +141,6 @@ class _EmptyMessageStream:
         if isinstance(output_index, int) and not isinstance(output_index, bool):
             self.removed_indices.add(output_index)
 
-    def _terminal_item(self, frame: dict, item_id: str) -> Any:
-        response = frame.get("response")
-        output = response.get("output") if isinstance(response, dict) else None
-        if isinstance(output, list):
-            return next(
-                (item for item in output if _message_id(item) == item_id),
-                None,
-            )
-        return None
-
     def _terminal_frame(self, frame: dict) -> dict:
         response = frame.get("response")
         output = response.get("output") if isinstance(response, dict) else None
@@ -234,20 +224,16 @@ class _EmptyMessageStream:
                 index = frame.get("output_index")
                 self.candidates[item_id] = index if isinstance(index, int) else None
 
-        if kind == _ITEM_ADDED:
-            next_index = frame.get("output_index")
-            if isinstance(next_index, int):
-                for item_id, output_index in list(self.candidates.items()):
-                    if isinstance(output_index, int) and output_index < next_index:
-                        # A later output item closes the place of a still-empty
-                        # placeholder, even if its upstream omitted item.done.
-                        self._remove(item_id, output_index)
-                        self.candidates.pop(item_id, None)
-
+        # A call may open before the preceding message's first text delta.
+        # Only a close or the terminal snapshot can prove that item empty.
         if kind in _EMPTY_MESSAGE_TERMINALS:
+            response = frame.get("response")
+            output = response.get("output") if isinstance(response, dict) else None
+            visible = {
+                _message_id(item) for item in output if not _empty_assistant_message(item)
+            } if isinstance(output, list) else set()
             for item_id, output_index in self.candidates.items():
-                item = self._terminal_item(frame, item_id)
-                if item is None or _empty_assistant_message(item):
+                if item_id not in visible:
                     self._remove(item_id, output_index)
             return self._drain()
 
