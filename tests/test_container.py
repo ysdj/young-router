@@ -177,7 +177,7 @@ print("ok")
 '''
         port = self._free_port()
         completed = subprocess.run(
-            [sys.executable, "-c", code, str(port)],
+            [os.environ.get("LITELLM_TEST_PYTHON") or sys.executable, "-c", code, str(port)],
             cwd=Path(__file__).resolve().parent.parent,
             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)},
             capture_output=True,

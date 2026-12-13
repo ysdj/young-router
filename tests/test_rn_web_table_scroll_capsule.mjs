@@ -18,31 +18,18 @@
 // Usage: node test_rn_web_table_scroll_capsule.mjs [--json]
 // Prints one JSON object on stdout; exit code 0 means every assertion held.
 
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { launchChrome } from "./headless_chrome.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const SHARED = path.join(ROOT, "rn/packages/shared/src");
 const WEB_APP = path.join(ROOT, "rn/apps/web");
 const jsonOnly = process.argv.includes("--json");
 const result = { ok: false, reasons: [], measured: {} };
-
-function chromePath() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const candidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  ];
-  return candidates.find((candidate) => existsSync(candidate));
-}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -149,14 +136,11 @@ const MEASURE = `(() => {
 })()`;
 
 async function main() {
-  const chrome = chromePath();
-  if (!chrome) throw new Error("no Chrome or Chromium binary found (set CHROME_PATH)");
   const esbuildPath = path.join(ROOT, "rn/node_modules/esbuild/lib/main.js");
   if (!existsSync(esbuildPath)) throw new Error("esbuild is not installed under rn/; run `pnpm install` there");
   const { build } = await import(pathToFileURL(esbuildPath).href);
 
   const directory = await mkdtemp(path.join(tmpdir(), "yr-capsule-test-"));
-  const profile = await mkdtemp(path.join(tmpdir(), "yr-capsule-profile-"));
   const page = path.join(directory, "index.html");
   await writeFile(path.join(directory, "entry.tsx"), ENTRY, "utf-8");
   await writeFile(page, `<!doctype html><html><body style="margin:0"><div id="root"></div><script src="./bundle.js"></script></body></html>`, "utf-8");
@@ -180,16 +164,7 @@ async function main() {
   });
 
   const port = 9400 + Math.floor(Math.random() * 400);
-  const browser = spawn(chrome, [
-    "--headless=new",
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-gpu",
-    "--disable-extensions",
-    "about:blank",
-  ], { stdio: "ignore" });
+  const browser = await launchChrome(port);
 
   let cdp;
   try {
@@ -246,9 +221,7 @@ async function main() {
     }
     result.ok = result.reasons.length === 0;
   } finally {
-    if (cdp) await cdp.send("Page.close").catch(() => undefined);
-    browser.kill("SIGKILL");
-    await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+    await browser.close();
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }
 }

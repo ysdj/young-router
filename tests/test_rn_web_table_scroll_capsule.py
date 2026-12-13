@@ -21,9 +21,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import unittest
 from pathlib import Path
+
+from browser_driver import run_browser_driver
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = Path(__file__).resolve().with_name("test_rn_web_table_scroll_capsule.mjs")
@@ -52,12 +53,7 @@ class TableScrollCapsuleTests(unittest.TestCase):
     """The capsule is anchored to the list, not to the frame around it."""
 
     def test_the_capsule_follows_the_list_from_its_first_row_to_its_last(self) -> None:
-        completed = subprocess.run(
-            ["node", str(DRIVER), "--json"],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, "--json", timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             measured = json.loads(payload)

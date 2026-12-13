@@ -18,11 +18,9 @@
 // Prints one JSON object on stdout; exit code 0 means every assertion held.
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, renameSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { renameSync } from "node:fs";
+import { launchChrome } from "./headless_chrome.mjs";
 
 const pageUrl = process.argv[2];
 const jsonOnly = process.argv.includes("--json");
@@ -55,19 +53,6 @@ function numericFlag(name) {
 const latencyMs = numericFlag("--latency");
 const downstream = numericFlag("--downstream");
 const result = { ok: false, reasons: [], measured: {} };
-
-function chromePath() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const candidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  ];
-  return candidates.find((candidate) => existsSync(candidate));
-}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -762,20 +747,8 @@ runtime_store.append_record(sys.argv[1], json.dumps({
 
 async function main() {
   if (!pageUrl) throw new Error("usage: test_browser_edit_path.mjs <page-url>");
-  const chrome = chromePath();
-  if (!chrome) throw new Error("no Chrome or Chromium binary found (set CHROME_PATH)");
-  const profile = await mkdtemp(path.join(tmpdir(), "yr-page-test-"));
   const port = 9400 + Math.floor(Math.random() * 400);
-  const browser = spawn(chrome, [
-    "--headless=new",
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-gpu",
-    "--disable-extensions",
-    "about:blank",
-  ], { stdio: "ignore" });
+  const browser = await launchChrome(port);
 
   let cdp;
   try {
@@ -936,9 +909,7 @@ async function main() {
     }
     result.ok = result.reasons.length === 0;
   } finally {
-    if (cdp) await cdp.send("Page.close").catch(() => undefined);
-    browser.kill("SIGKILL");
-    await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+    await browser.close();
   }
 }
 

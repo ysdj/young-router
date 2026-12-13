@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the unittest suite in shards, one process per shard.
+"""Run the Python suite in shards, one process per shard.
 
 The suite is 100+ modules and takes minutes in one interpreter on a machine with
 ten cores.  Nothing in it needs to share a process: the modules are independent
@@ -41,7 +41,8 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-RAN_RE = re.compile(r"^Ran (\d+) tests? in ", re.MULTILINE)
+COLLECTED_RE = re.compile(r"\bcollected (\d+) items?\b")
+SKIPPED_RE = re.compile(r"(\d+) skipped\b")
 
 
 def plan(paths: list[Path], shards: int) -> list[list[Path]]:
@@ -56,8 +57,8 @@ def plan(paths: list[Path], shards: int) -> list[list[Path]]:
     return [sorted(bin_, key=lambda item: item.name) for bin_ in bins if bin_]
 
 
-def module_name(path: Path) -> str:
-    return path.stem
+def pytest_command(python: list[str], modules: list[Path]) -> list[str]:
+    return [*python, "-m", "pytest", "-p", "no:cacheprovider", "-v", "--color=no", *map(str, modules)]
 
 
 def run_shard(python: list[str], modules: list[Path], log: Path) -> tuple[int, str, float]:
@@ -67,7 +68,7 @@ def run_shard(python: list[str], modules: list[Path], log: Path) -> tuple[int, s
     environment["PYTHONPATH"] = os.pathsep.join([str(REPO), str(REPO / "tests")])
     with log.open("w", encoding="utf-8") as handle:
         completed = subprocess.run(
-            [*python, "-m", "unittest", *[module_name(item) for item in modules]],
+            pytest_command(python, modules),
             cwd=REPO,
             env=environment,
             stdout=handle,
@@ -105,7 +106,7 @@ def main(argv: list[str]) -> int:
         environment["PYTHONPATH"] = os.pathsep.join([str(REPO), str(REPO / "tests")])
         # ``-v``: the serial run is the one compared against a stored log.
         return subprocess.run(
-            [*args.python, "-m", "unittest", *[module_name(item) for item in paths], "-v"],
+            pytest_command(args.python, paths),
             cwd=REPO,
             env=environment,
             check=False,
@@ -125,10 +126,13 @@ def main(argv: list[str]) -> int:
             results.append((index, code, state, elapsed, workspace / f"shard-{index + 1}.log", len(bin_)))
 
     total_tests = 0
+    total_skipped = 0
     failed: list[int] = []
     for index, code, state, elapsed, log, count in results:
         text = log.read_text(encoding="utf-8", errors="replace")
-        found = RAN_RE.search(text)
+        found = COLLECTED_RE.search(text)
+        skipped = SKIPPED_RE.search(text.rstrip().rpartition("\n")[2])
+        total_skipped += int(skipped.group(1)) if skipped else 0
         tests = int(found.group(1)) if found else 0
         total_tests += tests
         print(f"shard {index + 1}/{len(bins)}: {state} ({tests} tests, {count} modules, {elapsed:.0f}s)")
@@ -153,7 +157,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     shutil.rmtree(workspace, ignore_errors=True)
-    print(f"\nOK: {total_tests} tests in {elapsed:.0f}s across {len(bins)} shards")
+    print(f"\nOK: {total_tests} tests collected, {total_skipped} skipped in {elapsed:.0f}s across {len(bins)} shards")
     return 0
 
 

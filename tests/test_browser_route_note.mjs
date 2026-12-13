@@ -11,23 +11,9 @@
 // Prints one JSON object on stdout; exit code 0 means every assertion held.
 
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { launchChrome } from "./headless_chrome.mjs";
 
 const pageUrl = process.argv[2];
-
-function chromePath() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const candidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  ];
-  return candidates.find((candidate) => existsSync(candidate));
-}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -56,20 +42,7 @@ class Cdp {
   }
 }
 
-async function openPage() {
-  const port = 9333 + Math.floor(Math.random() * 200);
-  const profile = `/tmp/yr-route-note-${process.pid}`;
-  const browser = spawn(chromePath(), [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-first-run",
-    "--no-default-browser-check",
-    `--user-data-dir=${profile}`,
-    `--remote-debugging-port=${port}`,
-    "about:blank",
-  ], { stdio: ["ignore", "ignore", "pipe"] });
-  let stderr = "";
-  browser.stderr.on("data", (chunk) => { stderr += String(chunk); });
+async function openPage(port, browser) {
   const deadline = Date.now() + 30_000;
   let target;
   while (Date.now() < deadline) {
@@ -80,7 +53,7 @@ async function openPage() {
       await sleep(150);
     }
   }
-  if (!target) throw new Error(`no browser target: ${stderr.slice(-2000)}`);
+  if (!target) throw new Error(`no browser target: ${browser.stderr}`);
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.addEventListener("open", resolve, { once: true });
@@ -96,13 +69,7 @@ async function openPage() {
     source: 'Object.defineProperty(navigator, "languages", { get: () => ["en"] });',
   });
   await cdp.send("Page.navigate", { url: pageUrl });
-  return {
-    cdp,
-    close: () => {
-      try { socket.close(); } catch {}
-      try { browser.kill("SIGKILL"); } catch {}
-    },
-  };
+  return cdp;
 }
 
 async function evaluate(cdp, expression) {
@@ -157,9 +124,11 @@ async function click(cdp, selector) {
 
 async function main() {
   const result = { ok: false, reasons: [], measured: {} };
-  const session = await openPage();
-  const { cdp } = session;
+  const port = 9333 + Math.floor(Math.random() * 200);
+  const browser = await launchChrome(port);
+  let cdp;
   try {
+    cdp = await openPage(port, browser);
     await waitFor(cdp, 'document.querySelector(\'[aria-label="Routes"]\') !== null', "the settings page");
     await click(cdp, '[aria-label="Routes"]');
     await click(cdp, 'button[aria-label^="upstream-noted,"]');
@@ -290,10 +259,10 @@ async function main() {
     return result;
   } catch (error) {
     result.reasons.push(String(error?.message ?? error));
-    result.measured.body = await evaluate(cdp, "document.body.innerText.slice(0, 2000)").catch(() => "");
+    if (cdp) result.measured.body = await evaluate(cdp, "document.body.innerText.slice(0, 2000)").catch(() => "");
     return result;
   } finally {
-    session.close();
+    await browser.close();
   }
 }
 

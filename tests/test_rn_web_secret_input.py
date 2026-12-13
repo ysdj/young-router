@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import unittest
 from pathlib import Path
+
+from browser_driver import run_browser_driver
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = Path(__file__).resolve().with_name("test_rn_web_secret_input.mjs")
@@ -36,12 +37,7 @@ class WebSecretInputTests(unittest.TestCase):
     """A blur before the quiet period cannot lose a password-only edit."""
 
     def test_blur_keeps_auto_commit_and_reports_saved(self) -> None:
-        completed = subprocess.run(
-            ["node", str(DRIVER)],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             result = json.loads(payload)

@@ -3,9 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-# Focused local test runs may intentionally reuse the installed app's bundled
-# Python. Never let those imports write __pycache__ files into the signed app
-# bundle, because any post-signing file invalidates the macOS code signature.
+# Explicitly selected runtimes may live inside a signed app bundle.
 export PYTHONDONTWRITEBYTECODE=1
 
 # Keep the shared desktop UI contract in the same gate as the Python Core.
@@ -22,28 +20,22 @@ if command -v node >/dev/null 2>&1 \
   node tests/test_antigravity_native_picker.mjs
 fi
 
-TEST_COMMAND=()
+# A runtime-only bundle cannot collect the standalone pytest functions.
+bundled_python="${YOUNG_ROUTER_BUNDLED_TEST_PYTHON:-/Applications/Young Router.app/Contents/Resources/Core/runtime/bin/python}"
+if [[ -z "${LITELLM_TEST_PYTHON:-}" && -x "$bundled_python" ]] \
+  && "$bundled_python" -c 'import pytest, yaml, litellm' >/dev/null 2>&1; then
+  LITELLM_TEST_PYTHON="$bundled_python"
+fi
 if [[ -n "${LITELLM_TEST_PYTHON:-}" ]]; then
   TEST_COMMAND=("$LITELLM_TEST_PYTHON")
-  # Keep focused Core and integration tests on the selected runtime too.
+  export LITELLM_TEST_PYTHON
   export PYTHON="$LITELLM_TEST_PYTHON"
-elif [[ -x "${YOUNG_ROUTER_BUNDLED_TEST_PYTHON:-/Applications/Young Router.app/Contents/Resources/Core/runtime/bin/python}" ]] \
-  && "${YOUNG_ROUTER_BUNDLED_TEST_PYTHON:-/Applications/Young Router.app/Contents/Resources/Core/runtime/bin/python}" -c 'import yaml, litellm' >/dev/null 2>&1; then
-  TEST_COMMAND=("${YOUNG_ROUTER_BUNDLED_TEST_PYTHON:-/Applications/Young Router.app/Contents/Resources/Core/runtime/bin/python}")
-  # The bundled runtime's ``bin/python`` is a launcher: it puts the runtime's
-  # own ``site-packages`` on PYTHONPATH before it execs the real interpreter,
-  # so a probe that launches ``sys.executable`` (that launcher's child) has no
-  # LiteLLM, uvicorn, or httpx.  Name the interpreter this run selected, the
-  # way an explicitly supplied ``LITELLM_TEST_PYTHON`` already is, so the
-  # probes in tests/test_sitecustomize.py and the relocated-callback test in
-  # tests/test_core_operations.py launch through the same launcher.
-  export LITELLM_TEST_PYTHON="${YOUNG_ROUTER_BUNDLED_TEST_PYTHON:-/Applications/Young Router.app/Contents/Resources/Core/runtime/bin/python}"
 elif command -v uv >/dev/null 2>&1; then
   TEST_COMMAND=(
     uv run --no-project --python 3.12
     --with "litellm[proxy]==$(tr -d '[:space:]' < LITELLM_VERSION)"
     --with "fastapi==0.140.3"
-    --with PyYAML
+    --with PyYAML --with Pillow --with pytest
     python
   )
 else
@@ -51,12 +43,13 @@ else
   exit 1
 fi
 
-if ! "${TEST_COMMAND[@]}" - <<'PY' >/dev/null 2>&1
+if ! "${TEST_COMMAND[@]}" - <<'PY'
 import sys
+import pytest
 raise SystemExit(0 if sys.version_info >= (3, 11) else 1)
 PY
 then
-  echo "Young Router tests require Python 3.11+; set LITELLM_TEST_PYTHON to a supported interpreter." >&2
+  echo "Young Router tests require Python 3.11+ with pytest. Set LITELLM_TEST_PYTHON to a supported interpreter." >&2
   exit 1
 fi
 
@@ -70,10 +63,7 @@ if (($# == 0)); then
   # YOUNG_ROUTER_TEST_SHARDS=1 restores the serial run, which is what to use when
   # comparing against a stored log or bisecting an order-dependent failure.
   shards="${YOUNG_ROUTER_TEST_SHARDS:-0}"
-  # The interpreter is a command, not always one word: the uv fallback above is
-  # ``uv run ... python``.  Handing the driver only its first word ran
-  # ``uv -m unittest`` in every shard, so a checkout with neither the installed
-  # app nor LITELLM_TEST_PYTHON failed the whole suite without running a test.
+  # Pass every word of the uv command through to each shard.
   interpreter=()
   for word in "${TEST_COMMAND[@]}"; do
     interpreter+=("--python-arg=$word")
@@ -86,21 +76,16 @@ fi
 
 targets=()
 for target in "$@"; do
-  if [[ "$target" == *"::"* ]]; then
-    printf 'error: pytest-style selectors are not supported; use unittest module paths\n' >&2
-    exit 2
-  fi
+  # Accept pytest node IDs and the module.Class.method paths used by callers.
   case "$target" in
-    tests/*.py)
-      target="${target#tests/}"
-      target="${target%.py}"
-      ;;
-    *.py)
-      target="${target%.py}"
-      ;;
+    *.py|*.py::*) [[ -f "${target%%::*}" ]] || target="tests/$target" ;;
+    *)
+      target="${target#tests.}"
+      module="${target%%.*}"
+      selector="${target#"$module"}"
+      target="tests/$module.py${selector//./::}" ;;
   esac
-  target="${target//\//.}"
   targets+=("$target")
 done
 
-exec env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:tests "${TEST_COMMAND[@]}" -m unittest "${targets[@]}" -v
+exec env PYTHONPATH=.:tests "${TEST_COMMAND[@]}" -m pytest -p no:cacheprovider -v "${targets[@]}"

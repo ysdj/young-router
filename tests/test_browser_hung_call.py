@@ -20,10 +20,10 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import unittest
 
+from browser_driver import run_browser_driver
 from young_router.core import CoreIPCServer, CoreStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,12 +132,7 @@ class BrowserHungCallTests(unittest.TestCase):
     def test_a_lost_answer_is_reported_and_the_queue_moves_on(self) -> None:
         endpoint = self.server.endpoint
         url = f"http://{endpoint.address}:{endpoint.port}/ui/"
-        completed = subprocess.run(
-            ["node", str(DRIVER), url, "--json"],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, url, "--json", timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             measured = json.loads(payload)

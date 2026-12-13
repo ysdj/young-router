@@ -19,9 +19,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import unittest
 from pathlib import Path
+
+from browser_driver import run_browser_driver
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = Path(__file__).resolve().with_name("test_rn_web_busy_wheel.mjs")
@@ -50,12 +51,7 @@ class PageBusyWheelTests(unittest.TestCase):
     """The page's waiting wheel is 12 pt, turning in the app's own steps."""
 
     def test_a_wait_fits_the_slot_and_never_resizes_its_control(self) -> None:
-        completed = subprocess.run(
-            ["node", str(DRIVER), "--json"],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, "--json", timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             measured = json.loads(payload)

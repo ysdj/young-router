@@ -35,7 +35,6 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -43,6 +42,7 @@ import unittest
 
 import yaml
 
+from browser_driver import run_browser_driver
 from young_router import runtime_store
 from young_router.core import CoreIPCServer, CoreStore
 
@@ -179,12 +179,9 @@ class BrowserEditCostTests(_CorePageFixture):
         )
         endpoint = self.server.endpoint
         url = f"http://{endpoint.address}:{endpoint.port}/ui/"
-        completed = subprocess.run(
-            ["node", str(DRIVER), url, "--json", "--resize-columns", sys.executable, str(log_path)],
-            capture_output=True,
-            text=True,
+        completed = run_browser_driver(
+            DRIVER, url, "--json", "--resize-columns", sys.executable, str(log_path),
             timeout=60,
-            cwd=ROOT,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
 
@@ -206,9 +203,9 @@ class BrowserEditCostTests(_CorePageFixture):
         log_path.write_text("".join(record(index) for index in range(30)), encoding="utf-8")
         next_log_path.write_text("".join(record(index) for index in range(30) if index != 28), encoding="utf-8")
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--trace-selection", str(next_log_path), str(log_path)],
-            capture_output=True, text=True, timeout=60, cwd=ROOT,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--trace-selection", str(next_log_path), str(log_path),
+            timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
 
@@ -216,12 +213,7 @@ class BrowserEditCostTests(_CorePageFixture):
         self._start_core(_provider_document())
         endpoint = self.server.endpoint
         url = f"http://{endpoint.address}:{endpoint.port}/ui/"
-        completed = subprocess.run(
-            ["node", str(DRIVER), url, "--json"],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, url, "--json", timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             measured = json.loads(payload)
@@ -334,9 +326,9 @@ class BrowserEditCostTests(_CorePageFixture):
         refreshed = self.core.refresh_relay_resources("fixture-account", revision=None, force=True)
         self.assertEqual("ready", refreshed["resource_status"])
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--group-selection"],
-            capture_output=True, text=True, timeout=60, cwd=ROOT,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--group-selection",
+            timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
 
@@ -362,9 +354,9 @@ class BrowserEditCostTests(_CorePageFixture):
     def _check_route_navigation(self, kind: str) -> None:
         self._start_core(_provider_document())
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--route-navigation", kind],
-            capture_output=True, text=True, timeout=60, cwd=ROOT,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--route-navigation", kind,
+            timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
 
@@ -375,9 +367,9 @@ class BrowserEditCostTests(_CorePageFixture):
 
     def _drive_row_change(self, change: str) -> None:
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--row-change", change],
-            capture_output=True, text=True, timeout=60, cwd=ROOT,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--row-change", change,
+            timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
 
@@ -433,9 +425,9 @@ class BrowserEditCostTests(_CorePageFixture):
             self.core._advance_projection_revision()
 
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--confirmed-logout", f"{origin}/confirmed-logout"],
-            capture_output=True, text=True, timeout=60, cwd=ROOT,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--confirmed-logout", f"{origin}/confirmed-logout",
+            timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
         self.assertEqual(["/api/user/login"], posts)
@@ -489,9 +481,9 @@ class BrowserEditCostTests(_CorePageFixture):
             self.core._advance_projection_revision()
 
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--automatic-login-progress", f"{origin}/automatic-login-release"],
-            capture_output=True, text=True, timeout=60, cwd=ROOT,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--automatic-login-progress", f"{origin}/automatic-login-release",
+            timeout=60,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
         self.assertTrue(login_started.is_set())
@@ -559,12 +551,9 @@ class BrowserEditCostTests(_CorePageFixture):
         state["full"] = False
 
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--session-limit-retry"],
-            capture_output=True,
-            text=True,
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json", "--session-limit-retry",
             timeout=60,
-            cwd=ROOT,
         )
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
         measured = json.loads(completed.stdout.strip().splitlines()[-1])
@@ -602,13 +591,7 @@ class BrowserEditCostTests(_CorePageFixture):
         self._start_core(_provider_document(f"http://127.0.0.1:{catalog.server_port}/v1"))
         endpoint = self.server.endpoint
         url = f"http://{endpoint.address}:{endpoint.port}/ui/"
-        completed = subprocess.run(
-            ["node", str(DRIVER), url, "--json", "--model-selection", delivery_order],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            cwd=ROOT,
-        )
+        completed = run_browser_driver(DRIVER, url, "--json", "--model-selection", delivery_order, timeout=60)
         self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
         self.assertEqual(requested, [("/v1/models", "Bearer sk-synthetic-second")])
         saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))["model_list"]
@@ -738,12 +721,7 @@ class BrowserCutAnswerTests(_CorePageFixture):
         self.addCleanup(proxy.shutdown)
 
         url = f"http://127.0.0.1:{proxy.server_address[1]}/ui/"
-        completed = subprocess.run(
-            ["node", str(DRIVER), url, "--json", "--cut-dispatch"],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, url, "--json", "--cut-dispatch", timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             measured = json.loads(payload)

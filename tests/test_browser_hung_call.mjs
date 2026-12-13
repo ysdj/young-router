@@ -19,11 +19,7 @@
 // Usage: node test_browser_hung_call.mjs <page-url> [--json]
 // Prints one JSON object on stdout; exit code 0 means every assertion held.
 
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { launchChrome } from "./headless_chrome.mjs";
 
 const pageUrl = process.argv[2];
 const jsonOnly = process.argv.includes("--json");
@@ -32,19 +28,6 @@ const result = { ok: false, reasons: [], measured: {} };
 // The page gives up after 20 s; this budget leaves room for the click, the
 // deadline, and the read that follows it on a loaded machine.
 const TIMEOUT_BUDGET_MS = 45_000;
-
-function chromePath() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const candidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  ];
-  return candidates.find((candidate) => existsSync(candidate));
-}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -136,23 +119,9 @@ const HANG_NEXT_DISPATCH = `(() => {
 
 async function main() {
   if (!pageUrl) throw new Error("usage: test_browser_hung_call.mjs <page-url>");
-  const chrome = chromePath();
-  if (!chrome) throw new Error("no Chrome or Chromium binary found (set CHROME_PATH)");
-  const profile = await mkdtemp(path.join(tmpdir(), "yr-hung-call-"));
   const port = 9800 + Math.floor(Math.random() * 150);
-  const browser = spawn(chrome, [
-    "--headless=new",
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-gpu",
-    "--disable-extensions",
-    // A published page is reached under a name that is not loopback; a manual
-    // run maps it here, exactly as the browser that reported the defect did.
-    ...(process.env.YR_CHROME_ARGS ? JSON.parse(process.env.YR_CHROME_ARGS) : []),
-    "about:blank",
-  ], { stdio: "ignore" });
+  // A manual run can map a published host to this local fixture.
+  const browser = await launchChrome(port, process.env.YR_CHROME_ARGS ? JSON.parse(process.env.YR_CHROME_ARGS) : []);
 
   let cdp;
   try {
@@ -257,9 +226,7 @@ async function main() {
     if (!sent) result.reasons.push("the press after the deadline never reached Core: the queue stayed wedged");
     result.ok = result.reasons.length === 0;
   } finally {
-    if (cdp) await cdp.send("Page.close").catch(() => undefined);
-    browser.kill("SIGKILL");
-    await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+    await browser.close();
   }
 }
 

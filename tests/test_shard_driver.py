@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -51,8 +52,23 @@ class ShardDriverInterpreterTests(unittest.TestCase):
     def test_the_serial_run_is_the_verbose_one(self) -> None:
         result = _run("--python", sys.executable, "--shards", "1", "--", MODULES[0])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        # unittest writes its per-test lines to stderr.
-        self.assertIn(" ... ok", result.stderr)
+        self.assertIn("::test_", result.stdout)
+        self.assertIn(" PASSED", result.stdout)
+
+    def test_standalone_functions_run_in_the_same_suite(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / "test_mixed.py"
+            module.write_text(
+                "import unittest\n"
+                "class Case(unittest.TestCase):\n"
+                "    def test_method(self): pass\n"
+                "def test_function(tmp_path): assert tmp_path.is_dir()\n",
+                encoding="utf-8",
+            )
+            result = _run("--python", sys.executable, "--shards", "1", "--", str(module))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::test_method PASSED", result.stdout)
+        self.assertIn("::test_function PASSED", result.stdout)
 
     def test_the_gate_hands_over_the_whole_command(self) -> None:
         script = (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8")

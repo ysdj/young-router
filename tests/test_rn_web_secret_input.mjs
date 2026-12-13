@@ -3,29 +3,17 @@
 // nothing, and a blur or Enter must stage exactly once while a completed stage
 // reports `saved` so the WebDAV child enables its password-only save.
 
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { launchChrome } from "./headless_chrome.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const SHARED = path.join(ROOT, "rn/packages/shared/src");
 const WEB_APP = path.join(ROOT, "rn/apps/web");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function chromePath() {
-  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
-  const candidates = [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ];
-  return candidates.find((candidate) => existsSync(candidate));
-}
 
 class Cdp {
   constructor(socket) {
@@ -90,13 +78,10 @@ createRoot(document.getElementById("root")).render(<App />);
 `;
 
 async function main() {
-  const chrome = chromePath();
-  if (!chrome) throw new Error("no Chrome or Chromium binary found (set CHROME_PATH)");
   const esbuildPath = path.join(ROOT, "rn/node_modules/esbuild/lib/main.js");
   if (!existsSync(esbuildPath)) throw new Error("esbuild is not installed under rn/; run `pnpm install` there");
   const { build } = await import(pathToFileURL(esbuildPath).href);
   const directory = await mkdtemp(path.join(tmpdir(), "yr-secret-test-"));
-  const profile = await mkdtemp(path.join(tmpdir(), "yr-secret-profile-"));
   const page = path.join(directory, "index.html");
   await writeFile(path.join(directory, "entry.tsx"), ENTRY, "utf-8");
   await writeFile(page, `<!doctype html><html><body><div id="root"></div><script src="./bundle.js"></script></body></html>`, "utf-8");
@@ -120,16 +105,7 @@ async function main() {
   });
 
   const port = 9500 + Math.floor(Math.random() * 300);
-  const browser = spawn(chrome, [
-    "--headless=new",
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-gpu",
-    "--disable-extensions",
-    "about:blank",
-  ], { stdio: "ignore" });
+  const browser = await launchChrome(port);
   let cdp;
   try {
     let ready = false;
@@ -184,9 +160,7 @@ async function main() {
     if (state.status !== "saved" || state.saved !== true) throw new Error(`stage completion was not reported as saved (${JSON.stringify(state)})`);
     console.log(JSON.stringify({ ok: true, state }));
   } finally {
-    if (cdp) await cdp.send("Page.close").catch(() => undefined);
-    browser.kill("SIGKILL");
-    await rm(profile, { recursive: true, force: true }).catch(() => undefined);
+    await browser.close();
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
   }
 }

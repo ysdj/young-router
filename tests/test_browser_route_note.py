@@ -21,10 +21,10 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 import unittest
 
+from browser_driver import run_browser_driver
 from young_router.core import CoreIPCServer, CoreStore
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,12 +129,7 @@ class RouteNoteWindowTests(unittest.TestCase):
 
     def test_the_note_typed_in_its_window_is_written_and_read_back_whole(self) -> None:
         endpoint = self.server.endpoint
-        completed = subprocess.run(
-            ["node", str(DRIVER), f"http://{endpoint.address}:{endpoint.port}/ui/"],
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
+        completed = run_browser_driver(DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", timeout=300)
         payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
         try:
             measured = json.loads(payload)
