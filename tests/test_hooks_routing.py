@@ -6731,6 +6731,23 @@ class AttemptRouteIdentityTests(HookTestCase):
         # One clamped replay per attempt.
         self.assertIsNone(hooks._output_token_cap_retry_kwargs(refusal, retry_kwargs))
 
+        # The Responses field is optional.  A replay on that wire omits the
+        # refused allowance instead of substituting the model's ceiling.
+        optional_retry = hooks._output_token_cap_retry_kwargs(
+            refusal,
+            {
+                "model": "openai/MiniMax-M4",
+                "max_output_tokens": 666749,
+                "extra_body": {"max_output_tokens": 666749},
+                "model_info": {"id": "f7049b37"},
+            },
+        )
+        self.assertIsNotNone(optional_retry)
+        assert optional_retry is not None
+        optional_kwargs, _ = optional_retry
+        self.assertNotIn("max_output_tokens", optional_kwargs)
+        self.assertNotIn("max_output_tokens", optional_kwargs["extra_body"])
+
         with tempfile.TemporaryDirectory() as tmp:
             self.set_env(
                 "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FILE",
@@ -6800,3 +6817,50 @@ class AttemptRouteIdentityTests(HookTestCase):
                     }
                 )
             )
+
+    def test_a_context_sized_output_budget_is_omitted_before_the_first_call(self) -> None:
+        """Codex's remaining-window budget is not the model's output request.
+
+        A client with a 1M context window derives ``max_output_tokens`` from
+        what remains after the prompt.  Forwarding that allowance asked
+        MiniMax-M4 for an impossible output ceiling before it had a chance to
+        answer.  The OpenAI wires make that field optional, so the dispatcher
+        omits the context-sized allowance and lets the model use its own
+        default.  A smaller explicit budget stays intact.
+        """
+
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._REASONING_PARAMETERS_COMPAT_TTL_SECONDS_ENV, "0")
+        request = {
+            "model": "openai/MiniMax-M4",
+            "max_output_tokens": 666749,
+            "max_completion_tokens": 666749,
+            "extra_body": {"max_output_tokens": 666749},
+            "model_info": {"id": "falcon-preflight"},
+        }
+
+        stripped = hooks._without_context_sized_output_budget(request)
+        self.assertIsNotNone(stripped)
+        assert stripped is not None
+        self.assertNotIn("max_output_tokens", stripped)
+        self.assertNotIn("max_completion_tokens", stripped)
+        self.assertNotIn("max_output_tokens", stripped["extra_body"])
+        self.assertEqual(666749, request["max_output_tokens"])
+
+        required = {
+            **request,
+            "max_output_tokens": 4096,
+            "max_completion_tokens": 4096,
+            "max_tokens": 666749,
+            "extra_body": {"max_output_tokens": 4096},
+        }
+        # ``max_tokens`` is required by Anthropic Messages and is left alone.
+        self.assertIsNone(hooks._without_context_sized_output_budget(required))
+
+        smaller = {
+            **request,
+            "max_output_tokens": 4096,
+            "max_completion_tokens": 4096,
+            "extra_body": {"max_output_tokens": 4096},
+        }
+        self.assertIsNone(hooks._without_context_sized_output_budget(smaller))

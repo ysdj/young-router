@@ -2930,6 +2930,43 @@ class HookPatchTests(HookTestCase):
                 )
             self.assertEqual(1, len(calls))
 
+    async def test_dispatch_omits_a_context_sized_output_budget_on_its_first_call(self) -> None:
+        """The first provider call does not forward a context-sized ceiling."""
+
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._REASONING_PARAMETERS_COMPAT_TTL_SECONDS_ENV, "0")
+        calls = []
+
+        async def dispatch(**kwargs):
+            calls.append(dict(kwargs))
+            return {"ok": True}
+
+        request = {
+            "model": "openai/MiniMax-M4",
+            "max_output_tokens": 666749,
+            "model_info": {"id": "falcon-first-call"},
+        }
+        response = await hooks._call_deployment_with_reasoning_parameters_compat(
+            dispatch,
+            request,
+        )
+
+        self.assertEqual({"ok": True}, response)
+        self.assertEqual(1, len(calls))
+        self.assertNotIn("max_output_tokens", calls[0])
+
+        calls.clear()
+        explicit = {
+            "model": "openai/MiniMax-M4",
+            "max_output_tokens": 4096,
+            "model_info": {"id": "configured-first-call"},
+        }
+        await hooks._call_deployment_with_reasoning_parameters_compat(
+            dispatch,
+            explicit,
+        )
+        self.assertEqual(4096, calls[0]["max_output_tokens"])
+
     async def test_make_call_hands_a_refused_thinking_replay_back_with_its_text(self) -> None:
         """A refused thinking replay is answered on the same route, once.
 

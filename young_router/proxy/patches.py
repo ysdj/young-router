@@ -1447,6 +1447,10 @@ async def _call_deployment_with_reasoning_parameters_compat(
     recorded so later requests are normalized before the upstream call.
     """
 
+    stripped_budget_kwargs = _routing_module._without_context_sized_output_budget(kwargs)
+    if stripped_budget_kwargs is not None:
+        kwargs.clear()
+        kwargs.update(stripped_budget_kwargs)
     try:
         return await dispatch(**kwargs)
     except Exception as exc:

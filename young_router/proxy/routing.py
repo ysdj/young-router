@@ -4233,6 +4233,15 @@ _OUTPUT_TOKEN_CAP_RETRY_METADATA_KEY = "young_router_output_token_cap_retry"
 _OUTPUT_TOKEN_CAPS: dict[str, dict[str, Any]] = {}
 _OUTPUT_TOKEN_CAPS_LOCK = threading.Lock()
 
+# Codex turns its model's remaining context window into ``max_output_tokens``:
+# on a 1M model a replay can leave 666,749 in the body even though its answer
+# is a tool call or a few thousand tokens.  That is a client-side context
+# allowance, not a requested answer length.  The OpenAI wires allow the field
+# to be absent, so a context-sized value is omitted and the model keeps its own
+# default instead of receiving an invented ceiling such as 262144.
+_OPTIONAL_OUTPUT_TOKEN_BUDGET_KEYS = ("max_output_tokens", "max_completion_tokens")
+_CONTEXT_SIZED_OUTPUT_TOKEN_BUDGET = 65_536
+
 
 def _clamp_output_token_budget(request_kwargs: dict, cap: int) -> tuple[dict, bool]:
     """This request with every stated output budget at or below ``cap``."""
@@ -4253,6 +4262,93 @@ def _clamp_output_token_budget(request_kwargs: dict, cap: int) -> tuple[dict, bo
             updated["extra_body"] = clamped_extra
             changed = True
     return (updated if changed else request_kwargs), changed
+
+
+def _strip_context_sized_output_budget(
+    request_kwargs: dict,
+    *,
+    learned_cap: Optional[int],
+) -> tuple[dict, bool]:
+    changed = False
+    updated = dict(request_kwargs)
+    for key in _OPTIONAL_OUTPUT_TOKEN_BUDGET_KEYS:
+        value = updated.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        context_sized = value > _CONTEXT_SIZED_OUTPUT_TOKEN_BUDGET
+        exceeds_learned_cap = learned_cap is not None and value > learned_cap
+        if context_sized or exceeds_learned_cap:
+            updated.pop(key, None)
+            changed = True
+    extra_body = updated.get("extra_body")
+    if isinstance(extra_body, dict):
+        stripped_extra, extra_changed = _strip_context_sized_output_budget(
+            extra_body,
+            learned_cap=learned_cap,
+        )
+        if extra_changed:
+            updated["extra_body"] = stripped_extra
+            changed = True
+    return updated, changed
+
+
+def _omit_optional_output_token_budget_above(
+    request_kwargs: dict,
+    cap: int,
+) -> tuple[dict, bool]:
+    """Remove optional output allowances the route already refused as too high."""
+
+    changed = False
+    updated = dict(request_kwargs)
+    for key in _OPTIONAL_OUTPUT_TOKEN_BUDGET_KEYS:
+        value = updated.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value > cap:
+            updated.pop(key, None)
+            changed = True
+    extra_body = updated.get("extra_body")
+    if isinstance(extra_body, dict):
+        stripped_extra, extra_changed = _omit_optional_output_token_budget_above(
+            extra_body,
+            cap,
+        )
+        if extra_changed:
+            updated["extra_body"] = stripped_extra
+            changed = True
+    return updated, changed
+
+
+def _without_context_sized_output_budget(request_kwargs: dict) -> Optional[dict]:
+    """Drop an optional remaining-context allowance before dispatch.
+
+    Codex can use the whole remaining context window as its Responses
+    ``max_output_tokens``.  MiniMax-M4 refuses a value above its own output
+    ceiling, while the compatible request simply leaves the optional field
+    out and lets the provider apply its normal output limit.  Keep a small,
+    explicit client limit intact, and never drop ``max_tokens``: Anthropic
+    Messages requires that field.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    learned_cap = _output_token_cap_cached(request_kwargs)
+    updated, changed = _strip_context_sized_output_budget(
+        request_kwargs,
+        learned_cap=learned_cap,
+    )
+    if not changed:
+        return None
+    _trace_module._route_trace(
+        "output_token_budget_omitted",
+        request_id=_trace_request_id(request_kwargs),
+        session=_trace_session_context(request_kwargs),
+        model_group=_responses_execution_module._request_model_group(request_kwargs),
+        deployment_id=_deployment_id_from_request(request_kwargs),
+        route_key=_deployment_route_key_from_request(request_kwargs),
+        learned_cap=learned_cap,
+    )
+    return updated
 
 
 def _request_attempted_output_token_cap_retry(
@@ -4285,8 +4381,12 @@ def _output_token_cap_retry_kwargs(
     cap = _upstream_max_tokens_cap_value(exception)
     if cap is None or cap <= 0:
         return None
-    clamped, changed = _clamp_output_token_budget(request_kwargs, cap)
-    if not changed or not isinstance(clamped, dict):
+    stripped, stripped_changed = _omit_optional_output_token_budget_above(
+        request_kwargs,
+        cap,
+    )
+    clamped, clamped_changed = _clamp_output_token_budget(stripped, cap)
+    if (not stripped_changed and not clamped_changed) or not isinstance(clamped, dict):
         return None
     metadata = _request_context_module._request_metadata_dict(
         clamped, "litellm_metadata"
