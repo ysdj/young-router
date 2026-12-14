@@ -247,6 +247,8 @@ export const zhHans: Record<TranslationKey, string> = {
   "logs.routeTrace.reasonModelNotFound": "上游找不到模型",
   "logs.routeTrace.reasonModelUnavailable": "上游模型暂不可用",
   "logs.routeTrace.reasonThinkingToolChoice": "思考模式拒绝指定工具",
+  "logs.routeTrace.reasonReasoningEffort": "该路线不支持此推理档位",
+  "logs.routeTrace.reasonMaxTokensCap": "输出预算超过模型上限",
   "logs.routeTrace.reasonToolHistory": "上游拒绝工具调用历史",
   "logs.routeTrace.reasonEncryptedReplay": "上游拒绝加密历史",
   "logs.routeTrace.reasonRequestField": "上游拒绝请求字段",

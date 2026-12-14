@@ -669,6 +669,99 @@ class HookReasoningMappingTests(HookTestCase):
             normalized["messages"],
         )
 
+    def test_a_client_effort_that_names_no_tier_is_normalized_before_the_call(self) -> None:
+        """Codex's persistent mode names no tier, and no route serves "disabled".
+
+        Live 2026-12-14: tken answered ``invalid requested reasoning effort:
+        ``***.effort has invalid value "disabled"`` with a 502 on every turn of
+        a persistent session, the refusal was read as a server error, and the
+        route was parked until the whole group answered ``no deployments
+        available``.  The spelling states no tier, so the field goes and the
+        client's own ``summary``/``context`` stay.
+        """
+
+        hooks, _ = load_hook_module()
+
+        normalized = hooks._with_model_reasoning_mapping(
+            {
+                "model": "gpt-6.3-astra",
+                "reasoning": {
+                    "effort": "disabled",
+                    "summary": "detailed",
+                    "context": "all_turns",
+                },
+            }
+        )
+        self.assertEqual(
+            {"summary": "detailed", "context": "all_turns"},
+            normalized["reasoning"],
+        )
+
+        # A container that held nothing but the tier goes with it.
+        self.assertEqual(
+            {"model": "gpt-6.3-astra"},
+            hooks._with_model_reasoning_mapping(
+                {"model": "gpt-6.3-astra", "reasoning": {"effort": "persistent"}}
+            ),
+        )
+        self.assertEqual(
+            {"model": "gpt-6.3-astra", "reasoning": {"summary": "auto"}},
+            hooks._with_model_reasoning_mapping(
+                {
+                    "model": "gpt-6.3-astra",
+                    "reasoning_effort": "disabled",
+                    "reasoning": {"summary": "auto"},
+                }
+            ),
+        )
+        # The Messages wire states the same thing under ``output_config``.
+        self.assertEqual(
+            {"model": "claude-x"},
+            hooks._with_model_reasoning_mapping(
+                {"model": "claude-x", "output_config": {"effort": "disabled"}}
+            ),
+        )
+        # A real tier is left to the registry's own mapping.
+        self.assertIsNone(
+            hooks._with_model_reasoning_mapping(
+                {"model": "gpt-6.3-astra", "reasoning": {"effort": "high"}}
+            )
+        )
+
+    def test_a_route_refusing_the_effort_tier_is_classified_and_replayed(self) -> None:
+        hooks, _ = load_hook_module()
+        self._state_file()
+
+        class GatewayBadRequest(Exception):
+            status_code = 502
+
+        refusal = GatewayBadRequest(
+            'OpenAIException - invalid requested reasoning effort: '
+            '***.***.effort has invalid value "disabled" (request id: 20261214140842)'
+        )
+        self.assertTrue(hooks._is_reasoning_effort_unsupported_error(refusal))
+        self.assertFalse(
+            hooks._is_reasoning_effort_unsupported_error(
+                self._rejection("invalid_request_error: messages must not be empty")
+            )
+        )
+        # The gateway's own status must not turn it back into a server error.
+        self.assertEqual(
+            hooks._RECOVERY_POLICY_ERROR,
+            hooks._recovery_policy_for_exception(refusal),
+        )
+
+        candidates = hooks._reasoning_parameters_compat_retry_candidates(
+            refusal,
+            {
+                "model": "gpt-6.3-astra",
+                "reasoning": {"effort": "max", "summary": "detailed"},
+                "model_info": {"id": "e84be291"},
+            },
+        )
+        self.assertEqual(["strip"], [mode for mode, _kwargs in candidates])
+        self.assertNotIn("reasoning", candidates[0][1])
+
 
 
 if __name__ == "__main__":

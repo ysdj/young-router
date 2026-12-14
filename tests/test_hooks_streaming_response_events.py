@@ -6224,3 +6224,59 @@ class CodexRepeatedToolLoopResponseBoundaryTests(HookTestCase):
         self.assertEqual([opening, delta], chunks[2:-1])
         self.assertEqual("response.failed", chunks[-1]["type"])
         self.assertEqual(error, chunks[-1]["response"]["error"])
+
+    async def test_an_answer_reusing_a_padding_message_index_is_still_delivered(self) -> None:
+        """An upstream bridge can put the real answer at a padding item's index.
+
+        Live 2026-12-14 (tken, ``gpt-6.3-astra``): a leading empty assistant
+        message at ``output_index: 0`` whose only delta is a single space, a
+        second ``response.created``, and then the real answer as
+        ``output_index: 0`` again.  Removing the padding item by index deleted
+        the answer's item frames with it, so the client received only
+        ``response.completed`` and recorded a finished turn with no message --
+        "the thread stopped for no reason".
+        """
+
+        padding_id = "msg-padding"
+        answer_id = "msg_answer"
+        events = [
+            {"type": "response.in_progress", "response": {"id": "resp-first", "status": "in_progress"}},
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"type": "message", "id": padding_id, "status": "in_progress",
+                      "role": "assistant", "content": []}},
+            {"type": "response.content_part.added", "output_index": 0, "content_index": 0,
+             "item_id": padding_id, "part": {"type": "output_text", "text": ""}},
+            {"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+             "item_id": padding_id, "delta": " "},
+            {"type": "response.created", "response": {"id": "resp-second", "status": "in_progress"}},
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"type": "message", "id": answer_id, "status": "in_progress",
+                      "role": "assistant", "phase": "final_answer", "content": []}},
+            {"type": "response.content_part.added", "output_index": 0, "content_index": 0,
+             "item_id": answer_id, "part": {"type": "output_text", "text": ""}},
+            {"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+             "item_id": answer_id, "delta": "DONE"},
+            {"type": "response.output_text.done", "output_index": 0, "content_index": 0,
+             "item_id": answer_id, "text": "DONE"},
+            {"type": "response.content_part.done", "output_index": 0, "content_index": 0,
+             "item_id": answer_id, "part": {"type": "output_text", "text": "DONE"}},
+            {"type": "response.output_item.done", "output_index": 0,
+             "item": {"type": "message", "id": answer_id, "status": "completed",
+                      "role": "assistant", "phase": "final_answer",
+                      "content": [{"type": "output_text", "text": "DONE"}]}},
+        ]
+        answer = events[-1]["item"]
+        chunks = await self._deliver(self._request(), events, {
+            "id": "resp-second", "status": "completed", "output": [answer],
+            "usage": {"input_tokens": 13, "output_tokens": 5, "total_tokens": 18},
+        })
+        delivered = [
+            (chunk.get("type"), (chunk.get("item") or {}).get("id") or chunk.get("item_id"))
+            for chunk in chunks
+        ]
+        self.assertIn(("response.output_item.added", answer_id), delivered)
+        self.assertIn(("response.output_text.delta", answer_id), delivered)
+        self.assertIn(("response.output_item.done", answer_id), delivered)
+        self.assertNotIn(("response.output_item.added", padding_id), delivered)
+        self.assertNotIn(("response.output_text.delta", padding_id), delivered)
+        self.assertEqual("response.completed", chunks[-1]["type"])

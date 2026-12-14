@@ -1505,6 +1505,42 @@ async def _call_deployment_with_reasoning_parameters_compat(
                 continue
             _routing_module._record_reasoning_parameters_compat(kwargs, mode)
             return response
+        # A model that caps the output budget below what the client asked for
+        # refuses with the ceiling in the sentence.  The same request with the
+        # budget clamped to it is the compatible one, and the ceiling is
+        # remembered so later turns clamp before the call.
+        cap_retry = _routing_module._output_token_cap_retry_kwargs(last_exc, kwargs)
+        if cap_retry is not None:
+            cap_kwargs, cap = cap_retry
+            _trace_module._route_trace(
+                "output_token_cap_retry_start",
+                request_id=_routing_module._trace_request_id(cap_kwargs),
+                session=_routing_module._trace_session_context(cap_kwargs),
+                model_group=_responses_execution_module._request_model_group(cap_kwargs),
+                deployment_id=_routing_module._deployment_id_from_request(cap_kwargs),
+                route_key=_routing_module._deployment_route_key_from_request(cap_kwargs),
+                cap=cap,
+                exception=_routing_module._trace_exception(last_exc),
+            )
+            kwargs.clear()
+            kwargs.update(cap_kwargs)
+            try:
+                response = await dispatch(**kwargs)
+            except Exception as retry_exc:
+                _trace_module._route_trace(
+                    "output_token_cap_retry_error",
+                    request_id=_routing_module._trace_request_id(kwargs),
+                    session=_routing_module._trace_session_context(kwargs),
+                    model_group=_responses_execution_module._request_model_group(kwargs),
+                    deployment_id=_routing_module._deployment_id_from_request(kwargs),
+                    route_key=_routing_module._deployment_route_key_from_request(kwargs),
+                    cap=cap,
+                    original_exception=_routing_module._trace_exception(last_exc),
+                    exception=_routing_module._trace_exception(retry_exc),
+                )
+                raise retry_exc
+            _routing_module._record_output_token_cap(kwargs, cap)
+            return response
         raise last_exc
 
 

@@ -247,6 +247,8 @@ export const en: Record<TranslationKey, string> = {
   "logs.routeTrace.reasonModelNotFound": "Upstream model not found",
   "logs.routeTrace.reasonModelUnavailable": "Upstream model temporarily unavailable",
   "logs.routeTrace.reasonThinkingToolChoice": "Tool choice rejected in thinking mode",
+  "logs.routeTrace.reasonReasoningEffort": "Reasoning effort not served by this route",
+  "logs.routeTrace.reasonMaxTokensCap": "Output budget above the model's limit",
   "logs.routeTrace.reasonToolHistory": "Upstream rejected tool history",
   "logs.routeTrace.reasonEncryptedReplay": "Upstream rejected encrypted history",
   "logs.routeTrace.reasonRequestField": "Upstream rejected a request field",

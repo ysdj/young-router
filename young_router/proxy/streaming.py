@@ -3953,6 +3953,11 @@ def _stream_start_timeout_exception(
             "start_seconds": start_seconds,
             "saw_chunk": saw_chunk,
             "buffered_chunks": buffered_chunks,
+            # The heavy budget is the request's own prefill time, so the policy
+            # that reads this stop needs to know which budget expired.
+            "heavy_replay": bool(
+                _routing_module._request_is_heavy_replay(request_data)
+            ),
         }
     except Exception:
         pass

@@ -173,7 +173,17 @@ class _EmptyMessageStream:
             return None
         output_index = frame.get("output_index")
         if isinstance(output_index, int) and not isinstance(output_index, bool):
-            if output_index in self.removed_indices:
+            # The removed item's own frames are already gone by id.  An index
+            # only identifies frames that name no item, and only while no other
+            # item has taken it: an upstream chat-to-Responses bridge may open
+            # an empty padding message at an index and then put the real
+            # answer at the same index (tken, live 2026-12-14: a padding item
+            # with a single space delta, a second ``response.created``, then
+            # the answer as ``output_index: 0`` again).  Dropping every frame
+            # at a removed index deleted the answer's item frames with the
+            # padding and left only ``response.completed``, which the client
+            # records as a finished turn with no message at all.
+            if item_id is None and output_index in self.removed_indices:
                 return None
             compacted_index = self.output_indices.get(output_index)
             if compacted_index is None:

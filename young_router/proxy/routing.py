@@ -1465,6 +1465,16 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         # A rejected parameter combination does not make the route unhealthy,
         # even when the upstream takes a long time to return the error.
         return _RECOVERY_POLICY_ERROR
+    if _is_reasoning_effort_unsupported_error(exception):
+        # The same reading for the effort tier: the route has no step for it,
+        # the replay without the reasoning fields is the compatible request, and
+        # a route that still refuses after that replay is answering about this
+        # body rather than about its own health.  Read as a server error (the
+        # gateway's own 502) it parked a route that serves every other tier.
+        return _recovery_policy_setting(
+            _RECOVERY_POLICY_REQUEST_ERROR_ENV,
+            _RECOVERY_POLICY_ERROR,
+        )
     if _is_model_concurrency_rejection_error(exception):
         # A route at its cap is not broken and nothing upstream refused: it is
         # busy for as long as its requests run.  The attempt still advances (a
@@ -1523,6 +1533,21 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         return _RECOVERY_POLICY_ERROR
 
     if _is_local_stream_start_timeout_error(exception):
+        if _is_heavy_replay_start_timeout_error(exception) and not (
+            _stream_start_timeout_policy_is_configured()
+        ):
+            # A heavy replay's first-event budget is the request's own prefill
+            # time: every candidate pays it for the same prefix, and the attempt
+            # already moved on to a sibling at the ordinary budget.  Parking the
+            # routes that spent it is what emptied the group -- live 2026-12-14
+            # 14:19Z: two DeepSeek routes each waited their 300 s, were parked,
+            # and the turn then sat in the recovery poll on ``no deployments
+            # available`` while the client showed every route cooling down.  The
+            # stop is this proxy's own verdict, so the turn states it instead of
+            # waiting out a cooldown nothing about the request earned; an
+            # operator who wants the park sets
+            # ``YOUNG_ROUTER_RECOVERY_POLICY_STREAM_START_TIMEOUT``.
+            return _RECOVERY_POLICY_ERROR
         return _recovery_policy_setting(
             _RECOVERY_POLICY_STREAM_START_TIMEOUT_ENV,
             _RECOVERY_POLICY_COOLDOWN,
@@ -1625,6 +1650,7 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         or _is_upstream_gateway_bad_request_error(exception)
         or _is_image_parameter_or_capability_bad_request_error(exception)
         or _is_deployment_compatible_bad_request_error(exception)
+        or _is_upstream_max_tokens_cap_error(exception)
     ):
         return _recovery_policy_setting(
             _RECOVERY_POLICY_REQUEST_ERROR_ENV,
@@ -3934,6 +3960,100 @@ def _is_reasoning_configuration_unsupported_error(exception: Exception) -> bool:
     )
 
 
+# A route that has no step for the tier this request named answers with its own
+# wording, and a gateway may wrap that parameter refusal in its own status:
+# tken refuses ``reasoning.effort = "disabled"`` (Codex's persistent mode, which
+# names no tier at all) with a 502 whose body says ``invalid requested
+# reasoning effort: ``***.effort has invalid value "disabled"``.  The status is
+# therefore not evidence here; the sentence is.  The compatible request is the
+# same one without the reasoning fields, so this shares the reasoning-parameter
+# compat replay and its per-deployment memory instead of parking a healthy
+# route for a refusal no replay of the same bytes can change.
+_REASONING_EFFORT_ERROR_MARKERS = (
+    "invalid requested reasoning effort",
+    "effort has invalid value",
+)
+
+
+def _is_reasoning_effort_unsupported_error(exception: Exception) -> bool:
+    """Whether a route refused the effort tier this request named."""
+
+    text = _exception_text(exception).lower()
+    if not text:
+        return False
+    return any(marker in text for marker in _REASONING_EFFORT_ERROR_MARKERS)
+
+
+# A model's own output ceiling is a fact about the route, not about the bytes:
+# MiniMax-M4 answers ``invalid params, model[minimax-m4] does not support max
+# tokens > 262144 (2013)`` to a client budget of 666,749, and OpenAI spells the
+# same refusal ``max_tokens is too large: ... supports at most N output
+# tokens``.  The refusal names the ceiling, so the compatible request is the
+# same one with the budget clamped to it; nothing about the route is broken.
+_MAX_TOKENS_CAP_ERROR_MARKERS = (
+    "does not support max tokens >",
+    "max_tokens is too large",
+    "max tokens is too large",
+    "supports at most",
+)
+_MAX_TOKENS_CAP_VALUE_PATTERNS = (
+    re.compile(r"max[ _]tokens\s*>\s*([0-9][0-9_,]*)", re.IGNORECASE),
+    re.compile(
+        r"supports at most\s*([0-9][0-9_,]*)\s*(?:output\s*)?tokens",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _is_upstream_max_tokens_cap_error(exception: Exception) -> bool:
+    """Whether the route refused an output budget its model cannot take."""
+
+    text = _exception_text(exception).lower()
+    if not text:
+        return False
+    if "max_tokens" not in text and "max tokens" not in text:
+        return False
+    return any(marker in text for marker in _MAX_TOKENS_CAP_ERROR_MARKERS)
+
+
+def _upstream_max_tokens_cap_value(exception: Exception) -> Optional[int]:
+    """The ceiling the refusal names, or ``None`` when it states none."""
+
+    text = _exception_text(exception)
+    for pattern in _MAX_TOKENS_CAP_VALUE_PATTERNS:
+        match = pattern.search(text)
+        if match is None:
+            continue
+        try:
+            value = int(match.group(1).replace(",", "").replace("_", ""))
+        except ValueError:
+            continue
+        if value > 0:
+            return value
+    return None
+
+
+def _is_heavy_replay_start_timeout_error(exception: Exception) -> bool:
+    """Whether this is the heavy-replay first-event budget expiring.
+
+    The flag is written where the timeout is raised, because the classifier
+    that decides a policy has no request to weigh.
+    """
+
+    if not _is_local_stream_start_timeout_error(exception):
+        return False
+    return _exception_body(exception).get("heavy_replay") is True
+
+
+def _stream_start_timeout_policy_is_configured() -> bool:
+    """Whether an operator stated a policy for first-event timeouts."""
+
+    return (
+        os.getenv(_RECOVERY_POLICY_STREAM_START_TIMEOUT_ENV, "").strip().lower()
+        in _RECOVERY_POLICY_VALUES
+    )
+
+
 def _request_attempted_reasoning_parameters_compat_retry(
     request_kwargs: Optional[dict],
 ) -> bool:
@@ -4100,6 +4220,224 @@ def _reasoning_parameters_compat_cached(
         request=_trace_module._trace_request_summary(request_kwargs),
     )
     return state
+
+
+# --- upstream output-budget ceilings ---------------------------------------
+# A route's model may cap the output budget below what the client asked for.
+# The refusal names the ceiling, so the same request with the budget clamped to
+# it is the compatible one; the ceiling is remembered per deployment in the
+# shared state, so later turns clamp before the call instead of paying the
+# refusal again.
+_OUTPUT_TOKEN_BUDGET_KEYS = ("max_output_tokens", "max_completion_tokens", "max_tokens")
+_OUTPUT_TOKEN_CAP_RETRY_METADATA_KEY = "young_router_output_token_cap_retry"
+_OUTPUT_TOKEN_CAPS: dict[str, dict[str, Any]] = {}
+_OUTPUT_TOKEN_CAPS_LOCK = threading.Lock()
+
+
+def _clamp_output_token_budget(request_kwargs: dict, cap: int) -> tuple[dict, bool]:
+    """This request with every stated output budget at or below ``cap``."""
+
+    changed = False
+    updated = dict(request_kwargs)
+    for key in _OUTPUT_TOKEN_BUDGET_KEYS:
+        value = updated.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value > cap:
+            updated[key] = cap
+            changed = True
+    extra_body = updated.get("extra_body")
+    if isinstance(extra_body, dict):
+        clamped_extra, extra_changed = _clamp_output_token_budget(extra_body, cap)
+        if extra_changed:
+            updated["extra_body"] = clamped_extra
+            changed = True
+    return (updated if changed else request_kwargs), changed
+
+
+def _request_attempted_output_token_cap_retry(
+    request_kwargs: Optional[dict],
+) -> bool:
+    for metadata_key in ("litellm_metadata", "metadata"):
+        metadata = _request_context_module._request_metadata_dict(
+            request_kwargs, metadata_key
+        )
+        if (
+            isinstance(metadata, dict)
+            and metadata.get(_OUTPUT_TOKEN_CAP_RETRY_METADATA_KEY) is True
+        ):
+            return True
+    return False
+
+
+def _output_token_cap_retry_kwargs(
+    exception: Exception,
+    request_kwargs: Optional[dict],
+) -> Optional[tuple[dict, int]]:
+    """The clamped replay for a budget the route's model cannot take."""
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    if _request_attempted_output_token_cap_retry(request_kwargs):
+        return None
+    if not _is_upstream_max_tokens_cap_error(exception):
+        return None
+    cap = _upstream_max_tokens_cap_value(exception)
+    if cap is None or cap <= 0:
+        return None
+    clamped, changed = _clamp_output_token_budget(request_kwargs, cap)
+    if not changed or not isinstance(clamped, dict):
+        return None
+    metadata = _request_context_module._request_metadata_dict(
+        clamped, "litellm_metadata"
+    )
+    retry_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+    retry_metadata[_OUTPUT_TOKEN_CAP_RETRY_METADATA_KEY] = True
+    clamped["litellm_metadata"] = retry_metadata
+    return clamped, cap
+
+
+def _output_token_cap_state_map(payload: dict[str, Any]) -> dict[str, Any]:
+    payload.setdefault("schema_version", 1)
+    states = payload.setdefault("output_token_caps", {})
+    if not isinstance(states, dict):
+        states = {}
+        payload["output_token_caps"] = states
+    return states
+
+
+def _output_token_cap_update_shared(
+    callback: Any,
+    *,
+    read_only: bool = False,
+) -> Any:
+    path = _deployment_cooldown_file_path()
+    if not path:
+        return None
+
+    def update(payload: dict[str, Any]) -> Any:
+        now = time.time()
+        states = _output_token_cap_state_map(payload)
+        result = callback(states, now)
+        return result, now
+
+    try:
+        return _state_module._locked_json_state_update(
+            path, update, read_only=read_only
+        )
+    except (OSError, sqlite3.Error):
+        return None
+
+
+def _clean_output_token_cap_state(
+    state: Any,
+    *,
+    now: Optional[float] = None,
+) -> Optional[int]:
+    if not isinstance(state, dict):
+        return None
+    try:
+        cap = int(state.get("cap") or 0)
+    except (TypeError, ValueError):
+        return None
+    try:
+        expires_at = float(state.get("expires_at") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if cap <= 0 or expires_at <= 0 or (now is not None and expires_at <= now):
+        return None
+    return cap
+
+
+def _output_token_cap_cached(request_kwargs: Optional[dict]) -> Optional[int]:
+    """The ceiling this deployment stated, while that statement is fresh."""
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    if _reasoning_parameters_compat_ttl_seconds() <= 0:
+        return None
+    cache_key = _reasoning_parameters_compat_cache_key(request_kwargs)
+    if not cache_key:
+        return None
+
+    def read(states: dict[str, Any], now: float) -> Optional[int]:
+        cap = _clean_output_token_cap_state(states.get(cache_key), now=now)
+        if cap is None:
+            states.pop(cache_key, None)
+        return cap
+
+    result = _output_token_cap_update_shared(read, read_only=True)
+    cap = result[0] if isinstance(result, tuple) else None
+    if cap is None:
+        with _OUTPUT_TOKEN_CAPS_LOCK:
+            cap = _clean_output_token_cap_state(
+                _OUTPUT_TOKEN_CAPS.get(cache_key), now=time.time()
+            )
+            if cap is None:
+                _OUTPUT_TOKEN_CAPS.pop(cache_key, None)
+    return cap
+
+
+def _record_output_token_cap(request_kwargs: Optional[dict], cap: int) -> bool:
+    """Remember the ceiling this deployment's model stated."""
+
+    if not isinstance(request_kwargs, dict) or cap <= 0:
+        return False
+    cache_key = _reasoning_parameters_compat_cache_key(request_kwargs)
+    if not cache_key:
+        return False
+    ttl = _reasoning_parameters_compat_ttl_seconds()
+    now = time.time()
+    state = {
+        "cap": int(cap),
+        "deployment_id": _deployment_id_from_request(request_kwargs),
+        "route_key": _deployment_route_key_from_request(request_kwargs),
+        "detected_at": now,
+        "expires_at": now + ttl if ttl > 0 else 0.0,
+    }
+
+    def record(states: dict[str, Any], _now: float) -> None:
+        states[cache_key] = dict(state)
+
+    result = _output_token_cap_update_shared(record)
+    if result is None:
+        with _OUTPUT_TOKEN_CAPS_LOCK:
+            _OUTPUT_TOKEN_CAPS[cache_key] = dict(state)
+    _trace_module._route_trace(
+        "output_token_cap_recorded",
+        request_id=_trace_request_id(request_kwargs),
+        session=_trace_session_context(request_kwargs),
+        model_group=_responses_execution_module._request_model_group(request_kwargs),
+        deployment_id=state.get("deployment_id"),
+        route_key=state.get("route_key"),
+        cache_key=cache_key,
+        cap=state["cap"],
+        ttl_seconds=ttl,
+        expires_at=state.get("expires_at"),
+    )
+    return True
+
+
+def _with_learned_output_token_cap(request_kwargs: dict) -> Optional[dict]:
+    """Clamp a stated output budget to the ceiling this deployment stated."""
+
+    cap = _output_token_cap_cached(request_kwargs)
+    if cap is None:
+        return None
+    clamped, changed = _clamp_output_token_budget(request_kwargs, cap)
+    if not changed or not isinstance(clamped, dict):
+        return None
+    _trace_module._route_trace(
+        "output_token_cap_applied",
+        request_id=_trace_request_id(request_kwargs),
+        session=_trace_session_context(request_kwargs),
+        model_group=_responses_execution_module._request_model_group(request_kwargs),
+        deployment_id=_deployment_id_from_request(request_kwargs),
+        route_key=_deployment_route_key_from_request(request_kwargs),
+        cap=cap,
+        request=_trace_module._trace_request_summary(request_kwargs),
+    )
+    return clamped
 
 
 def _trace_reasoning_parameters_compat_applied(
@@ -7495,6 +7833,13 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         # Named so triage can tell it from the generic compatibility refusal it
         # used to land in -- that label is what hid a refusal paid on every turn.
         reason = "thinking-tool-choice-refused"
+    elif _is_reasoning_effort_unsupported_error(exception):
+        reason = "reasoning-effort-unsupported"
+    elif _is_upstream_max_tokens_cap_error(exception):
+        # ``other`` sent triage to the upstream for a ceiling the request
+        # itself exceeded (live 2026-12-14: every minimax ``falcon`` row read
+        # "unknown reason | HTTP 400").
+        reason = "upstream-max-tokens-cap"
     elif _is_upstream_tool_history_rejected_error(exception):
         reason = "upstream-tool-history-rejected"
     elif _is_encrypted_replay_refused_error(exception):

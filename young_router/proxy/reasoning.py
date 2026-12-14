@@ -102,6 +102,78 @@ def _canonical_reasoning_level(value: object) -> str | None:
     return normalized if normalized in REASONING_LEVELS else None
 
 
+#: Client spellings that state *no* effort tier, rather than a tier this
+#: router cannot map.  Codex's persistent mode (a catalog preset, see
+#: ``core.codex_persistent``) sends ``reasoning.effort = "disabled"`` with
+#: ``reasoning.context = "all_turns"``: the client is not choosing a tier, so
+#: the route's own default is what answers the turn.  No upstream ladder has
+#: such a step -- tken answers ``invalid requested reasoning effort:
+#: ``***.effort has invalid value "disabled"`` with a 502 -- and the refusal is
+#: deterministic, so forwarding the spelling verbatim parked a healthy route
+#: on every turn (live 2026-12-14: 428 refusals, then ``no deployments
+#: available`` for the whole group).  ``persistent`` is the preset's own name,
+#: kept here so a client that sends it literally is read the same way.
+_UNSPECIFIED_REASONING_EFFORTS = frozenset({"disabled", "persistent"})
+
+
+def _is_unspecified_reasoning_effort(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.strip().casefold() in _UNSPECIFIED_REASONING_EFFORTS
+    )
+
+
+def _without_unspecified_reasoning_effort(
+    value: Any,
+    *,
+    in_reasoning: bool = False,
+    dropped: list[str] | None = None,
+) -> tuple[Any, bool]:
+    """Remove an effort field that names no tier, keeping everything else.
+
+    ``reasoning.summary`` and ``reasoning.context`` are the client's own
+    statement about how the thinking is shown and replayed, so they stay; only
+    the tier field goes, and a ``reasoning``/``output_config`` container that
+    held nothing else goes with it rather than reaching an upstream as ``{}``.
+    """
+
+    if not isinstance(value, dict):
+        return value, False
+
+    changed = False
+    updated: dict[Any, Any] = {}
+    for key, item in value.items():
+        if key == "reasoning_effort" or (in_reasoning and key == "effort"):
+            if _is_unspecified_reasoning_effort(item):
+                changed = True
+                if dropped is not None and isinstance(item, str):
+                    dropped.append(item)
+                continue
+            updated[key] = item
+            continue
+        if key in {"reasoning", "output_config"} and isinstance(item, dict):
+            nested, nested_changed = _without_unspecified_reasoning_effort(
+                item,
+                in_reasoning=True,
+                dropped=dropped,
+            )
+            changed = changed or nested_changed
+            if nested_changed and isinstance(nested, dict) and not nested:
+                continue
+            updated[key] = nested
+            continue
+        if key in {"extra_body", "litellm_params"} and isinstance(item, dict):
+            nested, nested_changed = _without_unspecified_reasoning_effort(
+                item,
+                dropped=dropped,
+            )
+            changed = changed or nested_changed
+            updated[key] = nested
+            continue
+        updated[key] = item
+    return (updated if changed else value), changed
+
+
 def _clamp_reasoning_level(
     requested: str,
     supported_levels: tuple[str, ...],
@@ -270,11 +342,39 @@ def _reasoning_capability_for_request(
 
 
 def _with_model_reasoning_mapping(request_kwargs: dict) -> dict | None:
+    # An effort spelling that names no tier is normalized whether or not this
+    # route has a reasoning record: the record says which tiers a route serves,
+    # and "no tier" is not one of them.
+    dropped: list[str] = []
+    normalized, normalized_changed = _without_unspecified_reasoning_effort(
+        request_kwargs,
+        dropped=dropped,
+    )
+    if normalized_changed:
+        _trace_unspecified_reasoning_effort_normalized(request_kwargs, dropped)
     capability = _reasoning_capability_for_request(request_kwargs, _reasoning_registry())
     if capability is None:
-        return None
-    mapped, changed = _map_reasoning_fields(request_kwargs, capability)
-    return mapped if changed and isinstance(mapped, dict) else None
+        return normalized if normalized_changed and isinstance(normalized, dict) else None
+    mapped, changed = _map_reasoning_fields(normalized, capability)
+    if changed and isinstance(mapped, dict):
+        return mapped
+    return normalized if normalized_changed and isinstance(normalized, dict) else None
+
+
+def _trace_unspecified_reasoning_effort_normalized(
+    request_kwargs: dict,
+    dropped: list[str],
+) -> None:
+    from . import trace as _trace_module
+
+    try:
+        _trace_module._request_route_trace(
+            "reasoning_unspecified_effort_normalized",
+            request_kwargs,
+            dropped_efforts=dropped,
+        )
+    except Exception:
+        pass
 
 
 def _without_reasoning_parameters(value: Any) -> Any:
@@ -483,7 +583,10 @@ def _reasoning_parameters_compat_retry_candidates(
         return []
     if routing._request_attempted_reasoning_parameters_compat_retry(request_kwargs):
         return []
-    if not routing._is_reasoning_configuration_unsupported_error(exception):
+    if not (
+        routing._is_reasoning_configuration_unsupported_error(exception)
+        or routing._is_reasoning_effort_unsupported_error(exception)
+    ):
         return []
     candidates: list[tuple[str, dict]] = []
     model = request_kwargs.get("model")
@@ -509,6 +612,8 @@ def _reasoning_parameters_compat_retry_candidates(
 
 __all__ = [
     "_MODEL_LISTING_EFFORTS_KEY",
+    "_is_unspecified_reasoning_effort",
+    "_without_unspecified_reasoning_effort",
     "_with_model_reasoning_mapping",
     "_with_model_reasoning_parameter_support",
     "_reasoning_parameters_compat_retry_candidates",

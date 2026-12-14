@@ -2044,15 +2044,20 @@ class HookRoutingTests(HookTestCase):
             rows[0]["error"]["reason"], "upstream-incomplete-terminal"
         )
 
-    def test_a_zero_byte_start_timeout_parks_the_route_at_once(self) -> None:
-        """Five minutes of silence is not a slow answer worth a second chance.
+    def test_a_heavy_replay_zero_byte_timeout_states_the_stop_without_parking(self) -> None:
+        """A heavy replay's own prefill budget is not a verdict on the route.
 
-        Live 2026-11-19: two deployments of one group answered no request for
-        ninety minutes, and every selection spent the full heavy-replay start
-        budget (300 s) before the walk moved on, so one Codex turn sat through
-        three of them before the client reconnected.  A route that accepted the
-        socket and produced no first byte is parked by that one attempt and for
-        longer than the ordinary five-minute cooldown.
+        Live 2026-11-19: two deployments answered no request for ninety
+        minutes, and every selection spent the full heavy-replay start budget
+        (300 s) before the walk moved on.  That protection was a one-strike
+        park -- and on 2026-12-14 14:19Z the same park emptied a whole DeepSeek
+        group after two routes each waited their 300 s on one oversized replay,
+        so the next turns answered ``no deployments available`` and the client
+        showed every route cooling down for a delay the request itself owned.
+        The heavy budget is now this proxy's own named stop: the turn states it,
+        no route is parked for it, and the walk already gave the siblings the
+        ordinary budget.  An operator who wants the park states the policy for
+        first-event timeouts.
         """
 
         hooks, _ = load_hook_module()
@@ -2083,6 +2088,38 @@ class HookRoutingTests(HookTestCase):
             )
 
         self.assertTrue(hooks._is_local_stream_start_timeout_error(exception))
+        self.assertTrue(hooks._is_heavy_replay_start_timeout_error(exception))
+        self.assertEqual(
+            hooks._recovery_policy_for_exception(exception),
+            hooks._RECOVERY_POLICY_ERROR,
+        )
+        self.assertEqual(
+            [
+                key
+                for key in hooks._DEPLOYMENT_COOLDOWNS
+                if key.startswith("id:dead-route")
+            ],
+            [],
+        )
+
+        # The stated policy brings the park back: one attempt, and for longer
+        # than the ordinary five-minute cooldown.
+        self.set_env(
+            hooks._RECOVERY_POLICY_STREAM_START_TIMEOUT_ENV,
+            hooks._RECOVERY_POLICY_COOLDOWN,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.set_log_env(Path(tmp) / "recent-requests.jsonl")
+            parked = hooks._stream_start_timeout_exception(
+                request_kwargs,
+                start_seconds=300.0,
+                saw_chunk=False,
+                buffered_chunks=0,
+            )
+        self.assertEqual(
+            hooks._recovery_policy_for_exception(parked),
+            hooks._RECOVERY_POLICY_COOLDOWN,
+        )
         keys = [
             key
             for key in hooks._DEPLOYMENT_COOLDOWNS
@@ -6639,3 +6676,69 @@ class AttemptRouteIdentityTests(HookTestCase):
                 route_key=hooks._deployment_route_key_from_request(rebuilt),
             )
         )
+
+    def test_a_budget_above_the_model_ceiling_is_named_clamped_and_remembered(self) -> None:
+        """A model ceiling is the route's fact, and the refusal names it.
+
+        Live 2026-12-14 on the lv deployment: every minimax ``falcon`` row read
+        "unknown reason | HTTP 400" because a client's 666,749-token budget was
+        forwarded verbatim and MiniMax-M4 answers ``does not support max tokens
+        > 262144``.  The request with the budget clamped to the stated ceiling
+        is the compatible one, and the ceiling is remembered per deployment so
+        later turns clamp before the call instead of paying the refusal again.
+        """
+
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._REASONING_PARAMETERS_COMPAT_TTL_SECONDS_ENV, "1800")
+
+        class ProviderBadRequest(Exception):
+            status_code = 400
+
+        refusal = ProviderBadRequest(
+            "litellm.badrequesterror: anthropicexception - "
+            '{"type":"error","error":{"type":"invalid_request_error","message":'
+            '"invalid params, model[minimax-m4] does not support max tokens > 262144 (2013)"}}'
+        )
+        self.assertTrue(hooks._is_upstream_max_tokens_cap_error(refusal))
+        self.assertEqual(262144, hooks._upstream_max_tokens_cap_value(refusal))
+        self.assertEqual(
+            "upstream-max-tokens-cap",
+            hooks._trace_exception(refusal)["reason"],
+        )
+        self.assertEqual(
+            hooks._RECOVERY_POLICY_ERROR,
+            hooks._recovery_policy_for_exception(refusal),
+        )
+        self.assertFalse(
+            hooks._is_upstream_max_tokens_cap_error(
+                ProviderBadRequest("invalid_request_error: messages must not be empty")
+            )
+        )
+
+        request = {
+            "model": "anthropic/MiniMax-M4",
+            "max_tokens": 666749,
+            "model_info": {"id": "f7049b37"},
+        }
+        retry = hooks._output_token_cap_retry_kwargs(refusal, request)
+        self.assertIsNotNone(retry)
+        assert retry is not None
+        retry_kwargs, cap = retry
+        self.assertEqual(262144, cap)
+        self.assertEqual(262144, retry_kwargs["max_tokens"])
+        # The attempt's own kwargs are left for the caller to replace.
+        self.assertEqual(666749, request["max_tokens"])
+        # One clamped replay per attempt.
+        self.assertIsNone(hooks._output_token_cap_retry_kwargs(refusal, retry_kwargs))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.set_env(
+                "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FILE",
+                str(Path(tmp) / "routing.json"),
+            )
+            self.assertIsNone(hooks._with_learned_output_token_cap(request))
+            self.assertTrue(hooks._record_output_token_cap(retry_kwargs, cap))
+            clamped = hooks._with_learned_output_token_cap(request)
+            self.assertIsNotNone(clamped)
+            assert clamped is not None
+            self.assertEqual(262144, clamped["max_tokens"])

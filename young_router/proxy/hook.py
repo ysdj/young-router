@@ -506,6 +506,7 @@ class YoungRouterHook(CustomLogger):
             _codex_fast_tier_module._with_codex_fast_default_service_tier,
             _reasoning_module._with_model_reasoning_mapping,
             _reasoning_module._with_model_reasoning_parameter_support,
+            _routing_module._with_learned_output_token_cap,
             _responses_request_module._with_dsh_messages_plaintext_content_restored,
             _responses_request_module._with_plaintext_agent_message_content_restored,
             _responses_request_module._with_agent_message_items_as_messages,

@@ -14851,6 +14851,8 @@ const ROUTE_REASON_KEYS: Record<string, Parameters<Translate>[0]> = {
   "upstream-model-not-found": "logs.routeTrace.reasonModelNotFound",
   "upstream-model-unavailable": "logs.routeTrace.reasonModelUnavailable",
   "thinking-tool-choice-refused": "logs.routeTrace.reasonThinkingToolChoice",
+  "reasoning-effort-unsupported": "logs.routeTrace.reasonReasoningEffort",
+  "upstream-max-tokens-cap": "logs.routeTrace.reasonMaxTokensCap",
   "upstream-tool-history-rejected": "logs.routeTrace.reasonToolHistory",
   "encrypted-replay-refused": "logs.routeTrace.reasonEncryptedReplay",
   "upstream-request-field-rejected": "logs.routeTrace.reasonRequestField",

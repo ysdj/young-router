@@ -250,6 +250,8 @@ export type TranslationKey =
   | "logs.routeTrace.reasonModelNotFound"
   | "logs.routeTrace.reasonModelUnavailable"
   | "logs.routeTrace.reasonThinkingToolChoice"
+  | "logs.routeTrace.reasonReasoningEffort"
+  | "logs.routeTrace.reasonMaxTokensCap"
   | "logs.routeTrace.reasonToolHistory"
   | "logs.routeTrace.reasonEncryptedReplay"
   | "logs.routeTrace.reasonRequestField"
