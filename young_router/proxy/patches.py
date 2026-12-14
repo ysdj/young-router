@@ -2829,13 +2829,12 @@ def _install_rust_dispatch_patch() -> None:
                 )
                 if (
                     op == "aresponses"
-                    and _audio_input_module.refusals.get() is not None
                     and isinstance(self.last_error, Exception)
                     and _routing_module._is_audio_input_unsupported_error(self.last_error)
                     and (deployment_id := step.get("deployment_id"))
                     and outcome.get("outside_deployment") is not True
                 ):
-                    _audio_input_module.remember_refusal(deployment_id)
+                    _audio_input_module.remember_refusal(deployment_id, self._request)
                     outcome = {**outcome, "failed_deployment_id": deployment_id, "num_retries": 0}
                 route_refusal = None
                 if op in images_ops:
@@ -2981,23 +2980,21 @@ def _install_rust_dispatch_patch() -> None:
                 else:
                     response = await dispatch
             except Exception as exc:
-                if audio_token is not None and (
+                if audio_turn and (
                     _routing_module._is_audio_input_unsupported_error(exc)
                     or _routing_module._is_no_deployments_available_error(exc)
                 ):
-                    group = _streaming_module._stream_route_group(routed_request)
-                    metadata = _request_context_module._request_metadata_dict(routed_request, "metadata") or {}
-                    deployments = self.registry().deployments(
-                        group, team_id=metadata.get("user_api_key_team_id"),
-                    ) if group else ()
-                    blocked_ids = _audio_input_module.blocked_deployments()
-                    if deployments and all(
-                        _responses_request_module._deployment_id(deployment) in blocked_ids
-                        for deployment in deployments
-                    ):
+                    if _routing_module._is_audio_input_unsupported_error(exc):
+                        failed_id = _responses_execution_module._failed_deployment_id(exc)
+                        if failed_id is None:
+                            failed_id = _routing_module._deployment_id_from_request(routed_request)
+                        if failed_id:
+                            _audio_input_module.remember_refusal(failed_id, request)
+                            _audio_input_module.remember_refusal(failed_id, routed_request)
+                    if _audio_input_module.all_routes_refused(request):
                         _trace_module._request_route_trace(
                             "audio_input_unavailable", routed_request,
-                            model_group=group,
+                            model_group=request.get("model"),
                         )
                         return _audio_input_module.unavailable_response(routed_request)
                 # The driver has already exhausted its retries and peers. Only

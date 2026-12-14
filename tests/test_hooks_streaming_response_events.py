@@ -1314,6 +1314,293 @@ class HookStreamingResponseEventTests(HookTestCase):
         self.assertEqual(json_chunks[2]["delta"], "12345")
         self.assertEqual(json_chunks[-1]["response"]["status"], "failed")
 
+    async def test_streamed_audio_refusal_from_every_route_completes_with_notice(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [
+                    {"model_name": model_name, "model_info": {"id": "audio-a"}},
+                    {"model_name": model_name, "model_info": {"id": "audio-b"}},
+                ]
+
+        proxy_server.llm_router = FakeRouter()
+        refusal_token = audio_input.refusals.set({"audio-b"})
+
+        async def original_stream():
+            yield {"type": "response.created", "response": {"id": "resp-audio"}}
+            yield {
+                "type": "response.failed",
+                "response": {
+                    "id": "resp-audio",
+                    "status": "failed",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_request_error",
+                        "message": "Audio input is not supported by this model.",
+                    },
+                },
+            }
+
+        request_data = {
+            "model": "audio-model",
+            "input": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "ZmFrZQ==", "format": "mp3"},
+                }],
+            }],
+            "stream": True,
+            "model_info": {"id": "audio-a"},
+        }
+        try:
+            chunks = [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                    None,
+                    original_stream(),
+                    request_data,
+                )
+            ]
+        finally:
+            audio_input.refusals.reset(refusal_token)
+
+        self.assertEqual(
+            [chunk["type"] for chunk in chunks],
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "response.content_part.added",
+                "response.output_text.delta",
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ],
+        )
+        self.assertNotIn("response.failed", [chunk["type"] for chunk in chunks])
+        self.assertEqual("resp_", chunks[-1]["response"]["id"][:5])
+        self.assertIn(audio_input.UNAVAILABLE_MESSAGE, json.dumps(chunks[-1]))
+
+    async def test_streamed_audio_refusal_keeps_failure_when_a_route_remains(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [
+                    {"model_name": model_name, "model_info": {"id": "audio-a"}},
+                    {"model_name": model_name, "model_info": {"id": "audio-b"}},
+                ]
+
+        proxy_server.llm_router = FakeRouter()
+        refusal_token = audio_input.refusals.set(set())
+
+        async def original_stream():
+            yield {"type": "response.created", "response": {"id": "resp-audio"}}
+            yield {
+                "type": "response.failed",
+                "response": {
+                    "id": "resp-audio",
+                    "status": "failed",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_request_error",
+                        "message": "Audio input is not supported by this model.",
+                    },
+                },
+            }
+
+        request_data = {
+            "model": "audio-model",
+            "input": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "ZmFrZQ==", "format": "mp3"},
+                }],
+            }],
+            "stream": True,
+            "model_info": {"id": "audio-a"},
+        }
+        try:
+            chunks = [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                    None,
+                    original_stream(),
+                    request_data,
+                )
+            ]
+        finally:
+            audio_input.refusals.reset(refusal_token)
+
+        self.assertEqual("response.failed", chunks[-1]["type"])
+        self.assertNotIn(audio_input.UNAVAILABLE_MESSAGE, json.dumps(chunks[-1]))
+
+    async def test_streamed_non_audio_failure_does_not_remember_audio_refusal(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [
+                    {"model_name": model_name, "model_info": {"id": "audio-a"}},
+                    {"model_name": model_name, "model_info": {"id": "audio-b"}},
+                ]
+
+        proxy_server.llm_router = FakeRouter()
+        refusal_token = audio_input.refusals.set(set())
+
+        async def original_stream():
+            yield {"type": "response.created", "response": {"id": "resp-audio"}}
+            yield {
+                "type": "response.failed",
+                "response": {
+                    "id": "resp-audio",
+                    "status": "failed",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "upstream_stream_idle_timeout",
+                        "message": "The upstream stream timed out.",
+                    },
+                },
+            }
+
+        request_data = {
+            "model": "audio-model",
+            "input": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "ZmFrZQ==", "format": "mp3"},
+                }],
+            }],
+            "stream": True,
+            "model_info": {"id": "audio-a"},
+            "_excluded_deployment_ids": ["audio-b"],
+        }
+        try:
+            chunks = [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                    None,
+                    original_stream(),
+                    request_data,
+                )
+            ]
+            self.assertEqual("response.failed", chunks[-1]["type"])
+            self.assertEqual(set(), audio_input.refusals.get())
+            self.assertNotIn(audio_input.REQUEST_REFUSALS_KEY, request_data)
+        finally:
+            audio_input.refusals.reset(refusal_token)
+
+    async def test_streamed_audio_refusal_remembers_only_the_refusing_route(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [
+                    {"model_name": model_name, "model_info": {"id": "audio-a"}},
+                    {"model_name": model_name, "model_info": {"id": "audio-b"}},
+                ]
+
+        proxy_server.llm_router = FakeRouter()
+        refusal_token = audio_input.refusals.set(set())
+
+        async def original_stream():
+            yield {"type": "response.created", "response": {"id": "resp-audio"}}
+            yield {
+                "type": "response.failed",
+                "response": {
+                    "id": "resp-audio",
+                    "status": "failed",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "invalid_request_error",
+                        "message": "Audio input is not supported by this model.",
+                    },
+                },
+            }
+
+        request_data = {
+            "model": "audio-model",
+            "input": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "ZmFrZQ==", "format": "mp3"},
+                }],
+            }],
+            "stream": True,
+            "model_info": {"id": "audio-a"},
+            "_excluded_deployment_ids": ["audio-b"],
+        }
+        try:
+            chunks = [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                    None,
+                    original_stream(),
+                    request_data,
+                )
+            ]
+            self.assertEqual("response.failed", chunks[-1]["type"])
+            self.assertEqual({"audio-a"}, audio_input.refusals.get())
+            self.assertEqual(
+                ["audio-a"],
+                request_data[audio_input.REQUEST_REFUSALS_KEY],
+            )
+        finally:
+            audio_input.refusals.reset(refusal_token)
+
+    async def test_exhausted_single_audio_route_completes_without_route_recovery(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [{"model_name": model_name, "model_info": {"id": "audio-only"}}]
+
+        proxy_server.llm_router = FakeRouter()
+        refusal_token = audio_input.refusals.set({"audio-only"})
+        request_data = {
+            "model": "audio-model",
+            "input": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {"data": "ZmFrZQ==", "format": "mp3"},
+                }],
+            }],
+            "stream": True,
+            "model_info": {"id": "audio-only", "model_group": "audio-model"},
+        }
+
+        try:
+            chunks = [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hooks._yield_streaming_error_fallback_or_raise(
+                    request_data,
+                    RuntimeError("Audio input is not supported by this model."),
+                )
+            ]
+        finally:
+            audio_input.refusals.reset(refusal_token)
+
+        self.assertEqual(
+            ["response.created", "response.output_item.added", "response.content_part.added",
+             "response.output_text.delta", "response.output_text.done", "response.content_part.done",
+             "response.output_item.done", "response.completed"],
+            [chunk["type"] for chunk in chunks],
+        )
+        self.assertNotIn("response.failed", [chunk["type"] for chunk in chunks])
+        self.assertIn(audio_input.UNAVAILABLE_MESSAGE, json.dumps(chunks[-1]))
+
     async def test_responses_stream_output_limit_incomplete_with_output_completes_without_retry(self) -> None:
         hooks, proxy_server = load_hook_module()
 

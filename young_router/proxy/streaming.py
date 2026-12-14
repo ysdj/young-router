@@ -17,6 +17,7 @@ from . import codex_edit_replay as _edit_replay_module
 from . import antigravity as _antigravity_module
 from . import anthropic_dsml as _anthropic_dsml_module
 from . import anthropic_sse as _anthropic_sse_module
+from . import audio_input as _audio_input_module
 from . import image_generation as _image_generation_module
 from . import image_inputs as _image_inputs_module
 from . import responses_request as _responses_request_module
@@ -1082,6 +1083,7 @@ def _stream_chunk_priority_error_exception(
     exception = _stream_chunk_error_exception(chunk)
     if exception is None:
         return None
+    _remember_audio_input_refusal(exception, request_data)
     return (
         exception
         if _routing_module._is_request_scoped_priority_deployment_failover_error(
@@ -4093,7 +4095,37 @@ def _route_recovery_terminal_chunk_exception(
         exception,
         failure_request,
     )
+    _remember_audio_input_refusal(exception, failure_request)
     return exception
+
+def _remember_audio_input_refusal(
+    exception: Exception,
+    request_data: Optional[dict],
+) -> None:
+    if not _audio_input_module.has_audio(request_data):
+        return
+    if not _routing_module._is_audio_input_unsupported_error(exception):
+        return
+    _routing_module._apply_current_selected_deployment_to_request(request_data)
+    deployment_id = _responses_execution_module._failed_deployment_id(exception)
+    if not deployment_id:
+        deployment_id = _routing_module._deployment_id_from_request(request_data)
+    if deployment_id:
+        _audio_input_module.remember_refusal(
+            deployment_id,
+            request_data if isinstance(request_data, dict) else None,
+        )
+
+
+def _remember_audio_input_refusal_from_chunk(
+    chunk: Any,
+    request_data: Optional[dict],
+) -> None:
+    """Remember an audio capability refusal carried by a terminal stream event."""
+
+    exception = _stream_chunk_error_exception(chunk)
+    if exception is not None:
+        _remember_audio_input_refusal(exception, request_data)
 
 def _resolved_stream_timeout_seconds(
     request_data: dict,
@@ -6078,6 +6110,7 @@ def _build_streaming_error_fallback_payload(
         "extra_body",
         "extra_headers",
         "generationConfig",
+        _audio_input_module.REQUEST_REFUSALS_KEY,
     )
     responses_keys = (
         "input",
@@ -9836,6 +9869,7 @@ async def _yield_streaming_error_fallback_or_raise(
     # generic-call exception path, so record the route-local compaction
     # capability evidence before any recovery/fallback policy is evaluated.
     _routing_module._apply_current_selected_deployment_to_request(request_data)
+    _remember_audio_input_refusal(exception, request_data)
     _routing_module._mark_image_generation_tool_exhaustion(exception, request_data)
     image_tool_exhausted = _routing_module._is_image_generation_all_deployments_unsupported_error(
         exception
@@ -9848,6 +9882,34 @@ async def _yield_streaming_error_fallback_or_raise(
         ).get(_routing_module._IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_METADATA_KEY)
     )
 
+    async def unavailable_audio_notice() -> AsyncIterator[Any]:
+        already_open = request_data.get(_ANNOUNCED_FRAMES_SENT_KEY) is True
+        response_id = _announced_response_id(request_data)
+        unavailable = _audio_input_module.unavailable_response(
+            {**request_data, "stream": True},
+            response_id=response_id,
+        )
+        if not isinstance(unavailable, _audio_input_module.UnavailableStream):
+            return
+        async for chunk in unavailable:
+            dumped = _stream_chunk_dump(chunk)
+            chunk_type = _stream_chunk_type(dumped)
+            if already_open and chunk_type in _RESPONSE_OPENING_FRAME_TYPES:
+                continue
+            yield chunk
+
+    if (
+        _audio_input_module.has_audio(request_data)
+        and _audio_input_module.all_routes_refused(request_data)
+    ):
+        _trace_module._request_route_trace(
+            "audio_input_unavailable",
+            request_data,
+            model_group=request_data.get("model"),
+        )
+        async for chunk in unavailable_audio_notice():
+            yield chunk
+        return
     if (
         (
             _routing_module._is_route_cut_stream_error(exception)
@@ -9937,6 +9999,10 @@ async def _yield_streaming_error_fallback_or_raise(
         # that the group has no eligible deployment; then the shared cooldown
         # check can keep the original stream alive without an upstream probe.
         and _routing_module._is_no_deployments_available_error(exception)
+        and not (
+            _audio_input_module.has_audio(request_data)
+            and _audio_input_module.all_routes_refused(request_data)
+        )
         and _routing_module._is_route_recovery_poll_error(exception)
         and _route_recovery_poll_cooldown_wait(
             request_data,
@@ -9994,6 +10060,21 @@ async def _yield_streaming_error_fallback_or_raise(
             yielded_fallback = True
             yield chunk
     except Exception as exc:
+        _remember_audio_input_refusal(exc, request_data)
+        if (
+            is_responses_stream
+            and not fallback_delivered_terminal_or_visible
+            and _audio_input_module.has_audio(request_data)
+            and _audio_input_module.all_routes_refused(request_data)
+        ):
+            _trace_module._request_route_trace(
+                "audio_input_unavailable",
+                request_data,
+                model_group=request_data.get("model"),
+            )
+            async for chunk in unavailable_audio_notice():
+                yield chunk
+            return
         if yielded_fallback:
             if (
                 supports_streaming_fallback
@@ -10047,6 +10128,20 @@ async def _yield_streaming_error_fallback_or_raise(
         _routing_module._mark_image_generation_all_deployments_unsupported(
             final_exception, request_data
         )
+    all_audio_routes_refused = (
+        _audio_input_module.has_audio(request_data)
+        and _audio_input_module.all_routes_refused(request_data)
+    )
+    if _audio_input_module.has_audio(request_data):
+        _trace_module._request_route_trace(
+            "audio_input_route_exhaustion_decision",
+            request_data,
+            all_routes_refused=all_audio_routes_refused,
+            blocked_deployments=sorted(_audio_input_module.blocked_deployments(request_data)),
+            excluded_deployments=sorted(
+                _responses_request_module._request_excluded_deployment_ids(request_data)
+            ),
+        )
     recovery_exception: Optional[Exception] = None
     network_recovery = network_recovery or (
         _routing_module._is_network_recovery_exception(final_exception)
@@ -10055,6 +10150,7 @@ async def _yield_streaming_error_fallback_or_raise(
     )
     if (
         supports_streaming_fallback
+        and not all_audio_routes_refused
         and _routing_module._recovery_max_seconds_for_request(request_data) > 0
         and (
             network_recovery

@@ -18,6 +18,8 @@ from . import reasoning, state, web_search_native
 # even when the user disables the memory across requests.
 refusals: ContextVar[set[str] | None] = ContextVar("responses_audio_refusals", default=None)
 
+REQUEST_REFUSALS_KEY = "_young_router_audio_refused_deployment_ids"
+
 UNAVAILABLE_MESSAGE = (
     "The current model has no available route that supports audio input. "
     "You can send a transcript or try another model."
@@ -60,8 +62,18 @@ def _memory_path() -> Path | None:
     return Path(root) / ".litellm-runtime" / "audio-input-refusals.json" if root else None
 
 
-def blocked_deployments() -> set[str]:
+def _request_refusals(request: object) -> set[str]:
+    if not isinstance(request, dict):
+        return set()
+    value = request.get(REQUEST_REFUSALS_KEY)
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    return {item for item in value if isinstance(item, str) and item}
+
+
+def blocked_deployments(request: object = None) -> set[str]:
     blocked = set(refusals.get() or ())
+    blocked.update(_request_refusals(request))
     path = _memory_path()
     ttl = _memory_seconds() if path else 0
     if ttl:
@@ -73,12 +85,63 @@ def blocked_deployments() -> set[str]:
     return blocked
 
 
-def remember_refusal(deployment_id: str) -> None:
+def all_routes_refused(request: dict) -> bool:
+    if not has_audio(request):
+        return False
+    from litellm.proxy.proxy_server import llm_router
+
+    if llm_router is None:
+        return False
+    from . import request_context, routing
+    from .responses_request import _deployment_id
+
+    params = request.get("litellm_params")
+    nested = params if isinstance(params, dict) else {}
+    metadata = (
+        request_context._request_metadata_dict(request, "metadata")
+        or request_context._request_metadata_dict(request, "litellm_metadata")
+        or request_context._request_metadata_dict(nested, "metadata")
+        or request_context._request_metadata_dict(nested, "litellm_metadata")
+        or {}
+    )
+    group = None
+    model_info = request_context._request_model_info(request)
+    route_key = model_info.get("route_key") if isinstance(model_info, dict) else None
+    if isinstance(route_key, str):
+        for part in route_key.split(" / "):
+            key, separator, value = part.partition("=")
+            if separator and key.strip().lower() == "model" and value.strip():
+                group = value.strip()
+                break
+    if not group:
+        for key in ("model_group", "deployment_model_name", "original_model_group"):
+            value = metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                group = value.strip()
+                break
+    if not group:
+        value = request.get("model")
+        group = value.strip() if isinstance(value, str) and value.strip() else None
+    if not group:
+        return False
+    deployments = routing._router_configured_deployments(
+        llm_router,
+        group,
+        team_id=metadata.get("user_api_key_team_id"),
+    )
+    deployment_ids = {_deployment_id(deployment) for deployment in deployments}
+    deployment_ids.discard(None)
+    return bool(deployment_ids) and deployment_ids.issubset(blocked_deployments(request))
+
+
+def remember_refusal(deployment_id: str, request: dict | None = None) -> None:
     current = refusals.get()
     if current is not None:
-        if deployment_id in current:
-            return
         current.add(deployment_id)
+    if isinstance(request, dict):
+        refused = _request_refusals(request)
+        refused.add(deployment_id)
+        request[REQUEST_REFUSALS_KEY] = sorted(refused)
     path = _memory_path()
     if not path or not _memory_seconds():
         return
@@ -103,9 +166,13 @@ class UnavailableStream:
         return self.events
 
 
-def unavailable_response(request: dict) -> dict | UnavailableStream:
+def unavailable_response(
+    request: dict,
+    *,
+    response_id: str | None = None,
+) -> dict | UnavailableStream:
     response = {
-        "id": f"resp_{uuid4().hex}",
+        "id": response_id or f"resp_{uuid4().hex}",
         "object": "response",
         "created_at": int(time.time()),
         "status": "completed",

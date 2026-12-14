@@ -612,7 +612,7 @@ class YoungRouterHook(CustomLogger):
             )
             after_constraints = candidate_deployments
             if candidate_deployments and _audio_input_module.has_audio(request_kwargs):
-                blocked = _audio_input_module.blocked_deployments()
+                blocked = _audio_input_module.blocked_deployments(request_kwargs)
                 if blocked:
                     remaining = [
                         deployment for deployment in candidate_deployments
@@ -930,6 +930,44 @@ class YoungRouterHook(CustomLogger):
             )
         )
         terminal_delivered = False
+        visible_answer_delivered = False
+        opening_delivered = False
+        sequence_number = 0
+
+        async def unavailable_completion(
+            failure_chunk: Any = None,
+        ) -> AsyncIterator[Any]:
+            nonlocal sequence_number
+            failure_dump = _streaming_module._stream_chunk_dump(failure_chunk)
+            failure_response = failure_dump.get("response")
+            failure_id = (
+                failure_response.get("id")
+                if isinstance(failure_response, dict)
+                else None
+            )
+            response_id = _streaming_module._announced_response_id(request_data)
+            if not response_id and isinstance(failure_id, str) and failure_id:
+                response_id = failure_id
+            generated = _audio_input_module.unavailable_response(
+                {**request_data, "stream": True},
+                response_id=response_id,
+            )
+            if not isinstance(generated, _audio_input_module.UnavailableStream):
+                return
+            async for generated_chunk in generated:
+                dumped = _streaming_module._stream_chunk_dump(generated_chunk)
+                event_type = _streaming_module._stream_chunk_type(dumped)
+                if opening_delivered and event_type in {
+                    "response.created",
+                    "response.in_progress",
+                }:
+                    continue
+                event = dict(dumped)
+                if "sequence_number" in event or sequence_number:
+                    sequence_number += 1
+                    event["sequence_number"] = sequence_number
+                yield _streaming_module._json_stream_event(event)
+
         # The keepalive heartbeat wraps the complete delivery pipeline (start
         # buffering, guarded delivery, fallback and recovery rounds), so the
         # downstream client keeps receiving bytes while any internal wait is
@@ -969,10 +1007,36 @@ class YoungRouterHook(CustomLogger):
                 # invent a payload for it.
                 if chunk is None:
                     continue
+                dumped = _streaming_module._stream_chunk_dump(chunk)
+                event_type = _streaming_module._stream_chunk_type(dumped)
+                if event_type in {
+                    "response.created",
+                    "response.in_progress",
+                }:
+                    opening_delivered = True
+                if _streaming_module._stream_chunk_has_visible_text_output(chunk):
+                    visible_answer_delivered = True
                 if needs_terminal_delivery and (
                     _streaming_module._responses_stream_chunk_state_terminal(chunk)
                 ):
+                    if event_type == "response.failed":
+                        _streaming_module._remember_audio_input_refusal_from_chunk(
+                            chunk,
+                            request_data,
+                        )
+                        if (
+                            not visible_answer_delivered
+                            and _audio_input_module.all_routes_refused(request_data)
+                        ):
+                            terminal_delivered = True
+                            async for replacement in unavailable_completion(chunk):
+                                yield replacement
+                            return
                     terminal_delivered = True
+                if isinstance(dumped, dict):
+                    raw_sequence = dumped.get("sequence_number")
+                    if isinstance(raw_sequence, int):
+                        sequence_number = max(sequence_number, raw_sequence)
                 yield chunk
         except (GeneratorExit, asyncio.CancelledError) as exc:
             if (
@@ -1024,6 +1088,15 @@ class YoungRouterHook(CustomLogger):
             # failure the callback did report already closed that row, and this
             # is then a no-op.
             _routing_module._settle_failed_attempt(request_data, exc)
+            if (
+                needs_terminal_delivery
+                and not visible_answer_delivered
+                and _audio_input_module.all_routes_refused(request_data)
+            ):
+                terminal_delivered = True
+                async for replacement in unavailable_completion():
+                    yield replacement
+                return
             # The reader has nothing to read the end of this body from: this
             # shape ends a turn at its terminal event, so a body that closes
             # without one is a turn left open -- the client waits until a person
