@@ -8,6 +8,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import aclosing
+from contextvars import copy_context
 from typing import Callable
 
 from . import codex_fast_tier as _codex_fast_tier_module
@@ -5180,29 +5181,34 @@ async def _hedged_first_chunk(
         request_data, "stream_idle_timeout_seconds", _routing_module._stream_idle_timeout_seconds_for_request,
     ) if chat else 0.0
 
-    async def read_opening(source: Any, frames: list[Any]) -> None:
-        idle = asyncio.timeout(None)
+    async def read_opening(source: Any, frames: list[Any], attempt_request: dict) -> None:
+        # A buffered bridge read runs until the terminal, well past its first
+        # frame. Each participant owns its start timer and then its gap timer.
+        timeout = asyncio.timeout(
+            start_timeout_seconds if buffered_antigravity_sample and start_timeout_seconds > 0 else None
+        )
         finished_choice_indices: set[int] = set()
         try:
-            async with idle:
+            async with timeout:
                 while True:
                     chunk = await source.__anext__()
                     frames.append(chunk)
                     if buffered_antigravity_sample:
-                        if _native_stream_chunk_is_terminal(
-                            chunk,
-                            request_data,
-                            finished_choice_indices,
-                        ):
-                            _validate_antigravity_completion(frames, request_data)
-                            return
                         for frame in _stream_chunk_dumps(chunk):
                             error = _stream_chunk_error_exception(frame)
                             if error is not None:
+                                _routing_module._mark_exception_for_deployment_failover(error, attempt_request)
                                 raise error
-                        if len(frames) == 1 and idle_seconds > 0:
-                            idle.reschedule(
-                                asyncio.get_running_loop().time() + idle_seconds
+                        if _native_stream_chunk_is_terminal(
+                            chunk,
+                            attempt_request,
+                            finished_choice_indices,
+                        ):
+                            _validate_antigravity_completion(frames, attempt_request)
+                            return
+                        if len(frames) == 1 or (idle_seconds > 0 and _stream_chunk_has_meaningful_delta(chunk)):
+                            timeout.reschedule(
+                                asyncio.get_running_loop().time() + idle_seconds if idle_seconds > 0 else None
                             )
                         continue
                     if not chat or _stream_chunk_has_meaningful_delta(chunk) or _stream_chunk_is_native_terminal(chunk):
@@ -5217,42 +5223,48 @@ async def _hedged_first_chunk(
                         if _stream_chunk_is_native_terminal(frame):
                             return
                     if len(frames) == 1 and idle_seconds > 0:
-                        idle.reschedule(asyncio.get_running_loop().time() + idle_seconds)
+                        timeout.reschedule(asyncio.get_running_loop().time() + idle_seconds)
         except TimeoutError:
-            if source is iterator and idle.expired():
+            if (buffered_antigravity_sample or source is iterator) and timeout.expired():
+                if not frames:
+                    raise _stream_start_timeout_exception(
+                        attempt_request, start_seconds=start_timeout_seconds, saw_chunk=False, buffered_chunks=0,
+                    ) from None
                 raise _stream_idle_timeout_exception(
-                    request_data, idle_seconds=idle_seconds, saw_chunk=True,
+                    attempt_request, idle_seconds=idle_seconds, saw_chunk=True,
                 ) from None
             raise
         except StopAsyncIteration:
             if buffered_antigravity_sample:
                 raise _native_stream_incomplete_exception(
-                    request_data,
+                    attempt_request,
                     buffered_chunks=len(frames),
                 ) from None
             raise
 
     def remaining() -> Optional[float]:
-        if start_timeout_seconds <= 0:
+        if buffered_antigravity_sample or start_timeout_seconds <= 0:
             return None
         return max(0.0, start_timeout_seconds - (time.monotonic() - started_at))
 
     primary_frames: list[Any] = []
     hedge_frames: list[Any] = []
-    primary_task = asyncio.create_task(read_opening(iterator, primary_frames))
+    primary_task = asyncio.create_task(read_opening(iterator, primary_frames, request_data))
+    primary_error: Optional[Exception] = None
     hedge_dispatch_task: Optional[asyncio.Task[Any]] = None
     hedge_task: Optional[asyncio.Task[Any]] = None
     hedge_iterator = None
     hedge_response = None
     hedge_payload: Optional[dict] = None
+    hedge_marker: Optional[dict] = None
     hedge_handed_over = False
     hedge_dispatch_consumed = False
     hedge_lost_race = False
 
     async def abandon_hedge() -> None:
-        nonlocal hedge_iterator, hedge_payload, hedge_task, hedge_response
+        nonlocal hedge_iterator, hedge_payload, hedge_task, hedge_response, hedge_marker
         await _settle_task(hedge_task)
-        marker = _routing_module._selected_deployment_marker_from_response(
+        marker = hedge_marker or _routing_module._selected_deployment_marker_from_response(
             hedge_response
         )
         if hedge_lost_race:
@@ -5275,6 +5287,7 @@ async def _hedged_first_chunk(
         hedge_payload = None
         hedge_task = None
         hedge_response = None
+        hedge_marker = None
 
     try:
         # Phase one: wait the hedge delay (never past this attempt's own first
@@ -5293,7 +5306,7 @@ async def _hedged_first_chunk(
             hedge_dispatch_task = asyncio.create_task(_dispatch_stream_hedge(request_data))
             siblings_started = 1
             pending.add(hedge_dispatch_task)
-        while True:
+        while pending:
             budget = remaining()
             if budget is not None and budget <= 0:
                 break
@@ -5305,9 +5318,19 @@ async def _hedged_first_chunk(
             if not done:
                 break
             if primary_task in done:
-                primary_task.result()
-                hedge_lost_race = True
-                return iterator, primary_frames, None
+                pending.discard(primary_task)
+                try:
+                    primary_task.result()
+                except Exception as exc:
+                    if not (buffered_antigravity_sample and pending
+                            and _routing_module._is_streaming_error_fallback_eligible(exc, request_data)):
+                        raise
+                    # Do not cancel the sibling just to dispatch the same
+                    # request again from scratch after the primary stalls.
+                    primary_error = exc
+                else:
+                    hedge_lost_race = True
+                    return iterator, primary_frames, None
             if hedge_dispatch_task is not None and hedge_dispatch_task in done:
                 pending.discard(hedge_dispatch_task)
                 hedge = None
@@ -5327,7 +5350,7 @@ async def _hedged_first_chunk(
                     # (see ``_release_head_hedge_race``), so the turn asks one
                     # replacement rather than waiting out its budget on a
                     # route that may never answer.
-                    if sibling_died and siblings_started < _head_hedge_sibling_limit(request_data):
+                    if primary_error is None and sibling_died and siblings_started < _head_hedge_sibling_limit(request_data):
                         budget = remaining()
                         if budget is None or budget > 0:
                             hedge_dispatch_task = asyncio.create_task(
@@ -5339,7 +5362,21 @@ async def _hedged_first_chunk(
                     continue
                 hedge_response, hedge_payload = hedge
                 hedge_iterator = hedge_response.__aiter__()
-                hedge_task = asyncio.create_task(read_opening(hedge_iterator, hedge_frames))
+                hedge_frames = []
+                hedge_marker = (
+                    _routing_module._selected_deployment_marker_from_response(hedge_response)
+                    or _routing_module._selected_deployment_request_marker(hedge_payload)
+                )
+                context = None
+                if buffered_antigravity_sample:
+                    # A peer can time out or return invalid arguments while
+                    # the primary still owns the caller's routing context.
+                    context = copy_context()
+                    context.run(_CURRENT_SELECTED_DEPLOYMENT.set, hedge_marker)
+                    context.run(_CURRENT_SELECTED_DEPLOYMENT_BOX.set, {"marker": hedge_marker})
+                hedge_task = asyncio.create_task(
+                    read_opening(hedge_iterator, hedge_frames, hedge_payload), context=context,
+                )
                 pending.add(hedge_task)
                 continue
             if hedge_task is not None and hedge_task in done:
@@ -5349,26 +5386,23 @@ async def _hedged_first_chunk(
                     continue
                 hedge_error = hedge_task.exception()
                 if hedge_error is None:
-                    marker = _routing_module._selected_deployment_marker_from_response(
-                        hedge_response
-                    )
                     _routing_module._apply_selected_deployment_marker_to_request(
-                        request_data, marker
+                        request_data, hedge_marker
                     )
-                    if isinstance(marker, dict):
+                    if hedge_marker is not None:
                         # This task's context still names the first attempt; the
                         # frames that follow belong to the hedge, so the context
                         # has to say so as well.
                         _routing_module._remember_selected_deployment(
-                            marker,
-                            surface=str(marker.get("surface") or ""),
+                            hedge_marker,
+                            surface=str(hedge_marker.get("surface") or ""),
                         )
                     await _settle_task(primary_task)
                     await _close_async_iterator_safely(iterator)
                     _routing_module._release_request_concurrency_slots(
                         primary_request, deployment_only=True
                     )
-                    if primary_attempt is not None:
+                    if primary_error is None and primary_attempt is not None:
                         _state_module._settle_hedge_request(primary_id, attempt=primary_attempt)
                     hedge_handed_over = True
                     _trace_module._request_route_trace(
@@ -5385,13 +5419,17 @@ async def _hedged_first_chunk(
                     "stream_hedge_error", request_data,
                     exception=_routing_module._trace_exception(hedge_error),
                 )
+                if buffered_antigravity_sample:
+                    _state_module._close_abandoned_recent_request(
+                        _routing_module._pending_request_log_id_from_marker(hedge_marker)
+                    )
                 await abandon_hedge()
                 # It answered with a head and then died before a frame: the
                 # route produced nothing for this turn, so its race slot is
                 # free again (``_release_head_hedge_race``) and the turn asks
                 # one replacement instead of waiting out its budget.
                 _release_head_hedge_race(request_data)
-                if siblings_started < _head_hedge_sibling_limit(request_data):
+                if primary_error is None and siblings_started < _head_hedge_sibling_limit(request_data):
                     budget = remaining()
                     if budget is None or budget > 0:
                         hedge_dispatch_task = asyncio.create_task(
@@ -5401,6 +5439,8 @@ async def _hedged_first_chunk(
                         hedge_dispatch_consumed = False
                         pending.add(hedge_dispatch_task)
                 continue
+        if primary_error is not None:
+            raise primary_error
         raise _stream_start_timeout_exception(
             request_data,
             start_seconds=start_timeout_seconds,

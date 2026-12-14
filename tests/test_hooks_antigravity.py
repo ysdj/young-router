@@ -120,6 +120,96 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         self.assertCountEqual(closed, routes)
         self.assertEqual(result, answer)
 
+    async def test_buffered_tool_progress_renews_idle_and_ends_the_first_frame_wait(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = hooks._streaming_module
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        data = {**self.request(), "model_info": {"id": "primary"}, "stream_idle_timeout_seconds": 0.12}
+        frames = [self.chunk({"role": "assistant"}), self.chunk({"reasoning_content": "planning"}),
+                  self.chunk({"tool_calls": [{"index": 0, "id": "real", "function": {
+                      "name": "save", "arguments": '{"text":"',
+                  }}]})]
+        frames.extend(self.chunk({"tool_calls": [{"index": 0, "function": {"arguments": part}}]})
+                      for part in ("a", "b", "c", '"}'))
+        frames.append(self.chunk({}, "tool_calls"))
+
+        async def writing():
+            for frame in frames:
+                await asyncio.sleep(0.03)
+                yield frame
+
+        with mock.patch.object(streaming, "_dispatch_stream_hedge", return_value=None):
+            for start in (0.10, 1.0):
+                with self.subTest(start=start):
+                    data["stream_start_timeout_seconds"] = start
+                    chunks = [c async for c in streaming._yield_start_buffered_stream_with_error_fallback(writing(), data)]
+                    self.assertEqual(chunks, frames)
+
+    async def test_stalled_primary_keeps_the_valid_tool_call_already_in_flight(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = hooks._streaming_module
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        data = {**self.request(), "model_info": {"id": "primary"}, "stream_idle_timeout_seconds": 0.10,
+                "stream_start_timeout_seconds": 0.15}
+        answer = [self.chunk({"reasoning_content": "working"}) for _ in range(5)]
+        answer.extend([self.chunk({"tool_calls": [{"index": 0, "id": "real", "function": {
+            "name": "save", "arguments": "{}",
+        }}]}), self.chunk({}, "tool_calls")])
+
+        async def primary():
+            yield self.chunk({"role": "assistant"})
+            while True:
+                await asyncio.sleep(0.025)
+                yield self.chunk({"content": " "})
+
+        async def sibling():
+            for frame in answer:
+                await asyncio.sleep(0.03)
+                yield frame
+
+        peer = {**data, "model_info": {"id": "peer"}}
+        with (mock.patch.object(streaming, "_dispatch_stream_hedge", return_value=(sibling(), peer)) as dispatch,
+              mock.patch.object(streaming, "_stream_streaming_error_fallback") as retry,
+              mock.patch.object(streaming, "_stream_idle_timeout_exception",
+                                wraps=streaming._stream_idle_timeout_exception) as idle):
+            async with asyncio.timeout(2):
+                delivered = [c async for c in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data)]
+        self.assertEqual(delivered, answer)
+        self.assertEqual(data["model_info"]["id"], "peer")
+        dispatch.assert_awaited_once()
+        idle.assert_called_once()
+        retry.assert_not_called()
+
+    async def test_two_stalled_bridge_attempts_terminate_with_their_own_route_ids(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        streaming = hooks._streaming_module
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.02")
+        data = {**self.request(), "request_id": "two-stalls", "model_info": {"id": "primary"},
+                "stream_idle_timeout_seconds": 0.08, "stream_start_timeout_seconds": 0.4}
+        hooks._remember_selected_deployment(data)
+        peer = {**data, "model_info": {"id": "peer"}}
+
+        async def stalled():
+            yield self.chunk({"role": "assistant"})
+            await asyncio.Future()
+
+        marker = {"model_info": peer["model_info"], streaming._routing_module._PENDING_REQUEST_LOG_ID_KEY: "peer-log"}
+        sibling = hooks._wrap_response_with_selected_deployment_marker(stalled(), marker)
+        with (mock.patch.object(proxy_server, "llm_router", object()),
+              mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary", "peer"}),
+              mock.patch.object(streaming, "_dispatch_stream_hedge", return_value=(sibling, peer)) as dispatch,
+              mock.patch.object(streaming, "_stream_streaming_error_fallback") as retry,
+              mock.patch.object(streaming._state_module, "_append_recent_request") as log):
+            async with asyncio.timeout(2):
+                with self.assertRaisesRegex(TimeoutError, "idle timeout") as failure:
+                    async for _ in streaming._yield_start_buffered_stream_with_error_fallback(stalled(), data):
+                        self.fail("Partial tool output was delivered")
+        self.assertEqual(failure.exception.failed_deployment_id, "primary")
+        self.assertCountEqual([(record["request_id"], record["deployment_id"]) for (record,), _ in log.call_args_list
+                               if record["status"] == "stuck"], [("two-stalls", "primary"), ("peer-log", "peer")])
+        dispatch.assert_awaited_once()
+        retry.assert_not_called()
+
     async def test_a_stalled_tool_followup_releases_only_the_siblings_answer(self) -> None:
         hooks, proxy_server = load_hook_module()
         streaming = hooks._streaming_module
