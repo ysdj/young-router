@@ -69,6 +69,7 @@ from .base import (
     _DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV,
     _DEPLOYMENT_COOLDOWN_SECONDS_ENV,
     _IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_ATTR,
+    _IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_METADATA_KEY,
     _IMAGE_GENERATION_TOOL_CAPABILITY_UNSUPPORTED_ATTR,
     _IMAGE_GENERATION_TOOL_UNSUPPORTED,
     _IMAGE_GENERATION_TOOL_UNSUPPORTED_DEFAULT_TTL_SECONDS,
@@ -4685,6 +4686,49 @@ def _image_generation_tool_all_deployments_unsupported(
     return candidate_keys.issubset(unsupported_keys)
 
 
+def _mark_image_generation_tool_exhaustion(
+    exception: Exception,
+    request_kwargs: Optional[dict],
+    router: Any = None,
+) -> bool:
+    """Carry the all-routes image-tool verdict onto a later wrapper error."""
+
+    if not isinstance(request_kwargs, dict) or not _tools_module._request_has_image_generation_tool(request_kwargs):
+        return False
+    if router is None:
+        try:
+            from litellm.proxy.proxy_server import llm_router as router
+        except Exception:
+            return False
+    metadata = (
+        _request_context_module._request_metadata_dict(request_kwargs, "metadata")
+        or _request_context_module._request_metadata_dict(request_kwargs, "litellm_metadata")
+        or {}
+    )
+    model_group = next(
+        (
+            metadata.get(key)
+            for key in ("original_model_group", "model_group")
+            if isinstance(metadata.get(key), str) and metadata.get(key).strip()
+        ),
+        _responses_execution_module._request_model_group(request_kwargs),
+    )
+    if not isinstance(model_group, str) or not model_group.strip():
+        return False
+    try:
+        deployments = _router_configured_deployments(
+            router, model_group, team_id=metadata.get("user_api_key_team_id")
+        )
+    except Exception:
+        return False
+    if not _image_generation_tool_all_deployments_unsupported(
+        list(deployments or []), request_kwargs
+    ):
+        return False
+    _mark_image_generation_all_deployments_unsupported(exception, request_kwargs)
+    return True
+
+
 def _protocol_fallback_ttl_seconds() -> float:
     value = os.getenv(_PROTOCOL_FALLBACK_TTL_SECONDS_ENV, "").strip()
     if not value:
@@ -9113,13 +9157,37 @@ def _is_image_generation_all_deployments_unsupported_error(
     ) is True
 
 
+_IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS: dict[str, float] = {}
+
+
 def _mark_image_generation_all_deployments_unsupported(
     exception: Exception,
+    request_kwargs: Optional[dict] = None,
 ) -> None:
-    message = (
-        "All configured deployments for this model rejected the "
-        "image_generation tool."
-    )
+    from . import image_generation as _image_generation_module
+
+    message = _image_generation_module._image_generation_tool_unavailable_message()
+    if isinstance(request_kwargs, dict):
+        now = time.monotonic()
+        for request_id in (
+            _trace_request_id(request_kwargs),
+            _litellm_call_id(request_kwargs),
+        ):
+            if isinstance(request_id, str) and request_id.strip():
+                _IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS[request_id] = now
+        cutoff = now - 900.0
+        for request_id, observed_at in list(_IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS.items()):
+            if observed_at < cutoff:
+                _IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS.pop(request_id, None)
+        metadata = (
+            _request_context_module._request_metadata_dict(
+                request_kwargs, "litellm_metadata"
+            )
+            or {}
+        )
+        updated_metadata = metadata.copy()
+        updated_metadata[_IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_METADATA_KEY] = True
+        request_kwargs["litellm_metadata"] = updated_metadata
     try:
         setattr(exception, _IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_ATTR, True)
         setattr(exception, "status_code", 400)
@@ -9127,6 +9195,27 @@ def _mark_image_generation_all_deployments_unsupported(
         exception.args = (message,)
     except Exception:
         pass
+
+
+def _image_generation_tool_exhausted_for_request(
+    request_kwargs: Optional[dict],
+) -> bool:
+    if not isinstance(request_kwargs, dict):
+        return False
+    now = time.monotonic()
+    cutoff = now - 900.0
+    for request_id, observed_at in list(_IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS.items()):
+        if observed_at < cutoff:
+            _IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS.pop(request_id, None)
+    return any(
+        isinstance(request_id, str)
+        and request_id.strip()
+        and request_id in _IMAGE_GENERATION_TOOL_EXHAUSTED_REQUESTS
+        for request_id in (
+            _trace_request_id(request_kwargs),
+            _litellm_call_id(request_kwargs),
+        )
+    )
 
 
 def _is_terminal_prompt_or_policy_error(exception: Exception) -> bool:

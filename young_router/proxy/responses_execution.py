@@ -2246,7 +2246,7 @@ def _ordered_deployment_fallback_entry(
         request_kwargs,
     ):
         _routing_module._mark_image_generation_all_deployments_unsupported(
-            exception
+            exception, request_kwargs
         )
         _trace_module._request_route_trace(
             "image_generation_tool_all_deployments_unsupported", request_kwargs, model_group=model_group,

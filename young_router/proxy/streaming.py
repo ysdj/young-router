@@ -2285,6 +2285,10 @@ def _synthesized_failed_response_event(
     stop terminal *here* -- not something the client can be told to sit through
     again.
     """
+    if _routing_module._image_generation_tool_exhausted_for_request(request_data):
+        _routing_module._mark_image_generation_all_deployments_unsupported(
+            exception, request_data
+        )
     model = _responses_execution_module._request_model_group(request_data) or request_data.get("model") or "unknown"
     is_structured_compaction = (
         _responses_request_module._request_has_structured_codex_compaction(
@@ -2372,10 +2376,7 @@ def _synthesized_failed_response_event(
     elif _routing_module._is_image_generation_all_deployments_unsupported_error(
         exception
     ):
-        message = (
-            "All configured deployments for this model rejected the "
-            "image_generation tool."
-        )
+        message = _image_generation_module._image_generation_tool_unavailable_message()
         error_type = "invalid_request_error"
         error_code = "image_generation_tool_unavailable"
     elif _routing_module._is_local_shutdown_exception(exception):
@@ -3223,10 +3224,7 @@ def _native_stream_error_message(
         # The wire type says ``invalid_request_error``, and the Anthropic shape
         # below carries no error code at all: this sentence is the only thing
         # that tells the reader the tool itself was refused.
-        return (
-            "All configured deployments for this model rejected the "
-            "image_generation tool."
-        )
+        return _image_generation_module._image_generation_tool_unavailable_message()
     if getattr(exception, "empty_completion", False):
         # The route reported its own end -- nothing was cut -- but it added no
         # answer text, so telling the reader the stream "ended before it
@@ -9838,6 +9836,18 @@ async def _yield_streaming_error_fallback_or_raise(
     # generic-call exception path, so record the route-local compaction
     # capability evidence before any recovery/fallback policy is evaluated.
     _routing_module._apply_current_selected_deployment_to_request(request_data)
+    _routing_module._mark_image_generation_tool_exhaustion(exception, request_data)
+    image_tool_exhausted = _routing_module._is_image_generation_all_deployments_unsupported_error(
+        exception
+    ) or bool(
+        (
+            _request_context_module._request_metadata_dict(
+                request_data, "litellm_metadata"
+            )
+            or {}
+        ).get(_routing_module._IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_METADATA_KEY)
+    )
+
     if (
         (
             _routing_module._is_route_cut_stream_error(exception)
@@ -10015,6 +10025,10 @@ async def _yield_streaming_error_fallback_or_raise(
                 is_responses_stream
                 and _routing_module._is_terminal_responses_stream_failure_error(exc)
             ):
+                if image_tool_exhausted:
+                    _routing_module._mark_image_generation_all_deployments_unsupported(
+                        exc, request_data
+                    )
                 _trace_module._request_route_trace(
                     "responses_stream_fallback_failed_terminal_event", request_data,
                     request=_trace_module._trace_request_summary(request_data),
@@ -10029,6 +10043,10 @@ async def _yield_streaming_error_fallback_or_raise(
     if yielded_fallback:
         return
     final_exception = fallback_exception or exception
+    if image_tool_exhausted:
+        _routing_module._mark_image_generation_all_deployments_unsupported(
+            final_exception, request_data
+        )
     recovery_exception: Optional[Exception] = None
     network_recovery = network_recovery or (
         _routing_module._is_network_recovery_exception(final_exception)

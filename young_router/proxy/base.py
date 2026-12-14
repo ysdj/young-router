@@ -537,6 +537,9 @@ _IMAGE_GENERATION_TOOL_CAPABILITY_UNSUPPORTED_ATTR = (
 _IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_ATTR = (
     "image_generation_all_deployments_unsupported"
 )
+_IMAGE_GENERATION_TOOL_ALL_UNSUPPORTED_METADATA_KEY = (
+    "image_generation_tool_all_deployments_unsupported"
+)
 _IMAGE_GENERATION_TOOL_UNSUPPORTED_METADATA_KEY = (
     "image_generation_tool_unsupported_deployment_ids"
 )

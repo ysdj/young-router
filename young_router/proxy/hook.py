@@ -113,6 +113,12 @@ class YoungRouterHook(CustomLogger):
         if _antigravity_model is not None:
             data = _antigravity_model
             rewritten = data
+        image_generation_guidance = (
+            _image_generation_module._image_generation_with_guidance(data, call_type)
+        )
+        if image_generation_guidance is not None:
+            data = image_generation_guidance
+            rewritten = data
         # This hook runs once per client turn, before any deployment is chosen,
         # so it is where the turn gets the identifier its hops share.  A model's
         # concurrency cap is counted per turn: the hop that advances to a peer
@@ -865,6 +871,9 @@ class YoungRouterHook(CustomLogger):
         user_api_key_dict: Any,
         traceback_str: Optional[str] = None,
     ) -> None:
+        _routing_module._mark_image_generation_tool_exhaustion(
+            original_exception, request_data
+        )
         # A route refusal can end before a deployment callback runs. In that
         # path the turn may own only a queue ticket, so release must also
         # withdraw the ticket or every later request can remain behind it.
