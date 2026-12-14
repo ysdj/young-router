@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from .. import claude_aliases as _claude_aliases_module
 from . import anthropic_non_stream as _anthropic_non_stream_module
+from . import audio_input as _audio_input_module
 from . import antigravity as _antigravity_module
 from . import image_generation as _image_generation_module
 from . import image_context as _image_context_module
@@ -118,6 +119,7 @@ class YoungRouterHook(CustomLogger):
         # takes the peer's slot and gives the first route's back, never holding
         # two for one request.
         _routing_module._ensure_attempt_lease_id(data)
+        _streaming_module._head_hedge_request_names(data)
         # The Antigravity bridge marks its lifted tool-media messages with
         # their Chat positions. Retire their old images before pairing or
         # window fitting can change those positions or count the full replay.
@@ -602,6 +604,25 @@ class YoungRouterHook(CustomLogger):
                 request_kwargs,
             )
             after_constraints = candidate_deployments
+            if candidate_deployments and _audio_input_module.has_audio(request_kwargs):
+                blocked = _audio_input_module.blocked_deployments()
+                if blocked:
+                    remaining = [
+                        deployment for deployment in candidate_deployments
+                        if _responses_request_module._deployment_id(deployment) not in blocked
+                    ]
+                    if len(remaining) != len(candidate_deployments):
+                        _trace_module._request_route_trace(
+                            "audio_input_deployments_skipped",
+                            request_kwargs,
+                            model_group=model,
+                            deployment_ids=sorted(
+                                _responses_request_module._deployment_id(deployment)
+                                for deployment in candidate_deployments
+                                if _responses_request_module._deployment_id(deployment) in blocked
+                            ),
+                        )
+                    candidate_deployments = remaining
             # A route this process never received an address for is not a route
             # it can serve.  Narrowed before the cooldown is consulted, so a
             # worker this host never staged can neither be selected nor parked
@@ -889,6 +910,10 @@ class YoungRouterHook(CustomLogger):
         response: Any,
         request_data: dict,
     ) -> AsyncIterator[Any]:
+        if isinstance(response, _audio_input_module.UnavailableStream):
+            async for chunk in response:
+                yield chunk
+            return
         needs_terminal_delivery = (
             _streaming_module._responses_stream_requires_terminal_delivery(
                 request_data

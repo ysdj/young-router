@@ -92,6 +92,7 @@ const zh: Record<string, RuntimeCopy> = {
   YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED: { label: "普通请求写入冷却", help: "普通请求失败时是否向共享部署冷却池累计失败。所有请求类型仍会读取已有冷却状态。" },
   YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_COMPACTION_ENABLED: { label: "压缩请求写入冷却", help: "结构化 Codex 压缩失败时是否向共享部署冷却池累计失败。默认关闭，避免仅压缩时的上游失败让普通工作路由进入冷却。" },
   YOUNG_ROUTER_IMAGE_TOOL_UNSUPPORTED_TTL_SECONDS: { label: "图像工具不支持记忆", help: "某部署明确拒绝 image_generation 工具后，在此时长内跳过它。参数错误、超时、策略拒绝和其他上游错误不会写入该记忆；设为 0 可关闭跨请求记忆。" },
+  YOUNG_ROUTER_AUDIO_INPUT_UNSUPPORTED_MINUTES: { label: "音频输入拒绝记忆", help: "某部署明确表示不支持音频输入后，含音频的请求在这段时间内会跳过它。修改即时生效。设为 0 可关闭跨请求记忆。" },
   YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_ENABLED: { label: "Codex 图片上下文", help: "历史图片换成保留编号、轮次和尺寸的占位符，本轮用户上传的图保留。编号和手动选图沿用 Context Attachment Manager。" },
   YOUNG_ROUTER_CLAUDE_IMAGE_CONTEXT_ENABLED: { label: "Claude 图片上下文", help: "历史图片换成占位符，本轮用户上传的图保留。模型写“需要 IMG-xxx”，下一次请求带回原图。" },
   YOUNG_ROUTER_ANTIGRAVITY_IMAGE_CONTEXT_ENABLED: { label: "Antigravity 图片上下文", help: "历史图片和较早的工具截图换成占位符，本轮用户上传的图和刚返回的工具图保留。模型写“需要 IMG-xxx”，下一次回放可带回原图。" },

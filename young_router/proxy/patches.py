@@ -12,6 +12,7 @@ from .. import api_base as _api_base_module
 from ..core.model_contexts import published_reasoning_levels
 from . import anthropic_non_stream as _anthropic_non_stream_module
 from . import anthropic_sse as _anthropic_sse_module
+from . import audio_input as _audio_input_module
 from . import codex_fast_tier as _codex_fast_tier_module
 from . import codex_contract as _codex_contract_module
 from . import context_window as _context_window_module
@@ -2786,6 +2787,16 @@ def _install_rust_dispatch_patch() -> None:
                     previous_marker,
                     self.last_error,
                 )
+                if (
+                    op == "aresponses"
+                    and _audio_input_module.refusals.get() is not None
+                    and isinstance(self.last_error, Exception)
+                    and _routing_module._is_audio_input_unsupported_error(self.last_error)
+                    and (deployment_id := step.get("deployment_id"))
+                    and outcome.get("outside_deployment") is not True
+                ):
+                    _audio_input_module.remember_refusal(deployment_id)
+                    outcome = {**outcome, "failed_deployment_id": deployment_id, "num_retries": 0}
                 route_refusal = None
                 if op in images_ops:
                     # An Images refusal is the route's own safety verdict on the
@@ -2912,7 +2923,14 @@ def _install_rust_dispatch_patch() -> None:
             selected_box = {}
         box_token = _CURRENT_SELECTED_DEPLOYMENT_BOX.set(selected_box)
         marker_token = _CURRENT_SELECTED_DEPLOYMENT.set(None)
+        audio_turn = plan.host_op == "aresponses" and _audio_input_module.has_audio(request)
+        audio_token = (
+            _audio_input_module.refusals.set(set())
+            if audio_turn and _audio_input_module.refusals.get() is None
+            else None
+        )
         try:
+            _streaming_module._head_hedge_request_names(request)
             dispatch = original_drive(self, plan, request, *args, **kwargs)
             routed_request = {**request, "call_type": plan.host_op}
             try:
@@ -2923,6 +2941,25 @@ def _install_rust_dispatch_patch() -> None:
                 else:
                     response = await dispatch
             except Exception as exc:
+                if audio_token is not None and (
+                    _routing_module._is_audio_input_unsupported_error(exc)
+                    or _routing_module._is_no_deployments_available_error(exc)
+                ):
+                    group = _streaming_module._stream_route_group(routed_request)
+                    metadata = _request_context_module._request_metadata_dict(routed_request, "metadata") or {}
+                    deployments = self.registry().deployments(
+                        group, team_id=metadata.get("user_api_key_team_id"),
+                    ) if group else ()
+                    blocked_ids = _audio_input_module.blocked_deployments()
+                    if deployments and all(
+                        _responses_request_module._deployment_id(deployment) in blocked_ids
+                        for deployment in deployments
+                    ):
+                        _trace_module._request_route_trace(
+                            "audio_input_unavailable", routed_request,
+                            model_group=group,
+                        )
+                        return _audio_input_module.unavailable_response(routed_request)
                 # The driver has already exhausted its retries and peers. Only
                 # the client-facing dispatch owns recovery; an internal round
                 # or losing hedge must report its failure to its caller.
@@ -2976,6 +3013,8 @@ def _install_rust_dispatch_patch() -> None:
                         response = _routing_module._wrap_response_with_selected_deployment_marker(response, marker)
             return response
         finally:
+            if audio_token is not None:
+                _audio_input_module.refusals.reset(audio_token)
             _CURRENT_SELECTED_DEPLOYMENT.reset(marker_token)
             _CURRENT_SELECTED_DEPLOYMENT_BOX.reset(box_token)
 
