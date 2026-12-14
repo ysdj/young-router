@@ -270,6 +270,59 @@ def test_saving_the_yrapi_triplet_from_the_form_is_the_on_direction(tmp_path, mo
     assert document["model_providers"]["custom"]["base_url"] == "http://127.0.0.1:4000/v1"
 
 
+def test_a_typed_key_reaches_the_document_codex_reads(tmp_path, monkeypatch):
+    """The form's key is written for the connection it was typed for.
+
+    The dialog's key row is the one secret a person retypes, and the connection
+    it edits is usually this app's own ``openai_auth`` row -- whose credential
+    Codex reads from ``auth.json``.  Saving a direct endpoint with a new key must
+    therefore leave that key somewhere the client actually sends: the previous
+    code kept the row on ``requires_openai_auth`` while Apply dropped
+    ``OPENAI_API_KEY``, so the saved connection carried no credential at all.
+    """
+
+    monkeypatch.setenv("LITELLM_PORT", "4000")
+    home = tmp_path / "codex"
+    home.mkdir()
+    runtime = tmp_path / "config.yaml"
+    runtime.write_text('model_list: []\ngeneral_settings: {master_key: fixture-router-key}\n')
+    config = home / "config.toml"
+    config.write_text(
+        'model_provider = "custom"\n'
+        'model = "example-model"\n'
+        '[model_providers.custom]\n'
+        'name = "custom"\n'
+        'base_url = "http://127.0.0.1:4000/v1"\n'
+        'wire_api = "responses"\n'
+        'requires_openai_auth = true\n'
+    )
+    (home / "auth.json").write_text('{"OPENAI_API_KEY": "fixture-router-key"}\n')
+    adapter = CodexSettingsDomain(runtime, codex_home=home)
+    core = CoreStore(domains=[adapter])
+    assert adapter.snapshot()["uses_yrapi_api"]
+    token = "direct-api-form-token"
+    key = "fixture-typed-direct-key"
+    core.stage_secret("codex", "direct_api_key", token, key, revision=core.snapshot()["revision"])
+
+    with mock.patch.object(model_list_plugin, "sync_if_enabled", return_value={}):
+        core.dispatch({"domain": "codex", "type": "use_direct_api", "payload": {
+            "base_url": "https://gateway.example.test/v1",
+            "model": "example-model",
+            "model_catalog_url": "https://gateway.example.test/codex/models",
+            "key_token": token,
+        }})
+        assert core.wait_for_plugin_sync("codex")
+
+    document = tomllib.loads(config.read_text())
+    provider = document["model_providers"]["young-router-direct"]
+    assert provider["experimental_bearer_token"] == key
+    assert "requires_openai_auth" not in provider
+    # The proxy's master key is not what this row sends, so it is not left in
+    # ``auth.json`` as a credential for a connection that never reads it.
+    assert "OPENAI_API_KEY" not in json.loads((home / "auth.json").read_text())
+    assert adapter.snapshot()["direct_api"]["key_fingerprint"]
+
+
 def test_takeover_enables_the_host_and_syncs_once():
     row = {"version": "0.3.0", "enabled": True}
     states = [

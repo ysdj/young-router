@@ -489,6 +489,25 @@ def local_api_key(config: dict[str, Any]) -> str:
     return value
 
 
+def key_fingerprint(carrier: str, key: str) -> str:
+    """A short, non-reversible name for one connection's credential.
+
+    The Edit API dialog prefills its key row from the live connection and never
+    receives the value, so this digest is how a clean form notices that the
+    credential -- not only the address beside it -- changed while the window was
+    open.  The carrier is part of it: the same key in ``auth.json`` and in a
+    provider row are two different connections, and the form has to follow a
+    move between them.  ``carrier`` is the row's auth mode (``openai_auth`` for
+    ``auth.json``, ``bearer`` for the raw token, ...), ``key`` the credential
+    itself.  Both of this app's clients name a connection this way.
+    """
+
+    value = key.strip() if isinstance(key, str) else ""
+    if not value:
+        return ""
+    return hashlib.sha256(f"{carrier}\x1f{value}".encode("utf-8")).hexdigest()[:16]
+
+
 #: A listing entry's own modality, as LiteLLM resolves it from the upstream
 #: model name (``create_model_info_response`` reads ``mode`` off the model
 #: metadata).  It is the one statement in the listing that says a route answers

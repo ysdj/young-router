@@ -1755,6 +1755,14 @@ class CodexSettingsDomain:
                     candidates.append(str(item.get("base_url") or ""))
         return any(self._names_local_api(candidate) for candidate in candidates if candidate)
 
+    def _effective_api_key_carrier(self, active: str) -> str:
+        """Which document holds the credential a provider row actually sends."""
+
+        from .. import codex_config
+
+        raw = codex_config._provider_mapping(self._draft.get("config_text", ""), active)
+        return codex_config._provider_auth_mode(raw)
+
     def _effective_api_key(self, structured: Mapping[str, Any], active: str) -> str:
         """The credential this client would actually send to its provider."""
 
@@ -1861,6 +1869,8 @@ class CodexSettingsDomain:
         unchanged save keeps the switch on.
         """
 
+        from .. import codex_config
+
         active = str(structured.get("model_provider") or "openai").strip() or "openai"
         provider = next(
             (
@@ -1875,6 +1885,17 @@ class CodexSettingsDomain:
             "model_catalog_url": public_direct_api_url(provider.get("model_catalog_url")),
             "model": structured.get("model") or "",
             "key_configured": bool(self._effective_api_key(structured, active)),
+            # The form observes a key it did not write without ever receiving
+            # it, and this connection's own carrier is ``auth.json``: a manual
+            # edit to either document has to reload a clean form.  The shared
+            # fingerprint changes with the credential and with its carrier, so
+            # the form reads again when the key moved between the two.
+            "key_fingerprint": codex_config.key_fingerprint(
+                "openai_auth"
+                if active == "openai"
+                else self._effective_api_key_carrier(active),
+                self._effective_api_key(structured, active),
+            ),
             "auth_mode": "bearer",
         }
 
@@ -2644,6 +2665,10 @@ class CodexSettingsDomain:
         key = data.get("api_key")
         if isinstance(key, str) and key.strip() and not data.get("clear_key"):
             connection["api_key"] = key.strip()
+            # A key that arrives with the form was typed *for* this save.  The
+            # state file keeps it for the restore, but only the save decides
+            # which carrier a freshly typed credential goes into.
+            connection["typed_key"] = True
         if data.get("clear_key"):
             connection["clear_key"] = True
         return connection
@@ -2671,6 +2696,18 @@ class CodexSettingsDomain:
             return self._sync(config_text, auth_text, patch)
         path = ("model_providers", provider_id)
         current = codex_config._provider_mapping(config_text, provider_id)
+        # A key the form typed for this save has to land in the document the
+        # client actually reads.  An ``openai_auth`` row keeps its credential in
+        # ``auth.json``; a bearer row keeps it in the row itself, and that is the
+        # only carrier this path can write.  Stating a key therefore selects the
+        # bearer carrier -- before, the row stayed on ``requires_openai_auth``
+        # with no key written anywhere and the typed value was dropped.
+        #
+        # A remembered connection is *restored*, not retyped: its saved carrier
+        # (``auth.json`` for an ``openai_auth`` row) is applied exactly as it was
+        # recorded, so switching back does not rewrite how that row authenticates.
+        if bool(key) and not connection.get("clear_key") and connection.get("typed_key") is True:
+            auth_mode = "bearer"
         old_url = current.get("base_url")
         if not key and not connection.get("clear_key") and isinstance(old_url, str) and old_url.rstrip("/") == base_url and auth_mode == "bearer":
             key = str(current.get("experimental_bearer_token") or "")
@@ -2709,7 +2746,8 @@ class CodexSettingsDomain:
         # is on.  Only an ``openai_auth`` row reads that document; a bearer
         # token and an ``env_key`` credential belong elsewhere, so the proxy key
         # is removed instead of being copied into a credential this row never
-        # sends.
+        # sends.  A key the form typed for an ``openai_auth`` row moved the row
+        # to ``bearer`` above, so this never removes the value that row sends.
         patch["api_key"] = key or None if auth_mode == "openai_auth" else None
         if self._catalog_pointer_is_managed(self._draft):
             patch["model_catalog_json"] = None

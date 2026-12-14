@@ -3730,6 +3730,162 @@ class CodexSettingsDomainTests(unittest.TestCase):
             self.assertEqual("direct-token", provider["experimental_bearer_token"])
             self.assertEqual({}, json.loads((home / "auth.json").read_text(encoding="utf-8")))
 
+    def test_the_edit_api_form_saves_a_typed_key_where_the_client_reads_it(self) -> None:
+        """A key typed into the form must end up in a document Codex reads.
+
+        The form is the off editor, and the row it edits is usually the proxy's
+        own ``openai_auth`` row: that carrier is ``auth.json``, so a key typed
+        for a *different* endpoint used to be written nowhere -- the row kept
+        ``requires_openai_auth`` while ``apply`` dropped ``auth.json``, which
+        left the client sending no credential at all.
+        """
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("young_router.core.domains.codex._ensure_browser_plugins"):
+            root = Path(directory)
+            runtime = root / "config.yaml"
+            runtime.write_text(textwrap.dedent(PROVIDER_CONFIG).lstrip(), encoding="utf-8")
+            home = root / "codex"
+            home.mkdir()
+            (home / "config.toml").write_text(
+                'model = "public-a"\n'
+                'model_provider = "custom"\n'
+                '\n'
+                '[model_providers.custom]\n'
+                'name = "custom"\n'
+                'base_url = "http://127.0.0.1:12390/v1"\n'
+                'wire_api = "responses"\n'
+                'requires_openai_auth = true\n',
+                encoding="utf-8",
+            )
+            (home / "auth.json").write_text(
+                '{"OPENAI_API_KEY": "sk-synthetic-master", "tokens": {"keep": true}}\n',
+                encoding="utf-8",
+            )
+            domain = CodexSettingsDomain(runtime, codex_home=home)
+            self.assertTrue(domain.snapshot()["uses_yrapi_api"])
+
+            domain.dispatch("use_direct_api", {
+                "base_url": "https://gateway.example.test/v1",
+                "model": "direct-chat",
+                "model_catalog_url": "https://gateway.example.test/codex/models",
+                "api_key": "typed-direct-secret",
+            })
+            domain.apply()
+
+            document = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+            provider = document["model_providers"]["young-router-direct"]
+            self.assertEqual("https://gateway.example.test/v1", provider["base_url"])
+            # The typed value is the one the client sends for this connection.
+            self.assertEqual("typed-direct-secret", provider["experimental_bearer_token"])
+            self.assertNotIn("requires_openai_auth", provider)
+            self.assertEqual(
+                "typed-direct-secret",
+                domain.trusted_secret_value("direct_api_key", "edit-api"),
+            )
+            # The proxy's master key is not copied into a row that never sends
+            # it, and the client's own auth fields survive the move.
+            auth = json.loads((home / "auth.json").read_text(encoding="utf-8"))
+            self.assertNotIn("OPENAI_API_KEY", auth)
+            self.assertEqual({"keep": True}, auth["tokens"])
+
+    def test_the_form_reports_the_credential_it_observes_without_echoing_it(self) -> None:
+        """A clean form reloads when the key (or its carrier) changes on disk."""
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("young_router.core.domains.codex._ensure_browser_plugins"):
+            root = Path(directory)
+            runtime = root / "config.yaml"
+            runtime.write_text(textwrap.dedent(PROVIDER_CONFIG).lstrip(), encoding="utf-8")
+            home = root / "codex"
+            home.mkdir()
+            config = home / "config.toml"
+            config.write_text(
+                'model = "public-a"\n'
+                'model_provider = "custom"\n'
+                '\n'
+                '[model_providers.custom]\n'
+                'name = "custom"\n'
+                'base_url = "http://127.0.0.1:12390/v1"\n'
+                'wire_api = "responses"\n'
+                'requires_openai_auth = true\n',
+                encoding="utf-8",
+            )
+            (home / "auth.json").write_text(
+                '{"OPENAI_API_KEY": "sk-synthetic-master"}\n', encoding="utf-8"
+            )
+            domain = CodexSettingsDomain(runtime, codex_home=home)
+            first = domain.snapshot()["direct_api"]
+            self.assertTrue(first["key_configured"])
+            self.assertTrue(first["key_fingerprint"])
+            # The fingerprint names the credential without being it.
+            self.assertNotIn("sk-synthetic-master", json.dumps(first))
+
+            # A manual edit to the key alone is a different connection even
+            # though the address beside it did not move.
+            (home / "auth.json").write_text(
+                '{"OPENAI_API_KEY": "sk-synthetic-other"}\n', encoding="utf-8"
+            )
+            domain.reload()
+            self.assertNotEqual(first["key_fingerprint"], domain.snapshot()["direct_api"]["key_fingerprint"])
+
+            # Moving the same credential to the row is a different carrier, so
+            # the form follows it instead of keeping the source it read at open.
+            domain.reload()
+            moved = domain.snapshot()["direct_api"]["key_fingerprint"]
+            config.write_text(
+                'model = "public-a"\n'
+                'model_provider = "custom"\n'
+                '\n'
+                '[model_providers.custom]\n'
+                'name = "custom"\n'
+                'base_url = "http://127.0.0.1:12390/v1"\n'
+                'wire_api = "responses"\n'
+                'experimental_bearer_token = "sk-synthetic-other"\n',
+                encoding="utf-8",
+            )
+            domain.reload()
+            self.assertNotEqual(moved, domain.snapshot()["direct_api"]["key_fingerprint"])
+
+    def test_a_remembered_openai_auth_route_keeps_its_own_carrier(self) -> None:
+        """Restoring a saved route does not rewrite how that row authenticates."""
+
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("young_router.core.domains.codex._ensure_browser_plugins"):
+            root = Path(directory)
+            runtime = root / "config.yaml"
+            runtime.write_text(textwrap.dedent(PROVIDER_CONFIG).lstrip(), encoding="utf-8")
+            home = root / "codex"
+            home.mkdir()
+            (home / "config.toml").write_text(
+                'model = "relay-model"\n'
+                'model_provider = "relay"\n'
+                '\n'
+                '[model_providers.relay]\n'
+                'name = "relay"\n'
+                'base_url = "https://relay.example.test/v1"\n'
+                'wire_api = "responses"\n'
+                'requires_openai_auth = true\n',
+                encoding="utf-8",
+            )
+            (home / "auth.json").write_text('{"OPENAI_API_KEY": "relay-secret"}\n', encoding="utf-8")
+            domain = CodexSettingsDomain(runtime, codex_home=home)
+
+            domain.dispatch("use_local_api", {})
+            domain.apply()
+            # The off action restores the remembered route as it was recorded.
+            domain.dispatch("leave_local_api", {})
+            domain.apply()
+
+            document = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
+            provider = document["model_providers"]["relay"]
+            self.assertIs(True, provider["requires_openai_auth"])
+            self.assertNotIn("experimental_bearer_token", provider)
+            self.assertEqual(
+                "relay-secret",
+                json.loads((home / "auth.json").read_text(encoding="utf-8"))["OPENAI_API_KEY"],
+            )
+
     def test_leaving_without_a_backup_keeps_the_client_until_the_form_is_saved(self) -> None:
         """The form is the off action; without a backup it starts from yrapi."""
 

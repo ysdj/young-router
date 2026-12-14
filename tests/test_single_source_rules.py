@@ -192,6 +192,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r'routeSummary: attempts\.map\(',
         ),
         Producer(
+            "a client connection's credential fingerprint shown by the Edit API form",
+            ROOT / "young_router/core/codex_config.py",
+            r"def key_fingerprint\(",
+        ),
+        Producer(
             "the surviving neighbor when a selected row is removed",
             UI_DIR / "rowSelection.ts",
             r"function adjacentSelectionAfterRemoval\(",
