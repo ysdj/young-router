@@ -4418,6 +4418,46 @@ def _record_output_token_cap(request_kwargs: Optional[dict], cap: int) -> bool:
     return True
 
 
+def _learn_output_token_cap_from_failure(
+    exception: Any,
+    request_kwargs: Optional[dict],
+) -> None:
+    """Remember the ceiling a refused attempt was told, whatever path refused.
+
+    The clamped replay in the dispatch wrapper only covers the paths that
+    wrapper serves.  Live 2026-12-14 on the lv deployment the refusal arrived
+    through LiteLLM's generic-with-fallbacks path, which the wrapper never
+    sees, so no replay ran and no ceiling was learned: the route answered 400
+    on every turn while the turn itself was served by a sibling.  Learning the
+    ceiling from the failed attempt itself is what makes the next turn to that
+    route clamp before the call, on every path.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return
+    if not _is_upstream_max_tokens_cap_error(exception):
+        return
+    cap = _upstream_max_tokens_cap_value(exception)
+    if cap is None or cap <= 0:
+        return
+    learned = request_kwargs
+    if not _deployment_id_from_request(request_kwargs):
+        failed_id = _responses_execution_module._failed_deployment_id(exception)
+        if failed_id:
+            model_info = request_kwargs.get("model_info")
+            learned = {
+                **request_kwargs,
+                "model_info": {
+                    **(model_info if isinstance(model_info, dict) else {}),
+                    "id": failed_id,
+                },
+            }
+    _record_output_token_cap(learned, cap)
+
+
+_OUTPUT_TOKEN_CAP_TOUCHED: dict[str, float] = {}
+
+
 def _with_learned_output_token_cap(request_kwargs: dict) -> Optional[dict]:
     """Clamp a stated output budget to the ceiling this deployment stated."""
 
@@ -4427,6 +4467,16 @@ def _with_learned_output_token_cap(request_kwargs: dict) -> Optional[dict]:
     clamped, changed = _clamp_output_token_budget(request_kwargs, cap)
     if not changed or not isinstance(clamped, dict):
         return None
+    # A ceiling in use stays fresh: without this the statement would expire
+    # while the route keeps serving clamped requests, and the next turn would
+    # pay the refusal again just to relearn it.
+    cache_key = _reasoning_parameters_compat_cache_key(request_kwargs)
+    ttl = _reasoning_parameters_compat_ttl_seconds()
+    if cache_key and ttl > 0:
+        now = time.monotonic()
+        if now - _OUTPUT_TOKEN_CAP_TOUCHED.get(cache_key, 0.0) >= ttl / 2:
+            _OUTPUT_TOKEN_CAP_TOUCHED[cache_key] = now
+            _record_output_token_cap(request_kwargs, cap)
     _trace_module._route_trace(
         "output_token_cap_applied",
         request_id=_trace_request_id(request_kwargs),
@@ -5143,6 +5193,10 @@ def _request_log_error_summary(
     response_obj: Any,
 ) -> dict[str, Any]:
     exception = _request_log_exception(request_kwargs, response_obj)
+    if exception is not None:
+        # Every failed attempt is logged, whatever path refused it, so this is
+        # where a model's stated output ceiling is learned.
+        _learn_output_token_cap_from_failure(exception, request_kwargs)
     standard = _as_dict(request_kwargs.get("standard_logging_object"))
     error: dict[str, Any] = {}
 

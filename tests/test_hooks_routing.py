@@ -6742,3 +6742,61 @@ class AttemptRouteIdentityTests(HookTestCase):
             self.assertIsNotNone(clamped)
             assert clamped is not None
             self.assertEqual(262144, clamped["max_tokens"])
+
+    def test_a_failed_attempt_teaches_the_ceiling_on_every_dispatch_path(self) -> None:
+        """The refusal is the teacher, not the replay.
+
+        Live 2026-12-14 on the lv deployment: the cap refusal arrived through
+        LiteLLM's generic-with-fallbacks path, which the clamped replay in the
+        dispatch wrapper never sees, so no ceiling was learned and the route
+        answered 400 on every turn while a sibling served the turn.  Logging
+        the failed attempt is the one step every path shares, so the next turn
+        to that route clamps before the call.
+        """
+
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._REASONING_PARAMETERS_COMPAT_TTL_SECONDS_ENV, "1800")
+
+        class ProviderBadRequest(Exception):
+            status_code = 400
+
+        refusal = ProviderBadRequest(
+            "litellm.badrequesterror: openaiexception - invalid params, "
+            "model[minimax-m4] does not support max tokens > 262144 (2013)"
+        )
+        attempt = {
+            "model": "openai/MiniMax-M4",
+            "max_output_tokens": 497142,
+            "model_info": {"id": "f7049b37"},
+            "exception": refusal,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            self.set_env(
+                "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FILE",
+                str(Path(tmp) / "routing.json"),
+            )
+            summary = hooks._request_log_error_summary(attempt, None)
+            self.assertEqual("upstream-max-tokens-cap", summary["reason"])
+
+            # The next turn to the same route clamps before the call.
+            clamped = hooks._with_learned_output_token_cap(
+                {
+                    "model": "openai/MiniMax-M4",
+                    "max_output_tokens": 497142,
+                    "model_info": {"id": "f7049b37"},
+                }
+            )
+            self.assertIsNotNone(clamped)
+            assert clamped is not None
+            self.assertEqual(262144, clamped["max_output_tokens"])
+
+            # A sibling route keeps its own ceiling.
+            self.assertIsNone(
+                hooks._with_learned_output_token_cap(
+                    {
+                        "model": "openai/MiniMax-M4",
+                        "max_output_tokens": 497142,
+                        "model_info": {"id": "cf5ce7e5"},
+                    }
+                )
+            )

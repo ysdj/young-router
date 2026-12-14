@@ -91,6 +91,19 @@ def _frame_item_id(frame: Any) -> str | None:
     return item_id if isinstance(item_id, str) else None
 
 
+def _frame_any_item_id(frame: Any) -> str | None:
+    """The id of the item this frame belongs to, whatever its type."""
+
+    if not isinstance(frame, dict):
+        return None
+    if frame.get("type") in (_ITEM_ADDED, _ITEM_DONE):
+        item = frame.get("item")
+        item_id = item.get("id") if isinstance(item, dict) else None
+        return item_id if isinstance(item_id, str) and item_id else None
+    item_id = frame.get("item_id")
+    return item_id if isinstance(item_id, str) and item_id else None
+
+
 def _frame_has_visible_text(frame: dict) -> bool:
     kind = frame.get("type")
     if kind in {"response.output_text.delta", "response.refusal.delta"}:
@@ -135,6 +148,16 @@ class _EmptyMessageStream:
         self.removed_indices: set[int] = set()
         self.removed_ids: set[str] = set()
         self.output_indices: dict[int, int] = {}
+        #: Every item id seen at an output index, whatever its type.  An
+        #: upstream bridge reuses the index of the empty message it opened for
+        #: the next item, and that next item is not always a message.
+        self.index_owners: dict[int, set[str]] = {}
+
+    def _kept_owner(self, output_index: int) -> bool:
+        return any(
+            owner not in self.removed_ids
+            for owner in self.index_owners.get(output_index, ())
+        )
 
     def _remove(self, item_id: str, output_index: Any) -> None:
         self.removed_ids.add(item_id)
@@ -174,16 +197,20 @@ class _EmptyMessageStream:
         output_index = frame.get("output_index")
         if isinstance(output_index, int) and not isinstance(output_index, bool):
             # The removed item's own frames are already gone by id.  An index
-            # only identifies frames that name no item, and only while no other
-            # item has taken it: an upstream chat-to-Responses bridge may open
-            # an empty padding message at an index and then put the real
-            # answer at the same index (tken, live 2026-12-14: a padding item
-            # with a single space delta, a second ``response.created``, then
-            # the answer as ``output_index: 0`` again).  Dropping every frame
-            # at a removed index deleted the answer's item frames with the
-            # padding and left only ``response.completed``, which the client
-            # records as a finished turn with no message at all.
-            if item_id is None and output_index in self.removed_indices:
+            # only identifies frames that name no *message*, and only while no
+            # other item has taken it: an upstream chat-to-Responses bridge may
+            # open an empty padding message at an index and then put the real
+            # item at the same index (tken, live 2026-12-14).  The real item is
+            # not always a message -- a ``function_call`` for a bridged custom
+            # tool carries no message id, so its ``output_item.added`` and
+            # ``output_item.done`` were dropped with the padding, and the
+            # client received argument deltas and ``response.completed`` with
+            # no item at all: a finished turn with nothing in it.
+            if (
+                item_id is None
+                and output_index in self.removed_indices
+                and not self._kept_owner(output_index)
+            ):
                 return None
             compacted_index = self.output_indices.get(output_index)
             if compacted_index is None:
@@ -217,6 +244,14 @@ class _EmptyMessageStream:
         kind = frame.get("type")
         if kind == "response.metadata" and frame.get("sequence_number") is None:
             return [frame]
+        owner = _frame_any_item_id(frame)
+        owner_index = frame.get("output_index")
+        if (
+            owner is not None
+            and isinstance(owner_index, int)
+            and not isinstance(owner_index, bool)
+        ):
+            self.index_owners.setdefault(owner_index, set()).add(owner)
 
         if not self.pending:
             if kind == _ITEM_ADDED and (item_id := _message_id(frame.get("item"))) is not None:

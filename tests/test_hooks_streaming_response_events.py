@@ -6280,3 +6280,59 @@ class CodexRepeatedToolLoopResponseBoundaryTests(HookTestCase):
         self.assertNotIn(("response.output_item.added", padding_id), delivered)
         self.assertNotIn(("response.output_text.delta", padding_id), delivered)
         self.assertEqual("response.completed", chunks[-1]["type"])
+
+    async def test_a_tool_call_reusing_a_padding_message_index_keeps_its_item_frames(self) -> None:
+        """The item after a padding message is not always a message.
+
+        Live 2026-12-14 (tken, a Codex thread whose ``exec`` is a custom tool
+        inside the ``functions`` namespace): a padding message at
+        ``output_index: 0``, then the ``function_call`` for ``exec`` at the same
+        index.  The empty-message filter dropped every frame at the removed
+        index that names no *message*, so the call's ``output_item.added`` and
+        ``output_item.done`` went with the padding and the client received
+        argument deltas and ``response.completed`` with no item at all -- a
+        finished turn with nothing in it.
+        """
+
+        padding_id = "msg-padding"
+        call_item_id = "fc_exec"
+        call_id = "call_exec"
+        events = [
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"type": "message", "id": padding_id, "status": "in_progress",
+                      "role": "assistant", "content": []}},
+            {"type": "response.content_part.added", "output_index": 0, "content_index": 0,
+             "item_id": padding_id, "part": {"type": "output_text", "text": ""}},
+            {"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+             "item_id": padding_id, "delta": " "},
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {"type": "function_call", "id": call_item_id, "call_id": call_id,
+                      "name": "exec", "status": "in_progress", "arguments": ""}},
+            {"type": "response.function_call_arguments.delta", "output_index": 0,
+             "item_id": call_item_id, "delta": '{"cmd":"ls"}'},
+            {"type": "response.function_call_arguments.done", "output_index": 0,
+             "item_id": call_item_id, "arguments": '{"cmd":"ls"}'},
+            {"type": "response.output_item.done", "output_index": 0,
+             "item": {"type": "function_call", "id": call_item_id, "call_id": call_id,
+                      "name": "exec", "status": "completed", "arguments": '{"cmd":"ls"}'}},
+        ]
+        call = events[-1]["item"]
+        chunks = await self._deliver(self._request(), events, {
+            "id": "resp-call", "status": "completed", "output": [call],
+            "usage": {"input_tokens": 13, "output_tokens": 5, "total_tokens": 18},
+        })
+        # The bridge gives the call its own item id, so the frames are read by
+        # what they carry: an item of this call, opened and closed.
+        item_frames = [
+            (chunk.get("type"), (chunk.get("item") or {}).get("type"), (chunk.get("item") or {}).get("name"))
+            for chunk in chunks
+            if chunk.get("type") in {"response.output_item.added", "response.output_item.done"}
+        ]
+        self.assertIn(("response.output_item.added", "custom_tool_call", "exec"), item_frames)
+        self.assertIn(("response.output_item.done", "custom_tool_call", "exec"), item_frames)
+        padding_ids = {
+            (chunk.get("item") or {}).get("id") or chunk.get("item_id")
+            for chunk in chunks
+        }
+        self.assertNotIn(padding_id, padding_ids)
+        self.assertEqual("response.completed", chunks[-1]["type"])
