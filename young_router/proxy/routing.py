@@ -1320,6 +1320,7 @@ def _same_deployment_retry_budget(exception: Exception) -> int:
     if (
         _is_upstream_model_unavailable_error(exception)
         or _is_thinking_tool_choice_unsupported_error(exception)
+        or _is_audio_input_unsupported_error(exception)
     ):
         return 0
     return _same_deployment_retries()
@@ -1455,6 +1456,8 @@ def _recovery_policy_for_exception(exception: Exception) -> str:
         # refused it there is no route-recovery action left. Keep the final
         # verdict ahead of the per-route policy marker, otherwise the exhausted
         # request enters the recovery poll and replays the same missing output.
+        return _RECOVERY_POLICY_ERROR
+    if _is_audio_input_unsupported_error(exception):
         return _RECOVERY_POLICY_ERROR
     if _is_image_generation_all_deployments_unsupported_error(exception):
         return _RECOVERY_POLICY_ERROR
@@ -7520,6 +7523,8 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         reason = "upstream-request-body-too-large"
     elif _is_responses_schema_unsupported_error(exception):
         reason = "responses-schema-unsupported"
+    elif _is_audio_input_unsupported_error(exception):
+        reason = "audio-input-unsupported"
     elif _is_upstream_request_unprocessable_error(exception):
         # The upstream's own generic refusal ("The request could not be
         # processed by the model").  Read as an image capability refusal it
@@ -8737,6 +8742,12 @@ def _is_content_safeguard_refusal_error(exception: Exception) -> bool:
     )
 
 
+def _is_audio_input_unsupported_error(exception: Exception) -> bool:
+    return _exception_status_code(exception) == 400 and (
+        "audio input is not supported by this model" in _exception_text(exception)
+    )
+
+
 def _is_upstream_request_unprocessable_error(exception: Exception) -> bool:
     """Whether the upstream said it could not process the request it was sent.
 
@@ -9908,6 +9919,8 @@ def _is_priority_deployment_failover_error(exception: Exception) -> bool:
     if _is_upstream_deployment_failover_error(exception):
         return True
     if _is_upstream_gateway_bad_request_error(exception):
+        return True
+    if _is_audio_input_unsupported_error(exception):
         return True
     if _is_upstream_request_unprocessable_error(exception):
         # The route could not process these bytes; a sibling of the same group

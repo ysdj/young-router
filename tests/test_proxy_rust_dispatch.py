@@ -22,6 +22,164 @@ class RustDispatchTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_audio_refusal_moves_to_a_peer_and_remembers_only_audio_requests(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            import copy
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import audio_input
+
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_key": "sk-fake", "order": order},
+                "model_info": {"id": route},
+            } for order, route in enumerate(("refuses", "supports"))],
+                num_retries=2, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            audio = [{"type": "custom_tool_call_output", "call_id": "audio-tool", "output": [
+                {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,ZmFrZQ=="},
+            ]}]
+            original = copy.deepcopy(audio)
+
+            async def main():
+                calls = []
+
+                async def provider(**kwargs):
+                    route = kwargs["model_info"]["id"]
+                    calls.append(route)
+                    if audio_input.has_audio(kwargs):
+                        assert kwargs["input"] == original, kwargs["input"]
+                        if route == "refuses":
+                            raise litellm.BadRequestError(
+                                message="Audio input is not supported by this model.",
+                                model="fixture", llm_provider="openai",
+                            )
+                    return {"status": "completed", "output": []}
+
+                with patch.object(litellm, "aresponses", provider):
+                    await router.aresponses(model="probe", input=audio)
+                    assert calls == ["refuses", "supports"], calls
+                    assert audio_input.blocked_deployments() == {"refuses"}
+                    await router.aresponses(model="probe", input=audio)
+                    assert calls == ["refuses", "supports", "supports"], calls
+                    await router.aresponses(model="probe", input="ordinary text")
+                    assert calls[-1] == "refuses", calls
+                    assert audio == original, audio
+
+            asyncio.run(main())
+        ''')
+
+    def test_all_audio_refusals_complete_with_a_notice_including_required_tools(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import audio_input
+
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_key": "sk-fake", "order": order},
+                "model_info": {"id": route},
+            } for order, route in enumerate(("first", "second"))],
+                num_retries=2, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            request = {"model": "probe", "input": [{"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "ZmFrZQ==", "format": "mp3"}},
+            ]}]}
+
+            async def main():
+                calls = []
+
+                async def provider(**kwargs):
+                    calls.append(kwargs["model_info"]["id"])
+                    raise litellm.BadRequestError(
+                        message="Audio input is not supported by this model.",
+                        model="fixture", llm_provider="openai",
+                    )
+
+                with patch.object(litellm, "aresponses", provider):
+                    response = await router.aresponses(**request)
+                    assert response["status"] == "completed", response
+                    assert response["output"][0]["content"][0]["text"] == audio_input.UNAVAILABLE_MESSAGE
+                    assert calls == ["first", "second"], calls
+                    response = await router.aresponses(**request)
+                    assert response["status"] == "completed", response
+                    assert calls == ["first", "second"], calls
+                    streamed = {**request, "stream": True, "tool_choice": "required", "tools": [{
+                        "type": "function", "name": "fixture_tool", "parameters": {"type": "object"},
+                    }]}
+                    response = await router.aresponses(**streamed)
+                    events = [event async for event in image_generation_routing_hook.async_post_call_streaming_iterator_hook(
+                        None, response, streamed,
+                    )]
+                    assert events[-1]["type"] == "response.completed", events
+                    assert events[-1]["response"]["status"] == "completed", events[-1]
+                    assert events[-1]["response"]["output"][0]["phase"] == "final_answer"
+                    assert [event["sequence_number"] for event in events] == list(range(1, len(events) + 1))
+                    assert calls == ["first", "second"], calls
+
+            asyncio.run(main())
+        ''')
+
+    def test_audio_memory_expires_and_reads_runtime_changes_across_processes(self) -> None:
+        self.run_router_probe('''
+            import os
+            import subprocess
+            import sys
+            from pathlib import Path
+            from unittest.mock import patch
+
+            from young_router.proxy import audio_input, routing
+
+            settings = Path(os.environ["LITELLM_RUNTIME_ROOT"]) / "runtime-settings.env"
+            key = "YOUNG_ROUTER_AUDIO_INPUT_UNSUPPORTED_MINUTES"
+            settings.write_text(f"{key}=1\\n")
+            with patch.object(audio_input.time, "time", return_value=1000):
+                audio_input.remember_refusal("first")
+                token = audio_input.refusals.set(set())
+                try:
+                    audio_input.remember_refusal("second")
+                    settings.write_text(f"{key}=0\\n")
+                    assert audio_input.blocked_deployments() == {"second"}
+                finally:
+                    audio_input.refusals.reset(token)
+                assert audio_input.blocked_deployments() == set()
+            settings.write_text(f"{key}=1\\n")
+            with patch.object(audio_input.time, "time", return_value=1060):
+                assert audio_input.blocked_deployments() == set()
+            settings.write_text(f"{key}=2\\n")
+            with patch.object(audio_input.time, "time", return_value=1060):
+                assert audio_input.blocked_deployments() == {"first", "second"}
+            child = subprocess.run([sys.executable, "-c",
+                "from young_router.proxy import audio_input; "
+                "audio_input.time.time = lambda: 1060; "
+                "assert audio_input.blocked_deployments() == {'first', 'second'}"
+            ], capture_output=True, text=True, timeout=15)
+            assert child.returncode == 0, child.stderr
+
+            class Failure(Exception):
+                status_code = 400
+
+            assert routing._is_audio_input_unsupported_error(Failure("Audio input is not supported by this model."))
+            for message in ("Invalid audio format", "Authentication failed", "Request timed out"):
+                assert not routing._is_audio_input_unsupported_error(Failure(message))
+            failure = Failure("Audio input is not supported by this model.")
+            failure.status_code = 503
+            assert not routing._is_audio_input_unsupported_error(failure)
+            assert not audio_input.has_audio({"input": [{"type": "custom_tool_call_output", "output": "source contains input_audio"}]})
+        ''')
+
     def test_responses_replay_keeps_codex_local_tools_after_losing_the_http_path(self) -> None:
         self.run_router_probe('''
             import asyncio
@@ -687,6 +845,33 @@ class RustDispatchTests(unittest.TestCase):
             assert claim() is True
             streaming._release_head_hedge_race(request)
             assert claim() is False
+        ''')
+
+    def test_a_conversation_trace_does_not_block_later_request_hedges(self) -> None:
+        self.run_router_probe('''
+            from young_router.proxy import streaming
+
+            session = "same-conversation"
+            first = {"litellm_trace_id": session, "litellm_call_id": "first-call"}
+            second = {"litellm_trace_id": session, "litellm_call_id": "second-call"}
+            streaming._head_hedge_state_update(
+                lambda requests: requests.update({session: [__import__("time").time(), 1, True]})
+            )
+            assert streaming._claim_head_hedge_race(first) is True
+            assert streaming._claim_head_hedge_race(second) is True
+            rebuilt = {
+                "litellm_call_id": "peer-call",
+                "litellm_params": {"litellm_metadata": second["litellm_metadata"]},
+            }
+            assert streaming._claim_head_hedge_race(rebuilt) is False
+            streaming._release_head_hedge_race(rebuilt)
+            assert streaming._claim_head_hedge_race(second) is True
+            assert streaming._claim_head_hedge_race(first) is False
+            names = streaming._head_hedge_request_names(first)
+            streaming._reserve_live_head_hedge_route(names, "reserved-route")
+            assert streaming._live_head_hedge_deployment_ids(first) == {"reserved-route"}
+            assert streaming._live_head_hedge_deployment_ids(second) == set()
+            streaming._release_live_head_hedge_route(names)
         ''')
 
     def test_a_chat_head_is_raced_through_the_rust_driver(self) -> None:

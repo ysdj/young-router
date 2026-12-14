@@ -4149,6 +4149,7 @@ async def _dispatch_stream_hedge(
     has not failed.
     """
 
+    _head_hedge_request_names(request_data)
     try:
         from litellm.proxy.proxy_server import llm_router
     except Exception:
@@ -4228,7 +4229,7 @@ async def _dispatch_stream_hedge(
     # is reserved while it is in flight; without that the turn's own walk can
     # select the same deployment and pay a second prefill for one answer (live
     # 2026-11-26, see ``_LIVE_HEAD_HEDGE_ROUTES``).
-    turn_names = _routing_module._lease_identifier_candidates(request_data)
+    turn_names = _head_hedge_request_names(request_data)
     selected_box: dict = {}
     if turn_names:
         selected_box[_HEAD_HEDGE_TURN_NAMES_KEY] = turn_names
@@ -4599,6 +4600,45 @@ _HEAD_HEDGED_REQUESTS: dict[str, list] = {}
 _HEAD_HEDGED_REQUESTS_LOCK = threading.Lock()
 _HEAD_HEDGED_REQUEST_TTL_SECONDS = 6 * 60 * 60.0
 _HEAD_HEDGED_REQUEST_LIMIT = 4096
+_HEAD_HEDGE_REQUEST_ID_KEY = "_young_router_stream_hedge_request_id"
+
+
+def _head_hedge_request_names(request_kwargs: Optional[dict]) -> list[str]:
+    """Keep every layer of one request under one hedge claim.
+
+    LiteLLM can set its trace ID from a conversation header. A successful
+    hedge retains its claim, so using that ID blocks later requests in the
+    conversation until the claim expires. Stamp the HTTP call's identity in
+    internal metadata before deployment selection and preserve it on peers.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return []
+    holders = [request_kwargs]
+    params = request_kwargs.get("litellm_params")
+    if isinstance(params, dict):
+        holders.append(params)
+    for holder in holders:
+        for key in ("litellm_metadata", "metadata"):
+            metadata = holder.get(key)
+            if isinstance(metadata, dict):
+                identifier = metadata.get(_HEAD_HEDGE_REQUEST_ID_KEY)
+                if isinstance(identifier, str) and identifier.strip():
+                    return [identifier.strip()]
+    identifier = (
+        _routing_module._trace_request_id(request_kwargs)
+        or _routing_module._litellm_call_id(request_kwargs)
+        or os.urandom(16).hex()
+    )
+    metadata = _request_context_module._request_metadata_dict(
+        request_kwargs, "litellm_metadata"
+    ) or {}
+    request_kwargs["litellm_metadata"] = {
+        **metadata, _HEAD_HEDGE_REQUEST_ID_KEY: identifier,
+    }
+    return [identifier]
+
+
 #: Returned by a sibling dispatch that was started and then ended without a
 #: response head.  ``None`` alone cannot say this: it is also what a hedge
 #: returns when there was nothing to dispatch at all (no payload, no other
@@ -4716,7 +4756,7 @@ def _live_head_hedge_deployment_ids(request_kwargs: Optional[dict]) -> set[str]:
 
     if not isinstance(request_kwargs, dict):
         return set()
-    names = _routing_module._lease_identifier_candidates(request_kwargs)
+    names = _head_hedge_request_names(request_kwargs)
     if not names:
         return set()
     now = time.time()
@@ -4748,7 +4788,7 @@ def _release_head_hedge_race(request_kwargs: Optional[dict]) -> None:
     turn is answered and no further prefill should be bought.
     """
 
-    names = _routing_module._lease_identifier_candidates(request_kwargs)
+    names = _head_hedge_request_names(request_kwargs)
     if not names:
         return
     def release(requests: dict) -> None:
@@ -4763,12 +4803,11 @@ def _release_head_hedge_race(request_kwargs: Optional[dict]) -> None:
 def _claim_head_hedge_race(request_kwargs: Optional[dict]) -> bool:
     """Claim this turn's sibling slot; False when a race already holds it.
 
-    The identifiers are the same set the concurrency slots use: a request
-    reaches these layers in copies that drop different fields, so a claim that
-    matched only one spelling would miss the layer asking next.
+    Internal metadata preserves the request identity across wrapper layers,
+    peer attempts and worker reconnects.
     """
 
-    names = _routing_module._lease_identifier_candidates(request_kwargs)
+    names = _head_hedge_request_names(request_kwargs)
     if not names:
         return True
     now = time.time()
@@ -4909,6 +4948,7 @@ async def _await_upstream_dispatch_with_head_hedge(
     it is not the turn's failure: the sibling already won it.
     """
 
+    _head_hedge_request_names(request_data)
     delay = _routing_module._head_hedge_delay_seconds(request_data)
     budget_seconds = _routing_module._upstream_dispatch_budget_seconds(request_data)
     if budget_seconds <= 0:
