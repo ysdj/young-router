@@ -255,6 +255,12 @@ class BrowserEditCostTests(_CorePageFixture):
     def test_model_import_answer_does_not_override_a_later_row_choice(self) -> None:
         self._check_model_import("answer-first-user-change")
 
+    def test_disable_provider_saves_before_the_projection_arrives(self) -> None:
+        saved = self._check_row_change("disable-provider")
+        self.assertIs(saved["providers"]["provider1"]["enabled"], False)
+        self.assertEqual(8, len(saved["model_list"]))
+        self.assertFalse(any(row["model_info"]["provider"] == "provider1" for row in saved["model_list"]))
+
     def test_row_change_delete_provider(self) -> None:
         saved = self._check_row_change("delete-provider")
         self.assertNotIn("provider1", saved["providers"])

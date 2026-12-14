@@ -1507,6 +1507,7 @@ class CoreStore:
         # a domain mid-write -- the same rule ``_mutation_owner`` enforces for
         # cross-domain transactions.
         self._domain_holds: dict[int, int] = {}
+        self._emit_deferred = False
         self._metadata_store = AtomicJSONStore(metadata_path) if metadata_path else None
         self.file_capabilities = file_capabilities or FileCapabilityRegistry()
         self._service_handlers = dict(service_handlers or {})
@@ -1738,6 +1739,16 @@ class CoreStore:
             if self._mutation_depth == 0:
                 self._mutation_owner = None
         self._mutation.release()
+        self._resume_deferred_emit()
+
+    def _resume_deferred_emit(self) -> None:
+        # A read can finish without changing any state. It still owes the
+        # event that could not project another domain's edit during the read.
+        with self._lock:
+            if not self._emit_deferred or self._domain_holds or self._mutation_depth:
+                return
+            self._emit_deferred = False
+        self._emitter.request()
 
     def _domain_lock(self, name: str) -> threading.RLock:
         """The write lane for one domain, created the first time it is needed.
@@ -1789,6 +1800,8 @@ class CoreStore:
                 self._domain_holds[ident] = depth
             else:
                 self._domain_holds.pop(ident, None)
+        if delta < 0:
+            self._resume_deferred_emit()
 
     @contextlib.contextmanager
     def _domain_scope(self, *names: str):
@@ -1832,9 +1845,9 @@ class CoreStore:
             frames = self._thread_lane_frames()
             if frames and frames[-1] is frame:
                 frames.pop()
-            self._note_domain_hold(-1)
             for lock in reversed(locks):
                 lock.release()
+            self._note_domain_hold(-1)
             if lane:
                 self._release_mutation_lane()
 
@@ -1904,9 +1917,9 @@ class CoreStore:
     @contextlib.contextmanager
     def _suspend_domain_scope(self, frame: dict[str, Any]):
         frame["released"] = True
-        self._note_domain_hold(-1)
         for lock in reversed(frame["locks"]):
             lock.release()
+        self._note_domain_hold(-1)
         if frame["lane"]:
             self._release_mutation_lane()
         try:
@@ -1951,11 +1964,7 @@ class CoreStore:
             try:
                 yield True
             finally:
-                with self._lock:
-                    self._mutation_depth -= 1
-                    if self._mutation_depth == 0:
-                        self._mutation_owner = None
-                self._mutation.release()
+                self._release_mutation_lane()
             return
         if not self._mutation.acquire(blocking=wait):
             yield False
@@ -1981,25 +1990,17 @@ class CoreStore:
         if len(taken) != len(locks):
             for lock in reversed(taken):
                 lock.release()
-            with self._lock:
-                self._mutation_depth -= 1
-                if self._mutation_depth == 0:
-                    self._mutation_owner = None
-            self._mutation.release()
+            self._release_mutation_lane()
             yield False
             return
         self._note_domain_hold(1)
         try:
             yield True
         finally:
-            self._note_domain_hold(-1)
             for lock in reversed(locks):
                 lock.release()
-            with self._lock:
-                self._mutation_depth -= 1
-                if self._mutation_depth == 0:
-                    self._mutation_owner = None
-            self._mutation.release()
+            self._note_domain_hold(-1)
+            self._release_mutation_lane()
 
     def _publish_snapshot_view_if_absent(self) -> None:
         """Give a reader something to answer with before the first write lands."""
@@ -2748,6 +2749,14 @@ class CoreStore:
         revision = projection_revision if type(projection_revision) is int else projected.get("revision")
         if type(revision) is not int:
             return
+        if revision < projected["revision"]:
+            # The emitter claimed the batch, but the cached rows cannot
+            # describe it. The blocking reader may already have left.
+            with self._lock:
+                self._emit_deferred = True
+            # If the writer has already released the lane, ask the emitter for
+            # a fresh projection now. Otherwise that release will ask it once.
+            self._resume_deferred_emit()
         with self._publish_guard:
             with self._lock:
                 previous = self._last_published_projection
@@ -3774,8 +3783,8 @@ class CoreStore:
                 if not changed:
                     record["keep_draft"] = False
             finally:
-                self._note_domain_hold(-1)
                 lock.release()
+                self._note_domain_hold(-1)
 
     @staticmethod
     def _external_disk_identity(adapter: DomainAdapter) -> str | None:
@@ -4105,7 +4114,6 @@ class CoreStore:
             yield
             return
         lane: threading.RLock | None = None
-        revision = 0
         try:
             if self._domain_holds.get(ident, 0) == 0 and self._snapshot_view is not None:
                 lane = self._domain_locks.get(name)
@@ -4113,7 +4121,6 @@ class CoreStore:
                     lane = threading.RLock()
                     self._domain_locks[name] = lane
                 self._domain_holds[ident] = 1
-                revision = self._revision
         finally:
             self._lock.release()
         if lane is None:
@@ -4128,13 +4135,7 @@ class CoreStore:
             yield
         finally:
             lane.release()
-            with self._lock:
-                self._domain_holds.pop(ident, None)
-                moved = self._revision != revision
-            if moved:
-                # A commit elsewhere published the last committed view while
-                # this lane was held; its event is still owed.
-                self._request_emit()
+            self._note_domain_hold(-1)
 
     def _trusted_secret_document_read(self, domain: str, field: object, target: object | None) -> tuple[dict[str, Any], str]:
         """Validate one plaintext-native field and read its live value.

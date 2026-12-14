@@ -26,12 +26,13 @@ import http.client
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 
 from young_router.core.domains.providers_models import ProvidersModelsDomain
 from young_router.core.ipc import CoreIPCServer
-from young_router.core.service import CoreStore
+from young_router.core.service import CoreStore, MemoryDomain
 
 
 def _document(providers: int = 6, routes: int = 6) -> str:
@@ -129,6 +130,37 @@ class CommitPlanTests(unittest.TestCase):
         self.assertTrue(plan["drafts"]["providers_models"]["dirty"])
         self.assertEqual(self.core.revision, plan["revision"])
         self.assertEqual(self.core.snapshot()["revision"], plan["revision"])
+
+    def test_provider_toggle_is_published_after_an_unrelated_read(self) -> None:
+        self.core.register_domain(MemoryDomain("codex", {}))
+        events = []
+        self.addCleanup(self.core.subscribe(events.append))
+        self.core._emit()
+        reading, release = threading.Event(), threading.Event()
+
+        def read_catalog() -> None:
+            with self.core._domain_scope("codex"):
+                reading.set()
+                release.wait(5)
+
+        reader = threading.Thread(target=read_catalog)
+        reader.start()
+        try:
+            self.assertTrue(reading.wait(2))
+            revision = self._stage_first_provider_toggle()
+            _wait_for_events(self.core, events, 1, timeout=0.2)
+            self.assertEqual(1, len(events))
+        finally:
+            release.set()
+            reader.join(2)
+        # A read that changes nothing sends no event of its own; the held
+        # toggle's deferred event is delivered when the read releases its lane.
+        _wait_for_events(self.core, events, 2)
+        self.assertEqual(2, len(events))
+        patch = events[-1]
+        self.assertEqual(revision, patch["revision"])
+        self.assertTrue(patch["drafts"]["providers_models"]["dirty"])
+        self.assertIs(patch["ops"][0]["value"]["enabled"], False)
 
     def test_a_staged_edit_is_a_patch_and_an_apply_is_one_too(self) -> None:
         """Neither commit may answer with a resync.

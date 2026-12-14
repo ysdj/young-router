@@ -344,6 +344,7 @@ async function checkModelSelection(cdp) {
 }
 
 const rowChanges = {
+  "disable-provider": { action: "provider.patch", before: "provider1", after: "provider1", answerFirst: true },
   "delete-provider": { action: "provider.delete", before: "provider1", after: "provider2" },
   "delete-model": { action: "model.delete", before: "upstream-0-2", after: "upstream-0-3" },
   "delete-account": { action: "account.delete", before: "fixture-account-1", after: "fixture-account-2" },
@@ -363,8 +364,27 @@ async function checkRowChange(cdp, name) {
   }
   const beforeLabel = before.split("/").at(-1);
   const group = name === "rename-group" || name === "add-route";
-  const provider = name === "delete-provider";
+  const provider = name === "delete-provider" || name === "disable-provider";
   await clickControl(cdp, provider || group ? `button[aria-label="${beforeLabel}"]` : `button[aria-label^="${beforeLabel},"]`);
+  if (name === "disable-provider") {
+    const box = '[role="checkbox"][aria-label="Enable"]';
+    const checked = `document.querySelector('${box}')?.getAttribute('aria-checked')`;
+    await waitForValue(cdp, `${checked} === "true"`);
+    const started = Date.now();
+    await clickControl(cdp, box);
+    await waitForValue(cdp, `${checked} === "false"`);
+    const paintedMs = Date.now() - started;
+    await waitForValue(cdp, "window.rowChangeWaiting && window.rowChangeApplied");
+    const savedMs = Date.now() - started;
+    await clickControl(cdp, 'button[aria-label="provider0"]');
+    await waitForValue(cdp, `${checked} === "true"`);
+    await clickControl(cdp, 'button[aria-label="provider1"]');
+    assert.equal(await evaluate(cdp, checked), "false");
+    await evaluate(cdp, "window.releaseRowChange()");
+    await waitForValue(cdp, 'document.body.innerText.includes("Saved")');
+    assert.equal(await evaluate(cdp, checked), "false");
+    return { paintedMs, savedMs };
+  }
   const current = `(() => {
     const labels = [...document.querySelectorAll('#root button[aria-selected="true"][aria-label]')]
       .map((row) => row.getAttribute('aria-label'));

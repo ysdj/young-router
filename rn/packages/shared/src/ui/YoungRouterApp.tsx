@@ -91,6 +91,7 @@ type UnknownRecord = Record<string, unknown>;
  * a clock (see ``useChosenValue``).
  */
 type Dispatch = (type: string, payload?: UnknownRecord, domain?: ConfigDomain) => Promise<boolean>;
+type ProviderToggles = Record<string, { enabled: boolean; revision: number }>;
 /**
  * One staged action's own answer, without the projection read around it.
  *
@@ -3216,6 +3217,16 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<string>();
   const [providerDeletionPending, setProviderDeletionPending] = useState(false);
+  // Dispatch can acknowledge a switch before Core can project all domains.
+  // Keep that value across row selections until the matching projection lands.
+  const [providerToggles, setProviderToggles] = useState<ProviderToggles>({});
+  const projectedRevision = snapshotProjectionRevision(snapshot) ?? -1;
+  useEffect(() => {
+    setProviderToggles((current) => {
+      const pending = Object.entries(current).filter(([, toggle]) => toggle.revision > projectedRevision);
+      return pending.length === Object.keys(current).length ? current : Object.fromEntries(pending);
+    });
+  }, [projectedRevision]);
   const [settingsRawReloadToken, setSettingsRawReloadToken] = useState(0);
   const [settingsRawBaselineToken, setSettingsRawBaselineToken] = useState(0);
   // Windows hosts one window, so its editor is a plain route the shared UI
@@ -3656,8 +3667,15 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // advanced the shared revision first.
   const enqueueServiceDispatch = (type: string, payload: UnknownRecord = {}): Promise<IpcResults["dispatch"]> => enqueueDispatch(type, payload, null);
   const dispatch: Dispatch = async (type, payload = {}, targetDomain = domain) => {
+    const enabled = type === "provider.patch" ? asRecord(payload.changes).enabled
+      : type === "service_provider.patch" ? asRecord(payload.provider).enabled : undefined;
+    const providerID = stringValue(payload.provider_id);
     const staged = await runOutcome(async () => {
       const result = await enqueueDispatch(type, payload, targetDomain);
+      if (targetDomain === "providers_models" && providerID && typeof enabled === "boolean"
+          && result.revision > (snapshotProjectionRevision(latestSnapshot.current) ?? -1)) {
+        setProviderToggles((current) => ({ ...current, [providerID]: { enabled, revision: result.revision } }));
+      }
       if (targetDomain === "codex" || targetDomain === "claude" || targetDomain === "antigravity") {
         setSettingsRawReloadToken((current) => current + 1);
       }
@@ -3973,7 +3991,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     const stagedDomains = requestedDomain
       ? (plan: { drafts: CoreSnapshot["drafts"] }) => plan.drafts[requestedDomain]?.dirty ? [requestedDomain] : []
       : stagedDomainsForRoute;
-    const readPlan = () => readCommitPlan();
+    // Only a client edit needs Claude's confirmation codes and its read lock.
+    const readPlan = () => route === "providers-models"
+      ? readCommitPlan(["providers_models", "relay_accounts"]) : readCommitPlan();
     // The edit this Apply answers.  A refusal is remembered against it, so a
     // revision that no edit moved cannot arm the debounce again.
     const applyGeneration = stagedEditGeneration.current;
@@ -4214,8 +4234,16 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // next edit this window stages (a dispatch or a secret) asks Core again.
   const autoRefused = useRef(-1);
   const immediateApplyBlocked = useImmediateApplyBlocked();
+  // Arm the same debounce even when the push channel is still behind. The
+  // commit plan decides whether anything remains dirty after rapid toggles.
+  const toggleRevision = route === "providers-models"
+    ? Math.max(-1, ...Object.values(providerToggles).map((toggle) => toggle.revision)) : -1;
   const autoApplyKey = shell && actionSnapshot && !immediateApplyBlocked && modelPickerSaves === 0
-    ? stagedApplyKey(stagedDomainsForRoute(actionSnapshot), actionSnapshot.revision)
+    ? toggleRevision > projectedRevision
+      // Include the head so an Apply that landed while another toggle was
+      // still ahead of the projection lets that toggle arm its own apply.
+      ? `${stagedApplyKey(["providers_models"], toggleRevision)}@${actionSnapshot.revision}`
+      : stagedApplyKey(stagedDomainsForRoute(actionSnapshot), actionSnapshot.revision)
     : "";
   useEffect(() => {
     if (!shell) return;
@@ -4857,7 +4885,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   return <TranslationContext.Provider value={settingsRoute ? translate : undefined}><PendingFieldContext.Provider value={fieldRegistry}><View style={[styles.windowSurface, shell && isWindowsShell && styles.windowSurfaceShellWindows]}>
     {!shell && route !== "providers-models" && route !== "logs" && route !== "provider-wizard" && route !== "file-editor" && route !== "data-management" && route !== "webdav-settings" && route !== "route-note" ? <WindowTitle title={windowTitle} /> : null}
     {route === "providers-models" || route === "provider-wizard" || route === "file-editor" || route === "webdav-settings" || route === "route-note" || settingsRoute || route === "logs" || route === "runtime-settings" || route === "data-management" || route === "general-settings" ? <View style={[styles.windowContent, compactStyles.windowContent, styles.windowContentFixed, route === "file-editor" && styles.fileEditorRouteContent, route === "providers-models" && styles.providersContent, (route === "provider-wizard" || route === "webdav-settings" || route === "route-note") && styles.childRouteContent, (settingsRoute || route === "runtime-settings" || route === "data-management" || route === "general-settings") && SETTINGS_PANE_ROUTE, route === "logs" && styles.logsContent]}>
-    {route === "providers-models" ? <ProviderWorkspace snapshot={snapshot} ipc={ipc} onSnapshot={onSnapshot} native={native} busy={busy} translate={translate} dispatch={dispatch} deleteProvider={deleteProvider} dispatchWithOutcome={dispatchWithOutcome} dispatchModelPick={(type, payload) => enqueueDispatch(type, payload, "providers_models")} withModelPickSave={withModelPickSave} onStatus={setResult} onSecretState={onSecretState} applyProbedSurface={applyProbedSurface} applyStagedQuietly={applyStagedQuietly} onOpenWizard={() => { native.window.open("provider-wizard"); native.window.focus("provider-wizard"); }} relay={relayBridge} /> : null}
+    {route === "providers-models" ? <ProviderWorkspace snapshot={snapshot} providerToggles={providerToggles} ipc={ipc} onSnapshot={onSnapshot} native={native} busy={busy} translate={translate} dispatch={dispatch} deleteProvider={deleteProvider} dispatchWithOutcome={dispatchWithOutcome} dispatchModelPick={(type, payload) => enqueueDispatch(type, payload, "providers_models")} withModelPickSave={withModelPickSave} onStatus={setResult} onSecretState={onSecretState} applyProbedSurface={applyProbedSurface} applyStagedQuietly={applyStagedQuietly} onOpenWizard={() => { native.window.open("provider-wizard"); native.window.focus("provider-wizard"); }} relay={relayBridge} /> : null}
     {route === "file-editor" ? <FileEditorWorkspace file={inlineEditorFile} fileId={fileIdRequest} nativeAction={nativeAction} ipc={ipc} native={native} translate={translate} busy={busy} onEditorConflict={resolveRawEditorConflict} reloadToken={settingsRawReloadToken} baselineToken={settingsRawBaselineToken} syncRevision={snapshot?.revision} onFlushPendingFields={flushPendingFields} onClose={closeRoute} /> : null}
     {route === "provider-wizard" ? <ProviderSetupWizard snapshot={snapshot} native={native} providers={providerWizardProviders} relaySources={providerWizardRelaySources} relayStations={providerWizardRelayStations} busy={busy} translate={translate} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onClose={closeRoute} onKeyToken={registerProviderWizardKeyToken} relay={relayBridge} addOfficialAccount={addOfficialAccount} applyStagedQuietly={applyStagedQuietly} stageWithOutcome={stageWithOutcome} /> : null}
     {route === "route-note" ? <RouteNoteWorkspace snapshot={snapshot} ipc={ipc} native={native} targetPayload={routeNoteTarget} nativeAction={nativeAction} translate={translate} busy={busy} onClose={closeRoute} /> : null}
@@ -7528,7 +7556,7 @@ const ProviderListTable = React.memo(function ProviderListTable({ providers, bin
   return <NativeTable columns={[{ label: translate("providers.provider"), width: 112 }]} rows={rows} secondaryRowKeys={secondaryRowKeys} alertRowKeys={alertRowKeys} selectedKey={selectedProviderId} compact firstColumnHorizontalPadding={0} onSelectionChange={(key) => { if (key) onSelect(key); }} style={styles.nativeProviderTable} />;
 });
 
-function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate, dispatch, deleteProvider, dispatchWithOutcome, dispatchModelPick, withModelPickSave, onStatus, onSecretState, applyProbedSurface, applyStagedQuietly, onOpenWizard, relay }: { snapshot?: CoreSnapshot; ipc: IpcClient; onSnapshot: (next: CoreSnapshot) => void; native: NativeLeafAdapter; busy: boolean; translate: Translate; dispatch: Dispatch; deleteProvider: DeleteProvider; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean) => Promise<CoreSnapshot | undefined>; dispatchModelPick: (type: string, payload: UnknownRecord) => Promise<IpcResults["dispatch"]>; withModelPickSave: (save: () => Promise<void>) => Promise<void>; onStatus: (status?: string) => void; onSecretState: (state: SecretState) => void; applyProbedSurface: ApplyProbedSurface; applyStagedQuietly: () => Promise<void>; onOpenWizard: () => void; relay: RelayWorkspaceBridge }): React.JSX.Element {
+function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native, busy, translate, dispatch, deleteProvider, dispatchWithOutcome, dispatchModelPick, withModelPickSave, onStatus, onSecretState, applyProbedSurface, applyStagedQuietly, onOpenWizard, relay }: { snapshot?: CoreSnapshot; providerToggles: ProviderToggles; ipc: IpcClient; onSnapshot: (next: CoreSnapshot) => void; native: NativeLeafAdapter; busy: boolean; translate: Translate; dispatch: Dispatch; deleteProvider: DeleteProvider; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean) => Promise<CoreSnapshot | undefined>; dispatchModelPick: (type: string, payload: UnknownRecord) => Promise<IpcResults["dispatch"]>; withModelPickSave: (save: () => Promise<void>) => Promise<void>; onStatus: (status?: string) => void; onSecretState: (state: SecretState) => void; applyProbedSurface: ApplyProbedSurface; applyStagedQuietly: () => Promise<void>; onOpenWizard: () => void; relay: RelayWorkspaceBridge }): React.JSX.Element {
   const [modelTableWidth, setModelTableWidth] = useState(0);
   const [routeTableWidth, setRouteTableWidth] = useState(0);
   const state = domainState(snapshot, "providers_models");
@@ -7542,7 +7570,10 @@ function ProviderWorkspace({ snapshot, ipc, onSnapshot, native, busy, translate,
   const projectedRevision = snapshotProjectionRevision(snapshot) ?? -1;
   const providers = useMemo(() => snapshotProviderRecords(snapshot).filter((item) => (
     (providerDeletionReceipts[editorIdentifier(item)] ?? -1) <= projectedRevision
-  )), [snapshot?.providers_models.providers, state.providers, providerDeletionReceipts, projectedRevision]);
+  )).map((item) => {
+    const toggle = providerToggles[editorIdentifier(item)];
+    return toggle && toggle.revision > projectedRevision ? { ...item, enabled: toggle.enabled } : item;
+  }), [snapshot?.providers_models.providers, state.providers, providerDeletionReceipts, providerToggles, projectedRevision]);
   useEffect(() => {
     setProviderDeletionReceipts((current) => {
       const pending = Object.entries(current).filter(([, committedRevision]) => committedRevision > projectedRevision);
