@@ -767,6 +767,105 @@ class HookResponsesChatBridgeTests(HookTestCase):
         self.assertNotIn(hooks._RESPONSES_CHAT_BRIDGE_METADATA_KEY, metadata)
         self.assertNotIn("codex_compaction_optimized", metadata)
 
+    async def test_unknown_route_lifts_every_additional_tools_item_for_compaction(
+        self,
+    ) -> None:
+        hooks, _ = load_hook_module()
+        calls = []
+
+        async def original_generic_function(**kwargs):
+            calls.append(kwargs)
+            return {"ok": True}
+
+        request_kwargs = {"original_generic_function": original_generic_function}
+        hooks._with_generic_deployment_failover_wrapper(request_kwargs)
+        registry = {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "functions",
+                    "tools": [
+                        {"type": "custom", "name": "exec"},
+                        {
+                            "type": "function",
+                            "name": "wait",
+                            "parameters": {"type": "object"},
+                        },
+                    ],
+                }
+            ],
+        }
+        deferred_registry = copy.deepcopy(registry)
+        deferred_registry["tools"][0]["tools"].append(
+            {
+                "type": "function",
+                "name": "view_image",
+                "parameters": {"type": "object"},
+            }
+        )
+        original_input = [
+            copy.deepcopy(registry),
+            {"type": "message", "role": "user", "content": "first turn"},
+            copy.deepcopy(registry),
+            {"type": "message", "role": "user", "content": "second turn"},
+            copy.deepcopy(deferred_registry),
+            {"type": "compaction_trigger", "id": "compact-now"},
+        ]
+
+        response = await request_kwargs["original_generic_function"](
+            call_type="aresponses",
+            model="balanced-chat",
+            input=original_input,
+            stream=True,
+            tools=[],
+            tool_choice="auto",
+            parallel_tool_calls=False,
+            client_metadata={
+                "x-codex-turn-metadata": '{"request_kind":"compaction"}',
+            },
+            model_info={
+                "id": "third-party-responses",
+                "provider": "third-party",
+                "upstream_url_surface": "openai/responses",
+            },
+        )
+
+        self.assertEqual(response, {"ok": True})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0]["input"],
+            [
+                {"type": "message", "role": "user", "content": "first turn"},
+                {"type": "message", "role": "user", "content": "second turn"},
+                {"type": "compaction_trigger", "id": "compact-now"},
+            ],
+        )
+        self.assertNotIn("additional_tools", json.dumps(calls[0]["input"]))
+        tool_names = [tool.get("name") for tool in calls[0]["tools"]]
+        self.assertEqual(tool_names.count("exec"), 1)
+        self.assertEqual(len(tool_names), len(set(tool_names)))
+        self.assertEqual(set(tool_names), {"exec", "wait", "view_image"})
+        self.assertFalse(
+            any(tool.get("type") == "namespace" for tool in calls[0]["tools"])
+        )
+        self.assertEqual(calls[0]["extra_body"]["tools"], calls[0]["tools"])
+        metadata = calls[0]["litellm_metadata"]
+        self.assertEqual(
+            metadata[hooks._RESPONSES_NATIVE_CLIENT_TOOL_PASSTHROUGH_METADATA_KEY],
+            {
+                "tool_count": 3,
+                "lifted_additional_tools_items": 3,
+                "lifted_tool_count": 3,
+                "flattened_tools": {
+                    "reason": "codex_compaction",
+                    "flattened_namespaces": ["functions"],
+                    "flattened_tool_count": 3,
+                },
+            },
+        )
+
     async def test_direct_openai_compaction_keeps_additional_tools(self) -> None:
         hooks, _ = load_hook_module()
         calls = []

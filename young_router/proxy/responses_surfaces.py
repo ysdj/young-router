@@ -797,6 +797,40 @@ def _with_responses_native_tool_output_images(
     return modified_kwargs
 
 
+def _lift_responses_additional_tools(
+    input_value: Any,
+) -> tuple[list[Any], int, list[dict]]:
+    """Lift every Codex ``additional_tools`` item out of the input.
+
+    Codex repeats its always-on tool registry in one ``additional_tools`` item
+    per turn and appends a deferred registry behind the conversation.  Reading
+    only the leading run leaves the remaining copies in the input for LiteLLM
+    to hoist beside the declarations already lifted from the first copy.  Its
+    namespace conversion then emits the same qualified name twice
+    (``functions__exec``) and the upstream refuses the whole request.
+    """
+    if not isinstance(input_value, list):
+        return [], 0, []
+    kept: list[Any] = []
+    lifted_tools: list[dict] = []
+    lifted_items = 0
+    for item in input_value:
+        if isinstance(item, dict) and item.get("type") == "additional_tools":
+            item_tools = item.get("tools")
+            if isinstance(item_tools, list):
+                lifted_items += 1
+                lifted_tools.extend(
+                    copy.deepcopy(tool)
+                    for tool in item_tools
+                    if isinstance(tool, dict)
+                )
+                continue
+        kept.append(item)
+    if not lifted_items or lifted_items >= len(input_value):
+        return input_value, 0, []
+    return kept, lifted_items, lifted_tools
+
+
 def _with_responses_native_client_tool_passthrough(
     request_kwargs: Optional[dict],
     outer_request_kwargs: Optional[dict] = None,
@@ -840,6 +874,7 @@ def _with_responses_native_client_tool_passthrough(
         return None
 
     input_value = request_kwargs.get("input")
+    updated_input = input_value
     lifted_items = 0
     lifted_tools: list[dict] = []
     if (
@@ -852,21 +887,9 @@ def _with_responses_native_client_tool_passthrough(
         # Unknown compatible gateways, and explicitly unsupported compaction
         # routes, reject Codex additional_tools items. Relays that set
         # supports_responses_client_tools keep the native item.
-        for item in input_value:
-            if not isinstance(item, dict) or item.get("type") != "additional_tools":
-                break
-            item_tools = item.get("tools")
-            if not isinstance(item_tools, list):
-                break
-            lifted_items += 1
-            lifted_tools.extend(
-                copy.deepcopy(tool)
-                for tool in item_tools
-                if isinstance(tool, dict)
-            )
-        if lifted_items >= len(input_value):
-            lifted_items = 0
-            lifted_tools = []
+        updated_input, lifted_items, lifted_tools = (
+            _lift_responses_additional_tools(input_value)
+        )
 
     request_tools = request_kwargs.get("tools")
     merged_tools = copy.deepcopy(request_tools) if isinstance(request_tools, list) else []
@@ -914,7 +937,7 @@ def _with_responses_native_client_tool_passthrough(
 
     modified_kwargs = request_kwargs.copy()
     if lifted_items:
-        modified_kwargs["input"] = input_value[lifted_items:]
+        modified_kwargs["input"] = updated_input
     if lifted_items or flattened_tools_stats is not None:
         modified_kwargs["tools"] = merged_tools
     if flattened_tools_stats is not None and "tool_choice" in modified_kwargs:
@@ -1521,24 +1544,13 @@ def _responses_compaction_tool_surface_retry_kwargs(
     """
 
     input_value = request_kwargs.get("input")
+    updated_input = input_value
     lifted_items = 0
     lifted_tools: list[dict] = []
     if isinstance(input_value, list):
-        for item in input_value:
-            if not isinstance(item, dict) or item.get("type") != "additional_tools":
-                break
-            item_tools = item.get("tools")
-            if not isinstance(item_tools, list):
-                break
-            lifted_items += 1
-            lifted_tools.extend(
-                copy.deepcopy(tool)
-                for tool in item_tools
-                if isinstance(tool, dict)
-            )
-        if lifted_items >= len(input_value):
-            lifted_items = 0
-            lifted_tools = []
+        updated_input, lifted_items, lifted_tools = (
+            _lift_responses_additional_tools(input_value)
+        )
 
     request_tools = request_kwargs.get("tools")
     merged_tools = (
@@ -1567,7 +1579,7 @@ def _responses_compaction_tool_surface_retry_kwargs(
 
     retry_kwargs = request_kwargs.copy()
     if lifted_items:
-        retry_kwargs["input"] = input_value[lifted_items:]
+        retry_kwargs["input"] = updated_input
     retry_kwargs["tools"] = flat_tools
     existing_extra_body = request_kwargs.get("extra_body")
     extra_body = (
