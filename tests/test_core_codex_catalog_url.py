@@ -874,6 +874,107 @@ class ServedRouteTests(unittest.TestCase):
                 [model["slug"] for model in json.loads(body)["models"]],
             )
 
+    def test_a_remote_codex_gets_its_release_profiles_without_a_local_client(self) -> None:
+        """A gateway with no Codex binary still serves Persistent mode.
+
+        A remote client names its release in ``client_version``.  The release's
+        own stock catalog is what the proxy's automatic discovery already uses;
+        using it here keeps the served catalog's Persistent preset and turn
+        budget instead of replacing them with Core's minimal fallback profile.
+        """
+
+        budget = {
+            "instructions": "Verify the result.",
+            "deadline_template": "Finish by {{ deadline }}.",
+            "budget_seconds": 3600,
+        }
+        stock = [
+            {
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT-6.3-Astra",
+                "priority": 1,
+                "visibility": "list",
+                "supported_reasoning_levels": [
+                    {"effort": "low", "description": "Low"},
+                    {"effort": "persistent", "description": "Persistent"},
+                ],
+                "default_reasoning_level": "low",
+                "model_messages": {
+                    "instructions_template": "Stock prompt",
+                    "persistent_turn_budget": budget,
+                },
+            }
+        ]
+        config = (
+            "model_list:\n"
+            "  - model_name: gpt-6.3-astra\n"
+            "    litellm_params:\n"
+            "      model: openai/gpt-6.3-astra\n"
+            "    model_info:\n"
+            "      upstream_url_surface: openai/responses\n"
+            "litellm_settings:\n"
+            "  public_model_groups: [gpt-6.3-astra]\n"
+            "general_settings:\n"
+            "  master_key: sk-synthetic-master\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.yaml").write_text(config, encoding="utf-8")
+            home = root / "codex"
+            home.mkdir()
+            (home / "config.toml").write_text(CLIENT_CONFIG, encoding="utf-8")
+            (home / "auth.json").write_text('{"OPENAI_API_KEY": "sk-synthetic-master"}\n', encoding="utf-8")
+            domain = CodexSettingsDomain(root / "config.yaml", codex_home=home)
+            core = CoreStore(domains=[domain])
+            self._expose(domain, ["gpt-6.3-astra"])
+            token = ("release", "0.177.4", ("gpt-6.3-astra",), len("Stock prompt"))
+            with mock.patch.object(domain, "_catalog_native_models", return_value=[]), mock.patch(
+                "young_router.core.native_codex_catalog.load_release_catalog",
+                return_value=(stock, token),
+            ) as release:
+                status, body = core.codex_catalog_response(client_version="0.177.4")
+            self.assertEqual(200, status)
+            release.assert_called_once_with("0.177.4")
+            [model] = json.loads(body)["models"]
+            self.assertEqual(
+                ["low", "persistent"],
+                [level["effort"] for level in model["supported_reasoning_levels"]],
+            )
+            self.assertEqual("low", model["default_reasoning_level"])
+            self.assertEqual(
+                {"instructions_template": "Stock prompt", "persistent_turn_budget": budget},
+                model["model_messages"],
+            )
+
+    def test_the_catalog_route_passes_the_client_version_to_core(self) -> None:
+        """The query selects the release profile; it must not stop at the URL."""
+
+        from young_router.core.ipc import CoreIPCServer
+        import http.client
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core, domain = self._core(root)
+            self._expose(domain, ["public-a"])
+            server = CoreIPCServer(core)
+            server.start()
+            self.addCleanup(server.stop)
+            with mock.patch.object(
+                domain, "_catalog_response", return_value=(200, b'{"models":[]}')
+            ) as response:
+                connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+                connection.request(
+                    "GET",
+                    SERVED_CATALOG_ROUTE + "?client_version=0.177.4",
+                    headers={"Authorization": "Bearer sk-synthetic-master"},
+                )
+                answer = connection.getresponse()
+                answer.read()
+                connection.close()
+                self.assertEqual(200, answer.status)
+                response.assert_called_once_with(pretty=False, client_version="0.177.4")
+
+
     def test_a_gateway_route_accepts_the_key_the_proxy_was_handed(self) -> None:
         """The document's key is another machine's on a host that states its own."""
 

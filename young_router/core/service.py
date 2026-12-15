@@ -3114,7 +3114,9 @@ class CoreStore:
         self._master_key_cache = (identity, key)
         return key
 
-    def codex_catalog_response(self, *, pretty: bool = False) -> tuple[int, bytes]:
+    def codex_catalog_response(
+        self, *, pretty: bool = False, client_version: str | None = None
+    ) -> tuple[int, bytes]:
         """Answer one fetch of the client catalog this app serves.
 
         The body is projected from the codex domain's last observed view, off
@@ -3127,7 +3129,7 @@ class CoreStore:
         if not callable(answer):
             return 503, b'{"error":{"code":"catalog_unavailable","message":"This Core serves no catalog"}}'
         try:
-            status, body = answer(pretty=pretty)
+            status, body = answer(pretty=pretty, client_version=client_version)
         except Exception:
             return 503, b'{"error":{"code":"catalog_unavailable","message":"The catalog could not be read"}}'
         if not isinstance(status, int) or not isinstance(body, bytes):

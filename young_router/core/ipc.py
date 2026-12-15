@@ -1362,9 +1362,18 @@ class _CoreRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_error(401, code="unauthorized", message="Core IPC authentication failed")
                 return
             # A client's discovery names its own version; a person typing the
-            # address does not, and gets the indented form to read.
-            pretty = "client_version" not in parse_qs(route.query, keep_blank_values=True)
-            status, body = self._owner.core.codex_catalog_response(pretty=pretty)
+            # address does not, and gets the indented form to read.  The version
+            # also selects the release's stock profile on a host with no local
+            # Codex client, so Persistent mode survives the remote fetch.
+            query = parse_qs(route.query, keep_blank_values=True)
+            client_version = next(
+                (value.strip() for value in query.get("client_version", []) if value.strip()),
+                None,
+            )
+            pretty = client_version is None
+            status, body = self._owner.core.codex_catalog_response(
+                pretty=pretty, client_version=client_version
+            )
             self._send_encoded(status, body)
             return
         if route.path.rstrip("/") != "/ipc/events":

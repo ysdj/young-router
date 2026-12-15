@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,8 +12,12 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
+
+from ..browser_identity import browser_request_headers
 
 
 NATIVE_CATALOG_TIMEOUT_SECONDS = 2.0
@@ -30,6 +35,21 @@ _CATALOG_CACHE: dict[tuple[str, int, int], tuple[dict[str, Any], ...]] = {}
 # Keyed like the catalog cache, because a replaced binary is a replaced client.
 _CLIENT_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
 _VERSION_PATTERN = re.compile(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)")
+#: The official Codex release catalog a remote client's `client_version` names.
+#: Same files LiteLLM's codex_catalog_source reads for its automatic discovery
+#: listing; Core reads them itself because importing LiteLLM's proxy package
+#: costs ~20 s cold on the request path (see model_contexts._cost_map's note on
+#: Core's normal case importing no LiteLLM).
+_RELEASE_CATALOG_URL = (
+    "https://raw.githubusercontent.com/openai/codex/rust-v{version}/codex-rs/models-manager/models.json"
+)
+_RELEASE_CATALOG_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?")
+RELEASE_CATALOG_TIMEOUT_SECONDS = 3.0
+RELEASE_CATALOG_FAILURE_TTL_SECONDS = 60.0
+_RELEASE_CATALOG_MAX_VERSIONS = 8
+_RELEASE_CATALOG_LOCK = threading.Lock()
+_RELEASE_CATALOG_CACHE: dict[str, tuple[tuple[dict[str, Any], ...], tuple[Any, ...]]] = {}
+_RELEASE_CATALOG_FAILED_UNTIL: dict[str, float] = {}
 
 
 def _append_candidate(result: list[Path], seen: set[str], value: object) -> None:
@@ -269,6 +289,97 @@ def native_codex_client_version() -> str:
     return ""
 
 
+def _fetch_release_payload(version: str) -> bytes:
+    """One release's models.json, bounded like the installed-client reader.
+
+    A pre-release client reports its whole version (``0.178.0-alpha.5``) while
+    the model catalog may only be tagged at the earlier stable release
+    (``0.178.0-alpha.5.2`` exists, ``0.178.0`` does not yet): try the exact
+    tag, then its shortened and stable prefixes.  The tag set being probed is
+    the client's own claim, not a fabricated version.
+    """
+
+    candidates = [version]
+    base = version.split("-", 1)[0]
+    stable = ".".join(base.split(".")[:3])
+    for candidate in (base, f"{stable}-alpha.5", stable):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    last_error: Exception | None = None
+    for candidate in candidates:
+        request = urllib.request.Request(
+            _RELEASE_CATALOG_URL.format(version=candidate),
+            headers=browser_request_headers(),
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=RELEASE_CATALOG_TIMEOUT_SECONDS
+            ) as response:
+                payload = response.read(NATIVE_CATALOG_MAX_BYTES + 1)
+        except Exception as exc:
+            last_error = exc
+            continue
+        if len(payload) > NATIVE_CATALOG_MAX_BYTES:
+            raise ValueError("the Codex release catalog is too large")
+        return payload
+    assert last_error is not None
+    raise last_error
+
+
+def load_release_catalog(
+    client_version: str | None,
+) -> tuple[list[dict[str, Any]], tuple[Any, ...] | None]:
+    """Read the Codex catalog of the release a remote client names.
+
+    A host serving ``/codex/models`` to another machine may have no local Codex
+    binary, so ``load_native_catalog`` is empty.  The requesting client states
+    its release in ``client_version``; the official release catalog carries the
+    same profiles an installed client ships (Persistent mode's reasoning preset
+    and turn budget included).  A short bounded read keeps that host's served
+    catalog aligned with the client instead of degrading every model to Core's
+    minimal fallback profile.
+
+    Returns the profiles in the shape ``load_native_catalog`` returns plus an
+    identity token for payload caches.  An unreachable release is ``([], None)``,
+    never a fabricated profile.
+    """
+
+    version = (client_version or "").strip()
+    if not version or _RELEASE_CATALOG_VERSION.fullmatch(version) is None:
+        return [], None
+    with _RELEASE_CATALOG_LOCK:
+        cached = _RELEASE_CATALOG_CACHE.get(version)
+        if cached is not None:
+            models, token = cached
+            return copy.deepcopy(list(models)), token
+        now = time.monotonic()
+        if now < _RELEASE_CATALOG_FAILED_UNTIL.get(version, float("-inf")):
+            return [], None
+        try:
+            raw = _fetch_release_payload(version)
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception:
+            _RELEASE_CATALOG_FAILED_UNTIL[version] = now + RELEASE_CATALOG_FAILURE_TTL_SECONDS
+            while len(_RELEASE_CATALOG_FAILED_UNTIL) > _RELEASE_CATALOG_MAX_VERSIONS:
+                oldest = next(iter(_RELEASE_CATALOG_FAILED_UNTIL))
+                _RELEASE_CATALOG_FAILED_UNTIL.pop(oldest, None)
+            return [], None
+        _RELEASE_CATALOG_FAILED_UNTIL.pop(version, None)
+        models = _models_from_payload(payload)
+        if not models:
+            return [], None
+        token: tuple[Any, ...] = (
+            "release",
+            version,
+            hashlib.sha256(raw).hexdigest(),
+        )
+        _RELEASE_CATALOG_CACHE[version] = (tuple(copy.deepcopy(models)), token)
+        while len(_RELEASE_CATALOG_CACHE) > _RELEASE_CATALOG_MAX_VERSIONS:
+            oldest = next(iter(_RELEASE_CATALOG_CACHE))
+            _RELEASE_CATALOG_CACHE.pop(oldest, None)
+        return models, token
+
+
 def _cache_key(executable: Path) -> tuple[str, int, int] | None:
     try:
         details = executable.stat()
@@ -317,6 +428,7 @@ __all__ = [
     "native_catalog_identity",
     "NATIVE_CATALOG_TIMEOUT_SECONDS",
     "load_native_catalog",
+    "load_release_catalog",
     "native_codex_client_version",
     "native_codex_executable_candidates",
     "read_native_catalog",

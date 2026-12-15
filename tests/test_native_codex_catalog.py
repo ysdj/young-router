@@ -155,6 +155,55 @@ class NativeCodexCatalogTests(unittest.TestCase):
         # the roster is asked under, not a value this app normalizes.
         self.assertEqual("0.166.0-alpha.5.1", version)
 
+    def test_release_catalog_reads_the_official_release_when_no_client_is_installed(self) -> None:
+        """A host with no binary borrows the client release's own catalog."""
+
+        budget = {
+            "instructions": "Verify the result.",
+            "deadline_template": "Finish by {{ deadline }}.",
+            "budget_seconds": 3600,
+        }
+        payload = {
+            "models": [
+                {
+                    "slug": "gpt-6.3-astra",
+                    "display_name": "GPT-6.3-Astra",
+                    "priority": 1,
+                    "visibility": "list",
+                    "supported_reasoning_levels": [
+                        {"effort": "low", "description": "Low"},
+                        {"effort": "persistent", "description": "Persistent"},
+                    ],
+                    "model_messages": {"persistent_turn_budget": budget},
+                }
+            ]
+        }
+        calls: list[str] = []
+
+        def fake_fetch(version: str) -> bytes:
+            calls.append(version)
+            return json.dumps(payload).encode("utf-8")
+
+        native_codex_catalog._RELEASE_CATALOG_CACHE.clear()
+        native_codex_catalog._RELEASE_CATALOG_FAILED_UNTIL.clear()
+        self.addCleanup(native_codex_catalog._RELEASE_CATALOG_CACHE.clear)
+        self.addCleanup(native_codex_catalog._RELEASE_CATALOG_FAILED_UNTIL.clear)
+        with mock.patch.object(native_codex_catalog, "_fetch_release_payload", new=fake_fetch):
+            models, token = native_codex_catalog.load_release_catalog("0.177.4")
+            again, second_token = native_codex_catalog.load_release_catalog("0.177.4")
+
+        self.assertEqual(["0.177.4"], calls)
+        self.assertEqual(["gpt-6.3-astra"], [model["slug"] for model in models])
+        self.assertIn(
+            "persistent",
+            [level["effort"] for level in models[0]["supported_reasoning_levels"]],
+        )
+        self.assertEqual(budget, models[0]["model_messages"]["persistent_turn_budget"])
+        self.assertIsNotNone(token)
+        self.assertEqual(token, second_token)
+        self.assertEqual(models, again)
+        self.assertEqual(([], None), native_codex_catalog.load_release_catalog(None))
+
     def test_a_host_with_no_client_reports_no_version(self) -> None:
         original_candidates = native_codex_catalog.native_codex_executable_candidates
         native_codex_catalog.native_codex_executable_candidates = lambda: ()

@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Iterator
 
 from .. import model_catalog
+from .. import native_codex_catalog
 from ..model_catalog import (
     MAX_SERVED_CATALOG_BYTES,
     PLUGIN_CATALOG_FILE_NAME,
@@ -804,13 +805,19 @@ class CodexSettingsDomain:
             self._catalog_base_profile_pin = pin or None
         return self._catalog_base_profile_pin
 
-    def _catalog_base_profile(self, native_models: Sequence[Mapping[str, Any]]) -> str | None:
+    def _catalog_base_profile(
+        self,
+        native_models: Sequence[Mapping[str, Any]],
+        *,
+        store: bool = True,
+    ) -> str | None:
         """Resolve (and pin) the profile that alias models inherit.
 
         The resolved slug is remembered so a client update that promotes a new
         flagship, hides a model, or reorders its catalog cannot silently re-map
         every third-party route's instructions; the pin is replaced only when
-        the client no longer offers that profile.
+        the client no longer offers that profile.  A catalog borrowed for one
+        remote client's release is selected without rewriting this host's pin.
         """
 
         pinned = self._load_catalog_base_profile()
@@ -823,7 +830,7 @@ class CodexSettingsDomain:
             return pinned
         selected = select_inherited_profile(native_models)
         slug = str(selected.get("slug") or "").strip() if isinstance(selected, Mapping) else ""
-        if slug and slug.casefold() != (pinned or "").casefold():
+        if store and slug and slug.casefold() != (pinned or "").casefold():
             self._store_catalog_base_profile(slug)
         return slug or None
 
@@ -841,6 +848,29 @@ class CodexSettingsDomain:
         if not native_models and catalog_carries_native_profile(self.model_catalog_path):
             return None
         return native_models
+
+    def _served_catalog_models(
+        self, client_version: str | None
+    ) -> tuple[list[Mapping[str, Any]] | None, object, bool]:
+        """Native profiles for one `/codex/models` fetch.
+
+        The installed client is authoritative on a host that has one.  A host
+        serving another machine has no binary, so the requesting release's
+        catalog supplies the upstream profiles (Persistent mode, budget,
+        instructions) exactly as it does for the proxy's automatic discovery.
+        The boolean states whether the release catalog was used.
+        """
+
+        native_models = self._catalog_native_models()
+        if native_models is None:
+            return None, ("installed", native_codex_catalog.native_catalog_identity()), False
+        if native_models:
+            return native_models, ("installed", native_codex_catalog.native_catalog_identity()), False
+        if client_version:
+            release_models, release_token = native_codex_catalog.load_release_catalog(client_version)
+            if release_models:
+                return release_models, ("release", release_token), True
+        return native_models, ("installed", native_codex_catalog.native_catalog_identity()), False
 
     def _load_editor(self) -> dict[str, Any]:
         from .. import codex_config
@@ -1075,15 +1105,20 @@ class CodexSettingsDomain:
         names: Sequence[str],
         native_models: Sequence[Mapping[str, Any]] | None,
         base_slug: str | None,
+        *,
+        native_identity: object | None = None,
     ) -> dict[str, Any]:
         """This app's catalog payload for one model set, built once per input set."""
 
-        from ..native_codex_catalog import native_catalog_identity
-
+        identity = (
+            native_identity
+            if native_identity is not None
+            else ("installed", native_codex_catalog.native_catalog_identity())
+        )
         key = (
             tuple(names),
             base_slug,
-            native_catalog_identity(),
+            identity,
             self._context_registry.cache_identity(),
         )
         if self._served_payload is not None and self._served_payload_key == key:
@@ -1121,7 +1156,9 @@ class CodexSettingsDomain:
             if isinstance(model, Mapping)
         ]
 
-    def _catalog_response(self, *, pretty: bool = False) -> tuple[int, bytes]:
+    def _catalog_response(
+        self, *, pretty: bool = False, client_version: str | None = None
+    ) -> tuple[int, bytes]:
         """Answer one ``GET`` for the served catalog, without touching the store lock.
 
         The body is the managed catalog filtered to the models that are
@@ -1131,6 +1168,10 @@ class CodexSettingsDomain:
         reject (empty, or over its 1 MiB bound) is answered as a failure rather
         than as a valid empty list, so the client keeps its cached catalog
         instead of dropping every model.
+
+        A request naming its Codex release uses that release's stock profile
+        when no local client is installed, so a remote client sees the same
+        Persistent mode and budget as the installed client's catalog.
         """
 
         names = self._catalog_model_names(self._raw)
@@ -1149,7 +1190,23 @@ class CodexSettingsDomain:
             and not isinstance(payload_models, (str, bytes, bytearray))
             else None
         )
-        if payload_names != names:
+        if client_version is not None:
+            native_models, native_identity, release_used = self._served_catalog_models(
+                client_version
+            )
+            if native_models is None:
+                # During an in-flight client update the last good warm body still
+                # answers; with nothing warm there is no catalog to publish.
+                if payload_names != names:
+                    return 503, unavailable
+            else:
+                payload = self._catalog_payload_for(
+                    names,
+                    native_models,
+                    self._catalog_base_profile(native_models, store=not release_used),
+                    native_identity=native_identity,
+                )
+        elif payload_names != names:
             # The refresh lane keeps this warm; a fetch before its first pass
             # builds it here rather than answering nothing. Also compare the
             # warm body's names with the latest observed exposure so a route
