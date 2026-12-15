@@ -2830,7 +2830,8 @@ def _install_rust_dispatch_patch() -> None:
                 if (
                     op == "aresponses"
                     and isinstance(self.last_error, Exception)
-                    and _routing_module._is_audio_input_unsupported_error(self.last_error)
+                    and _audio_input_module.has_audio(self._request)
+                    and _routing_module._is_audio_input_unsupported_error(self.last_error, self._request)
                     and (deployment_id := step.get("deployment_id"))
                     and outcome.get("outside_deployment") is not True
                 ):
@@ -2980,11 +2981,12 @@ def _install_rust_dispatch_patch() -> None:
                 else:
                     response = await dispatch
             except Exception as exc:
+                audio_refused = audio_turn and _routing_module._is_audio_input_unsupported_error(exc, request)
                 if audio_turn and (
-                    _routing_module._is_audio_input_unsupported_error(exc)
+                    audio_refused
                     or _routing_module._is_no_deployments_available_error(exc)
                 ):
-                    if _routing_module._is_audio_input_unsupported_error(exc):
+                    if audio_refused:
                         failed_id = _responses_execution_module._failed_deployment_id(exc)
                         if failed_id is None:
                             failed_id = _routing_module._deployment_id_from_request(routed_request)
@@ -4628,6 +4630,10 @@ def _install_codex_catalog_reasoning_patch() -> None:
         if not original_can_drive(model_id, mode):
             return False
         try:
+            from ..model_list_filter import agent_model_list_filter_enabled
+
+            if not agent_model_list_filter_enabled():
+                return True
             from ..core.model_catalog import route_serves_only_generation
 
             return not route_serves_only_generation(model_id)

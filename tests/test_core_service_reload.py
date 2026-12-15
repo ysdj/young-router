@@ -969,6 +969,8 @@ class CoreServiceReloadTests(unittest.TestCase):
             (("providers_models", "runtime"), [True]),
             (("runtime", "providers_models"), [True]),
             (("runtime",), [True]),
+            (("relay_accounts",), []),
+            (("codex", "claude"), []),
             # The providers-only rules are unchanged: a document the proxy
             # already holds is not reloaded, a new one is rolled.
             (("providers_models",), []),

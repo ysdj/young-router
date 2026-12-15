@@ -1314,6 +1314,30 @@ class HookStreamingResponseEventTests(HookTestCase):
         self.assertEqual(json_chunks[2]["delta"], "12345")
         self.assertEqual(json_chunks[-1]["response"]["status"], "failed")
 
+    async def test_mixed_route_failures_keep_the_final_audio_diagnosis(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        request = {"model": "fixture", "stream": True, "input": [{
+            "role": "user", "content": [{"type": "input_audio"}],
+        }]}
+        network = Exception("upstream network error")
+        network.status_code = 500
+        hooks._remember_audio_input_refusal(network, {**request, "model_info": {"id": "offline"}})
+        self.assertNotIn("offline", audio_input.blocked_deployments(request))
+        refusal = Exception("OpenAIException - Audio input is not supported by this model. invalid_request_error")
+        refusal.status_code = 400
+        event = jsonable_stream_chunk(hooks._synthesized_failed_response_event(request, refusal))
+        self.assertEqual(event["response"]["error"]["message"], audio_input.REFUSAL_MESSAGE)
+        self.assertEqual(hooks._native_stream_error_message("fixture", refusal, request), audio_input.REFUSAL_MESSAGE)
+        self.assertEqual(hooks._native_stream_error_code(refusal, request), "invalid_prompt")
+
+        limited = Exception("User subscription sharing supports text, image, and file input. Remove unsupported content or use an API key instead.")
+        limited.status_code = 400
+        self.assertFalse(hooks._is_image_parameter_or_capability_bad_request_error(limited))
+        self.assertFalse(hooks._is_audio_input_unsupported_error(limited, {"input": "text"}))
+        self.assertTrue(hooks._is_audio_input_unsupported_error(limited, request))
+
     async def test_streamed_audio_refusal_from_every_route_completes_with_notice(self) -> None:
         hooks, proxy_server = load_hook_module()
         from young_router.proxy import audio_input

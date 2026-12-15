@@ -469,6 +469,7 @@ export const zhHans: Record<TranslationKey, string> = {
   // Same row, another reason: a generator answers Images by definition, and
   // which chat wire the fallback names changes nothing about that.
   "providers.protocolSurfaceImagesHint": "这条路由只生成图像，只应答 {surface}；备用协议是对话协议，对它不适用。",
+  "providers.protocolSurfaceVideoHint": "这条路由只生成视频，只应答 {surface}；备用协议是对话协议，对它不适用。",
   "codex.standaloneSearch": "联网搜索",
   "codex.standaloneSearchHint": "让模型用 Codex 自带的 web.run 直接联网搜索，而不是用 curl 抓网页。",
   "codex.surfaceFeature": "桌面能力",
@@ -736,6 +737,7 @@ export const zhHans: Record<TranslationKey, string> = {
   // The Images wire has no dry run: the only honest availability test is one
   // picture.  Said before the press, because the user pays for it.
   "providers.probeImagesHint": "发一次生图请求验可用性（会计费）",
+  "providers.probeVideoHint": "发一次生视频请求验可用性（会计费）",
   "providers.degradationMatched": "核验一致",
   "providers.degradationMatchedDetail": "指纹与 {target} 一致",
   "providers.degradationMismatch": "疑似{label}",
@@ -839,6 +841,7 @@ export const zhHans: Record<TranslationKey, string> = {
   // in two places: the probe finding and the route's own protocol row.
   // and it is named the way OpenAI names it.
   "providers.images": "OpenAI Images",
+  "providers.videos": "OpenAI Videos",
   "providers.backToModel": "返回模型 {model}",
   "providers.backToModelShort": "返回模型",
   "providers.deleteProvider": "删除供应商?",

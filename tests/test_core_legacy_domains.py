@@ -2621,6 +2621,173 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         self.assertNotIn("openai/images", surfaces_asked)
         self.assertTrue(result["unreachable"])
 
+    def test_a_video_route_is_measured_on_the_videos_wire(self) -> None:
+        """A video generator refuses the chat wires by design, not by failing.
+
+        Its modality is published on the model projection (``serves_video``),
+        and the probe asks the Videos endpoint once instead of reporting three
+        failed chat protocols for a route that queues jobs.
+        """
+
+        surfaces_asked: list[str] = []
+
+        def surface_probe(*, surface: str, **_kwargs: object) -> dict[str, object]:
+            surfaces_asked.append(surface)
+            return {
+                "surface": surface,
+                "available": surface == "openai/videos",
+                "status": "ok" if surface == "openai/videos" else "http_error",
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(deep_test_config(model_name="seedance-2.5"), encoding="utf-8")
+            domain = ProvidersModelsDomain(path)
+            with mock.patch.object(
+                ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe
+            ):
+                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+
+        self.assertEqual(["openai/videos"], surfaces_asked)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["available"])
+        # The Videos wire is not a protocol choice, so there is nothing to
+        # recommend switching it to.
+        self.assertIsNone(result["recommended_surface"])
+        self.assertEqual({"openai/videos": "ok"}, result["summary"]["statuses"])
+        self.assertNotEqual(result["degradation"]["status"], "error")
+
+    def test_a_route_the_cost_map_omits_is_still_known_video_by_its_name(self) -> None:
+        """A station's video family reaches the pane before any table does."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(deep_test_config(model_name="MAGI-2"), encoding="utf-8")
+            domain = ProvidersModelsDomain(path)
+            model = domain.snapshot()["providers"][0]["models"][0]
+
+        self.assertTrue(model["serves_video"])
+        self.assertFalse(model["serves_images"])
+        self.assertEqual(["openai/videos"], model["probe_surfaces"])
+        self.assertEqual("videos", model["deep_probe"].get("reason"))
+
+    def test_the_video_probe_asks_the_videos_endpoint_for_one_queued_job(self) -> None:
+        """The connectivity question is one real POST to ``/v1/videos``."""
+
+        requests: list[object] = []
+
+        class Response:
+            status = 200
+
+            def read(self, _limit: int) -> bytes:
+                return b'{"id":"task_1","object":"video","status":"queued","task_id":"task_1"}'
+
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, _type: object, _value: object, _traceback: object) -> bool:
+                return False
+
+        class Opener:
+            def open(self, request: object, *, timeout: float) -> Response:
+                requests.append(request)
+                return Response()
+
+        with mock.patch(
+            "young_router.core.domains.providers_models.isolated_http_opener",
+            return_value=Opener(),
+        ):
+            result = ProvidersModelsDomain._surface_probe(
+                surface="openai/videos",
+                api_base="https://hanbao.test/v1",
+                credential="sk-synthetic-video",
+                model_name="seedance-2.5",
+                timeout=5.0,
+            )
+
+        self.assertTrue(result["available"])
+        self.assertEqual("ok", result["status"])
+        self.assertEqual("https://hanbao.test/v1/videos", requests[0].full_url)
+        body = json.loads(requests[0].data.decode("utf-8"))
+        self.assertEqual("seedance-2.5", body["model"])
+        self.assertEqual("A grey square on a white background.", body["prompt"])
+        # The first question states only the prompt: accepted resolution tiers
+        # and durations differ per family, and each model's defaults are the
+        # widest body that queues.
+        self.assertNotIn("duration", body)
+        self.assertNotIn("resolution", body)
+
+    def test_the_video_probe_adds_only_the_parameter_the_refusal_names(self) -> None:
+        """Each family's missing field is read from its own refusal."""
+
+        import io
+        import urllib.error
+
+        cases = (
+            (
+                '{"error":{"message":"duration is required for per-second video billing","type":"video_tariff_unavailable"}}',
+                {"duration": 5},
+                ("reference_image_urls", "reference_videos", "aspect_ratio"),
+            ),
+            (
+                '{"error":{"type":"invalid_request_error","code":"video_reference_required","param":"reference_image_urls"}}',
+                {"aspect_ratio": "16:9", "reference_image_urls": ["https://example.com/probe.png"]},
+                ("reference_videos",),
+            ),
+            (
+                '{"error":{"type":"invalid_request_error","code":"video_reference_required","param":"reference_videos"}}',
+                {"aspect_ratio": "16:9", "reference_videos": ["https://example.com/probe.mp4"]},
+                ("reference_image_urls",),
+            ),
+        )
+        for error_body, expected, absent in cases:
+            with self.subTest(error_body=error_body):
+                sent: list[dict[str, object]] = []
+
+                class Response:
+                    status = 200
+
+                    def read(self, _limit: int) -> bytes:
+                        return b'{"id":"task_1","object":"video","status":"queued"}'
+
+                    def __enter__(self) -> "Response":
+                        return self
+
+                    def __exit__(self, _type: object, _value: object, _traceback: object) -> bool:
+                        return False
+
+                class Opener:
+                    def open(self, request: object, *, timeout: float) -> Response:
+                        sent.append(json.loads(request.data.decode("utf-8")))
+                        if len(sent) == 1:
+                            raise urllib.error.HTTPError(
+                                "https://hanbao.test/v1/videos",
+                                400,
+                                "Bad Request",
+                                {},
+                                io.BytesIO(error_body.encode("utf-8")),
+                            )
+                        return Response()
+
+                with mock.patch(
+                    "young_router.core.domains.providers_models.isolated_http_opener",
+                    return_value=Opener(),
+                ):
+                    result = ProvidersModelsDomain._surface_probe(
+                        surface="openai/videos",
+                        api_base="https://hanbao.test/v1",
+                        credential="sk-synthetic-video",
+                        model_name="family-model",
+                        timeout=5.0,
+                    )
+
+                self.assertTrue(result["available"])
+                self.assertEqual(2, len(sent))
+                for key, value in expected.items():
+                    self.assertEqual(value, sent[1].get(key))
+                for key in absent:
+                    self.assertNotIn(key, sent[1])
+
     def test_the_pane_is_told_when_a_route_only_generates_images(self) -> None:
         """The window row has nothing to state for a generator.
 

@@ -462,6 +462,7 @@ export const en: Record<TranslationKey, string> = {
   // Same row, another reason: a generator answers Images by definition, and
   // which chat wire the fallback names changes nothing about that.
   "providers.protocolSurfaceImagesHint": "This route only generates images and answers {surface}; the backup protocol is a chat wire, so it does not apply.",
+  "providers.protocolSurfaceVideoHint": "This route only generates video and answers {surface}; the backup protocol is a chat wire, so it does not apply.",
   "codex.standaloneSearch": "Web search",
   "codex.standaloneSearchHint": "The model searches with Codex's own web.run instead of curling pages.",
   "codex.surfaceFeature": "Desktop surface",
@@ -730,6 +731,7 @@ export const en: Record<TranslationKey, string> = {
   // The Images wire has no dry run: the only honest availability test is one
   // picture.  Said before the press, because the user pays for it.
   "providers.probeImagesHint": "Sends one image request to test availability (billed)",
+  "providers.probeVideoHint": "Sends one video request to test availability (billed)",
   "providers.degradationMatched": "Fingerprint matches",
   "providers.degradationMatchedDetail": "The fingerprint matches {target}",
   "providers.degradationMismatch": "Looks like {label}",
@@ -830,6 +832,7 @@ export const en: Record<TranslationKey, string> = {
   // in two places: the probe finding and the route's own protocol row.
   // and it is named the way OpenAI names it.
   "providers.images": "OpenAI Images",
+  "providers.videos": "OpenAI Videos",
   "providers.backToModel": "Back to model {model}",
   "providers.backToModelShort": "Back to model",
   "providers.deleteProvider": "Delete provider?",

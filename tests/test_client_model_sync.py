@@ -9,6 +9,7 @@ the reload this loop asks for, so neither is rewritten on a timer.
 from __future__ import annotations
 
 import pathlib
+import os
 import tempfile
 import threading
 import time
@@ -85,6 +86,12 @@ class ClientModelSyncSchedulerTests(unittest.TestCase):
         self.addCleanup(scheduler.stop)
         self.assertTrue(_wait_for(lambda: changes), "the launch pass adopts once")
         adopted = len(changes)
+        refreshed = len(refreshes)
+
+        stat = document.stat()
+        os.utime(document, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+        self.assertTrue(_wait_for(lambda: len(refreshes) > refreshed), "the next poll ran")
+        self.assertEqual(adopted, len(changes), "mtime alone does not reload")
         refreshed = len(refreshes)
 
         document.write_text("two\n", encoding="utf-8")

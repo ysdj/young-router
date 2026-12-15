@@ -2692,6 +2692,9 @@ def _synthesized_failed_response_event(
         )
         error_type = "invalid_request_error"
         error_code = "invalid_prompt"
+    elif _routing_module._is_audio_input_unsupported_error(exception, request_data):
+        message = _audio_input_module.REFUSAL_MESSAGE
+        error_type, error_code = "invalid_request_error", "invalid_prompt"
     elif _routing_module._is_upstream_request_shape_rejected_error(exception):
         # The route refused the body this router (or litellm) built, and every
         # candidate route answered the same way.  Neither sentence this stop used
@@ -2996,6 +2999,8 @@ def _native_stream_error_code(
         return _sanitized_failure_wire_pair(exception)[1]
     if _routing_module._is_local_shutdown_exception(exception):
         return "router_restarting"
+    if _routing_module._is_audio_input_unsupported_error(exception, request_data):
+        return "invalid_prompt"
     if _routing_module._is_context_size_error(exception):
         # Codex keys its retry decision on `error.code`; these are its names.
         return "context_length_exceeded"
@@ -3075,6 +3080,8 @@ def _native_stream_error_message(
         original = str(exception).strip()
         if original:
             return original
+    if _routing_module._is_audio_input_unsupported_error(exception, request_data):
+        return _audio_input_module.REFUSAL_MESSAGE
     if _routing_module._is_upstream_model_unavailable_error(exception):
         return _routing_module._sanitized_upstream_route_failure_message(
             model, exception, request_data
@@ -4104,7 +4111,7 @@ def _remember_audio_input_refusal(
 ) -> None:
     if not _audio_input_module.has_audio(request_data):
         return
-    if not _routing_module._is_audio_input_unsupported_error(exception):
+    if not _routing_module._is_audio_input_unsupported_error(exception, request_data):
         return
     _routing_module._apply_current_selected_deployment_to_request(request_data)
     deployment_id = _responses_execution_module._failed_deployment_id(exception)

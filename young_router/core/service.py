@@ -7988,9 +7988,23 @@ class CoreStore:
         """
 
         if master_key_changed:
+            self._note_client_model_write("providers_models")
             self._schedule_service_reload_after_apply(replace_process=True)
             return
         self._schedule_reload_for_applied_domains(("providers_models",), runtime_document_before)
+
+    def _note_client_model_write(self, name: str) -> None:
+        if self._client_model_sync is None:
+            return
+        domain = self._domains.get(name)
+        path = getattr(domain, "settings_path" if name == "runtime" else "config_path", None)
+        disk_state = getattr(domain, "external_disk_state", None)
+        if isinstance(path, Path) and callable(disk_state):
+            try:
+                self._client_model_sync.note_local_write(path, is_current=lambda: disk_state().get("changed") is False)
+            except Exception as exc:
+                # Leave the next watcher check armed if verification failed.
+                _note(f"client model watcher could not verify the committed {name} document", trace=exc)
 
     def _schedule_reload_for_applied_domains(
         self,
@@ -8021,13 +8035,12 @@ class CoreStore:
             # carries: that rule compares document digests, which no
             # environment setting moves, so a runtime change applied together
             # with a provider edit used to get a rolling reload -- or nothing.
+            self._note_client_model_write("runtime")
+            if "providers_models" in applied:
+                self._note_client_model_write("providers_models")
             self._schedule_service_reload_after_apply(replace_process=True)
             return
         if "providers_models" not in applied:
-            if applied:
-                # Any other domain wrote a document the workers can simply
-                # reload.
-                self._schedule_service_reload_after_apply()
             return
         stager = self._service_handlers.get("stage_runtime_config")
         try:
@@ -8037,17 +8050,7 @@ class CoreStore:
             # the restart below reports the failure on the service's own row.
             staged = None
         fingerprint = staged.get("fingerprint") if isinstance(staged, Mapping) else None
-        if fingerprint is not None and self._client_model_sync is not None:
-            provider = self._domains.get("providers_models")
-            path = getattr(provider, "config_path", None)
-            disk_state = getattr(provider, "external_disk_state", None)
-            if isinstance(path, Path) and callable(disk_state):
-                try:
-                    self._client_model_sync.note_local_write(path, is_current=lambda: disk_state().get("changed") is False)
-                except Exception as exc:
-                    # A failed read must not suppress the watcher's next check
-                    # or turn a successful config commit into a failed delete.
-                    _note("client model watcher could not verify the committed provider document", trace=exc)
+        self._note_client_model_write("providers_models")
         if isinstance(staged, Mapping) and staged.get("requires_restart") is True:
             self._schedule_service_reload_after_apply(replace_process=True)
             return

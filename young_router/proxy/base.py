@@ -14,6 +14,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from urllib.parse import urlparse
 
 from .. import browser_identity as _browser_identity
@@ -212,29 +213,11 @@ _APP_EXIT_TERMINAL_GRACE_SECONDS = 2.0
 
 
 async def _await_open_stream_terminals(server: Any) -> None:
-    """Give an open stream the moment it needs to write the terminal of its turn.
+    """Let open ASGI tasks flush their terminal and final HTTP body frame."""
 
-    The response coroutine that owns a stream is not the thing being awaited
-    here: after its body ends it sits in Starlette's disconnect listener, which
-    never finishes while the client is still connected.  What matters is that
-    the streaming half runs once with the shutdown marker visible, so it takes
-    the marked branch that closes the turn as completed instead of falling
-    through to a bare socket close.  One scheduler turn is enough for that, and
-    the deadline only bounds the case where the loop is starved.
-    """
-
-    deadline = time.monotonic() + _APP_EXIT_TERMINAL_GRACE_SECONDS
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0)
-        try:
-            pending = [
-                task for task in list(server.server_state.tasks) if not task.done()
-            ]
-        except Exception:  # pragma: no cover - uvicorn internals differ
-            return
-        if not pending:
-            return
-        break
+    pending = [task for task in server.server_state.tasks if not task.done()]
+    if pending:
+        await asyncio.wait(pending, timeout=_APP_EXIT_TERMINAL_GRACE_SECONDS)
 
 
 async def _close_connections_after_terminals(server: Any) -> None:
@@ -844,6 +827,11 @@ _SANITIZED_UPSTREAM_ROUTE_FAILURE_LOCAL_ATTR = (
 _PROXY_SHUTTING_DOWN_MARKER_ATTR = "_young_router_proxy_shutting_down"
 _PROXY_SHUTDOWN_DEPTH_ATTR = "_young_router_shutdown_depth"
 _PROXY_SHUTDOWN_LOCK_ATTR = "_young_router_shutdown_lock"
+#: Per-event-loop wake-up for every open stream when this worker starts
+#: retiring.  Waiting streams park on this event instead of discovering the
+#: marker only when their next upstream read happens to fail, so each one can
+#: write its terminal and finish the HTTP body before the process exits.
+_PROXY_SHUTDOWN_EVENTS_ATTR = "_young_router_shutdown_events"
 _PROXY_SHUTDOWN_SERVER_CLASS: Any = None
 
 
@@ -882,6 +870,68 @@ def _proxy_shutdown_in_progress() -> bool:
     return int(getattr(owner, _PROXY_SHUTDOWN_DEPTH_ATTR, 0) or 0) > 0
 
 
+def _proxy_shutdown_events(owner: Any) -> "weakref.WeakKeyDictionary[Any, Any]":
+    """The shutdown wake-up events kept per running event loop."""
+
+    events = getattr(owner, _PROXY_SHUTDOWN_EVENTS_ATTR, None)
+    if not isinstance(events, weakref.WeakKeyDictionary):
+        events = weakref.WeakKeyDictionary()
+        try:
+            setattr(owner, _PROXY_SHUTDOWN_EVENTS_ATTR, events)
+        except Exception:
+            pass
+    return events
+
+
+def _proxy_shutdown_event() -> Optional[asyncio.Event]:
+    """An event set as soon as this worker begins tearing down.
+
+    A stream waiting on an upstream read has no natural reason to run while
+    the worker drains, so the marker alone does not reach it: it only notices
+    when the process cancels its task, by which point the HTTP body has
+    already been cut in the middle of the stream.  Every event loop keeps one
+    event on the uvicorn Server class (the same shared object the depth flag
+    lives on), and the streaming wait wakes on it to close its turn normally.
+    """
+
+    owner = _proxy_shutdown_owner()
+    if owner is None:  # pragma: no cover - the patch already requires uvicorn
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # pragma: no cover - only awaited from a stream task
+        return None
+    with _proxy_shutdown_lock(owner):
+        events = _proxy_shutdown_events(owner)
+        event = events.get(loop)
+        if event is None:
+            event = asyncio.Event()
+            try:
+                events[loop] = event
+            except Exception:
+                return event
+        if _proxy_shutdown_in_progress():
+            event.set()
+        return event
+
+
+def _wake_proxy_shutdown_events(owner: Any, *, set_event: bool) -> None:
+    try:
+        events = getattr(owner, _PROXY_SHUTDOWN_EVENTS_ATTR, None)
+        if not isinstance(events, weakref.WeakKeyDictionary):
+            return
+        for event in list(events.values()):
+            try:
+                if set_event:
+                    event.set()
+                else:
+                    event.clear()
+            except Exception:  # pragma: no cover - a loop that already closed
+                pass
+    except Exception:  # pragma: no cover - shutdown must not fail on wake-ups
+        pass
+
+
 def _begin_proxy_shutdown() -> None:
     owner = _proxy_shutdown_owner()
     if owner is None:  # pragma: no cover - the patch already requires uvicorn
@@ -892,6 +942,7 @@ def _begin_proxy_shutdown() -> None:
             setattr(owner, _PROXY_SHUTDOWN_DEPTH_ATTR, depth + 1)
         except Exception:
             pass
+        _wake_proxy_shutdown_events(owner, set_event=True)
 
 
 def _end_proxy_shutdown() -> None:
@@ -900,10 +951,13 @@ def _end_proxy_shutdown() -> None:
         return
     with _proxy_shutdown_lock(owner):
         depth = int(getattr(owner, _PROXY_SHUTDOWN_DEPTH_ATTR, 0) or 0)
+        next_depth = max(0, depth - 1)
         try:
-            setattr(owner, _PROXY_SHUTDOWN_DEPTH_ATTR, max(0, depth - 1))
+            setattr(owner, _PROXY_SHUTDOWN_DEPTH_ATTR, next_depth)
         except Exception:
             pass
+        if next_depth == 0:
+            _wake_proxy_shutdown_events(owner, set_event=False)
 
 
 def _mark_exception_as_local_shutdown(exception: Exception) -> None:

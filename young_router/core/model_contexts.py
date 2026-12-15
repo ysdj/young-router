@@ -642,6 +642,44 @@ def _candidate_ids(value: str) -> list[str]:
     return unique
 
 
+# Video-generation product families the bundled tables may not carry yet.
+# A station's model list can name a video model before LiteLLM's cost map or
+# the public catalogs learn it (``MAGI-2``, ``vidu-q4``, ``gemini-omni-1.2-flash``),
+# and asking its chat wires would report a working video route as unreachable.
+# Only family names whose products are video-only are listed; a chat model
+# that merely talks about video is not matched.
+_BUNDLED_VIDEO_GENERATION_NAME_RE = re.compile(
+    r"^(?:"
+    r"magi(?:[-_.:]|\d|$)"
+    r"|vidu-q\d+(?:[-_.:]|$)"
+    r"|gemini-omni(?:[-_.:]|$)"
+    r"|muse-(?:video|podcast)(?:[-_.:]|\d|$)"
+    r"|minimax-h3(?:[-_.:]|\d|$)"
+    r"|omni-(?:fast|v2v)(?:[-_.:]|$)"
+    r"|seedance(?:[-_.:]|\d|$)"
+    r"|kling(?:[-_.:]|\d|$)"
+    r"|grok-imagine-video(?:[-_.:]|\d|$)"
+    r"|wan\d+(?:\.\d+)?-video(?:[-_.:]|\d|$)"
+    r"|sora(?:[-_.:]|\d|$)"
+    r"|veo\d*(?:[-_.:]|\d|$)"
+    r"|hailuo(?:[-_.:]|\d|$)"
+    r"|cogvideo(?:[-_.:]|\d|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _name_states_video_generation(model_ids: Sequence[str] | str) -> bool:
+    """Whether one of these ids names a bundled video-generation family."""
+
+    names = [model_ids] if isinstance(model_ids, str) else list(model_ids)
+    for model_id in names:
+        for candidate in _candidate_ids(str(model_id)):
+            if _BUNDLED_VIDEO_GENERATION_NAME_RE.match(candidate):
+                return True
+    return False
+
+
 def _image_generator_keys(model_id: object) -> list[str]:
     """The identity forms one model id is remembered under.
 
@@ -1536,6 +1574,10 @@ class ModelContextRegistry:
         # windows above, for the same reason: no table carries a name that is
         # newer than the release this app bundles.
         self._image_generators: dict[str, bool] = {}
+        # Which model ids a probe measured as served by the Videos wire.  Kept
+        # beside the Images findings for the same reason: no table carries a
+        # name newer than the bundled release.
+        self._video_generators: dict[str, bool] = {}
         # Answers the provider-registry fallback already gave: a model id mapped
         # to its record, or to None when LiteLLM does not know it either.  Kept
         # in the same cache as the fetched profiles so a start that resolves the
@@ -1747,6 +1789,18 @@ class ModelContextRegistry:
             if isinstance(name, str) and isinstance(value, bool)
         }
 
+    def _load_video_generators(self, payload: Mapping[str, Any]) -> None:
+        """Restore which model ids a probe measured as video generators."""
+
+        section = payload.get("video_generators")
+        if not isinstance(section, Mapping):
+            return
+        self._video_generators = {
+            name: bool(value)
+            for name, value in section.items()
+            if isinstance(name, str) and isinstance(value, bool)
+        }
+
     def _cache_payload(self) -> dict[str, Any]:
         """Everything the private cache holds, written by one place.
 
@@ -1782,6 +1836,7 @@ class ModelContextRegistry:
             # What a probe measured, merged for the same reason the windows are:
             # the two domains open this file and only one of them ever probes.
             "image_generators": self._merged_image_generators(stored),
+            "video_generators": self._merged_video_generators(stored),
         }
 
     def _merged_stated_windows(self, payload: Mapping[str, Any]) -> dict[str, int]:
@@ -1833,6 +1888,20 @@ class ModelContextRegistry:
             if isinstance(name, str) and isinstance(value, bool)
         }
         merged.update(self._image_generators)
+        return merged
+
+    def _merged_video_generators(self, payload: Mapping[str, Any]) -> dict[str, bool]:
+        """This registry's video findings merged over the file's."""
+
+        stored = payload.get("video_generators")
+        if not isinstance(stored, Mapping):
+            return dict(self._video_generators)
+        merged = {
+            name: bool(value)
+            for name, value in stored.items()
+            if isinstance(name, str) and isinstance(value, bool)
+        }
+        merged.update(self._video_generators)
         return merged
 
     def _write_cache(self) -> None:
@@ -1917,6 +1986,7 @@ class ModelContextRegistry:
         # the file no longer states.
         self._stated = {}
         self._image_generators = {}
+        self._video_generators = {}
         self._stated_reasoning = {}
 
     def _sync_cache(self) -> None:
@@ -1946,6 +2016,7 @@ class ModelContextRegistry:
         self._load_stated_windows(payload)
         self._load_stated_reasoning(payload)
         self._load_image_generators(payload)
+        self._load_video_generators(payload)
         cached = payload.get("records")
         if not isinstance(cached, Mapping):
             return
@@ -2826,6 +2897,8 @@ class ModelContextRegistry:
         self._sync_cache()
         if _litellm_states_video_generation(model_ids):
             return True
+        if _name_states_video_generation(model_ids):
+            return True
         ids = [model_ids] if isinstance(model_ids, str) else list(model_ids)
         candidates = [
             candidate
@@ -2838,7 +2911,7 @@ class ModelContextRegistry:
             record = self._records.get(key)
             if isinstance(record, Mapping) and record.get("generates_video") is True:
                 return True
-        return False
+        return self._remembered_video_generator(ids)
 
     def is_remembered_image_generator(self, model_ids: Sequence[str]) -> bool:
         """Whether a probe already established that one of these ids is a generator.
@@ -2880,6 +2953,35 @@ class ModelContextRegistry:
         if all(self._image_generators.get(name) is value for name, value in recorded.items()):
             return
         self._image_generators.update(recorded)
+        self._write_cache()
+
+    def is_remembered_video_generator(self, model_ids: Sequence[str]) -> bool:
+        """Whether a probe already established that one of these ids is video."""
+
+        self._sync_cache()
+        return self._remembered_video_generator(model_ids)
+
+    def _remembered_video_generator(self, model_ids: Sequence[str]) -> bool:
+        for model_id in model_ids:
+            for key in _image_generator_keys(model_id):
+                if self._video_generators.get(key) is True:
+                    return True
+        return False
+
+    def remember_video_generator(self, model_ids: Sequence[str], *, generator: bool = True) -> None:
+        """Record that a probe found these ids served (or not) by the Videos wire."""
+
+        recorded = {
+            key: bool(generator)
+            for model_id in model_ids
+            for key in _image_generator_keys(model_id)
+        }
+        if not recorded:
+            return
+        self._sync_cache()
+        if all(self._video_generators.get(name) is value for name, value in recorded.items()):
+            return
+        self._video_generators.update(recorded)
         self._write_cache()
 
     def image_metadata_for_model_ids(

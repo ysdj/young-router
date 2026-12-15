@@ -5,6 +5,7 @@ from hook_test_utils import *
 from young_router import runtime_store
 
 import asyncio
+from unittest import mock
 
 
 class ChatStreamRetirementTests(HookTestCase):
@@ -46,6 +47,143 @@ class ChatStreamRetirementTests(HookTestCase):
 
     def restart_stop(self, chunk: dict) -> dict:
         return ((chunk or {}).get("error") or {}) if isinstance(chunk, dict) else {}
+
+    async def test_a_retiring_worker_ends_an_open_stream_without_cancelling_it(
+        self,
+    ) -> None:
+        """The stream closes itself when the worker starts retiring.
+
+        The client only ever saw a truncated body when the worker's drain
+        ended in ``task.cancel()``: a cancellation unwinds through the ASGI
+        task group, which re-cancels the cleanup awaits before Starlette can
+        write the final body frame.  The shutdown wake-up lets the stream end
+        from its own wait while its task is not being cancelled, so the
+        retryable stop is written and the HTTP body closes normally.
+        """
+        hooks, _proxy_server = load_hook_module()
+        hook = hooks.YoungRouterHook()
+
+        async def upstream_stream():
+            yield self.chunk("partial answer")
+            await asyncio.Event().wait()
+
+        async def collect() -> list[dict]:
+            return [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hook.async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=None,
+                    response=upstream_stream(),
+                    request_data=self.chat_request(),
+                )
+            ]
+
+        task = asyncio.create_task(collect())
+        await asyncio.sleep(0.05)
+        hooks._begin_proxy_shutdown()
+        try:
+            chunks = await asyncio.wait_for(task, timeout=2.0)
+        finally:
+            hooks._end_proxy_shutdown()
+
+        self.assertFalse(task.cancelled())
+        self.assertIn(
+            "partial answer",
+            json.dumps(chunks[0], ensure_ascii=False),
+        )
+        stop = self.restart_stop(chunks[-1])
+        self.assertEqual(stop.get("code"), "router_restarting")
+
+    async def test_a_retiring_worker_closes_the_responses_http_body_cleanly(self) -> None:
+        """The response ends with its final ASGI body frame, not a cut socket.
+
+        A truncated chunked body is what Codex reports as ``error decoding
+        response body`` even after the terminal SSE event was written.  The
+        wrapper below models LiteLLM's streaming generator, whose cleanup
+        waits are re-cancelled by the ASGI task group when a task is cancelled;
+        a retiring worker must therefore end the stream while the task is
+        still running normally.
+        """
+        from starlette.responses import StreamingResponse
+
+        hooks, _proxy_server = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        started = asyncio.Event()
+        request = {
+            "model": "default-chat", "input": "continue", "stream": True,
+            "proxy_server_request": {"path": "/v1/responses"},
+        }
+
+        async def upstream_stream():
+            yield {"type": "response.created", "response": {"id": "resp-retiring"}}
+            await asyncio.Event().wait()
+
+        sent: list[dict] = []
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+            if b"response.created" in message.get("body", b""):
+                started.set()
+
+        async def receive() -> dict:
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
+
+        async def guarded_stream():
+            async for chunk in hook.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=None,
+                response=upstream_stream(),
+                request_data=request,
+            ):
+                yield chunk
+
+        async def body():
+            stream = guarded_stream()
+            try:
+                async for chunk in stream:
+                    yield (
+                        json.dumps(
+                            jsonable_stream_chunk(chunk),
+                            ensure_ascii=False,
+                        )
+                        + "\n\n"
+                    ).encode("utf-8")
+            except (asyncio.CancelledError, GeneratorExit):
+                await asyncio.sleep(0)  # LiteLLM's cleanup awaits
+                raise
+            finally:
+                await asyncio.sleep(0)  # LiteLLM's finalizer waits
+
+        response = StreamingResponse(body(), media_type="text/event-stream")
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [],
+        }
+        with mock.patch.dict("os.environ", {"YOUNG_ROUTER_STREAM_KEEPALIVE_INTERVAL_SECONDS": "0"}):
+            task = asyncio.create_task(response(scope, receive, send))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+                hooks._begin_proxy_shutdown()
+                await asyncio.wait_for(task, timeout=2.0)
+            finally:
+                hooks._end_proxy_shutdown()
+                if not task.done():
+                    task.cancel()
+
+        payload = b"".join(
+            message.get("body", b"")
+            for message in sent
+            if message.get("type") == "http.response.body"
+        )
+        self.assertIn(b"router_restarting", payload)
+        self.assertIn(b"response.failed", payload)
+        self.assertEqual(
+            sent[-1],
+            {"type": "http.response.body", "body": b"", "more_body": False},
+        )
 
     async def test_a_retiring_worker_closes_a_silent_turn_with_the_restart_stop(
         self,

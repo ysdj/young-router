@@ -9764,6 +9764,11 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   // would all describe a number nothing reads.  Core states the modality, so
   // the pane asks rather than inferring it from the name.
   const servesImages = booleanValue(model.serves_images);
+  // The sibling modality Core states: a video route holds no conversation
+  // either, so it has no context row and its probe has one button that asks
+  // the Videos wire whether it answers.
+  const servesVideo = booleanValue(model.serves_video);
+  const servesGeneration = servesImages || servesVideo;
   // What the route's own upstream states for it, read from the last catalog
   // read Core made.  Absent means this upstream published no window — not that
   // the number is zero — so the row is drawn only when there is one.
@@ -9868,6 +9873,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
   const contextProbeTokens = customWindow ?? upstreamContextWindow ?? 0;
   const probeNotes: Partial<Record<ProbeKind, string>> = {
     ...(servesImages ? { reachability: translate("providers.probeImagesHint") } : {}),
+    ...(servesVideo ? { reachability: translate("providers.probeVideoHint") } : {}),
     ...(degradationIncluded
       ? {
         identity: translate(
@@ -9877,7 +9883,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
         ),
       }
       : {}),
-    ...(servesImages ? {} : {
+    ...(servesGeneration ? {} : {
       context: contextProbeTokens > 0
         ? translate("providers.contextCeilingHint", {
           tokens: publicModelTokensText(contextProbeTokens, translate),
@@ -9985,7 +9991,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
     <View style={styles.modelBreadcrumb}><NativeButton title={providerLabel} link disabled={busy} onPress={onProviderClick} style={styles.breadcrumbProvider} /><Text style={styles.breadcrumbSeparator}>&gt;</Text><Text numberOfLines={1} style={styles.inspectorHeading}>{displayLabel(upstreamName, translate("common.notAvailable"))}</Text></View>
     <View style={styles.inspectorDivider} />
     <View style={styles.inspectorBody}>
-      <View style={styles.inspectorEnabledRow}><View style={styles.inspectorEnableControl}><NativeCheckbox label={translate("common.enable")} value={booleanValue(model.model_enabled, booleanValue(model.enabled, true))} disabled={busy || !providerEnabled} onValueChange={(model_enabled) => dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { model_enabled } })} /></View><ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={probeNotes} disabled={busy && !probing} onProbe={probeKind} translate={translate} />{probePresentation.compactSentence ? <Pressable style={styles.inspectorProbeFinding} onPress={openProbeDetails} accessibilityRole="link" accessibilityLabel={probePresentation.compactSentence}><TooltipText numberOfLines={1} ellipsizeMode="tail" tooltip={probePresentation.tooltip} style={styles.inspectorProbeFindingText}>{probePresentation.compactSentence}</TooltipText></Pressable> : null}</View>
+      <View style={styles.inspectorEnabledRow}><View style={styles.inspectorEnableControl}><NativeCheckbox label={translate("common.enable")} value={booleanValue(model.model_enabled, booleanValue(model.enabled, true))} disabled={busy || !providerEnabled} onValueChange={(model_enabled) => dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { model_enabled } })} /></View>{servesGeneration ? <ActionButton title={probeTitle} titleWidth="tight" busy={probing} disabled={busy && !probing} accessibilityLabel={`${probeTitle} · ${servesVideo ? translate("providers.probeVideoHint") : translate("providers.probeImagesHint")}`} onPress={() => probeKind("reachability")} /> : <ProbeMenuButton native={native} title={probeTitle} busy={probing} notes={probeNotes} disabled={busy && !probing} onProbe={probeKind} translate={translate} />}{probePresentation.compactSentence ? <Pressable style={styles.inspectorProbeFinding} onPress={openProbeDetails} accessibilityRole="link" accessibilityLabel={probePresentation.compactSentence}><TooltipText numberOfLines={1} ellipsizeMode="tail" tooltip={probePresentation.tooltip} style={styles.inspectorProbeFindingText}>{probePresentation.compactSentence}</TooltipText></Pressable> : null}</View>
       {/* The row's switch is disabled when its provider is off, so the reason
           has to be stated in words: a greyed 启用 box under a stopped provider
           otherwise reads as the app refusing the setting for no stated cause.
@@ -10003,7 +10009,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
           written by the public-model pane that 设置 opens, and a route that
           carried a window of its own would make the group's number depend on
           which route happened to answer. */}
-      {publicModelName && !servesImages ? <View style={styles.formRow}>
+      {publicModelName && !servesGeneration ? <View style={styles.formRow}>
         {/* One row of the pane's own grid: the label, then the value as the
             control with 设置 and the help mark beside it — the shape every
             neighbouring row already has.  The value is one number, not the
@@ -10271,7 +10277,7 @@ function ProtocolPicker({ providerId, model, busy, translate, dispatch }: { prov
     // Two different reasons one route has a single surface, so two sentences:
     // a worker on this machine mounts one wire, while a generator answers
     // Images because that is what it does.
-    const fixedHint = translate(onlySurface === "openai/images" ? "providers.protocolSurfaceImagesHint" : "providers.protocolSurfaceFixedHint", { surface: surfaceLabel });
+    const fixedHint = translate(onlySurface === "openai/images" ? "providers.protocolSurfaceImagesHint" : onlySurface === "openai/videos" ? "providers.protocolSurfaceVideoHint" : "providers.protocolSurfaceFixedHint", { surface: surfaceLabel });
     return <View style={styles.protocolSettings}>
       <View style={[styles.formRow, compactStyles.formRow]}>
         <Text style={styles.modelInspectorLabel}>{translate("providers.protocolSurfaceFixed")}</Text>
@@ -18380,6 +18386,7 @@ function probeSurfaceLabel(surface: string, translate: Translate): string {
   // the endpoint it really uses.  Naming it lets the finding read as one
   // surface answering instead of three protocols failing.
   if (surface === "openai/images") return translate("providers.images");
+  if (surface === "openai/videos") return translate("providers.videos");
   return translate("providers.probeNotRun");
 }
 

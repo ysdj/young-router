@@ -1271,12 +1271,17 @@ class ProvidersModelsDomain:
                             model,
                             provider,
                             serves_images=self._serves_images(model),
+                            serves_video=self._serves_video(model),
                         ),
                         # Whether this route only generates images.  The pane
                         # draws no 公开上下文 row for one: a generator holds no
                         # conversation, so a window is not a fact about it and
                         # there is nothing for the field to state.
                         "serves_images": self._serves_images(model),
+                        # Whether this route only generates video.  The pane
+                        # uses it to offer a single 探测 button that runs
+                        # 连通性 alone and to drop the 公开上下文 row too.
+                        "serves_video": self._serves_video(model),
                         "supports_responses_image_generation_tool": bool(model.get("supports_responses_image_generation_tool")),
                         "supports_responses_image_generation_tool_present": bool(model.get("supports_responses_image_generation_tool_present")),
                         "image_model_metadata": copy.deepcopy(image_model_metadata) if isinstance(image_model_metadata, Mapping) else None,
@@ -2699,6 +2704,22 @@ class ProvidersModelsDomain:
                 "n": 1,
                 "size": "1024x1024",
             }
+        elif surface == cls._VIDEO_PROBE_SURFACE:
+            # The Videos wire has no dry run either: the cheapest honest
+            # question is one short clip.  A route that queues it is a route
+            # whose name, key, address and channel all work.  The endpoint is
+            # `/v1/videos` (the OpenAI Videos API LiteLLM mounts).  The first
+            # question states only the prompt: stations disagree on resolution
+            # tiers, durations, and which families demand a reference asset, so
+            # each model's own defaults are the widest accepted body.  A family
+            # that refuses it names the missing parameter and the retry adds
+            # exactly that field.
+            endpoint = f"{root}/v1/videos" if isinstance(root, str) and root else ""
+            headers["Authorization"] = f"Bearer {credential}"
+            payload = {
+                "model": model_name,
+                "prompt": "A grey square on a white background.",
+            }
         else:
             responses_root = (
                 api_base_for_surface(root, surface) if isinstance(root, str) and root else ""
@@ -2749,7 +2770,7 @@ class ProvidersModelsDomain:
                 "Content-Type": "application/json",
                 **({"anthropic-version": "2023-06-01"} if surface == "anthropic" else {}),
             },
-            "body": payload,
+            "body": copy.deepcopy(payload),
         }
 
         def result(available: bool, status: str) -> dict[str, Any]:
@@ -2776,15 +2797,22 @@ class ProvidersModelsDomain:
         # status and the envelope -- the picture itself is never held, so an
         # answer longer than that chunk is expected here rather than an error.
         image_surface = surface == cls._IMAGE_PROBE_SURFACE
+        video_surface = surface == cls._VIDEO_PROBE_SURFACE
         image_via_chat = bool(image_via_chat) and surface == "openai/chat"
         body_limit = (
             cls._IMAGE_PROBE_READ_BYTES + 1
             if image_surface
+            else cls._VIDEO_PROBE_READ_BYTES + 1
+            if video_surface
             else cls._IMAGE_CHAT_PROBE_READ_BYTES + 1
             if image_via_chat
             else cls._MAX_MODEL_PROBE_BYTES + 1
         )
-        for attempt in range(cls._MODEL_PROBE_ATTEMPTS):
+        status: int | None = None
+        body = b""
+        video_retries = 0
+        attempt = 0
+        while attempt < cls._MODEL_PROBE_ATTEMPTS:
             try:
                 with isolated_http_opener().open(
                     request,
@@ -2796,13 +2824,41 @@ class ProvidersModelsDomain:
                     body = response.read(body_limit)
                 break
             except urllib.error.HTTPError as exc:
+                # Video families name the parameter their defaults will not
+                # supply: wan's per-second billing wants a duration, vidu wants
+                # a reference image and aspect ratio, omni-v2v a reference
+                # video.  Add exactly the field the refusal names and ask once
+                # more; every other family answered the plain prompt.
+                retry_fields = (
+                    cls._video_probe_retry_fields(exc)
+                    if video_surface and video_retries < 2
+                    else None
+                )
+                if retry_fields:
+                    additions = {
+                        key: value
+                        for key, value in retry_fields.items()
+                        if key not in payload
+                    }
+                    if additions:
+                        video_retries += 1
+                        payload = {**payload, **additions}
+                        original_request["body"] = copy.deepcopy(payload)
+                        request = urllib.request.Request(
+                            endpoint,
+                            data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        continue
                 return result(False, cls._probe_status_for_http_error(exc, account_backed=account_backed))
             except Exception as exc:
                 failure = cls._probe_failure_status(exc)
-                if attempt + 1 >= cls._MODEL_PROBE_ATTEMPTS or not cls._probe_transport_retryable(exc):
+                attempt += 1
+                if attempt >= cls._MODEL_PROBE_ATTEMPTS or not cls._probe_transport_retryable(exc):
                     return result(False, failure)
                 time.sleep(cls._MODEL_PROBE_RETRY_DELAY_SECONDS)
-        oversized = len(body) > body_limit - 1 and not image_surface and not image_via_chat
+        oversized = len(body) > body_limit - 1 and not image_surface and not video_surface and not image_via_chat
         if not isinstance(status, int) or not 200 <= status < 300 or oversized:
             return result(False, "http_error")
         if account_backed:
@@ -2822,6 +2878,27 @@ class ProvidersModelsDomain:
             if '"error"' in head[:512]:
                 return result(False, "invalid_response")
             usable = '"data"' in head or '"b64_json"' in head or '"url"' in head
+            return result(usable, "ok" if usable else "invalid_response")
+        if surface == cls._VIDEO_PROBE_SURFACE:
+            # A Videos answer is a queued task envelope: an id, a status, and
+            # the model that accepted it.  A relay that refuses the model
+            # answers an error envelope or a non-2xx status and is reported as
+            # such; a task envelope is the route accepting the job.
+            head = body.decode("utf-8", "replace")
+            if '"error"' in head[:512]:
+                return result(False, "invalid_response")
+            try:
+                decoded = json.loads(head)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, Mapping):
+                usable = bool(decoded.get("id") or decoded.get("task_id")) and (
+                    str(decoded.get("object", "")).strip() == "video"
+                    or "status" in decoded
+                    or "task_id" in decoded
+                )
+                return result(usable, "ok" if usable else "invalid_response")
+            usable = '"id"' in head or '"task_id"' in head
             return result(usable, "ok" if usable else "invalid_response")
         if image_via_chat:
             # The picture itself is the payload; the envelope every chat
@@ -3558,6 +3635,64 @@ class ProvidersModelsDomain:
         )
 
     @staticmethod
+    def _video_probe_retry_fields(error: urllib.error.HTTPError) -> dict[str, Any] | None:
+        """The fields a rejected video probe's refusal asks the request to add.
+
+        Stations validate the body before queuing: wan's per-second billing
+        answers ``video_tariff_unavailable`` with "duration is required", while
+        vidu and omni-v2v answer ``video_reference_required`` and name the
+        missing reference parameter.  Only those explicit refusals earn a
+        retry; a generic 400 is reported as it stands.
+        """
+
+        if error.code not in {400, 422}:
+            return None
+        try:
+            body = error.read(ProvidersModelsDomain._MAX_MODEL_PROBE_BYTES + 1)
+        except Exception:
+            return None
+        if not body:
+            return None
+        try:
+            decoded = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(decoded, Mapping):
+            return None
+        candidates = [decoded]
+        nested = decoded.get("error")
+        if isinstance(nested, Mapping):
+            candidates.append(nested)
+        for candidate in candidates:
+            code = str(candidate.get("code", "")).strip()
+            error_type = str(candidate.get("type", "")).strip()
+            param = str(candidate.get("param", "")).strip()
+            message = str(candidate.get("message", "")).strip().casefold()
+            tokens = {code, error_type}
+            if "video_reference_required" in tokens or param in {
+                "reference_image_urls",
+                "reference_videos",
+            }:
+                if param == "reference_videos" or "参考视频" in message or "reference video" in message:
+                    return {
+                        "aspect_ratio": ProvidersModelsDomain._VIDEO_PROBE_ASPECT_RATIO,
+                        "reference_videos": [
+                            ProvidersModelsDomain._VIDEO_PROBE_REFERENCE_VIDEO_URL
+                        ],
+                    }
+                return {
+                    "aspect_ratio": ProvidersModelsDomain._VIDEO_PROBE_ASPECT_RATIO,
+                    "reference_image_urls": [
+                        ProvidersModelsDomain._VIDEO_PROBE_REFERENCE_URL
+                    ],
+                }
+            if "duration is required" in message or "video_tariff_unavailable" in tokens:
+                return {
+                    "duration": ProvidersModelsDomain._VIDEO_PROBE_DURATION_SECONDS
+                }
+        return None
+
+    @staticmethod
     def _probe_body_names_missing_model(error: urllib.error.HTTPError) -> bool:
         """Whether a rejected probe said the model is not served here."""
 
@@ -3694,6 +3829,10 @@ class ProvidersModelsDomain:
         if self._serves_images(model):
             result["status"] = "skipped"
             result["detail"] = "An image route holds no conversation to size"
+            return result
+        if self._serves_video(model):
+            result["status"] = "skipped"
+            result["detail"] = "A video route holds no conversation to size"
             return result
         if not wire_name:
             result["status"] = "invalid_config"
@@ -3863,6 +4002,14 @@ class ProvidersModelsDomain:
                 "protocol": "",
                 "surface": "",
                 "reason": "images",
+            }
+        if self._serves_video(model):
+            return {
+                "includes_degradation": False,
+                "target": None,
+                "protocol": "",
+                "surface": "",
+                "reason": "videos",
             }
         protocol = modelprint_adapter.protocol_for(wire_name, public_name)
         surface = self._degradation_requirements(protocol)
@@ -4345,6 +4492,23 @@ class ProvidersModelsDomain:
     #: only images is measured on the endpoint it actually serves instead of
     #: being reported as unreachable on three endpoints it refuses by design.
     _IMAGE_PROBE_SURFACE = "openai/images"
+    #: The OpenAI Videos wire.  It is the sibling of the Images surface above:
+    #: a route that generates video answers its Videos endpoint and refuses the
+    #: chat wires, so a probe must ask it at ``/v1/videos`` instead of reporting
+    #: three failed protocols on a route that works.  Like Images it is never a
+    #: protocol choice, so it is not one of ``_PROBE_SURFACES``.
+    _VIDEO_PROBE_SURFACE = "openai/videos"
+    #: How much of a Videos answer is read.  A queued task is a small JSON
+    #: envelope; the ceiling still bounds an answer that streams a whole video.
+    _VIDEO_PROBE_READ_BYTES = 16 * 1024
+    #: The smallest duration every video family accepts in a text-to-video
+    #: probe.  One second is refused by families whose minimum is four or five.
+    _VIDEO_PROBE_DURATION_SECONDS = 5
+    #: A family that requires a reference asset states the aspect ratio too;
+    #: the probe's retry supplies both only after the upstream asks for them.
+    _VIDEO_PROBE_ASPECT_RATIO = "16:9"
+    _VIDEO_PROBE_REFERENCE_URL = "https://example.com/probe.png"
+    _VIDEO_PROBE_REFERENCE_VIDEO_URL = "https://example.com/probe.mp4"
     #: How much of an Images answer is read.  Enough for the envelope every
     #: implementation sends first (``"data":[{"b64_json":"...`` or a URL),
     #: and far short of the picture beside it.
@@ -4483,6 +4647,7 @@ class ProvidersModelsDomain:
         provider: Mapping[str, Any] | None = None,
         *,
         serves_images: bool | None = None,
+        serves_video: bool | None = None,
     ) -> list[str]:
         """Choose the surfaces a probe may test.
 
@@ -4522,6 +4687,10 @@ class ProvidersModelsDomain:
             serves_images = cls._route_generates_images(model)
         if serves_images:
             return [cls._IMAGE_PROBE_SURFACE]
+        if serves_video is None:
+            serves_video = cls._route_generates_video(model)
+        if serves_video:
+            return [cls._VIDEO_PROBE_SURFACE]
         return list(cls._PROBE_SURFACES)
 
     def _serves_images(self, model: Mapping[str, Any]) -> bool:
@@ -4547,9 +4716,61 @@ class ProvidersModelsDomain:
                 return True
             if not public_name:
                 return False
-            from ..model_catalog import route_serves_only_generation
+            from ..model_catalog import route_serves_only_images
 
-            return route_serves_only_generation(public_name, registry=registry)
+            return route_serves_only_images(public_name, registry=registry)
+        except Exception:
+            return False
+
+    def _serves_video(self, model: Mapping[str, Any]) -> bool:
+        """Whether this route generates video and answers no text turn.
+
+        The sibling of ``_serves_images``: a video generator refuses the chat
+        wires the same way an image generator does, so its probe asks the
+        Videos wire instead.  A route that generates *both* images and video
+        is classified as image (the first answer above), matching the pane's
+        single ``serves_images`` flag.  The classmethod's cost-map answer is
+        tried first, then the registry's stated modality and a remembered
+        probe finding.
+        """
+
+        if self._route_generates_video(model):
+            return True
+        wire_name = self._wire_model_name(model)
+        public_name = str(model.get("model_name", "")).strip()
+        try:
+            registry = self._context_registry()
+            if wire_name and registry.states_video_generation([wire_name]):
+                return True
+            if not public_name:
+                return False
+            route_ids = registry.route_model_ids(public_name) or [public_name]
+            return registry.states_video_generation(route_ids)
+        except Exception:
+            return False
+
+    @classmethod
+    def _route_generates_video(cls, model: Mapping[str, Any]) -> bool:
+        """Whether this route's model generates video and answers no text turn.
+
+        Read from LiteLLM's cost map exactly as ``_route_generates_images``:
+        ``grok-imagine-video-1.5`` is ``video_generation`` there, and a next
+        version of a listed family resolves through the same family fold.
+        """
+
+        wire_name = cls._wire_model_name(model)
+        if not wire_name:
+            return False
+        try:
+            from ...core.model_contexts import (
+                _name_states_video_generation,
+                litellm_mode,
+            )
+
+            return (
+                litellm_mode(wire_name) == "video_generation"
+                or _name_states_video_generation(wire_name)
+            )
         except Exception:
             return False
 
@@ -4686,8 +4907,14 @@ class ProvidersModelsDomain:
             _key_name, credential = self._model_credential(provider, model)
             api_base = api_base or self._plain_credential_api_base(provider)
         model_name = self._wire_model_name(model)
+        serves_images = self._serves_images(model)
+        serves_video = (not serves_images) and self._serves_video(model)
         surfaces = self._probe_surfaces(
-            api_base, model, provider, serves_images=self._serves_images(model)
+            api_base,
+            model,
+            provider,
+            serves_images=serves_images,
+            serves_video=serves_video,
         )
         # The speed check runs when the press asked for it, and only then.  It
         # used to run for a route whose name said "flash", which made the rate a
@@ -4707,7 +4934,9 @@ class ProvidersModelsDomain:
         speed_requested = "speed" in layers
         speed_protocol = (
             self._speed_test_protocol(model)
-            if speed_requested and self._IMAGE_PROBE_SURFACE not in surfaces
+            if speed_requested
+            and self._IMAGE_PROBE_SURFACE not in surfaces
+            and self._VIDEO_PROBE_SURFACE not in surfaces
             else ""
         )
         speed_test: dict[str, Any] | None = None
@@ -4748,6 +4977,7 @@ class ProvidersModelsDomain:
         # on its conversation wire, and that is the one case where a second
         # question is worth spending.
         planned_images_only = surfaces == [self._IMAGE_PROBE_SURFACE]
+        planned_video_only = surfaces == [self._VIDEO_PROBE_SURFACE]
         surface_results = run_surfaces(surfaces) if matrix_requested else {}
         if self._probe_superseded(stop_check):
             # Another press owns this route now.  Stop before the layers that
@@ -4826,9 +5056,15 @@ class ProvidersModelsDomain:
                 surface_results = {**surface_results, **conversation_result}
                 surfaces = [*surfaces, conversation_surface]
         answered_images: bool | None = None
+        answered_video: bool | None = None
+        if self._VIDEO_PROBE_SURFACE in surface_results:
+            answered_video = (
+                surface_results[self._VIDEO_PROBE_SURFACE].get("available") is True
+            )
         if (
             matrix_requested
             and self._IMAGE_PROBE_SURFACE not in surface_results
+            and self._VIDEO_PROBE_SURFACE not in surface_results
             and surfaces
             and all(
                 str(result.get("status", "")) != "ok"
@@ -4861,6 +5097,18 @@ class ProvidersModelsDomain:
                 # the one statement that settles the other direction: a chat
                 # route that also refuses the Images wire.
                 answered_images = False
+                # The Videos wire is the sibling generator surface.  Asking it
+                # here keeps a video model that no table knows yet from being
+                # reported as a route with no usable surface.
+                video_result = run_surfaces([self._VIDEO_PROBE_SURFACE])
+                surface_results = {**image_result, **video_result}
+                if video_result[self._VIDEO_PROBE_SURFACE].get("available") is True:
+                    surfaces = [self._VIDEO_PROBE_SURFACE]
+                    answered_video = True
+                elif str(
+                    video_result[self._VIDEO_PROBE_SURFACE].get("status", "")
+                ) in {"http_error", "unsupported", "invalid_response", "egress_blocked"}:
+                    answered_video = False
         elif self._IMAGE_PROBE_SURFACE in surface_results and not conversation_probed:
             answered_images = (
                 surface_results[self._IMAGE_PROBE_SURFACE].get("available") is True
@@ -4874,6 +5122,13 @@ class ProvidersModelsDomain:
             try:
                 self._context_registry().remember_image_generator(
                     [model_name], generator=answered_images
+                )
+            except Exception:
+                pass
+        if answered_video is not None:
+            try:
+                self._context_registry().remember_video_generator(
+                    [model_name], generator=answered_video
                 )
             except Exception:
                 pass
@@ -4895,8 +5150,13 @@ class ProvidersModelsDomain:
         image_surfaces = [
             surface for surface in surfaces if surface == self._IMAGE_PROBE_SURFACE
         ]
+        video_surfaces = [
+            surface for surface in surfaces if surface == self._VIDEO_PROBE_SURFACE
+        ]
         if image_surfaces:
             priority = image_surfaces
+        elif video_surfaces:
+            priority = video_surfaces
         else:
             priority = [
                 surface
@@ -4931,7 +5191,12 @@ class ProvidersModelsDomain:
         # route measured on it never produces a protocol recommendation: there
         # is no other surface to move it to, and reporting one would make the
         # pane offer a write that changes nothing.
-        image_only_route = planned_images_only or priority == [self._IMAGE_PROBE_SURFACE]
+        image_only_route = (
+            planned_images_only
+            or planned_video_only
+            or priority == [self._IMAGE_PROBE_SURFACE]
+            or priority == [self._VIDEO_PROBE_SURFACE]
+        )
         recommended = (
             None
             if image_only_route or recommendation_blocked

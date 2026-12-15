@@ -8,6 +8,7 @@ from litellm.responses.streaming_iterator import (
 )
 
 from . import context_window as _context_window_module
+from . import audio_input as _audio_input_module
 from . import image_generation as _image_generation_module
 from . import responses_output as _responses_output_module
 from . import image_inputs as _image_inputs_module
@@ -1587,6 +1588,14 @@ def _wrap_generic_function_for_deployment_failover(
             if updated_kwargs is not None:
                 kwargs = updated_kwargs
         async def surface_adapted_original_function(**call_kwargs: Any) -> Any:
+            # Decide before tool-result images become synthetic user messages:
+            # they must never make a current audio preview look historical.
+            history = None
+            if (
+                _audio_input_module.has_audio(call_kwargs)
+                and _codex_contract_module._is_codex_responses_request(outer_request_kwargs or call_kwargs)
+            ):
+                history = _audio_input_module.without_historical_tool_audio(call_kwargs)
             dispatch_kwargs = _routing_module._surface_adapted_dispatch_kwargs(
                 call_kwargs
             )
@@ -1604,6 +1613,30 @@ def _wrap_generic_function_for_deployment_failover(
                     return await response
                 return response
 
+            async def call_with_audio_compat(**payload: Any) -> Any:
+                if history is None or not _audio_input_module.has_audio(payload):
+                    return await call_deployment(**payload)
+                deployment_id = _routing_module._deployment_id_from_request(call_kwargs)
+                if deployment_id and deployment_id in _audio_input_module.blocked_deployments(call_kwargs):
+                    adapted = _audio_input_module.without_historical_tool_audio(payload)
+                    if adapted is not None:
+                        return await call_deployment(**adapted)
+                try:
+                    return await call_deployment(**payload)
+                except Exception as exc:
+                    if not _routing_module._is_audio_input_unsupported_error(exc, payload):
+                        raise
+                    adapted = _audio_input_module.without_historical_tool_audio(payload)
+                    if adapted is None:
+                        raise
+                    if deployment_id:
+                        _audio_input_module.remember_refusal(deployment_id)
+                    _trace_module._request_route_trace(
+                        "responses_historical_tool_audio_retry", call_kwargs,
+                        exception=_routing_module._trace_exception(exc),
+                    )
+                return await call_deployment(**adapted)
+
             # Every call this deployment receives funnels through here -- the
             # plain dispatch, the client-tool adapter and the Chat bridge -- so
             # this is where a wire that refuses a replay for missing its own
@@ -1614,7 +1647,7 @@ def _wrap_generic_function_for_deployment_failover(
             # history.
             return await _reasoning_replay_module.call_with_replay_repair(
                 lambda: _codex_contract_module._call_with_tool_choice_compat(
-                    call_deployment, dispatch_kwargs
+                    call_with_audio_compat, dispatch_kwargs
                 ),
                 dispatch_kwargs,
             )

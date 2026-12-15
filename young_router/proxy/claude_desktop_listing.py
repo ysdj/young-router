@@ -158,6 +158,17 @@ def is_claude_listing_client(headers: Mapping[str, str]) -> bool:
     return is_claude_desktop_client(headers) or is_claude_code_client(headers)
 
 
+def _generation_filter_enabled() -> bool:
+    """Whether the runtime switch hides generators from agent model lists."""
+
+    try:
+        from ..model_list_filter import agent_model_list_filter_enabled
+
+        return agent_model_list_filter_enabled()
+    except Exception:
+        return True
+
+
 def _route_is_generation(name: str) -> bool:
     """Whether the public route serves image or video generation and nothing else.
 
@@ -491,6 +502,7 @@ def desktop_model_rows(
 
     window_for = public_window or _public_context_window
     names = display_names if isinstance(display_names, Mapping) else {}
+    hide_generators = _generation_filter_enabled()
     rows: list[dict[str, object]] = []
     for row in response.get("data") or []:
         if not isinstance(row, Mapping):
@@ -498,7 +510,7 @@ def desktop_model_rows(
         public_id = row.get("id")
         if not isinstance(public_id, str) or not public_id.strip():
             continue
-        if _listing_row_serves_generation(row):
+        if hide_generators and _listing_row_serves_generation(row):
             continue
         if desktop_keeps_model_id(public_id):
             rows.append(
@@ -581,9 +593,12 @@ def claude_code_model_selector_payload(
 
     models: list[dict[str, object]] = []
     raw_rows = listing.get("data")
+    hide_generators = _generation_filter_enabled()
     if isinstance(raw_rows, list):
         for row in raw_rows:
-            if not isinstance(row, Mapping) or _listing_row_serves_generation(row):
+            if not isinstance(row, Mapping) or (
+                hide_generators and _listing_row_serves_generation(row)
+            ):
                 continue
             model_id = row.get("id")
             if not isinstance(model_id, str) or not model_id.strip():
@@ -637,7 +652,7 @@ def install_patch() -> None:
         listed_ids: Mapping[str, str] | None = None,
         **kwargs: Any,
     ) -> Any:
-        if _GENERATION_FILTER_ACTIVE.get():
+        if _GENERATION_FILTER_ACTIVE.get() and _generation_filter_enabled():
             models = [
                 row
                 for row in models
@@ -699,7 +714,9 @@ class _DesktopListingMiddleware:
         code = is_claude_code_client(headers)
         view_token = _VIEW_ACTIVE.set(desktop)
         code_token = _CODE_VIEW_ACTIVE.set(code and not desktop)
-        filter_token = _GENERATION_FILTER_ACTIVE.set(desktop or code)
+        filter_token = _GENERATION_FILTER_ACTIVE.set(
+            (desktop or code) and _generation_filter_enabled()
+        )
         try:
             await self.app(scope, receive, send)
         finally:

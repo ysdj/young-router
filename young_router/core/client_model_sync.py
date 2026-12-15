@@ -71,9 +71,16 @@ def _signature(path: pathlib.Path) -> tuple[int, int] | None:
 
     try:
         stat = path.stat()
-    except OSError:
+    except FileNotFoundError:
         return None
     return (stat.st_mtime_ns, stat.st_size)
+
+
+def _contents(path: pathlib.Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 class ClientModelSyncScheduler:
@@ -102,6 +109,7 @@ class ClientModelSyncScheduler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_signature: tuple[tuple[int, int] | None, ...] | None = None
+        self._last_contents: list[bytes | None] = []
 
     def start(self) -> None:
         if self._thread is not None:
@@ -126,7 +134,9 @@ class ClientModelSyncScheduler:
         observed = _signature(path)
         # Read the identity first. If another writer replaces the file after
         # the check, the watcher will still see the newer identity.
+        contents = _contents(path)
         if observed is not None and is_current():
+            self._last_contents[index] = contents
             self._last_signature = (*baseline[:index], observed, *baseline[index + 1:])
 
     def _observe(self) -> tuple[tuple[int, int] | None, ...]:
@@ -138,6 +148,7 @@ class ClientModelSyncScheduler:
         # moved while this process was not watching is adopted once.
         with self._change_scope():
             self._last_signature = self._observe()
+            self._last_contents = [_contents(path) for path in self._paths]
         self._refresh_quietly(adopt=self._change_quietly)
         next_fallback = time.monotonic() + self._fallback
         pending: list[float] = []
@@ -150,10 +161,15 @@ class ClientModelSyncScheduler:
                 with self._change_scope():
                     observed = self._observe()
                     if observed != self._last_signature:
+                        # A restore or an atomic replacement can move the
+                        # timestamp without changing either watched document.
+                        contents = [_contents(path) for path in self._paths]
                         self._last_signature = observed
-                        change_error = self._change_quietly()
-                        now = time.monotonic()
-                        pending = [now + offset for offset in self._settle]
+                        if contents != self._last_contents:
+                            self._last_contents = contents
+                            change_error = self._change_quietly()
+                            now = time.monotonic()
+                            pending = [now + offset for offset in self._settle]
             now = time.monotonic()
             due = [at for at in pending if at <= now]
             if due:

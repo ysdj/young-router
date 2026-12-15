@@ -236,16 +236,23 @@ def _header(headers: list[tuple[bytes, bytes]], name: bytes) -> bytes | None:
 def _catalog_names(rows: list[object]) -> list[str]:
     names: list[str] = []
     seen: set[str] = set()
+    try:
+        from ..model_list_filter import agent_model_list_filter_enabled
+
+        hide_generators = agent_model_list_filter_enabled()
+    except Exception:
+        hide_generators = True
     for row in rows:
         if not isinstance(row, dict):
             continue
-        try:
-            from ..core.model_catalog import listing_mode_serves_generation
+        if hide_generators:
+            try:
+                from ..core.model_catalog import listing_mode_serves_generation
 
-            if listing_mode_serves_generation(row.get("mode")):
-                continue
-        except Exception:
-            pass
+                if listing_mode_serves_generation(row.get("mode")):
+                    continue
+            except Exception:
+                pass
         value = row.get("id", row.get("model_name"))
         if not isinstance(value, str):
             continue

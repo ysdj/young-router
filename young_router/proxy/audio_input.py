@@ -24,6 +24,47 @@ UNAVAILABLE_MESSAGE = (
     "The current model has no available route that supports audio input. "
     "You can send a transcript or try another model."
 )
+REFUSAL_MESSAGE = (
+    "The upstream route rejected audio in this conversation. "
+    "Try a model that supports audio input, or start a new conversation with a transcript."
+)
+
+
+def without_historical_tool_audio(request: dict) -> dict | None:
+    """Adapt an earlier tool preview without altering the current turn."""
+
+    items = request.get("input")
+    if not isinstance(items, list):
+        return None
+    latest_user = next((
+        index for index in range(len(items) - 1, -1, -1)
+        if isinstance(items[index], dict) and items[index].get("role") == "user"
+        and items[index].get("type") in (None, "message")
+    ), 0)
+    replay = list(items)
+    changed = False
+    for index, item in enumerate(items[:latest_user]):
+        if not isinstance(item, dict) or item.get("type") not in (
+            "function_call_output", "custom_tool_call_output",
+        ):
+            continue
+        parts = item.get("output")
+        if not isinstance(parts, list) or not any(_is_audio_part(part) for part in parts):
+            continue
+        replay[index] = {
+            **item,
+            "output": [
+                {"type": "input_text", "text": "[Earlier tool audio preview unavailable on this route.]"}
+                if _is_audio_part(part) else part for part in parts
+            ],
+        }
+        changed = True
+    adapted = {**request, "input": replay}
+    return adapted if changed and not has_audio(adapted) else None
+
+
+def _is_audio_part(part: object) -> bool:
+    return isinstance(part, dict) and part.get("type") == "input_audio"
 
 
 def has_audio(request: object) -> bool:
@@ -39,9 +80,7 @@ def has_audio(request: object) -> bool:
             parts = item.get("content")
         else:
             continue
-        if isinstance(parts, list) and any(
-            isinstance(part, dict) and part.get("type") == "input_audio" for part in parts
-        ):
+        if isinstance(parts, list) and any(_is_audio_part(part) for part in parts):
             return True
     return False
 

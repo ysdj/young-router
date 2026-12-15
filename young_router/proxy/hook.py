@@ -5,6 +5,7 @@ from . import anthropic_non_stream as _anthropic_non_stream_module
 from . import audio_input as _audio_input_module
 from . import antigravity as _antigravity_module
 from . import image_generation as _image_generation_module
+from . import video_generation as _video_generation_module
 from . import image_context as _image_context_module
 from . import image_inputs as _image_inputs_module
 from . import images_wire_bridge as _images_wire_bridge_module
@@ -118,6 +119,12 @@ class YoungRouterHook(CustomLogger):
         )
         if image_generation_guidance is not None:
             data = image_generation_guidance
+            rewritten = data
+        video_generation_guidance = (
+            _video_generation_module._video_generation_with_guidance(data, call_type)
+        )
+        if video_generation_guidance is not None:
+            data = video_generation_guidance
             rewritten = data
         # This hook runs once per client turn, before any deployment is chosen,
         # so it is where the turn gets the identifier its hops share.  A model's
@@ -611,7 +618,14 @@ class YoungRouterHook(CustomLogger):
                 request_kwargs,
             )
             after_constraints = candidate_deployments
-            if candidate_deployments and _audio_input_module.has_audio(request_kwargs):
+            if (
+                candidate_deployments
+                and _audio_input_module.has_audio(request_kwargs)
+                and not (
+                    _codex_contract_module._is_codex_responses_request(request_kwargs)
+                    and _audio_input_module.without_historical_tool_audio(request_kwargs) is not None
+                )
+            ):
                 blocked = _audio_input_module.blocked_deployments(request_kwargs)
                 if blocked:
                     remaining = [

@@ -296,6 +296,12 @@ def gateway_entries(
     """
 
     resolved = registry or ModelContextRegistry()
+    try:
+        from .model_list_filter import agent_model_list_filter_enabled
+
+        hide_generators = agent_model_list_filter_enabled()
+    except Exception:
+        hide_generators = True
     ordered: list[str] = []
     seen: set[str] = set()
     for value in names:
@@ -305,11 +311,12 @@ def gateway_entries(
         if not name or name in seen:
             continue
         seen.add(name)
-        try:
-            if route_serves_only_generation(name, registry=resolved):
-                continue
-        except Exception:
-            pass
+        if hide_generators:
+            try:
+                if route_serves_only_generation(name, registry=resolved):
+                    continue
+            except Exception:
+                pass
         ordered.append(name)
     ordered.sort(key=str.casefold)
     if not ordered or limit <= 0:
@@ -393,21 +400,28 @@ def bridge_entries(
     """
 
     resolved = registry or ModelContextRegistry()
+    try:
+        from .model_list_filter import agent_model_list_filter_enabled
+
+        hide_generators = agent_model_list_filter_enabled()
+    except Exception:
+        hide_generators = True
     ordered: list[str] = []
     seen: set[str] = set()
-    for value in names:
-        if not isinstance(value, str):
+    for name in names:
+        if not isinstance(name, str):
             continue
-        name = value.strip()
-        if not name or name in seen:
+        candidate = name.strip()
+        if not candidate or candidate in seen:
             continue
-        seen.add(name)
-        try:
-            if route_serves_only_generation(name, registry=resolved):
-                continue
-        except Exception:
-            pass
-        ordered.append(name)
+        seen.add(candidate)
+        if hide_generators:
+            try:
+                if route_serves_only_generation(candidate, registry=resolved):
+                    continue
+            except Exception:
+                pass
+        ordered.append(candidate)
     ordered.sort(key=str.casefold)
     if not ordered:
         return []

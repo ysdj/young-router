@@ -32,6 +32,8 @@ from .base import (
     _CURRENT_SELECTED_DEPLOYMENT_BOX,
     _JSONStreamEvent,
     _RouteOrder,
+    _mark_exception_as_local_shutdown,
+    _proxy_shutdown_event,
     asyncio,
     time,
 )
@@ -1262,15 +1264,21 @@ async def _yield_downstream_keepalive_stream(
     nothing) holds the turn open with nothing behind it. One keepalive per
     interval is the clock; this wrapper counts the intervals that carried no
     renderable frame and ends the turn when the no-progress budget is spent.
+
+    It is also where a retiring worker tells an idle stream to close.  Waiting
+    on the upstream read alone means the stream only discovers the shutdown
+    when the process cancels its task, and that cancellation unwinds through
+    the ASGI task group before Starlette can write the final body frame, so
+    the client sees a truncated chunked body ("error decoding response body")
+    instead of the terminal frame.  The same wait therefore races the shared
+    shutdown event and raises the teardown stop from inside the stream, while
+    a task is not being cancelled, so the hook boundary writes its retryable
+    terminal and the HTTP response ends normally.
     """
 
     interval = _routing_module._stream_keepalive_interval_seconds_for_request(
         request_data
     )
-    if interval <= 0:
-        async for chunk in delivery:
-            yield chunk
-        return
 
     # One resident reader task drives the wrapped generator and publishes every
     # outcome to a queue; the heartbeat below only reads that queue with its own
@@ -1302,17 +1310,56 @@ async def _yield_downstream_keepalive_stream(
             outcomes.put_nowait(("error", exception))
 
     reader = asyncio.create_task(read_delivery())
+    shutdown_event = _proxy_shutdown_event()
+    shutdown_wait: Optional[asyncio.Task[Any]] = (
+        asyncio.create_task(shutdown_event.wait())
+        if shutdown_event is not None
+        else None
+    )
     sequence = 0
     no_progress_seconds = _routing_module._stream_no_progress_seconds_for_request(
         request_data
     )
     last_progress_at = time.monotonic()
     network_wait = False
+    saw_terminal = False
+
+    async def wait_outcome(timeout: Optional[float]) -> tuple[str, Any]:
+        getter = asyncio.create_task(outcomes.get())
+        waiters: set[Any] = {getter}
+        if shutdown_wait is not None and not saw_terminal:
+            waiters.add(shutdown_wait)
+        try:
+            done, _pending = await asyncio.wait(
+                waiters,
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if getter in done:
+                return getter.result()
+            if shutdown_wait is not None and shutdown_wait in done:
+                return ("shutdown", None)
+            return ("timeout", None)
+        finally:
+            if not getter.done():
+                getter.cancel()
+            try:
+                await getter
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+            except Exception:
+                pass
+
     try:
         while True:
-            try:
-                kind, payload = await asyncio.wait_for(outcomes.get(), timeout=interval)
-            except asyncio.TimeoutError:
+            kind, payload = await wait_outcome(interval if interval > 0 else None)
+            if kind == "shutdown":
+                if _routing_module._proxy_shutdown_in_progress():
+                    raise _retiring_worker_stop_exception()
+                if shutdown_wait is not None and shutdown_wait.done():
+                    shutdown_wait = asyncio.create_task(shutdown_event.wait())
+                continue
+            if kind == "timeout":
                 sequence += 1
                 if (
                     no_progress_seconds > 0
@@ -1330,11 +1377,23 @@ async def _yield_downstream_keepalive_stream(
                 return
             if kind == "error":
                 raise payload
-            network_wait = _network_wait_after_chunk(network_wait, payload)
-            if not _is_stream_keepalive_chunk(payload) and not _is_route_recovery_sse_keepalive(payload):
+            chunk = payload
+            if _streaming_module._responses_stream_chunk_state_terminal(chunk):
+                saw_terminal = True
+            network_wait = _network_wait_after_chunk(network_wait, chunk)
+            if not _is_stream_keepalive_chunk(chunk) and not _is_route_recovery_sse_keepalive(chunk):
                 last_progress_at = time.monotonic()
-            yield payload
+            yield chunk
     finally:
+        if shutdown_wait is not None:
+            if not shutdown_wait.done():
+                shutdown_wait.cancel()
+            try:
+                await shutdown_wait
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
         if not reader.done():
             reader.cancel()
         try:
@@ -1344,6 +1403,26 @@ async def _yield_downstream_keepalive_stream(
         except Exception:
             pass
         await _streaming_module._close_async_iterator_safely(delivery)
+
+
+def _retiring_worker_stop_exception() -> asyncio.CancelledError:
+    """The cancellation-shaped stop a retiring worker hands its open streams.
+
+    A real task cancellation cannot write this frame safely: it travels through
+    the ASGI task group, which re-cancels the streaming task at its cleanup
+    waits, so the final empty body frame never reaches the client and the
+    client reports ``error decoding response body`` even when the terminal
+    event itself was written.  Raising a marked cancellation from the stream's
+    own wait lets the hook boundary write the retryable terminal and lets the
+    response end normally.
+    """
+
+    stop = asyncio.CancelledError("young router worker retiring")
+    try:
+        _mark_exception_as_local_shutdown(stop)
+    except Exception:
+        pass
+    return stop
 
 async def _sleep_route_recovery_poll_interval(
     delay_seconds: float,

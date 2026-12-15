@@ -351,6 +351,24 @@ def listing_mode_serves_generation(mode: object) -> bool:
     )
 
 
+def listing_mode_serves_image_generation(mode: object) -> bool:
+    """Whether one listing row's ``mode`` names image generation."""
+
+    if not isinstance(mode, str):
+        return False
+    normalized = mode.strip().lower()
+    return bool(normalized) and "image" in normalized
+
+
+def listing_mode_serves_video_generation(mode: object) -> bool:
+    """Whether one listing row's ``mode`` names video generation."""
+
+    if not isinstance(mode, str):
+        return False
+    normalized = mode.strip().lower()
+    return bool(normalized) and "video" in normalized
+
+
 def _listing_mode_serves_conversation(mode: object) -> bool:
     """Whether LiteLLM's mode says this deployment answers text turns."""
 
@@ -361,6 +379,7 @@ def _route_serves_only_generation_model(
     registry: ModelContextRegistry,
     name: str,
     states_generation: Callable[[Sequence[str]], bool],
+    listing_mode_serves: Callable[[object], bool] = listing_mode_serves_generation,
 ) -> bool:
     """Whether this route resolves a generator and no thinking conversation.
 
@@ -387,7 +406,7 @@ def _route_serves_only_generation_model(
     """
 
     model_ids = registry.route_model_ids(name) or [name]
-    if not states_generation(model_ids) and not listing_mode_serves_generation(
+    if not states_generation(model_ids) and not listing_mode_serves(
         litellm_mode([name])
     ):
         return False
@@ -396,10 +415,17 @@ def _route_serves_only_generation_model(
     # picker can select, even when that chat model exposes no reasoning ladder.
     # Ask LiteLLM's own mode for each concrete id before using the reasoning
     # ladder as the fallback for catalogs that do not state their wire mode.
-    if any(
-        _listing_mode_serves_conversation(litellm_mode([model_id]))
-        for model_id in model_ids
-    ):
+    # A deployment whose modality this registry states as generation (for
+    # example Gemini Omni, which the cost map calls chat) is still a generator:
+    # its chat mode is not a conversation the picker can have.
+    for model_id in model_ids:
+        if not _listing_mode_serves_conversation(litellm_mode([model_id])):
+            continue
+        try:
+            if states_generation([model_id]):
+                continue
+        except Exception:
+            pass
         return False
     resolved = [
         capability
@@ -418,7 +444,21 @@ def _route_is_image_model(registry: ModelContextRegistry, name: str) -> bool:
     """Whether this public route serves only image generation."""
 
     return _route_serves_only_generation_model(
-        registry, name, registry.states_image_generation
+        registry,
+        name,
+        registry.states_image_generation,
+        listing_mode_serves_image_generation,
+    )
+
+
+def _route_is_video_model(registry: ModelContextRegistry, name: str) -> bool:
+    """Whether this public route serves only video generation."""
+
+    return _route_serves_only_generation_model(
+        registry,
+        name,
+        registry.states_video_generation,
+        listing_mode_serves_video_generation,
     )
 
 
@@ -535,6 +575,22 @@ def route_serves_only_images(
     try:
         resolved = registry or _image_filter_registry()
         return _route_is_image_model(resolved, name.strip())
+    except Exception:
+        return False
+
+
+def route_serves_only_video(
+    name: str,
+    *,
+    registry: ModelContextRegistry | None = None,
+) -> bool:
+    """Whether this public route serves video generation and nothing else."""
+
+    if not isinstance(name, str) or not name.strip():
+        return False
+    try:
+        resolved = registry or _image_filter_registry()
+        return _route_is_video_model(resolved, name.strip())
     except Exception:
         return False
 
@@ -1049,6 +1105,7 @@ __all__ = [
     "previous_managed_catalog_path",
     "profile_has_instructions",
     "listing_mode_serves_generation",
+    "route_serves_only_video",
     "route_serves_only_generation",
     "route_serves_only_images",
     "select_inherited_profile",

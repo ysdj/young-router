@@ -780,6 +780,65 @@ class HookStreamingCompactionTests(HookTestCase):
             "upstream_compaction_failure",
         )
 
+    async def test_structured_compaction_closes_retryably_when_the_worker_retires(self) -> None:
+        """A buffered compaction stream must state the restart while it waits.
+
+        Structured compaction yields nothing until its encrypted item is final,
+        so a worker retiring during that wait used to leave the stream buffered
+        until the drain cancelled the ASGI task -- and the client saw only the
+        cut body.  The shutdown wake-up closes the turn with the compaction's
+        own retryable stop instead.
+        """
+        hooks, _proxy_server = load_hook_module()
+
+        async def waiting_compaction_stream():
+            yield {
+                "type": "response.created",
+                "response": {
+                    "id": "resp-compaction-waiting",
+                    "object": "response",
+                    "status": "in_progress",
+                    "output": [],
+                },
+            }
+            await asyncio.Event().wait()
+
+        request_data = {
+            "model": "default-chat",
+            "input": [
+                {"type": "message", "role": "user", "content": "history"},
+                {"type": "compaction_trigger", "id": "compact-now"},
+            ],
+            "stream": True,
+            "client_metadata": {
+                "thread_id": "thread-compaction-retire",
+                "x-codex-turn-metadata": '{"request_kind":"compaction"}',
+            },
+        }
+
+        async def collect() -> list[dict]:
+            return [
+                jsonable_stream_chunk(chunk)
+                async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                    user_api_key_dict=None,
+                    response=waiting_compaction_stream(),
+                    request_data=request_data,
+                )
+            ]
+
+        task = asyncio.create_task(collect())
+        await asyncio.sleep(0.05)
+        hooks._begin_proxy_shutdown()
+        try:
+            chunks = await asyncio.wait_for(task, timeout=2.0)
+        finally:
+            hooks._end_proxy_shutdown()
+
+        self.assertEqual(chunks[-1]["type"], "response.failed")
+        error = chunks[-1]["response"]["error"]
+        self.assertEqual(error["code"], "router_restarting")
+        self.assertIn("compaction", error["message"].lower())
+
     async def test_structured_compaction_done_item_clean_eof_synthesizes_terminal_event(self) -> None:
         hooks, proxy_server = load_hook_module()
 

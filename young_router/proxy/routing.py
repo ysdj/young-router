@@ -9330,10 +9330,26 @@ def _is_content_safeguard_refusal_error(exception: Exception) -> bool:
     )
 
 
-def _is_audio_input_unsupported_error(exception: Exception) -> bool:
-    return _exception_status_code(exception) == 400 and (
-        "audio input is not supported by this model" in _exception_text(exception)
+def _is_subscription_input_unsupported_error(exception: Exception) -> bool:
+    if _exception_status_code(exception) != 400:
+        return False
+    text = _exception_text(exception)
+    return (
+        "user subscription sharing supports text, image, and file input" in text
+        and "remove unsupported content" in text
     )
+
+
+def _is_audio_input_unsupported_error(exception: Exception, request_data: Optional[dict] = None) -> bool:
+    if _exception_status_code(exception) != 400:
+        return False
+    if "audio input is not supported by this model" in _exception_text(exception):
+        return True
+    if not _is_subscription_input_unsupported_error(exception):
+        return False
+    from .audio_input import has_audio
+
+    return has_audio(request_data)
 
 
 def _is_upstream_request_unprocessable_error(exception: Exception) -> bool:
@@ -9368,6 +9384,8 @@ def _is_image_parameter_or_capability_bad_request_error(exception: Exception) ->
         # as an unsupported ``size``/capability (live 2026-12-09 08:50).
         return False
     if _is_responses_schema_unsupported_error(exception):
+        return False
+    if _is_subscription_input_unsupported_error(exception):
         return False
     text = _exception_text(exception)
     if not text:
@@ -10509,6 +10527,8 @@ def _is_priority_deployment_failover_error(exception: Exception) -> bool:
     if _is_upstream_gateway_bad_request_error(exception):
         return True
     if _is_audio_input_unsupported_error(exception):
+        return True
+    if _is_subscription_input_unsupported_error(exception):
         return True
     if _is_upstream_request_unprocessable_error(exception):
         # The route could not process these bytes; a sibling of the same group

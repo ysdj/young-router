@@ -335,6 +335,25 @@ class ContextLadderLayerTests(unittest.TestCase):
         ceiling.assert_not_called()
         self.assertEqual("skipped", result["context"]["status"])
 
+    def test_a_video_route_has_no_conversation_to_size(self) -> None:
+        domain = make_domain(
+            PROVIDER_CONFIG.replace("openai/glm-5.3-flash", "openai/MAGI-2")
+        )
+        provider = domain.snapshot()["providers"][0]
+        with mock.patch.object(
+            ProvidersModelsDomain, "_serves_video", return_value=True
+        ), mock.patch.object(modelprint, "context_ceiling") as ceiling:
+            result = domain.probe(
+                {
+                    "kind": "context",
+                    "provider_id": provider["id"],
+                    "model_id": provider["models"][0]["editor_id"],
+                }
+            )
+
+        ceiling.assert_not_called()
+        self.assertEqual("skipped", result["context"]["status"])
+
     def test_a_signed_in_account_has_no_chat_ladder_to_walk(self) -> None:
         """The account door speaks Responses only; this ladder has no wire there."""
 

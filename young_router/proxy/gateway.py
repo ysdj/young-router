@@ -12,6 +12,7 @@ everything it imports is imported once for every worker.
 
 from litellm.proxy.proxy_server import app as app  # noqa: F401  (uvicorn target)
 
+from . import agent_listing as _agent_listing
 from . import antigravity as _antigravity
 from . import claude_desktop_listing as _claude_desktop_listing
 from . import image_context_endpoint as _image_context_endpoint
@@ -47,6 +48,11 @@ _claude_desktop_listing.install_patch()
 # authorised, including a keyless localhost discovery that
 # ``local_listing_key`` supplied the master key for.
 _antigravity.register(app)
+# Agent clients read model lists to fill a conversation picker; an image or
+# video generator holds no conversation, so these lists omit those routes while
+# the runtime switch stays on.  Registered after Antigravity so it sees the
+# final shape every list endpoint publishes.
+_agent_listing.register(app)
 # The fetch tool of the image-context pass, when this host has to serve it
 # itself: a gateway whose client is elsewhere has no configuration file to edit.
 _image_context_endpoint.register(app)

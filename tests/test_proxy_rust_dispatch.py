@@ -22,6 +22,78 @@ class RustDispatchTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_codex_can_resume_after_an_old_tool_audio_preview_is_refused(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            import copy
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import audio_input
+
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_key": "sk-fake"},
+                "model_info": {"id": "relay", "upstream_url_surface": "openai/responses"},
+            }], num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            audio = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,ZmFrZQ=="}
+            items = [
+                {"role": "user", "type": "message", "content": "sample this music"},
+                {"type": "custom_tool_call_output", "call_id": "earlier", "output": [
+                    {"type": "input_text", "text": "Saved audio preview to a local file"}, audio,
+                ]},
+                {"role": "user", "type": "message", "content": "continue"},
+            ]
+            original = copy.deepcopy(items)
+
+            async def main():
+                calls = []
+
+                async def provider(**kwargs):
+                    calls.append(kwargs["input"])
+                    if audio_input.has_audio(kwargs):
+                        raise litellm.BadRequestError(
+                            message="User subscription sharing supports text, image, and file input. "
+                                    "Remove unsupported content or use an API key instead.",
+                            model="fixture", llm_provider="openai",
+                        )
+                    return {"status": "completed", "output": []}
+
+                with patch.object(litellm, "aresponses", provider):
+                    result = await router.aresponses(model="probe", input=items, client_metadata={
+                        "x-codex-turn-metadata": "probe",
+                    })
+                    assert result["output"] == [], result
+                    assert len(calls) == 2, calls
+                    assert audio_input.has_audio({"input": calls[0]}), calls
+                    assert not audio_input.has_audio({"input": calls[1]}), calls
+                    assert calls[1][-1] == original[-1], calls
+                    retained = next(i for i in calls[1] if i.get("call_id") == "earlier")
+                    assert retained["output"][0] == original[1]["output"][0], retained
+                    assert "unavailable on this route" in retained["output"][1]["text"], retained
+                    assert items == original, items
+
+                    calls.clear()
+                    await router.aresponses(model="probe", input=items, client_metadata={
+                        "x-codex-turn-metadata": "probe",
+                    })
+                    assert len(calls) == 1 and not audio_input.has_audio({"input": calls[0]}), calls
+                    calls.clear()
+                    current = [*items, {"role": "user", "content": [audio]}]
+                    result = await router.aresponses(model="probe", input=current, client_metadata={
+                        "x-codex-turn-metadata": "probe",
+                    })
+                    assert not calls, calls
+                    assert result["output"][0]["content"][0]["text"] == audio_input.UNAVAILABLE_MESSAGE
+
+            asyncio.run(main())
+        ''')
+
     def test_audio_refusal_moves_to_a_peer_and_remembers_only_audio_requests(self) -> None:
         self.run_router_probe('''
             import asyncio

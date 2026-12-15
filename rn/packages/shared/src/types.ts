@@ -424,6 +424,8 @@ export interface ProviderModelSummary {
    * window to state.
    */
   serves_images?: boolean;
+  /** Whether this route only generates video; its probe asks the Videos wire. */
+  serves_video?: boolean;
   /**
    * The surfaces this route can be measured on.  One entry means the route is
    * served by a worker this deployment runs, which mounts a single wire: the

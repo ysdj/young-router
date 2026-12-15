@@ -1269,7 +1269,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'const onlySurface = singleSurface.length === 1 ? singleSurface[0] : "";',
             'if (onlySurface) {',
             'const surfaceLabel = probeSurfaceLabel(onlySurface, translate);',
-            'const fixedHint = translate(onlySurface === "openai/images" ? "providers.protocolSurfaceImagesHint" : "providers.protocolSurfaceFixedHint", { surface: surfaceLabel });',
+            'const fixedHint = translate(onlySurface === "openai/images" ? "providers.protocolSurfaceImagesHint" : onlySurface === "openai/videos" ? "providers.protocolSurfaceVideoHint" : "providers.protocolSurfaceFixedHint", { surface: surfaceLabel });',
             'translate("providers.protocolSurfaceFixed")',
             'accessibilityLabel={fixedHint}',
         ):
@@ -1278,7 +1278,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.assertIn('"providers.protocolSurfaceFixed":', locale)
             self.assertIn('"providers.protocolSurfaceFixedHint":', locale)
             self.assertIn('"providers.protocolSurfaceImagesHint":', locale)
-        for key in ("providers.protocolSurfaceFixed", "providers.protocolSurfaceImagesHint"):
+            self.assertIn('"providers.protocolSurfaceVideoHint":', locale)
+        for key in ("providers.protocolSurfaceFixed", "providers.protocolSurfaceImagesHint", "providers.protocolSurfaceVideoHint"):
             self.assertIn(
                 f'| "{key}"',
                 (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
@@ -1585,6 +1586,35 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '| "providers.contextCeilingUnavailableReason"',
             (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
         )
+
+    def test_image_and_video_routes_probe_with_one_reachability_button(self) -> None:
+        """A generator's probe is one button, not a menu of checks.
+
+        An image or video route has no conversation to fingerprint or size, so
+        the menu's other rows could only report what they do not apply to.  The
+        pane draws one 探测 button whose press runs reachability alone, and
+        names the Videos wire in the protocol sentence and probe label.
+        """
+
+        self.assertIn('const servesVideo = booleanValue(model.serves_video);', self.ui)
+        self.assertIn('const servesGeneration = servesImages || servesVideo;', self.ui)
+        self.assertIn(
+            '{servesGeneration ? <ActionButton title={probeTitle} titleWidth="tight" busy={probing} disabled={busy && !probing}',
+            self.ui,
+        )
+        self.assertIn('onPress={() => probeKind("reachability")}', self.ui)
+        self.assertIn('translate("providers.probeVideoHint")', self.ui)
+        self.assertIn('onlySurface === "openai/videos" ? "providers.protocolSurfaceVideoHint"', self.ui)
+        self.assertIn('if (surface === "openai/videos") return translate("providers.videos");', self.ui)
+        for locale in (self.zh, self.en):
+            self.assertIn('"providers.probeVideoHint":', locale)
+            self.assertIn('"providers.protocolSurfaceVideoHint":', locale)
+            self.assertIn('"providers.videos":', locale)
+        for key in ("providers.probeVideoHint", "providers.protocolSurfaceVideoHint", "providers.videos"):
+            self.assertIn(
+                f'| "{key}"',
+                (ROOT / "rn/packages/shared/src/i18n/types.ts").read_text(encoding="utf-8"),
+            )
 
     def test_provider_probe_button_reports_progress_without_graying_out(self) -> None:
         # The probe button is this app's own menu trigger: the title with the
@@ -2983,7 +3013,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # control column with those two, so splitting it onto a row of its own —
         # which left the number unlabelled under the label and pushed the two
         # controls to the pane's far edge — is the regression this guards.
-        window_row = model_detail.split('{publicModelName && !servesImages ? ', 1)[1].split('{routeRate ? ', 1)[0]
+        window_row = model_detail.split('{publicModelName && !servesGeneration ? ', 1)[1].split('{routeRate ? ', 1)[0]
         self.assertEqual(1, window_row.count('styles.formRow'))
         self.assertIn('<Text numberOfLines={1} style={styles.modelInspectorLabel}>{translate("providers.contextWindow")}</Text>', window_row)
         self.assertIn('<View style={styles.modelWindowValue}>', window_row)
@@ -2992,7 +3022,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # holds no conversation, so a window is not a fact about it.  Core
         # states the modality; the pane must not infer it from the name.
         self.assertIn('const servesImages = booleanValue(model.serves_images);', model_detail)
-        self.assertIn('{publicModelName && !servesImages ? <View style={styles.formRow}>', self.ui)
+        self.assertIn('const servesVideo = booleanValue(model.serves_video);', model_detail)
+        self.assertIn('const servesGeneration = servesImages || servesVideo;', model_detail)
+        self.assertIn('{publicModelName && !servesGeneration ? <View style={styles.formRow}>', self.ui)
         # 倍率 follows the public window, before the route's own fields: it is
         # the number the list's 倍率 column prices this row with and the one
         # 跟随倍率 sorts by, so it is stated through that column's own reader
