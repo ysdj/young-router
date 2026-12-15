@@ -2706,12 +2706,15 @@ def _synthesized_failed_response_event(
             or request_data.get("model")
             or "the requested model"
         )
-        message = (
-            f"{model_group} rejected the request body this router sent, on every "
-            "candidate route: the route answered a request-shape refusal rather "
-            "than anything about the conversation. Sending the same turn again "
-            "meets the same refusal; choose another route for this model."
-        )
+        if _responses_request_module._request_is_codex_compaction(request_data):
+            message = f"No route for {model_group} completed the context checkpoint. The last upstream rejected the request."
+        else:
+            message = (
+                f"{model_group} rejected the request body this router sent, on every "
+                "candidate route: the route answered a request-shape refusal rather "
+                "than anything about the conversation. Sending the same turn again "
+                "meets the same refusal; choose another route for this model."
+            )
         error_type = "invalid_request_error"
         error_code = "invalid_prompt"
     elif (

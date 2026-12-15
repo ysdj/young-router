@@ -1134,8 +1134,9 @@ def _with_responses_context_truncation_fallback_stream(
     original_function: Any,
     *,
     outer_request_kwargs: Optional[dict] = None,
+    retry_audio: Any = None,
 ) -> Any:
-    """Hold pre-answer events so a context error can retry the same call."""
+    """Hold pre-answer events so a replay refusal can retry the same call."""
     if request_kwargs.get("stream") is not True:
         return response
     if not _responses_output_module._response_is_async_iterable(response):
@@ -1143,9 +1144,10 @@ def _with_responses_context_truncation_fallback_stream(
     if request_kwargs.get("background") is True:
         # The native router can release a background run's response ID early.
         return response
-    if not _responses_request_module._request_can_attempt_responses_context_truncation_fallback(
+    can_truncate = _responses_request_module._request_can_attempt_responses_context_truncation_fallback(
         request_kwargs
-    ):
+    )
+    if not can_truncate and retry_audio is None:
         return response
 
     async def guarded_stream() -> Any:
@@ -1153,18 +1155,26 @@ def _with_responses_context_truncation_fallback_stream(
         fallback_attempted = False
         delivery_started = False
 
+        def refused_audio(exception: Exception) -> bool:
+            return retry_audio is not None and _routing_module._is_audio_input_unsupported_error(
+                exception, request_kwargs,
+            )
+
         async def yield_retry(exception: Exception) -> Any:
             nonlocal fallback_attempted
             if fallback_attempted:
                 raise exception
             fallback_attempted = True
             await _streaming_module._close_async_iterator_safely(response)
-            fallback = await _execute_responses_context_truncation_fallback(
-                original_function,
-                exception,
-                request_kwargs,
-                outer_request_kwargs=outer_request_kwargs,
-            )
+            if refused_audio(exception):
+                fallback = await retry_audio(exception)
+            else:
+                fallback = await _execute_responses_context_truncation_fallback(
+                    original_function,
+                    exception,
+                    request_kwargs,
+                    outer_request_kwargs=outer_request_kwargs,
+                )
             if fallback is None:
                 raise exception
             fallback_response, _fallback_kwargs = fallback
@@ -1216,7 +1226,10 @@ def _with_responses_context_truncation_fallback_stream(
                 )
                 if (
                     chunk_exception is not None
-                    and _routing_module._is_context_size_error(chunk_exception)
+                    and (
+                        (can_truncate and _routing_module._is_context_size_error(chunk_exception))
+                        or refused_audio(chunk_exception)
+                    )
                 ):
                     async with aclosing(yield_retry(chunk_exception)) as retry_stream:
                         async for retry_chunk in retry_stream:
@@ -1254,11 +1267,9 @@ def _with_responses_context_truncation_fallback_stream(
                     # resending a shorter history -- but only while this
                     # attempt has delivered nothing: replaying after the reader
                     # has seen part of the answer duplicates it.
-                    if _routing_module._is_context_size_error(
-                        terminal_exception
-                    ) or (
-                        not delivery_started
-                        and _routing_module._is_upstream_input_item_limit_error(
+                    if can_truncate and (
+                        _routing_module._is_context_size_error(terminal_exception)
+                        or _routing_module._is_upstream_input_item_limit_error(
                             terminal_exception
                         )
                     ):
@@ -1310,7 +1321,10 @@ def _with_responses_context_truncation_fallback_stream(
             if (
                 not fallback_attempted
                 and not delivery_started
-                and _routing_module._is_context_size_error(exception)
+                and (
+                    (can_truncate and _routing_module._is_context_size_error(exception))
+                    or refused_audio(exception)
+                )
             ):
                 async with aclosing(yield_retry(exception)) as retry_stream:
                     async for retry_chunk in retry_stream:
@@ -1590,12 +1604,12 @@ def _wrap_generic_function_for_deployment_failover(
         async def surface_adapted_original_function(**call_kwargs: Any) -> Any:
             # Decide before tool-result images become synthetic user messages:
             # they must never make a current audio preview look historical.
-            history = None
-            if (
-                _audio_input_module.has_audio(call_kwargs)
-                and _codex_contract_module._is_codex_responses_request(outer_request_kwargs or call_kwargs)
-            ):
-                history = _audio_input_module.without_historical_tool_audio(call_kwargs)
+            history = (
+                _audio_input_module.codex_audio_replay_without_old_previews(
+                    call_kwargs, client_request=outer_request_kwargs,
+                )
+                if _audio_input_module.has_audio(call_kwargs) else None
+            )
             dispatch_kwargs = _routing_module._surface_adapted_dispatch_kwargs(
                 call_kwargs
             )
@@ -1621,21 +1635,32 @@ def _wrap_generic_function_for_deployment_failover(
                     adapted = _audio_input_module.without_historical_tool_audio(payload)
                     if adapted is not None:
                         return await call_deployment(**adapted)
-                try:
-                    return await call_deployment(**payload)
-                except Exception as exc:
-                    if not _routing_module._is_audio_input_unsupported_error(exc, payload):
-                        raise
+
+                async def retry_without_audio(exc: Exception) -> tuple[Any, dict] | None:
                     adapted = _audio_input_module.without_historical_tool_audio(payload)
                     if adapted is None:
-                        raise
+                        return None
                     if deployment_id:
                         _audio_input_module.remember_refusal(deployment_id)
                     _trace_module._request_route_trace(
                         "responses_historical_tool_audio_retry", call_kwargs,
                         exception=_routing_module._trace_exception(exc),
                     )
-                return await call_deployment(**adapted)
+                    return await call_deployment(**adapted), adapted
+
+                try:
+                    response = await call_deployment(**payload)
+                except Exception as exc:
+                    if _routing_module._is_audio_input_unsupported_error(exc, payload):
+                        retry = await retry_without_audio(exc)
+                        if retry is not None:
+                            return retry[0]
+                    raise
+                if _responses_request_module._request_is_codex_compaction(outer_request_kwargs or call_kwargs):
+                    return _with_responses_context_truncation_fallback_stream(
+                        response, payload, call_deployment, retry_audio=retry_without_audio,
+                    )
+                return response
 
             # Every call this deployment receives funnels through here -- the
             # plain dispatch, the client-tool adapter and the Chat bridge -- so

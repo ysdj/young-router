@@ -6,6 +6,40 @@ from hook_test_utils import *
 
 
 class HookStreamingCompactionTests(HookTestCase):
+    def test_checkpoint_audio_refusal_cannot_be_saved_as_a_completed_summary(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [{"model_name": model_name, "model_info": {"id": "refuses-audio"}}]
+
+        proxy_server.llm_router = Router()
+        turn = {
+            "model": "fixture",
+            "input": [{"role": "user", "content": [{"type": "input_audio"}]}],
+        }
+        token = audio_input.refusals.set({"refuses-audio"})
+        try:
+            self.assertTrue(audio_input.all_routes_refused(turn))
+            request = {
+                **turn,
+                "input": [*turn["input"], {
+                    "role": "user",
+                    "content": "You are performing a CONTEXT CHECKPOINT COMPACTION.",
+                }],
+                "client_metadata": {"x-codex-turn-metadata": '{"request_kind":"compaction"}'},
+            }
+            self.assertFalse(audio_input.all_routes_refused(request))
+            self.assertIsNone(audio_input.codex_audio_replay_without_old_previews(request))
+            refusal = RuntimeError("Audio input is not supported by this model.")
+            refusal.status_code = 400
+            event = jsonable_stream_chunk(hooks._synthesized_failed_response_event(request, refusal))
+            self.assertEqual(event["type"], "response.failed")
+            self.assertEqual(event["response"]["error"]["message"], audio_input.REFUSAL_MESSAGE)
+        finally:
+            audio_input.refusals.reset(token)
+
     def test_a_malformed_error_code_does_not_raise_out_of_the_stream_path(self) -> None:
         """A wire error's ``code`` is not necessarily text.
 

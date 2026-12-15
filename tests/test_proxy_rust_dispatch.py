@@ -94,6 +94,68 @@ class RustDispatchTests(unittest.TestCase):
             asyncio.run(main())
         ''')
 
+    def test_text_compaction_retries_same_route_without_historical_audio(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import audio_input
+
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_key": "sk-fake"},
+                "model_info": {"id": "compaction-route", "upstream_url_surface": "openai/responses"},
+            }], num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            audio = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64,ZmFrZQ=="}
+            request = {
+                "model": "probe",
+                "input": [
+                    {"role": "user", "content": "listen to this clip"},
+                    {"type": "custom_tool_call_output", "call_id": "preview", "output": [
+                        {"type": "input_text", "text": "Transcript: a short greeting"}, audio,
+                    ]},
+                    {"role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION."},
+                ],
+                "client_metadata": {
+                    "x-codex-turn-metadata": '{"request_kind":"compaction"}',
+                },
+            }
+
+            async def main():
+                calls = []
+
+                async def provider(**kwargs):
+                    calls.append(kwargs["input"])
+                    if audio_input.has_audio(kwargs):
+                        raise litellm.BadRequestError(
+                            message="User subscription sharing supports text, image, and file input. "
+                                    "Remove unsupported content or use an API key instead.",
+                            model="fixture", llm_provider="openai",
+                        )
+                    return {"status": "completed", "output": []}
+
+                with patch.object(litellm, "aresponses", provider):
+                    result = await router.aresponses(**request)
+                assert result["output"] == [], result
+                assert len(calls) == 2, calls
+                assert audio_input.has_audio({"input": calls[0]}), calls
+                assert not audio_input.has_audio({"input": calls[1]}), calls
+                latest = next(item for item in reversed(calls[1]) if item.get("role") == "user")
+                assert "CONTEXT CHECKPOINT COMPACTION" in str(latest), latest
+                output = next(item for item in calls[1] if item.get("call_id") == "preview")
+                assert output["output"][0]["text"] == "Transcript: a short greeting", output
+                assert "unavailable on this route" in output["output"][1]["text"], output
+                assert "compaction-route" in audio_input.blocked_deployments()
+
+            asyncio.run(main())
+        ''')
+
     def test_audio_refusal_moves_to_a_peer_and_remembers_only_audio_requests(self) -> None:
         self.run_router_probe('''
             import asyncio

@@ -621,10 +621,7 @@ class YoungRouterHook(CustomLogger):
             if (
                 candidate_deployments
                 and _audio_input_module.has_audio(request_kwargs)
-                and not (
-                    _codex_contract_module._is_codex_responses_request(request_kwargs)
-                    and _audio_input_module.without_historical_tool_audio(request_kwargs) is not None
-                )
+                and _audio_input_module.codex_audio_replay_without_old_previews(request_kwargs) is None
             ):
                 blocked = _audio_input_module.blocked_deployments(request_kwargs)
                 if blocked:

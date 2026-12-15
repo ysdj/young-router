@@ -30,6 +30,26 @@ REFUSAL_MESSAGE = (
 )
 
 
+def codex_audio_replay_without_old_previews(
+    request: dict, *, client_request: dict | None = None,
+) -> dict | None:
+    """Allow an audio compatibility retry for Codex text requests."""
+
+    from . import codex_contract, responses_request
+
+    if responses_request._request_has_structured_codex_compaction(request) or (
+        responses_request._request_has_structured_codex_compaction(client_request)
+    ):
+        return None
+    context = client_request or request
+    if not (
+        codex_contract._is_codex_responses_request(context)
+        or responses_request._request_is_codex_compaction(context)
+    ):
+        return None
+    return without_historical_tool_audio(request)
+
+
 def without_historical_tool_audio(request: dict) -> dict | None:
     """Adapt an earlier tool preview without altering the current turn."""
 
@@ -126,6 +146,12 @@ def blocked_deployments(request: object = None) -> set[str]:
 
 def all_routes_refused(request: dict) -> bool:
     if not has_audio(request):
+        return False
+    from .responses_request import _request_is_codex_compaction
+
+    if _request_is_codex_compaction(request):
+        # A successful prose notice would become the saved checkpoint and
+        # replace the real conversation history.
         return False
     from litellm.proxy.proxy_server import llm_router
 
