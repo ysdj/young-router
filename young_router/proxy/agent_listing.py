@@ -29,6 +29,7 @@ _REGISTERED_ATTR: Final = "_young_router_agent_listing_registered"
 #: themselves this way; ordinary browser, curl and raw SDK agents stay visible.
 _AGENT_UA_MARKERS: Final = (
     "codex",
+    "dsh",
     "claude",
     "antigravity",
     "opencode",

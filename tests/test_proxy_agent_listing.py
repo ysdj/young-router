@@ -15,6 +15,7 @@ class AgentModelListFilterTests(unittest.TestCase):
         for user_agent in (
             "codex_cli_rs/0.159.3",
             "Codex Desktop/0.142.3",
+            "DSH Connect/1.0",
             "claude-cli/2.1.309 (external, cli)",
             "claude-code/2.1.309",
             "antigravity/2.38.0 (aidev_client; auth_method=gateway)",
@@ -160,6 +161,10 @@ class AgentModelListFilterTests(unittest.TestCase):
             ["chat-model", "img", "vid"],
             [row["id"] for row in visible["data"]],
         )
+
+        dsh = {**scope, "headers": [(b"user-agent", b"DSH Connect/1.0")]}
+        _start, dsh_filtered = run(dsh)
+        self.assertEqual(["chat-model"], [row["id"] for row in dsh_filtered["data"]])
 
     def test_runtime_setting_defaults_on_and_is_exported(self) -> None:
         from young_router.core.runtime_settings_schema import (
