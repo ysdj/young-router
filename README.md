@@ -88,6 +88,8 @@ pnpm run bootstrap:rnmacos && pnpm install --frozen-lockfile
 YOUNG_ROUTER_MACOS_OUTPUT="$PWD/../artifacts/Young Router.app" pnpm run build:macos
 ```
 
+For local macOS development, run `pnpm run buildrestart` in `rn/`. It syncs changed Core, UI and web files and restarts once, even when nothing changed. It uses the installed development runtime without checking upstream versions or re-signing; a missing install, newer native or dependency inputs, or a different LiteLLM pin triggers a full build. Use `pnpm run build:macos` for a signed install with upstream checks.
+
 Windows (Developer PowerShell, needs Windows App SDK + VS C++ desktop workload): `cd rn; pnpm install --frozen-lockfile; pnpm run build:windows`.
 
 A machine that has never built React Native Windows has no prepared `Microsoft.ReactNative.dll` to swap in, and building that one from RNW sources is half an hour with an unusable PRI. Carry the prepared one over instead:
@@ -221,6 +223,8 @@ git clone https://github.com/ysdj/young-router.git && cd young-router/rn
 pnpm run bootstrap:rnmacos && pnpm install --frozen-lockfile
 YOUNG_ROUTER_MACOS_OUTPUT="$PWD/../artifacts/Young Router.app" pnpm run build:macos
 ```
+
+macOS 日常开发在 `rn/` 下运行 `pnpm run buildrestart`。它同步有变化的 Core、桌面界面和网页，再后台重启一次；没有改动也会重启。快速路径复用已安装的开发版运行时，不检查上游更新，也不重新签名。首次安装、原生代码或依赖文件更新、LiteLLM 锁定版本不匹配时自动完整构建。需要检查上游并重新签名安装时，运行 `pnpm run build:macos`。
 
 Windows（Developer PowerShell，需要 Windows App SDK 与 VS C++ 桌面工作负载）：`cd rn; pnpm install --frozen-lockfile; pnpm run build:windows`。
 

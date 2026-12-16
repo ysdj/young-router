@@ -13,7 +13,14 @@
 # One file serves both because the install step consumes exactly the bundle
 # this build produced; a second script would either repeat the build or
 # re-validate an artifact it did not make.
+# --buildrestart is the local iteration entry. No-argument builds and
+# named artifacts always run the full release checks below.
 set -euo pipefail
+
+case "$*" in
+  ""|--buildrestart) ;;
+  *) echo "usage: $0 [--buildrestart]" >&2; exit 2 ;;
+esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RN_ROOT="$ROOT/rn"
@@ -127,12 +134,6 @@ PROXY_READY_TIMEOUT_SECONDS="${YOUNG_ROUTER_PROXY_READY_TIMEOUT_SECONDS:-360}"
 STOP_TIMEOUT_SECONDS="${YOUNG_ROUTER_STOP_TIMEOUT_SECONDS:-20}"
 LAUNCH_RETRY_SECONDS=1
 LAST_STARTUP_STATE=""
-# Set when the Core runtime this build copies came from the assembled cache
-# entry rather than from a caller-supplied runtime source.  The cached entry
-# carries everything its assembly already resolved, so the assembly step below
-# only has to re-verify it.
-RUNTIME_FROM_CACHE=0
-
 cleanup() {
   trap '' INT TERM
   for staging_pid in "${STAGING_PIDS[@]+"${STAGING_PIDS[@]}"}"; do
@@ -171,10 +172,28 @@ cleanup() {
   [[ -z "$FAILED_APP" || ! -d "$FAILED_APP" ]] || rm -rf "$FAILED_APP"
   [[ -z "$STAGE_ROOT" || ! -d "$STAGE_ROOT" ]] || rm -rf "$STAGE_ROOT"
   if [[ "$BUILD_ONLY" == "0" && "$RESTART_ARMED" == "1" && ( -e "$DESTINATION" || -L "$DESTINATION" ) ]]; then
-    [[ -n "$(installed_pids)" ]] || open "$DESTINATION" >/dev/null 2>&1 || true
+    [[ -n "$(installed_pids)" ]] || open -g -a "$DESTINATION" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
+
+# Hold the same install lock for the incremental path and its fallback.
+# Only a preflight refusal can request a full build, never a failed sync.
+if [[ "${1:-}" == --buildrestart && "$BUILD_ONLY" == 0 && -z "${CI:-}$RUNTIME_SOURCE" \
+  && "$DESTINATION" == '/Applications/Young Router.app' \
+  && "${YOUNG_ROUTER_REFRESH_PODS:-0}" == 0 && "${YOUNG_ROUTER_REFRESH_RN_VENDOR:-0}" == 0 \
+  && "${YOUNG_ROUTER_FRESH_XCODE_BUILD:-0}" == 0 && "${YOUNG_ROUTER_RESET_METRO_CACHE:-0}" == 0 \
+  && -z "${YOUNG_ROUTER_MACOS_RELEASE_CHANNEL:-}${YOUNG_ROUTER_MACOS_BUNDLE_IDENTIFIER:-}" \
+  && -z "${YOUNG_ROUTER_MACOS_DISPLAY_NAME:-}${YOUNG_ROUTER_MACOS_ROUTE_SCHEME:-}" \
+  && -z "${YOUNG_ROUTER_MACOS_PREVIEW_PROFILE_ROOT:-}${YOUNG_ROUTER_MACOS_PREVIEW_PORT:-}" ]]; then
+  status=0
+  "$ROOT/scripts/dev-loop-macos.sh" --buildrestart || status=$?
+  case "$status" in
+    0) printf 'Young Router: buildrestart in %ss\n' "$SECONDS"; exit 0 ;;
+    78) echo 'Young Router: running full build and install' ;;
+    *) exit "$status" ;;
+  esac
+fi
 cd "$RN_ROOT"
 set -euo pipefail
 
@@ -182,7 +201,8 @@ copy_tree() {
   local source="$1"
   local destination="$2"
   mkdir -p "$destination"
-  # A native tree copy replaces existing files without re-signing shared peers.
+  # Clone on APFS, never hard-link a binary that gets stripped or signed.
+  if [[ "$destination" != *.app ]] && cp -ac "$source/." "$destination/" 2>/dev/null; then return 0; fi
   /usr/bin/ditto "$source" "$destination"
 }
 
@@ -212,18 +232,6 @@ refresh_installed_app_icon() {
   "$LSREGISTER" -f "$DESTINATION"
 }
 
-bundle_roots() {
-  ps -axo pid=,command= \
-    | awk '
-        {
-          pid = $1
-          line = $0
-          sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", line)
-          if (line ~ /\/Young ?Router[^\/]*\.app\/Contents\/MacOS\/YoungRouter$/) print pid
-        }
-      '
-}
-
 process_tree() {
   local pid child
   for pid in "$@"; do
@@ -238,20 +246,11 @@ process_tree() {
 }
 
 bundle_processes() {
-  local root
-  while read -r root; do
-    [[ -n "$root" ]] && process_tree "$root"
-  done < <(bundle_roots) | sort -n -u
-  return 0
+  "$APP_PROCESSES" tree "$DESTINATION"
 }
 
 installed_pids() {
-  local pid command
-  while read -r pid; do
-    command=$(ps -p "$pid" -o command= 2>/dev/null || true)
-    [[ "$command" == */Young*Router*.app/Contents/MacOS/YoungRouter ]] && printf '%s\n' "$pid"
-  done < <(bundle_processes)
-  return 0
+  "$APP_PROCESSES" hosts "$DESTINATION"
 }
 
 stop_installed_app() {
@@ -388,7 +387,7 @@ wait_for_started_app() {
     # starting the replacement. Retry only while no replacement process
     # exists; never request a forced new instance.
     if [[ -z "$candidate_pid" && $SECONDS -ge $next_launch_at ]]; then
-      open "$DESTINATION" >/dev/null 2>&1 || true
+      open -g -a "$DESTINATION" >/dev/null 2>&1 || true
       next_launch_at=$((SECONDS + LAUNCH_RETRY_SECONDS))
     fi
     sleep 0.05
@@ -412,7 +411,7 @@ start_installed_app() {
 
 stop_replacement_for_rollback() {
   local replacement_pids
-  replacement_pids="$(installed_pids)"
+  replacement_pids="$(bundle_processes)"
   [[ -z "$replacement_pids" ]] || "$APP_PROCESSES" stop $replacement_pids >/dev/null || return 1
 }
 
@@ -485,7 +484,8 @@ else
   echo "Python 3.11+ (or uv) is required to stage the bundled integrations for the macOS Core runtime." >&2
   exit 1
 fi
-NODE_RUNTIME_WORK="$RUNTIME_WORK/node"
+# Let the stagers compare the resolved release with the previous download.
+NODE_RUNTIME_WORK="$STAGING_CACHE/js-runtime-$ARCH"
 mkdir -p "$STAGING_CACHE"
 CONNECT_WORKBUDDY_WORK="$STAGING_CACHE/connect-workbuddy"
 MODELPRINT_WORK="$STAGING_CACHE/modelprint"
@@ -507,36 +507,19 @@ CONTEXT_ATTACHMENT_MANAGER_WORK="$STAGING_CACHE/context-attachment-manager"
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_connect_workbuddy.py" \
   --output "$CONNECT_WORKBUDDY_WORK" &
 STAGING_PIDS+=("$!")
-# The deep test's tables are versioned with the values they produced, so a
-# release built from a stale pair reports differences that are not there.  The
-# check runs first and reports whether upstream moved; staging then always runs,
-# so a build never packages whatever happened to be in the cache.
-if ! "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_modelprint.py" \
-  --output "$MODELPRINT_WORK" --check; then
-  MODELPRINT_CHECK=$?
-  if [[ "$MODELPRINT_CHECK" == "4" ]]; then
-    echo "Could not reach the modelprint upstream; the deep test's tables cannot be verified." >&2
-    exit 5
-  fi
-  printf 'modelprint tables moved upstream; restaging.\n'
-fi
-"${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_modelprint.py" \
-  --output "$MODELPRINT_WORK" &
+# Keep each check before its own staging job, not ahead of unrelated builds.
+check_and_stage() {
+  local script="$1" output="$2" label="$3" result=0
+  "${STAGE_PYTHON[@]}" "$script" --output "$output" --check || result=$?
+  case "$result" in
+    0|3) ;;
+    *) echo "Could not reach the $label upstream; cannot verify it." >&2; return "$result" ;;
+  esac
+  "${STAGE_PYTHON[@]}" "$script" --output "$output"
+}
+check_and_stage "$PROJECT_ROOT/scripts/update_modelprint.py" "$MODELPRINT_WORK" modelprint &
 STAGING_PIDS+=("$!")
-# The precision probe is a TypeScript library, so it is staged and built with
-# its own toolchain.  Same gate as the tables above: ask upstream whether it
-# moved before staging, and never treat an unreachable upstream as current.
-if ! "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_llm_fingerprint.py" \
-  --output "$LLM_FINGERPRINT_WORK" --check; then
-  LLM_FINGERPRINT_CHECK=$?
-  if [[ "$LLM_FINGERPRINT_CHECK" == "4" ]]; then
-    echo "Could not reach the precision probe's upstream; it cannot be verified." >&2
-    exit 5
-  fi
-  printf 'the precision probe moved upstream; restaging.\n'
-fi
-"${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_llm_fingerprint.py" \
-  --output "$LLM_FINGERPRINT_WORK" &
+check_and_stage "$PROJECT_ROOT/scripts/update_llm_fingerprint.py" "$LLM_FINGERPRINT_WORK" 'precision probe' &
 STAGING_PIDS+=("$!")
 "${STAGE_PYTHON[@]}" "$PROJECT_ROOT/scripts/update_dsh_vision_router.py" \
   --output "$DSH_VISION_ROUTER_WORK" &
@@ -583,6 +566,72 @@ if [[ -z "$RUNTIME_SOURCE" ]]; then
     RUNTIME_SOURCE="$INSTALLED_RUNTIME"
     printf 'Reusing installed Core runtime: %s\n' "$INSTALLED_RUNTIME"
   fi
+fi
+
+# Xcode does not read the portable interpreter or its wheels. Build them
+# concurrently and join before copying, including on a release cache miss.
+if [[ -z "$RUNTIME_SOURCE" ]]; then
+  [[ -x "$UV_BIN" ]] || { echo "uv is required to assemble the Core runtime." >&2; exit 3; }
+  case "$ARCH" in
+    arm64) UV_RUNTIME="cpython-3.12-macos-aarch64-none" ;;
+    x86_64) UV_RUNTIME="cpython-3.12-macos-x86_64-none" ;;
+    *)
+      echo "Unsupported macOS Core runtime architecture: $ARCH" >&2
+      exit 5
+      ;;
+  esac
+  RUNTIME_CACHE="${YOUNG_ROUTER_RUNTIME_CACHE:-$STAGING_CACHE/runtime}"
+  RUNTIME_CACHE_KEY="$UV_RUNTIME-litellm-$LITELLM_VERSION"
+  RUNTIME_CACHE_ENTRY="$RUNTIME_CACHE/$RUNTIME_CACHE_KEY"
+fi
+prepare_runtime() {
+  local python_bin PYTHON_SOURCE
+  if [[ ! -x "$RUNTIME_CACHE_ENTRY/python/bin/python3.12" \
+    || ! -d "$RUNTIME_CACHE_ENTRY/site-packages" \
+    || ! -f "$RUNTIME_CACHE_ENTRY/.complete" ]]; then
+    rm -rf "$RUNTIME_CACHE_ENTRY"
+    mkdir -p "$RUNTIME_CACHE_ENTRY/bin" "$RUNTIME_CACHE_ENTRY/site-packages"
+    printf 'Preparing portable Python runtime for LiteLLM %s alongside Xcode\n' "$LITELLM_VERSION"
+    # Keep uv's unmodified interpreter independent of the LiteLLM release.
+    # A new wheel set must not force another download of the same CPython.
+    export UV_PYTHON_INSTALL_DIR="$RUNTIME_CACHE/python-installs"
+    "$UV_BIN" python install "$UV_RUNTIME" --no-bin >/dev/null
+    python_bin="$("$UV_BIN" python find --managed-python --system --offline --no-project "$UV_RUNTIME")"
+    PYTHON_SOURCE="$(cd "$(dirname "$python_bin")/.." && pwd -P)"
+    if [[ ! -x "$PYTHON_SOURCE/bin/python3.12" ]]; then
+      echo "uv did not install the expected standalone macOS Python 3.12 runtime." >&2
+      exit 5
+    fi
+    copy_tree "$PYTHON_SOURCE" "$RUNTIME_CACHE_ENTRY/python"
+    # prune-macos-core.py drops Polars and its large native wheel. Where uv
+    # supports exclusions, avoid downloading either in the first place.
+    local excludes=()
+    if [[ "$("$UV_BIN" pip install --help)" == *--excludes* ]]; then
+      printf 'polars\n' > "$RUNTIME_WORK/excludes.txt"
+      excludes=(--excludes "$RUNTIME_WORK/excludes.txt")
+    fi
+    "$UV_BIN" pip install "${excludes[@]+"${excludes[@]}"}" \
+      --python "$RUNTIME_CACHE_ENTRY/python/bin/python3.12" \
+      --target "$RUNTIME_CACHE_ENTRY/site-packages" \
+      "litellm[proxy]==$LITELLM_VERSION" \
+      "fastapi==0.140.3" \
+      Pillow \
+      PyYAML >/dev/null
+    cp "$PROJECT_ROOT/scripts/runtime/python-wrapper.sh" "$RUNTIME_CACHE_ENTRY/bin/python"
+    cp "$PROJECT_ROOT/scripts/runtime/litellm-wrapper.sh" "$RUNTIME_CACHE_ENTRY/bin/litellm"
+    chmod 0755 "$RUNTIME_CACHE_ENTRY/bin/python" "$RUNTIME_CACHE_ENTRY/bin/litellm"
+    # The entry is assembled in place, so the interpreter exists long before
+    # the wheels do.  Without this marker a run killed mid-assembly leaves a
+    # tree that looks complete to the test above and fails only its verify
+    # pass, on every later build, until the cache is deleted by hand.
+    touch "$RUNTIME_CACHE_ENTRY/.complete"
+  else
+    printf 'Reusing cached Core runtime: %s\n' "$RUNTIME_CACHE_ENTRY"
+  fi
+}
+if [[ -z "$RUNTIME_SOURCE" ]]; then
+  prepare_runtime &
+  STAGING_PIDS+=("$!")
 fi
 
 NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
@@ -688,10 +737,6 @@ MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
   echo "Xcode macOS SDK is required to build the bundled Vision OCR helper." >&2
   exit 3
 }
-if [[ -z "$RUNTIME_SOURCE" && ( -z "$UV_BIN" || ! -x "$UV_BIN" ) ]]; then
-  echo "uv is required to build the self-contained macOS Core runtime." >&2
-  exit 3
-fi
 [[ -x /usr/libexec/PlistBuddy ]] || {
   echo "Missing required macOS bundle tool: /usr/libexec/PlistBuddy" >&2
   exit 3
@@ -747,6 +792,8 @@ else
   printf '%s\n' "Reusing CocoaPods workspace (set YOUNG_ROUTER_REFRESH_PODS=1 after native dependency or codegen changes)."
 fi
 wait_static_checks
+TEST_PIDS=()
+printf 'Young Router: native build (+%ss)\n' "$SECONDS"
 
 XCODE_DESTINATION=()
 case "$ARCH" in
@@ -822,11 +869,13 @@ STAGING_FAILED=0
 for staging_pid in "${STAGING_PIDS[@]}"; do
   wait "$staging_pid" || STAGING_FAILED=1
 done
+STAGING_PIDS=()
 if [[ "$STAGING_FAILED" == "1" ]]; then
-  echo "Staging a third-party integration from its latest upstream release failed; no artifact was produced." >&2
+  echo "Staging a runtime or third-party integration failed; no artifact was produced." >&2
   exit 1
 fi
 
+printf 'Young Router: assembling Core (+%ss)\n' "$SECONDS"
 CORE="$APP/Contents/Resources/Core"
 # Starting from an empty Core means deleting about fifty thousand files, and
 # nothing waits on that: the retired tree is renamed out of the way -- a rename
@@ -855,14 +904,8 @@ rsync -a \
   --exclude '*.pyc' \
   --exclude '*.pyo' \
   "$PROJECT_ROOT/young_router/" "$CORE/young_router/"
-# Filling the Core is eight copies that share nothing: the browser page, five
-# staged adapters, the portable runtime, and its Node.  Together they are about
-# 1.3 GB, and `cp -ac` clones rather than copies, so run one after another they
-# still spent a dozen seconds -- and every second was a copy waiting for a volume
-# that had nothing else to do.  They run together here, on the same trees with
-# the same per-copy outcome, and the group is waited on and checked as a group
-# before anything reads what they wrote.
-#
+# These trees have independent destinations; overlay the JS runtimes
+# separately after the portable runtime has finished copying.
 # The helper is defined before its first call: a call above the definition is
 # `command not found`, and this script fails *after* Xcode has built the host.
 COPY_PIDS=()
@@ -893,76 +936,21 @@ if [[ -n "$RUNTIME_SOURCE" ]]; then
   fi
   start_copy copy_tree "$RUNTIME_SOURCE" "$CORE/runtime"
 else
-  case "$ARCH" in
-    arm64) UV_RUNTIME="cpython-3.12-macos-aarch64-none" ;;
-    x86_64) UV_RUNTIME="cpython-3.12-macos-x86_64-none" ;;
-    *)
-      echo "Unsupported macOS Core runtime architecture: $ARCH" >&2
-      exit 5
-      ;;
-  esac
-  mkdir -p "$RUNTIME_WORK/python-installs" "$CORE/runtime/bin" "$CORE/runtime/site-packages"
-  # Assembling the portable runtime is the longest step a build cannot overlap
-  # with anything else: uv unpacks a standalone CPython and then resolves and
-  # installs a hundred-odd wheels for the pinned LiteLLM release.  Neither half
-  # depends on the checkout, only on the interpreter variant and the release
-  # lock, so the assembled tree is cached under exactly those two values.  A
-  # release bump or an architecture change misses the cache and rebuilds it;
-  # `YOUNG_ROUTER_STAGING_CACHE` is disposable either way because a miss is
-  # always a rebuild rather than a repair.
-  RUNTIME_CACHE="${YOUNG_ROUTER_RUNTIME_CACHE:-$STAGING_CACHE/runtime}"
-  RUNTIME_CACHE_KEY="$UV_RUNTIME-litellm-$LITELLM_VERSION"
-  RUNTIME_CACHE_ENTRY="$RUNTIME_CACHE/$RUNTIME_CACHE_KEY"
-  if [[ ! -x "$RUNTIME_CACHE_ENTRY/python/bin/python3.12" \
-    || ! -d "$RUNTIME_CACHE_ENTRY/site-packages" \
-    || ! -f "$RUNTIME_CACHE_ENTRY/.complete" ]]; then
-    rm -rf "$RUNTIME_CACHE_ENTRY"
-    mkdir -p "$RUNTIME_CACHE_ENTRY/bin" "$RUNTIME_CACHE_ENTRY/site-packages"
-    UV_PYTHON_INSTALL_DIR="$RUNTIME_WORK/python-installs" \
-      "$UV_BIN" python install "$UV_RUNTIME" --no-bin >/dev/null
-    PYTHON_SOURCE="$(printf '%s\n' "$RUNTIME_WORK"/python-installs/cpython-3.12.*-macos-*64-none | head -n 1)"
-    if [[ ! -x "$PYTHON_SOURCE/bin/python3.12" ]]; then
-      echo "uv did not install the expected standalone macOS Python 3.12 runtime." >&2
-      exit 5
-    fi
-    mv "$PYTHON_SOURCE" "$RUNTIME_CACHE_ENTRY/python"
-    "$UV_BIN" pip install \
-      --python "$RUNTIME_CACHE_ENTRY/python/bin/python3.12" \
-      --target "$RUNTIME_CACHE_ENTRY/site-packages" \
-      "litellm[proxy]==$LITELLM_VERSION" \
-      "fastapi==0.140.3" \
-      Pillow \
-      PyYAML >/dev/null
-    cp "$PROJECT_ROOT/scripts/runtime/python-wrapper.sh" "$RUNTIME_CACHE_ENTRY/bin/python"
-    cp "$PROJECT_ROOT/scripts/runtime/litellm-wrapper.sh" "$RUNTIME_CACHE_ENTRY/bin/litellm"
-    chmod 0755 "$RUNTIME_CACHE_ENTRY/bin/python" "$RUNTIME_CACHE_ENTRY/bin/litellm"
-    # The deep test's tables are data: the probe table runs in the Core's own
-    # interpreter with the standard library, so no wheel is resolved into the
-    # bundled runtime for it.
-    # The entry is assembled in place, so the interpreter exists long before
-    # the wheels do.  Without this marker a run killed mid-assembly leaves a
-    # tree that looks complete to the test above and fails only its verify
-    # pass, on every later build, until the cache is deleted by hand.
-    touch "$RUNTIME_CACHE_ENTRY/.complete"
-  else
-    printf 'Reusing cached Core runtime: %s\n' "$RUNTIME_CACHE_ENTRY"
-  fi
-  RUNTIME_FROM_CACHE=1
-  # The cache holds the interpreter and the wheels; the release lock is written
-  # from the checkout below, so a cached entry never carries the claim for a
-  # release it was not built from.
   start_copy copy_tree "$RUNTIME_CACHE_ENTRY" "$CORE/runtime"
 fi
-start_copy copy_tree "$NODE_RUNTIME_WORK" "$CORE/runtime/bin"
 
 COPY_FAILED=0
 for copy_pid in "${COPY_PIDS[@]}"; do
   wait "$copy_pid" || COPY_FAILED=1
 done
+COPY_PIDS=()
 if [[ "$COPY_FAILED" == "1" ]]; then
   echo "Filling the Core from the staged integrations failed; no artifact was produced." >&2
   exit 5
 fi
+# bin/ is also in the installed runtime. Overlay the new downloads only
+# after that copy has finished, otherwise the old binaries can win the race.
+copy_tree "$NODE_RUNTIME_WORK" "$CORE/runtime/bin"
 # The release lock is written after the runtime lands, so a copied runtime can
 # never overwrite the claim for the release this build is packaging.
 cp "$PROJECT_ROOT/LITELLM_VERSION" "$CORE/runtime/LITELLM_VERSION"
@@ -1414,6 +1402,7 @@ if ! wait "$WORKER_SMOKE_PID"; then
   echo "A bundled worker could not load its staged package; no artifact was produced." >&2
   exit 5
 fi
+printf 'Young Router: signing (+%ss)\n' "$SECONDS"
 codesign --force --deep --sign - "$APP" >/dev/null
 codesign --verify --deep --strict --verbose=2 "$APP"
 
@@ -1570,10 +1559,6 @@ if ! start_installed_app "$OLD_PIDS"; then
   }
   exit 1
 fi
-if ! open "$DESTINATION" >/dev/null 2>&1; then
-  echo "Young Router is running, but its main window could not be requested." >&2
-fi
-
 RESTART_ARMED=0
 # The process owner has left the retired bundle, but filesystem cleanup still
 # belongs to this install.  A detached background removal can disappear with
@@ -1584,4 +1569,4 @@ rm -rf "$PREVIOUS_APP"
 PREVIOUS_APP=""
 INSTALL_COMPLETE=1
 
-printf '%s\n' "Young Router: running ($DESTINATION)"
+printf '%s\n' "Young Router: running ($DESTINATION) in ${SECONDS}s"

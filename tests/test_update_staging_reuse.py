@@ -722,6 +722,19 @@ class BunRuntimeStagingTests(unittest.TestCase):
         self.assertEqual((self.output / "bun").read_bytes(), self.binary)
         self.assertEqual((self.output / "BUN_VERSION").read_text().strip(), "1.5.0")
 
+    def test_a_truncated_bun_is_replaced_even_if_the_release_matches(self) -> None:
+        self.stage()
+        (self.output / "bun").write_bytes(b"partial")
+        self.stage()
+        self.assertEqual((self.output / "bun").read_bytes(), self.binary)
+
+    def test_a_missing_new_license_does_not_publish_a_mixed_release(self) -> None:
+        self.stage()
+        self.license.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.stage(version="1.5.0")
+        self.assertEqual((self.output / "BUN_VERSION").read_text().strip(), "1.4.4")
+
     def test_a_truncated_download_is_refused_instead_of_staged(self) -> None:
         self.binary = b"\xcf\xfa\xed\xfe"
         with self.assertRaises(update_common.UpdateError):

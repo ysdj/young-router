@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +14,65 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(sys.platform == "darwin", "requires macOS plutil and rsync")
+class BuildRestartTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.app = self.root / "Installed Router.app"
+        self.core = self.app / "Contents/Resources/Core"
+        self.script = self.root / "scripts/dev-loop-macos.sh"
+        self.script.parent.mkdir()
+        shutil.copy2(ROOT / "scripts/dev-loop-macos.sh", self.script)
+        restart = self.script.with_name("restart-app.sh")
+        restart.write_text('#!/bin/bash\necho restart >> "$PWD/events"\nexit "${RESTART_RESULT:-0}"\n')
+        restart.chmod(0o755)
+        for relative in ("young_router", "rn/packages/shared/src", "rn/apps/web/dist", "rn/apps/macos/macos"):
+            (self.root / relative).mkdir(parents=True)
+        (self.core / "young_router/adapters/modelprint").mkdir(parents=True)
+        for relative in ("bin/vision_ocr", "runtime/bin/python", "runtime/bin/litellm", "runtime/bin/node",
+                         "runtime/bin/bun", "runtime/python/bin/python3.12", "../../MacOS/YoungRouter"):
+            executable = self.core / relative
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.touch(mode=0o755)
+        (self.app / "Contents/Info.plist").write_text('{"YoungRouterReleaseChannel":"dev"}')
+        (self.root / "LITELLM_VERSION").write_text("1.0.0\n")
+        shutil.copy2(self.root / "LITELLM_VERSION", self.core / "runtime/LITELLM_VERSION")
+        (self.root / "sitecustomize.py").touch()
+        (self.root / "young_router/example.py").write_text("value = 1\n")
+        (self.core.parent / "main.jsbundle").touch()
+        for name in ("index.html", "editor.html", "bundle.abc.js"):
+            (self.root / "rn/apps/web/dist" / name).write_text("web")
+
+    def run_loop(self, expected: int = 0, **env: str) -> None:
+        result = subprocess.run(
+            ["/bin/bash", str(self.script), "--buildrestart"], cwd=self.root,
+            env={**os.environ, "YOUNG_ROUTER_INSTALL_APP": str(self.app), **env},
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_changed_and_unchanged_runs_each_restart_once(self) -> None:
+        self.run_loop()
+        self.assertEqual((self.core / "young_router/example.py").read_text(), "value = 1\n")
+        self.assertTrue((self.core / "young_router/adapters/modelprint").is_dir())
+        self.assertEqual((self.core / "web/index.html").read_text(), "web")
+        self.run_loop()
+        self.assertEqual((self.root / "events").read_text().splitlines(), ["restart", "restart"])
+        self.run_loop(1, RESTART_RESULT="1")  # failed restart is not a deploy request
+
+    def test_runtime_or_native_mismatch_refuses_before_writing(self) -> None:
+        (self.core / "runtime/LITELLM_VERSION").write_text("0.9.0\n")
+        self.run_loop(78)
+        shutil.copy2(self.root / "LITELLM_VERSION", self.core / "runtime/LITELLM_VERSION")
+        (self.root / "rn/apps/macos/macos/Host.swift").touch()
+        os.utime(self.app / "Contents/MacOS/YoungRouter", (1, 1))
+        self.run_loop(78)
+        self.assertFalse((self.core / "young_router/example.py").exists())
+        self.assertFalse((self.root / "events").exists())
 
 
 class ReactNativeReleaseTests(unittest.TestCase):
@@ -147,7 +210,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
         self.assertIn('INSTALL_COMPLETE=1', installer)
         self.assertIn('RESTART_ARMED=0', installer)
         self.assertIn('RESTART_ARMED=1', installer)
-        self.assertIn('[[ -n "$(installed_pids)" ]] || open "$DESTINATION"', installer)
+        self.assertIn('[[ -n "$(installed_pids)" ]] || open -g -a "$DESTINATION"', installer)
         self.assertNotIn("open -n", installer)
         self.assertNotIn('tell application id "young.router.app" to quit', installer)
         self.assertIn("stop_installed_app", installer)
@@ -161,8 +224,8 @@ class ReactNativeReleaseTests(unittest.TestCase):
         self.assertNotIn("pids_are_alive", installer)
         self.assertNotIn("pid_is_alive", installer)
         self.assertNotIn('kill -TERM "$pid"', installer)
-        self.assertIn('line ~ /\\/Young ?Router[^\\/]*\\.app\\/Contents\\/MacOS\\/YoungRouter$/', installer)
-        self.assertIn('*/Young*Router*.app/Contents/MacOS/YoungRouter', installer)
+        self.assertIn('"$APP_PROCESSES" tree "$DESTINATION"', installer)
+        self.assertIn('"$APP_PROCESSES" hosts "$DESTINATION"', installer)
         self.assertIn('START_TIMEOUT_SECONDS="${YOUNG_ROUTER_START_TIMEOUT_SECONDS:-10}"', installer)
         self.assertIn('STOP_TIMEOUT_SECONDS="${YOUNG_ROUTER_STOP_TIMEOUT_SECONDS:-20}"', installer)
         self.assertNotIn("STOP_GRACE_POLLS", installer)
@@ -176,7 +239,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
         # the one named above.
         self.assertIn('"$APP_PROCESSES" stop $bundle_pids', installer)
         self.assertIn('start_installed_app "$OLD_PIDS"', installer)
-        self.assertIn('if ! open "$DESTINATION" >/dev/null 2>&1; then', installer)
+        self.assertNotIn('open "$DESTINATION"', installer)
         self.assertIn('curl --fail --silent --show-error --max-time 1', installer)
         self.assertIn('health/liveliness', installer)
         self.assertIn(' -m young_router.proxy.macos_proxy ', installer)
@@ -186,7 +249,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
         self.assertIn('ditto --rsrc --extattr --acl "$source" "$destination"', installer)
         self.assertIn('copy_bundle "$STAGED_APP" "$INSTALL_STAGE"', installer)
         self.assertIn('codesign --verify --deep --strict --verbose=2 "$INSTALL_STAGE"', installer)
-        self.assertIn('open "$DESTINATION" >/dev/null 2>&1 || true', installer)
+        self.assertIn('open -g -a "$DESTINATION" >/dev/null 2>&1 || true', installer)
         self.assertIn('if [[ -z "$candidate_pid" && $SECONDS -ge $next_launch_at ]]; then', installer)
         self.assertIn('start_installed_app "$OLD_PIDS"', installer)
         self.assertNotIn('sleep 1', installer)
@@ -854,13 +917,13 @@ class ReactNativeReleaseTests(unittest.TestCase):
         # An empty array has to be initialized, and an exit must stop every
         # staged update rather than leave a child writing a cache that the
         # next installer begins to modify.
-        # Nine: the five staged releases (WorkBuddy, modelprint, the precision
+        # Ten: the portable Python runtime, the five staged releases (WorkBuddy, modelprint, the precision
         # probe, the vision router, and the free-model lane's sources), the
         # Context Attachment Manager gate that verifies the release this app's
         # image context mirrors, the Antigravity proxy's sources, and the two
         # runtimes (Node and the Bun the free-model lane's official OC
         # inference runs every request through).
-        self.assertEqual(9, script.count('STAGING_PIDS+=("$!")'))
+        self.assertEqual(10, script.count('STAGING_PIDS+=("$!")'))
         self.assertIn('STAGING_PIDS[@]+"${STAGING_PIDS[@]}"', script)
         self.assertIn('INSTALL_LOCK_PID=$!', script)
         self.assertIn('rm -f "$INSTALL_LOCK_OWNER"', script)
@@ -923,7 +986,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
         self.assertNotIn('CONNECT_WORKBUDDY_WORK="$RUNTIME_WORK/', macos)
         self.assertNotIn('MODELPRINT_WORK="$RUNTIME_WORK/', macos)
         self.assertNotIn('DSH_VISION_ROUTER_WORK="$RUNTIME_WORK/', macos)
-        self.assertNotIn('NODE_RUNTIME_WORK="$STAGING_CACHE/', macos)
+        self.assertIn('NODE_RUNTIME_WORK="$STAGING_CACHE/js-runtime-$ARCH"', macos)
         self.assertNotIn('Join-Path ([System.IO.Path]::GetTempPath()) ("young-router-modelprint-" + [guid]', windows)
 
         # The cache is build output, never committed.
@@ -958,7 +1021,7 @@ class ReactNativeReleaseTests(unittest.TestCase):
             self.assertIn("--check", script)
             # Both staged detectors are gated, not just the tables.
             self.assertIn("update_llm_fingerprint.py", script)
-        self.assertIn('echo "Could not reach the modelprint upstream', macos)
+        self.assertIn('echo "Could not reach the $label upstream', macos)
         self.assertIn("Could not reach the modelprint upstream", windows)
 
     def test_the_core_runtime_is_assembled_once_per_release_and_architecture(self) -> None:
@@ -1364,7 +1427,8 @@ class ReactNativeReleaseTests(unittest.TestCase):
             script.index("native sources are newer than the installed host"),
             script.index("refusing to sync the rest"),
         )
-        self.assertIn('find "$native_root" -newer "$host_executable"', script)
+        self.assertIn('-type f -newer "$host_executable"', script)
+        self.assertIn('-name Pods -o -name build', script)
         # Only this host's native sources gate a macOS sync: an unrelated
         # Windows edit cannot change what a macOS window shows.
         self.assertNotIn("apps/windows/windows", script)
@@ -1385,14 +1449,14 @@ class ReactNativeReleaseTests(unittest.TestCase):
         # not carry a change into the app, it points the app at a dev server
         # that is about to be started, so its restart is what makes the override
         # visible and the sync path still restarts exactly once.
-        restart_line = '"$RESTART_APP" >/dev/null 2>&1'
+        restart_line = 'if ! "$RESTART_APP"'
         metro_start = script.index('if [[ "$MODE" == "metro" ]]; then')
         metro_end = script.index("\nfi\n", metro_start)
         sync_script = script[:metro_start] + script[metro_end:]
         self.assertEqual(script.count(restart_line), 2)
         self.assertEqual(sync_script.count(restart_line), 1)
         self.assertEqual(script[metro_start:metro_end].count(restart_line), 1)
-        auto_branch_start = script.index("  auto)")
+        auto_branch_start = script.index("  auto|buildrestart)")
         auto_branch_end = script.index("esac", auto_branch_start)
         self.assertIn("sync_python", script[auto_branch_start:auto_branch_end])
         self.assertIn("sync_js", script[auto_branch_start:auto_branch_end])

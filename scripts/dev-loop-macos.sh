@@ -2,12 +2,9 @@
 #
 # Carry a change into the running app without paying for a build.
 #
-# `build-and-install-macos.sh` is the deploy: it resolves four upstream
-# releases, re-verifies the pinned LiteLLM release, re-runs the Core smokes,
-# rebuilds the native host when a native file moved, re-signs the bundle, and
-# swaps `/Applications/Young Router.app`.  A repeat deploy that changed nothing
-# at all still costs about 104 s, and almost none of it is about the change
-# under test.
+# Use the installer entry for a local restart even if nothing changed. It
+# holds the install lock and handles a preflight refusal with a full build:
+#   scripts/build-and-install-macos.sh --buildrestart
 #
 # What a change needs is for the running processes to load it.  Both halves of
 # this app read their sources from the installed bundle when they start -- Core
@@ -82,6 +79,7 @@ usage() {
 
 while (($# > 0)); do
   case "$1" in
+    --buildrestart) MODE="buildrestart" ;;
     --js) MODE="js" ;;
     --python) MODE="python" ;;
     --metro) MODE="metro" ;;
@@ -279,7 +277,8 @@ if [[ "$MODE" == "proxy" ]]; then
     --workers "$WORKERS"
 fi
 
-if [[ ! -d "$CORE/young_router" ]]; then
+if [[ ! -d "$CORE/young_router" || ! -x "$APP/Contents/MacOS/YoungRouter" ]]; then
+  [[ "$MODE" != buildrestart ]] || exit 78
   echo "dev-loop-macos: no installed bundle at $APP" >&2
   echo "Run scripts/build-and-install-macos.sh once to install one, then iterate here." >&2
   exit 1
@@ -305,12 +304,41 @@ for native_root in "$RN_ROOT/apps/macos/macos" "$RN_ROOT/apps/macos/src/native";
   while IFS= read -r changed; do
     [[ -n "$changed" ]] || continue
     native_files+=("${changed#"$ROOT"/}")
-  done < <(find "$native_root" -newer "$host_executable" -type f \
+  done < <(find "$native_root" \
+    \( -name Pods -o -name build -o -name node_modules -o -name xcuserdata \) -prune -o \
+    -type f -newer "$host_executable" \
     \( -name '*.m' -o -name '*.mm' -o -name '*.swift' -o -name '*.h' -o -name '*.cpp' \
-       -o -name '*.pbxproj' -o -name 'Podfile' -o -name '*.xcconfig' -o -name '*.plist' \
-       -o -name '*.entitlements' \) \
-    -not -path '*/Pods/*' -not -path '*/build/*' -not -path '*/node_modules/*' 2>/dev/null | head -50)
+       -o -name '*.pbxproj' -o -name 'Podfile*' -o -name '*.xcconfig' -o -name '*.plist' \
+       -o -name '*.entitlements' -o -name '*.storyboard' -o -name '*.strings' \
+       -o -name '*.xcprivacy' -o -path '*.xcassets/*' \) -print)
 done
+# Status 78 is reserved for a preflight refusal, before any sync begins.
+if [[ "$MODE" == buildrestart ]]; then
+  for input in "$ROOT"/{VERSION,BUILD_NUMBER} "$RN_ROOT"/{pnpm-lock.yaml,pnpm-workspace.yaml,package.json,apps/macos/package.json,apps/web/package.json,packages/shared/package.json,vendor/react-native-macos-0.85.json} \
+    "$RN_ROOT"/packages/shared/src/ui/macos/*NativeComponent.ts \
+    "$ROOT"/scripts/{runtime/*.sh,update_*.py,prune-macos-core.py,prune_our_free_model.py,antigravity_bridge/*.mjs,antigravity_bridge/src/*}; do
+    if [[ "$input" -nt "$host_executable" ]]; then native_files+=("$input"); fi
+  done
+  for binary in "$CORE/bin/vision_ocr" "$CORE/runtime/bin/"{python,litellm,node,bun} "$CORE/runtime/python/bin/python3.12"; do
+    if [[ ! -x "$binary" ]]; then echo "Missing $binary" >&2; exit 78; fi
+  done
+  if ! cmp -s "$ROOT/LITELLM_VERSION" "$CORE/runtime/LITELLM_VERSION" || \
+    [[ "$(plutil -extract YoungRouterReleaseChannel raw "$APP/Contents/Info.plist" 2>/dev/null)" != dev ]]; then
+    echo 'dev-loop-macos: runtime version or release channel changed' >&2
+    exit 78
+  fi
+fi
+
+if ((${#native_files[@]} > 0)); then
+  echo "dev-loop-macos: native sources are newer than the installed host, so only a build carries them:"
+  printf '  %s\n' "${native_files[@]}"
+  echo "  -> scripts/build-and-install-macos.sh"
+  [[ "$MODE" != buildrestart ]] || exit 78
+  if [[ "$MODE" != "check" ]]; then
+    echo "dev-loop-macos: refusing to sync the rest of a change whose native half needs a build." >&2
+    exit 1
+  fi
+fi
 
 # --- what is stale ----------------------------------------------------------
 #
@@ -321,9 +349,9 @@ js_changed=0
 python_changed=0
 bundle="$RESOURCES/main.jsbundle"
 if [[ -f "$bundle" ]]; then
-  [[ -z "$(find "$RN_ROOT/packages" "$RN_ROOT/apps/macos/src" "$RN_ROOT/apps/macos/index.js" \
-    -newer "$bundle" -type f \
-    \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' -o -name '*.mjs' -o -name '*.json' \) \
+  [[ -z "$(find "$RN_ROOT/packages" "$RN_ROOT/apps/macos/src" "$RN_ROOT/apps/macos/"{index.js,app.json,babel.config.js,metro.config.js} \
+    "$RN_ROOT/scripts/"{build-code-editor,bundle-macos}.mjs -newer "$bundle" -type f \
+    \( -name '*.ts' -o -name '*.tsx' -o -name '*.js' -o -name '*.jsx' -o -name '*.mjs' -o -name '*.json' -o -name '*.png' -o -name '*.svg' -o -name '*.webp' \) \
     -not -path '*/node_modules/*' -not -path '*/build/*' 2>/dev/null | head -1)" ]] || js_changed=1
 else
   js_changed=1
@@ -331,27 +359,28 @@ fi
 if ! diff -rq "${CORE_SYNC_EXCLUDES[@]}" "$ROOT/young_router" "$CORE/young_router" >/dev/null 2>&1; then
   python_changed=1
 fi
-if [[ -f "$CORE/sitecustomize.py" ]] && ! cmp -s "$ROOT/sitecustomize.py" "$CORE/sitecustomize.py"; then
+if ! cmp -s "$ROOT/sitecustomize.py" "$CORE/sitecustomize.py"; then
   python_changed=1
 fi
 # The browser page is Core's own copy of the shared UI, so a page edit has to
 # reach `Core/web` the same way the rest of the shared tree reaches the bundle.
 web_changed=0
+if [[ "$MODE" == buildrestart ]]; then
+  # Rebuild from source rather than copying an old dist after shared UI edits.
+  page="$RN_ROOT/apps/web/dist/index.html"
+  if [[ "$js_changed" == 1 ]]; then (cd "$RN_ROOT" && node scripts/build-code-editor.mjs); fi
+  if [[ "$js_changed" == 1 || ! -s "$page" || ! -s "$RN_ROOT/apps/web/dist/editor.html" \
+    || "$RN_ROOT/apps/web/build.mjs" -nt "$page" || "$RN_ROOT/apps/web/shim.js" -nt "$page" ]] \
+    || ! compgen -G "$RN_ROOT/apps/web/dist/bundle.*.js" >/dev/null \
+    || [[ -n "$(find "$RN_ROOT/packages/shared/src" -type f -newer "$page" -print -quit)" ]]; then
+    (cd "$RN_ROOT" && node apps/web/build.mjs)
+  fi
+fi
 # A checkout that never built the page has nothing to compare, and an install
 # that never received one has nothing to update: without this guard a missing
 # `dist` reads as "changed" on every run and restarts the app for no edit.
 if [[ -d "$RN_ROOT/apps/web/dist" ]] && ! diff -rq "$RN_ROOT/apps/web/dist" "$CORE/web" >/dev/null 2>&1; then
   web_changed=1
-fi
-
-if ((${#native_files[@]} > 0)); then
-  echo "dev-loop-macos: native sources are newer than the installed host, so only a build carries them:"
-  printf '  %s\n' "${native_files[@]}"
-  echo "  -> scripts/build-and-install-macos.sh"
-  if [[ "$MODE" != "check" ]]; then
-    echo "dev-loop-macos: refusing to sync the rest of a change whose native half needs a build." >&2
-    exit 1
-  fi
 fi
 
 if [[ "$MODE" == "check" ]]; then
@@ -366,7 +395,7 @@ fi
 
 sync_python() {
   [[ "$python_changed" == 1 ]] || return 0
-  rsync -a --delete "${CORE_SYNC_EXCLUDES[@]}" \
+  rsync -ac --delete "${CORE_SYNC_EXCLUDES[@]}" \
     "$ROOT/young_router/" "$CORE/young_router/"
   cp "$ROOT/sitecustomize.py" "$CORE/sitecustomize.py"
   echo "dev-loop-macos: python tree synced"
@@ -375,7 +404,7 @@ sync_python() {
 sync_web() {
   [[ "$web_changed" == 1 ]] || return 0
   [[ -d "$RN_ROOT/apps/web/dist" ]] || return 0
-  rsync -a --delete "$RN_ROOT/apps/web/dist/" "$CORE/web/"
+  rsync -ac --delete "$RN_ROOT/apps/web/dist/" "$CORE/web/"
   echo "dev-loop-macos: web page synced"
 }
 
@@ -410,11 +439,11 @@ case "$MODE" in
     [[ "$python_changed" == 1 ]] || { echo "dev-loop-macos: python tree is current; nothing to do"; exit 0; }
     sync_python
     ;;
-  auto)
-    [[ "$js_changed$python_changed$web_changed" != "000" ]] || { echo "dev-loop-macos: nothing changed; nothing to do"; exit 0; }
-    sync_python
-    sync_web
+  auto|buildrestart)
+    [[ "$MODE" == buildrestart || "$js_changed$python_changed$web_changed" != "000" ]] || { echo "dev-loop-macos: nothing changed; nothing to do"; exit 0; }
     sync_js
+    sync_web
+    sync_python
     ;;
 esac
 
@@ -422,7 +451,7 @@ esac
 # window against a Core from a different revision of the change.  This delegates
 # instead of signalling a process, because the stop policy is shared with the
 # deploy and stated in `app-processes.sh`.
-if ! "$RESTART_APP" >/dev/null 2>&1; then
+if ! "$RESTART_APP"; then
   echo "dev-loop-macos: the app did not restart cleanly" >&2
   exit 1
 fi

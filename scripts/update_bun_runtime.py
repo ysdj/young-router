@@ -170,12 +170,7 @@ def update(output: Path, *, license_path: Path | None = None) -> str:
         if staged is None:
             raise
         return f"{staged} (cached)"
-    if (
-        target.is_file()
-        and marker.is_file()
-        and marker.read_text(encoding="utf-8").strip() == version
-        and (output / "BUN_LICENSE").is_file()
-    ):
+    if _staged_version(target, marker) == version:
         return version
     archive = download_bytes(
         tarball, timeout=DEFAULT_TIMEOUT_SECONDS, user_agent=USER_AGENT
@@ -185,14 +180,17 @@ def update(output: Path, *, license_path: Path | None = None) -> str:
         raise UpdateError(
             f"Downloaded Bun executable is unexpectedly small ({len(binary)} bytes)"
         )
-    _write(target, binary, executable=True)
-    _write(marker, f"{version}\n".encode("utf-8"), executable=False)
     licence = (
         Path(license_path).expanduser().read_bytes()
         if license_path is not None
         else _license_bytes()
     )
+    # A failed or interrupted refresh must not label a new binary with the
+    # previous release, or reuse it before its notice has landed.
+    marker.unlink(missing_ok=True)
+    _write(target, binary, executable=True)
     _write(output / "BUN_LICENSE", licence, executable=False)
+    _write(marker, f"{version}\n".encode("utf-8"), executable=False)
     return version
 
 
