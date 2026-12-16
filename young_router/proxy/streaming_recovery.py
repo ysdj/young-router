@@ -715,7 +715,8 @@ def _native_stream_incomplete_exception(
         else "chat_completions_stream_incomplete"
     )
     exception = RuntimeError(
-        f"{protocol_name} stream ended before a terminal {terminal_name}"
+        f"{protocol_name} stream ended without an answer" if empty_completion
+        else f"{protocol_name} stream ended before a terminal {terminal_name}"
     )
     exception.status_code = 503  # type: ignore[attr-defined]
     exception.stream_incomplete = True  # type: ignore[attr-defined]
@@ -741,6 +742,30 @@ def _native_stream_incomplete_exception(
         failure_request,
     )
     return exception
+
+def _reject_empty_chat_stop(
+    chunks: list[Any], request_data: dict, selected_deployment_box: Optional[dict] = None,
+) -> None:
+    # A fallback is buffered up to its terminal. Check the entire attempt,
+    # including content on the finish frame, before recording route success.
+    if request_data.get("n") not in (None, 1) or _streaming_module._request_is_anthropic_messages_stream(request_data):
+        return
+    choices = _bridge_choices(chunks[-1])
+    if not any(c.get("finish_reason") in ("stop", "length") for c in choices):
+        return
+    for chunk in chunks:
+        if _streaming_module._stream_chunk_has_visible_output(chunk):
+            return
+        for choice in _bridge_choices(chunk):
+            delta = choice.get("delta") or {}
+            if delta.get("refusal") or delta.get("audio") or delta.get("images"):
+                return
+    _trace_module._request_route_trace("empty_chat_completion", request_data, chunks=len(chunks))
+    raise _native_stream_incomplete_exception(
+        request_data, buffered_chunks=len(chunks), empty_completion=True,
+        selected_deployment_box=selected_deployment_box,
+    )
+
 
 def _bridge_choices(chunk: Any) -> list[dict]:
     # The native bridge consumes choice zero, including coalesced SSE frames.
@@ -836,6 +861,7 @@ async def _yield_native_stream_after_terminal(
             ):
                 continue
             _validate_antigravity_completion(buffered_chunks, request_data, selected_deployment_box)
+            _reject_empty_chat_stop(buffered_chunks, request_data, selected_deployment_box)
             saw_terminal = True
             success_request = request_data.copy()
             _routing_module._apply_current_selected_deployment_to_request(

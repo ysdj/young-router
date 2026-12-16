@@ -8062,6 +8062,11 @@ async def _yield_native_stream_with_output_limit_continuation(
                         native_chunk_count += 1
                         remember_route_accounting(frame)
                         continue
+                    # A file or structured request may be unsafe to extend, but
+                    # a bare stop still isn't a successful answer. Replay the
+                    # original request through normal failover, with all parts.
+                    if not can_continue and not visible_output_delivered and not is_anthropic_stream:
+                        _reject_empty_chat_stop([frame], request_data)
                     inspect_native_chunk(frame)
                     cleaned = dsml_clean(frame)
                     if cleaned is not None:
@@ -10708,6 +10713,7 @@ from .streaming_recovery import (  # noqa: E402
     _network_wait_after_chunk,
     _native_stream_chunk_is_terminal,
     _native_stream_incomplete_exception,
+    _reject_empty_chat_stop,
     _next_configured_order,
     _reset_route_exhaustion_retry_state,
     _route_recovery_cooldown_wait_delay,

@@ -3451,6 +3451,34 @@ class HookOutputStreamContinuationTests(HookTestCase):
             "proxy_server_request": {"path": "/v1/chat/completions"},
         }
 
+    async def test_file_turn_empty_stop_retries_original_and_checks_peer(self) -> None:
+        load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        request = self._chat_request()
+        parts = [{"type": "file", "file": {"file_id": "document"}},
+                 {"type": "text", "text": "Summarize"}]
+        request["messages"][0]["content"] = parts
+        stop = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+        answer = {"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}
+
+        async def upstream(frame):
+            yield frame
+
+        async def retry(data, exc):
+            self.assertTrue(exc.empty_completion)
+            self.assertEqual(data["messages"], [{"role": "user", "content": parts}])
+            async for chunk in streaming._yield_native_stream_after_terminal(upstream(answer), data):
+                yield chunk
+
+        with mock.patch.object(streaming, "_yield_streaming_error_fallback_or_raise", retry):
+            delivered = [chunk async for chunk in streaming._yield_native_stream_with_output_limit_continuation(
+                [], upstream(stop), request
+            )]
+        self.assertEqual(delivered, [answer])
+        with self.assertRaisesRegex(RuntimeError, "without an answer"):
+            async for chunk in streaming._yield_native_stream_after_terminal(upstream(stop), request):
+                self.fail("empty fallback should not reach the client")
+
     async def test_length_finish_reason_is_recognized(self) -> None:
         hooks, _proxy_server = load_hook_module()
         continuation_module = sys.modules["young_router.proxy.stream_continuation"]
