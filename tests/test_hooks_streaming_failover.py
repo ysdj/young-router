@@ -4135,6 +4135,7 @@ class HookOutputStreamContinuationTests(HookTestCase):
         ]
 
         self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["messages"], request["messages"])
         self.assertEqual(
             [
                 choice.get("finish_reason")
@@ -4261,8 +4262,12 @@ class HookOutputStreamContinuationTests(HookTestCase):
         continuation_module = sys.modules["young_router.proxy.stream_continuation"]
         self.set_env(continuation_module._STREAM_CONTINUATION_ENV, "1")
 
+        calls = []
+
         class StubRouter:
-            async def acompletion(self, **_kwargs):
+            async def acompletion(self, **kwargs):
+                calls.append(kwargs)
+
                 async def stream():
                     yield {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
 
@@ -4290,6 +4295,7 @@ class HookOutputStreamContinuationTests(HookTestCase):
             )
         ]
 
+        self.assertEqual([call["messages"] for call in calls], [self._chat_request()["messages"]])
         self.assertFalse(
             any(
                 choice.get("finish_reason") == "stop"
@@ -4339,6 +4345,12 @@ class HookOutputStreamContinuationTests(HookTestCase):
         self.assertEqual(messages[0]["content"], long_system)
         self.assertEqual(messages[1]["content"], long_user)
         self.assertEqual(messages[3]["content"], multipart)
+        for blank in ("", "  \n", "\u200b"):
+            retry = continuation_module._continuation_request_payload(
+                request_data, blank, require_visible_text=True,
+            )
+            self.assertEqual(retry["messages"], original_messages)
+            self.assertIsNot(retry["messages"][3]["content"], multipart)
         self.assertEqual(messages[4], {"role": "assistant", "content": delivered})
         self.assertEqual(
             messages[5],
@@ -4900,6 +4912,7 @@ class HookOutputStreamContinuationTests(HookTestCase):
             calls[1]["_excluded_deployment_ids"],
             ["reasoning-only-route"],
         )
+        self.assertEqual([c["messages"] for c in calls], [request_data["messages"]] * 2)
         self.assertEqual(
             [
                 choice.get("finish_reason")

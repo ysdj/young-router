@@ -6344,7 +6344,7 @@ def _build_streaming_error_fallback_payload(
     extra_body_payload = _responses_request_module._with_responses_native_extra_body(payload)
     if extra_body_payload is not None:
         payload = extra_body_payload
-    header_payload = _responses_request_module._with_codex_compaction_headers_from_source(
+    header_payload = _responses_request_module._with_responses_headers(
         payload,
         request_data,
     )
@@ -7760,7 +7760,9 @@ async def _yield_native_stream_with_output_limit_continuation(
                 and frame["delta"].get("type") == "text_delta"
             )
         else:
-            text = _responses_output_module._response_text(chunk)
+            # Nested reasoning details can contain text too. Only the Chat
+            # answer delta is a resume point the reader actually received.
+            text = _responses_execution_module._chat_stream_delta_text(_stream_chunk_dump(chunk))
         if text:
             delivered_text_parts.append(text)
         return chunk

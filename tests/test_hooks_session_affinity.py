@@ -50,6 +50,41 @@ class SessionAffinityIdTests(HookTestCase):
 
 
 class SessionAffinityRecordingTests(HookTestCase):
+    def test_only_explicitly_rejected_signed_items_are_skipped_on_the_same_route(self):
+        hooks, _ = load_hook_module()
+        replay = hooks._responses_request_module
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session-deployment-affinity.json"
+            self.set_env(hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(path))
+            signed = {"type": "reasoning", "id": "old", "encrypted_content": "opaque"}
+            kept = [
+                {"type": "function_call", "call_id": "c", "name": "read", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c", "output": "ok"},
+                {**signed, "id": "current"}, {**signed, "id": "boundary"},
+                {"type": "reasoning", "id": "plain", "summary": []},
+            ]
+            request = {
+                "model": "public", "model_info": {"id": "dep-a"},
+                "proxy_server_request": {"headers": {"session-id": "test"}},
+                "input": [signed, *kept],
+            }
+            change = {"type": "reasoning", "id": "old", "action": "removed", "reason": "organization_mismatch"}
+            response = {"input_transformations": [
+                change, {**change, "id": "boundary", "reason": "turn_boundary"},
+                {**change, "id": "plain"}, {**change, "id": "absent"},
+                {**change, "id": "current", "action": "kept"},
+            ]}
+            self.assertIsNone(replay._without_rejected_reasoning(request))
+            replay._record_reasoning_replay(request, response)
+            attempt = {**request, "model": "upstream", "metadata": {"model_group": "public"}}
+            hooks._record_session_deployment_affinity(attempt)
+            self.assertEqual(kept, replay._without_rejected_reasoning(attempt)["input"])
+            self.assertEqual([signed, *kept], request["input"])
+            self.assertEqual(["old"], next(iter(runtime_store.read_document(path).values()))["rejected_reasoning"])
+            for change in ({"model": "other"}, {"model_info": {"id": "dep-b"}},
+                           {"proxy_server_request": {"headers": {"session-id": "other"}}}):
+                self.assertIsNone(replay._without_rejected_reasoning({**request, **change}))
+
     def test_record_and_lookup_via_shared_file(self) -> None:
         hooks, _ = load_hook_module()
         with tempfile.TemporaryDirectory() as directory:
@@ -70,7 +105,7 @@ class SessionAffinityRecordingTests(HookTestCase):
             self.assertEqual(entry["deployment_id"], "dep-a")
 
             self.assertEqual(
-                hooks._session_affinity_deployment_id(request, "default-chat"),
+                hooks._session_affinity_entry(request, "default-chat").get("deployment_id"),
                 "dep-a",
             )
 
@@ -102,7 +137,7 @@ class SessionAffinityRecordingTests(HookTestCase):
             hooks._record_session_deployment_affinity(request)
 
             self.assertIsNone(
-                hooks._session_affinity_deployment_id(request, "other-model")
+                hooks._session_affinity_entry(request, "other-model").get("deployment_id")
             )
 
     def test_pruning_drops_stale_entries(self) -> None:
@@ -143,6 +178,34 @@ class SessionAffinityFilterTests(HookTestCase):
             "model": "default-chat",
             "stream": True,
         }
+
+    def test_repeated_rejection_of_own_output_yields_to_a_healthy_responses_peer(self):
+        hooks, _ = load_hook_module()
+        replay = hooks._responses_request_module
+        with tempfile.TemporaryDirectory() as directory:
+            self.set_env(hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(Path(directory) / "state.json"))
+            first, peer = _deployment("first", 0), _deployment("peer", 1)
+            for route in (first, peer):
+                route["model_info"]["upstream_url_surface"] = "openai/responses"
+            request = {**self._request(), "model_info": first["model_info"], "input": []}
+            def choose(routes):
+                return hooks._with_session_deployment_affinity(routes, request, "default-chat")[0]
+
+            for i in range(3):
+                item = {"type": "reasoning", "id": f"r{i}", "encrypted_content": "opaque"}
+                response = {"output": [item], "input_transformations": [{
+                    "type": "reasoning", "id": f"r{i-1}", "action": "removed", "reason": "end_user_mismatch",
+                }]}
+                replay._record_reasoning_replay(request, response)
+                hooks._record_session_deployment_affinity(request)
+                request["input"].append(item)
+                self.assertEqual([first if i < 2 else peer], choose([first, peer]))
+            self.assertEqual([first], choose([first]))
+            self.assertEqual([first], choose([first, _deployment("chat", 1)]))
+            request["model_info"] = peer["model_info"]
+            self.assertIsNone(replay._without_rejected_reasoning(request))
+            hooks._record_session_deployment_affinity(request)
+            self.assertEqual([peer], choose([first, peer]))
 
     def test_narrows_candidates_to_sticky_deployment(self) -> None:
         hooks, _ = load_hook_module()
@@ -547,9 +610,9 @@ class HookFilterSessionAffinityTests(HookTestCase):
             )
 
             self.assertIsNone(
-                hooks._session_affinity_deployment_id(
+                hooks._session_affinity_entry(
                     {"proxy_server_request": headers}, "default-chat"
-                )
+                ).get("deployment_id")
             )
 
     async def test_filter_deployments_without_affinity_keeps_all(self) -> None:

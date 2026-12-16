@@ -102,13 +102,14 @@ _RESPONSES_NATIVE_EXTRA_BODY_KEYS = (
 )
 
 
+_RESPONSES_SESSION_HEADERS = ("Session-Id", "session_id", "Thread-Id", "X-Client-Request-Id")
+
+
 _CODEX_COMPACTION_UPSTREAM_HEADER_NAMES = (
+    *_RESPONSES_SESSION_HEADERS,
     "Accept",
     "Originator",
-    "Session-Id",
-    "Thread-Id",
     "User-Agent",
-    "X-Client-Request-Id",
     "X-Codex-Beta-Features",
     "X-Codex-Turn-Metadata",
     "X-Codex-Window-Id",
@@ -461,7 +462,7 @@ def _codex_compaction_metadata_header_value(
     return None
 
 
-def _codex_compaction_passthrough_headers(
+def _responses_passthrough_headers(
     request_kwargs: Optional[dict],
     *,
     source_request_kwargs: Optional[dict] = None,
@@ -471,9 +472,7 @@ def _codex_compaction_passthrough_headers(
         return {}
     if not _request_has_responses_shape(request_kwargs):
         return {}
-    if not _request_is_codex_compaction(request_kwargs):
-        return {}
-
+    compaction = _request_is_codex_compaction(request_kwargs)
     source_request_kwargs = source_request_kwargs or {}
     header_sources = []
     if source_request_kwargs is not request_kwargs:
@@ -485,19 +484,32 @@ def _codex_compaction_passthrough_headers(
         metadata_sources.append(source_request_kwargs)
 
     passthrough_headers: Dict[str, str] = {}
-    for header_name in _CODEX_COMPACTION_UPSTREAM_HEADER_NAMES:
+    # LiteLLM keeps the client's session headers in proxy metadata. A relay
+    # selecting an account for ordinary Responses calls needs the same session
+    # on every turn, even when the body also has a prompt_cache_key.
+    names = _CODEX_COMPACTION_UPSTREAM_HEADER_NAMES if compaction else _RESPONSES_SESSION_HEADERS
+    for header_name in names:
         value = None
         for headers in header_sources:
             value = _header_value(headers, header_name)
             if value:
                 break
-        if value is None:
+        if value is None and compaction:
             for metadata_source in metadata_sources:
                 value = _codex_compaction_metadata_header_value(metadata_source, header_name)
                 if value:
                     break
         if value is not None:
             passthrough_headers[header_name] = value
+
+    if not compaction:
+        # The ChatGPT Responses wire uses an underscore. Keep both spellings
+        # when supplied; a request id is never a substitute for a session.
+        if "Session-Id" in passthrough_headers and not _header_value(
+            request_kwargs.get("extra_headers"), "session_id"
+        ):
+            passthrough_headers.setdefault("session_id", passthrough_headers["Session-Id"])
+        return passthrough_headers
 
     source_stream = (
         source_request_kwargs.get("stream") if isinstance(source_request_kwargs, dict) else None
@@ -513,11 +525,11 @@ def _codex_compaction_passthrough_headers(
     return passthrough_headers
 
 
-def _with_codex_compaction_headers_from_source(
+def _with_responses_headers(
     request_kwargs: dict,
     source_request_kwargs: Optional[dict] = None,
 ) -> Optional[dict]:
-    passthrough_headers = _codex_compaction_passthrough_headers(
+    passthrough_headers = _responses_passthrough_headers(
         request_kwargs,
         source_request_kwargs=source_request_kwargs,
     )
@@ -544,10 +556,6 @@ def _with_codex_compaction_headers_from_source(
     modified_kwargs = request_kwargs.copy()
     modified_kwargs["extra_headers"] = merged_headers
     return modified_kwargs
-
-
-def _with_codex_compaction_headers(request_kwargs: dict) -> Optional[dict]:
-    return _with_codex_compaction_headers_from_source(request_kwargs)
 
 
 def _request_api_base(request_kwargs: Optional[dict]) -> str:
@@ -2171,6 +2179,63 @@ def _codex_text_tool_output_parts(output: Any) -> Optional[list[str]]:
     return chunks
 
 
+def _signed_reasoning_id(item: Any) -> Optional[str]:
+    if isinstance(item, dict) and item.get("type") == "reasoning" and item.get("encrypted_content"):
+        item_id = item.get("id")
+        if isinstance(item_id, str) and item_id:
+            return item_id
+    return None
+
+
+def _record_reasoning_replay(request: dict, response: dict) -> None:
+    """A completed answer can explicitly decline individual input items."""
+    changes = response.get("input_transformations") or ()
+    items = request.get("input")
+    if not isinstance(items, list):
+        return
+    issued = tuple(key for item in response.get("output") or () if (key := _signed_reasoning_id(item)))
+    if not changes and not issued:
+        return
+    removed = {
+        change["id"] for change in changes
+        if isinstance(change, dict) and change.get("type") == "reasoning"
+        and change.get("action") == "removed" and isinstance(change.get("id"), str)
+        and change.get("reason") in ("organization_mismatch", "end_user_mismatch", "prefix_mismatch")
+    }
+    replayed = tuple(key for item in items if (key := _signed_reasoning_id(item)))
+    rejected = tuple(key for key in replayed if key in removed)
+    _routing_module._record_session_deployment_affinity(
+        request, rejected_reasoning=rejected, issued=issued, replayed=replayed,
+    )
+    if rejected:
+        _trace_module._request_route_trace(
+            "responses_reasoning_rejected", request, include_route_identity=True, count=len(rejected),
+        )
+
+
+def _without_rejected_reasoning(request: dict) -> Optional[dict]:
+    """Do not offer this deployment a replay it already removed. Leave the
+    original input intact for another route and retain all new signatures.
+    """
+    items = request.get("input")
+    if not isinstance(items, list) or not any(map(_signed_reasoning_id, items)):
+        return None
+    deployment = _routing_module._deployment_id_from_request(request)
+    if not deployment or not _routing_module._session_deployment_affinity_enabled():
+        return None
+    entry = _routing_module._session_affinity_entry(request, _routing_module._request_public_model(request))
+    if entry.get("deployment_id") != deployment or not entry.get("rejected_reasoning"):
+        return None
+    rejected = set(entry["rejected_reasoning"])
+    kept = [item for item in items if _signed_reasoning_id(item) not in rejected]
+    if len(kept) == len(items):
+        return None
+    _trace_module._request_route_trace(
+        "responses_rejected_reasoning_skipped", request, include_route_identity=True, count=len(items) - len(kept),
+    )
+    return {**request, "input": kept}
+
+
 def _without_replayed_reasoning_summary_text(input_items: list) -> list:
     """Read a replayed ``reasoning`` item the way its upstream reads it.
 
@@ -3255,7 +3320,7 @@ _CODEX_REQUEST_INSTRUCTION_STEPS = (
     _with_empty_tool_controls_removed,
     _with_codex_compaction_controls,
     _with_responses_native_extra_body,
-    _with_codex_compaction_headers,
+    _with_responses_headers,
 )
 
 

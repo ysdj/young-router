@@ -2454,7 +2454,10 @@ def _session_affinity_map_key(session_id: str, model_group: str) -> str:
     return f"session={session_id} model={model_group}"
 
 
-def _record_session_deployment_affinity(request_kwargs: Optional[dict]) -> None:
+def _record_session_deployment_affinity(
+    request_kwargs: Optional[dict], *, rejected_reasoning: tuple[str, ...] = (),
+    issued: Optional[tuple[str, ...]] = None, replayed: tuple[str, ...] = (),
+) -> None:
     """Remember which deployment last served this session's model group.
 
     Recorded on request success (streaming completion included) so the next
@@ -2466,7 +2469,7 @@ def _record_session_deployment_affinity(request_kwargs: Optional[dict]) -> None:
         return
     session_id = _request_session_affinity_id(request_kwargs)
     deployment_id = _deployment_id_from_request(request_kwargs)
-    model_group = _responses_execution_module._request_model_group(request_kwargs)
+    model_group = _request_public_model(request_kwargs)
     if not session_id or not deployment_id or not model_group:
         return
     key = _session_affinity_map_key(session_id, model_group)
@@ -2476,21 +2479,40 @@ def _record_session_deployment_affinity(request_kwargs: Optional[dict]) -> None:
         entries: dict[str, dict[str, Any]],
         now: float,
     ) -> tuple[str, str]:
-        entries[key] = {
+        previous = entries.get(key, {})
+        same_route = previous.get("deployment_id") == deployment_id
+        entry = {
+            **(previous if same_route else {}),
             "deployment_id": deployment_id,
             "route_key": route_key,
             "updated_at": now,
         }
+        # Completion and the success callback can arrive in either order.
+        # Keep the upstream's verdict only while this session stays on it.
+        if rejected_reasoning:
+            prior = entry.get("rejected_reasoning", ())
+            entry["rejected_reasoning"] = list(dict.fromkeys((*prior, *rejected_reasoning)))[-512:]
+        if issued is not None:
+            # Older items may come from a different model or account. Only a
+            # refusal of this deployment's own immediately preceding output
+            # tells us it failed to maintain continuity on this conversation.
+            last = set(entry.get("issued_reasoning", ())).intersection(replayed)
+            entry["issued_reasoning"] = list(issued)
+            refusals = entry.get("replay_refusals", 0)
+            entry["replay_refusals"] = refusals + 1 if last and last.issubset(rejected_reasoning) else 0
+            if entry["replay_refusals"] >= 2:
+                avoided = entry.setdefault("unstable_deployments", [])
+                if deployment_id not in avoided:
+                    avoided.append(deployment_id)
+        if not same_route and previous.get("unstable_deployments"):
+            entry["unstable_deployments"] = previous["unstable_deployments"]
+        entries[key] = entry
         return key, deployment_id
 
     result = _session_affinity_update_shared(record)
     if not isinstance(result, tuple):
         with _SESSION_DEPLOYMENT_AFFINITY_LOCK:
-            _SESSION_DEPLOYMENT_AFFINITY[key] = {
-                "deployment_id": deployment_id,
-                "route_key": route_key,
-                "updated_at": time.time(),
-            }
+            record(_SESSION_DEPLOYMENT_AFFINITY, time.time())
             pruned = _prune_session_affinity_entries(
                 _SESSION_DEPLOYMENT_AFFINITY,
                 time.time(),
@@ -2510,7 +2532,7 @@ def _clear_session_deployment_affinity(
     if not isinstance(deployment_id, str) or not deployment_id.strip():
         return False
     session_id = _request_session_affinity_id(request_kwargs)
-    model_group = _responses_execution_module._request_model_group(request_kwargs)
+    model_group = _request_public_model(request_kwargs)
     if not session_id or not model_group:
         return False
     key = _session_affinity_map_key(session_id, model_group)
@@ -2550,36 +2572,26 @@ def _clear_session_deployment_affinity(
     return cleared
 
 
-def _session_affinity_deployment_id(
+def _session_affinity_entry(
     request_kwargs: Optional[dict],
     model_group: Optional[str],
-) -> Optional[str]:
+) -> dict:
     session_id = _request_session_affinity_id(request_kwargs)
     if not session_id or not model_group:
-        return None
+        return {}
     key = _session_affinity_map_key(session_id, model_group)
 
     def lookup(
         entries: dict[str, dict[str, Any]],
         now: float,
-    ) -> tuple[Optional[str]]:
-        entry = entries.get(key)
-        if not isinstance(entry, dict):
-            return (None,)
-        deployment_id = entry.get("deployment_id")
-        if isinstance(deployment_id, str) and deployment_id:
-            return (deployment_id,)
-        return (None,)
+    ) -> dict:
+        return entries.get(key, {})
 
     result = _session_affinity_update_shared(lookup, read_only=True)
-    if isinstance(result, tuple):
-        return result[0]
+    if isinstance(result, dict):
+        return result
     with _SESSION_DEPLOYMENT_AFFINITY_LOCK:
-        entry = _SESSION_DEPLOYMENT_AFFINITY.get(key)
-        if not isinstance(entry, dict):
-            return None
-        deployment_id = entry.get("deployment_id")
-        return deployment_id if isinstance(deployment_id, str) and deployment_id else None
+        return lookup(_SESSION_DEPLOYMENT_AFFINITY, time.time())
 
 
 def _with_session_deployment_affinity(
@@ -2598,9 +2610,26 @@ def _with_session_deployment_affinity(
         return candidates, None, False
     if not isinstance(candidates, list) or len(candidates) < 2:
         return candidates, None, False
-    sticky = _session_affinity_deployment_id(request_kwargs, model_group)
+    entry = _session_affinity_entry(request_kwargs, model_group)
+    sticky = entry.get("deployment_id")
     if not sticky:
         return candidates, None, False
+    avoided = entry.get("unstable_deployments")
+    items = (request_kwargs or {}).get("input")
+    if avoided and isinstance(items, list) and any(map(_responses_request_module._signed_reasoning_id, items)):
+        # Never leave a signed replay without a route or force it onto a
+        # different protocol. Explicit retry constraints have already run.
+        compatible = [
+            deployment for deployment in candidates
+            if _responses_request_module._deployment_id(deployment) not in avoided
+            and _deployment_surface(deployment) == _UPSTREAM_URL_SURFACE_OPENAI_RESPONSES
+        ]
+        if compatible and any(_responses_request_module._deployment_id(d) in avoided for d in candidates):
+            _trace_module._request_route_trace(
+                "responses_unstable_replay_routes_skipped", request_kwargs,
+                model_group=model_group, deployment_ids=avoided,
+            )
+            candidates = compatible
     for deployment in litellm.utils.get_order_filtered_deployments(candidates):
         if _responses_request_module._deployment_id(deployment) == sticky:
             return [deployment], sticky, True

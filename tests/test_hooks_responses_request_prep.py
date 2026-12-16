@@ -3062,6 +3062,31 @@ class HookResponsesRequestPrepTests(HookTestCase):
         self.assertIn("Accept-Language", headers)
         self.assertEqual(original["extra_headers"], {"X-Trace": "keep-me"})
 
+    async def test_responses_session_headers_survive_an_ordinary_tool_turn(self) -> None:
+        hooks, _ = load_hook_module()
+        original = {
+            "model": "test", "input": [{"role": "user", "content": "go"}],
+            "prompt_cache_key": "body-key",
+            "litellm_metadata": {"headers": {
+                "session-id": "session-A", "X-Client-Request-Id": "request-B",
+                "thread-id": "thread-C", "authorization": "private", "cookie": "private",
+            }},
+            "extra_headers": {"SESSION-ID": "old", "X-Trace": "keep"},
+        }
+        modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
+            original, call_type="aresponses",
+        )
+        headers = modified["extra_headers"]
+        self.assertEqual(["session-A"], [v for k, v in headers.items() if k.lower() == "session-id"])
+        self.assertEqual("session-A", headers["session_id"])
+        self.assertEqual("request-B", headers["X-Client-Request-Id"])
+        self.assertEqual("thread-C", headers["Thread-Id"])
+        self.assertEqual("keep", headers["X-Trace"])
+        self.assertEqual("body-key", modified["prompt_cache_key"])
+        self.assertNotIn("private", headers.values())
+        self.assertNotIn("X-Codex-Beta-Features", headers)
+        self.assertEqual("old", original["extra_headers"]["SESSION-ID"])
+
     async def test_pre_call_deployment_hook_forwards_codex_user_agent(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module

@@ -87,6 +87,35 @@ class CodexResponsesFragmentTests(HookTestCase):
             ]
         return [jsonable_stream_chunk(e) async for e in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(None, upstream(), request)]
 
+    async def test_period_only_thinking_does_not_open_a_pi_block_or_enter_replay(self):
+        events = []
+        tool = {"id": "fc_1", "type": "function_call", "call_id": "call_1",
+                "name": "read", "arguments": '{"path":"."}', "status": "completed"}
+        _item(events, _reason("r1", ".", content=[{"type": "reasoning_text", "text": "."}]))
+        _item(events, tool)
+        frames = await self._deliver(events, codex=False)
+        self.assertFalse(any("reasoning" in f["type"] for f in frames))
+        self.assertEqual(
+            [{**tool, "status": "in_progress", "arguments": ""}, tool],
+            [f["item"] for f in frames if "item" in f],
+        )
+        self.assertEqual({0}, {f["output_index"] for f in frames if "output_index" in f})
+        self.assertEqual([tool], frames[-1]["response"]["output"])
+
+    async def test_period_prefix_signature_and_answer_are_not_empty_thinking(self):
+        events = []
+        _item(events, _reason("r1", ".git"), [".", "git"])
+        _item(events, _reason("r2", ".", encrypted_content="opaque"))
+        _item(events, _reason("r3", ".", content=[{"type": "reasoning_text", "text": "Actual thought"}]))
+        _item(events, _message("m1", "."))
+        frames = await self._deliver(events, codex=False)
+        done = [f["item"] for f in frames if f["type"] == "response.output_item.done"]
+        self.assertEqual(["r1", "r2", "r3", "m1"], [item["id"] for item in done])
+        self.assertEqual(".git", done[0]["summary"][0]["text"])
+        self.assertEqual("opaque", done[1]["encrypted_content"])
+        self.assertEqual("Actual thought", done[2]["content"][0]["text"])
+        self.assertEqual(".", done[3]["content"][0]["text"])
+
     async def test_fake_tool_transcript_never_reaches_a_codex_text_event(self):
         events = []
         head = "\n\n[Tool result for check]: ✅ Command succeeded.\nexample.png 2400x1200\n"

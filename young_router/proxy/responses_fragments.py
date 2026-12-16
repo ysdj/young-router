@@ -150,6 +150,12 @@ def _closed_text(frames: list[dict]) -> str | None:
     return None
 
 
+def _period_only(item: Any) -> bool:
+    # A signature is replay state, even if its public summary is just a dot.
+    text = _reasoning_text(item)
+    return bool(text and text[0].strip() == "." and (text[1] is None or text[1].strip() == "."))
+
+
 class _Rejoiner:
     """Recognize `reasoning, text, same reasoning words, more text` on the wire.
 
@@ -160,7 +166,10 @@ class _Rejoiner:
     thinking, client phases, annotated text, and the order and IDs of tools.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, join_messages: bool = True) -> None:
+        self.join_messages = join_messages
+        self.provisional: list[dict] = []
+        self.provisional_deltas = ["", ""]
         self.reason: tuple[tuple[int, str], tuple[str, str | None]] | None = None
         self.anchor: tuple[int, str] | None = None
         self.tail: list[dict] = []
@@ -199,7 +208,7 @@ class _Rejoiner:
         return _JSONStreamEvent({**frame, "response": {**response, "output": rebuilt}})
 
     def _commit(self, frame: dict) -> dict:
-        if frame.get("type") == _ITEM_DONE:
+        if self.join_messages and frame.get("type") == _ITEM_DONE:
             identity = _identity(frame)
             reason = _reasoning_text(frame.get("item"))
             self.reason = (identity, reason) if identity and reason else None
@@ -224,7 +233,8 @@ class _Rejoiner:
         if len(self.parts) > 1:
             text = "".join(self.parts)
             tail = [self._close_frame(frame, text) for frame in tail]
-        frames = [self._commit(frame) for frame in (*tail, *self.echo, *self.fragment)]
+        frames = [self._commit(frame) for frame in (*tail, *self.echo, *self.fragment, *self.provisional)]
+        self.provisional = []
         self.anchor = None
         self.tail = []
         self.parts = []
@@ -278,6 +288,23 @@ class _Rejoiner:
             return [frame]  # Local heartbeats do not end the pending item.
         identity = _identity(frame)
         item = frame.get("item")
+        # Pi creates a thinking block on added and saves the entire done item
+        # for replay. Hold only a possible unsigned placeholder, releasing it
+        # on the very first other character (including .5, ... and .git).
+        if self.provisional:
+            if identity == _identity(self.provisional[0]) and len(self.provisional) < _LOOKAHEAD_FRAMES:
+                self.provisional.append(frame)
+                if kind == _ITEM_DONE:
+                    if _period_only(item):
+                        index, item_id = identity
+                        insort(self.removed_indices, index)
+                        self.aliases[item_id] = None
+                        self.provisional = []
+                        return []
+                elif _reasoning_frame_matches(frame, (".", "."), self.provisional_deltas):
+                    return []
+                return self.flush()
+            return [*self.flush(), *self.feed(frame)]
         if self.fragment:
             if (
                 identity == _identity(self.fragment[0]) and len(self.fragment) < _LOOKAHEAD_FRAMES
@@ -326,6 +353,13 @@ class _Rejoiner:
         if self.tail:
             return [*self.flush(), *self.feed(frame)]
         if (
+            kind == _ITEM_ADDED and identity and isinstance(item, dict) and item.get("type") == "reasoning"
+            and not item.get("summary") and not item.get("content") and _only_fields(item, _REASONING_FIELDS)
+        ):
+            self.provisional = [frame]
+            self.provisional_deltas = ["", ""]
+            return []
+        if (
             self.reason and kind == _TEXT_DONE and identity and identity[0] == self.reason[0][0] + 1
             and frame.get("content_index") == 0 and not frame.get("logprobs")
         ):
@@ -335,8 +369,8 @@ class _Rejoiner:
         return [self._commit(frame)]
 
 
-async def rejoin(stream: AsyncIterator[Any], request: dict) -> AsyncIterator[Any]:
-    repair = _Rejoiner()
+async def rejoin(stream: AsyncIterator[Any], request: dict, *, join_messages: bool = True) -> AsyncIterator[Any]:
+    repair = _Rejoiner(join_messages=join_messages)
     try:
         async with aclosing(stream):
             async for chunk in stream:
@@ -350,8 +384,8 @@ async def rejoin(stream: AsyncIterator[Any], request: dict) -> AsyncIterator[Any
         for frame in repair.flush():
             yield frame
     finally:
-        if repair.aliases:
+        if repair.joined_messages:
             trace._request_route_trace(
                 "codex_responses_text_fragments_rejoined", request,
-                joined_fragments=len(repair.removed_indices) // 2,
+                joined_fragments=sum(value is not None for value in repair.aliases.values()),
             )

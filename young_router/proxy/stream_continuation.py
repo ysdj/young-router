@@ -49,6 +49,7 @@ from __future__ import annotations
 import re
 from copy import deepcopy
 
+from . import responses_execution as _responses_execution_module
 from . import responses_output as _responses_output_module
 from . import responses_request as _responses_request_module
 from . import anthropic_sse as _anthropic_sse_module
@@ -471,12 +472,11 @@ def _continuation_request_payload(
     messages = request_data.get("messages")
     if not isinstance(messages, list):
         return None
-    tail = delivered_text
-    if not tail.strip() and not require_visible_text:
+    if not require_visible_text and not _responses_output_module._text_has_visible_content(delivered_text):
         return None
     payload = {key: request_data[key] for key in _CONTINUATION_REQUEST_KEYS if key in request_data}
     payload["model"] = _routing_module._request_public_model(request_data)
-    payload["messages"] = _continuation_messages(messages, tail)
+    payload["messages"] = _continuation_messages(messages, delivered_text)
     if _streaming_module._request_is_anthropic_messages_stream(request_data):
         max_tokens = request_data.get("max_tokens")
         if not isinstance(max_tokens, int) or max_tokens <= 0:
@@ -517,22 +517,16 @@ def _continuation_messages(messages: List[Any], delivered_text: str) -> List[Any
     The source request is rebuilt from the original ``messages`` every round,
     rather than from the previous continuation payload. That keeps one resume
     instruction at the end and prevents prior resume instructions from
-    accumulating across rounds. An empty initial answer has no assistant
-    message to replay; it still gets the original prompt and one instruction.
+    accumulating across rounds. A thinking-only stop is a retry of the original
+    request: asking to continue a nonexistent answer made the model explain
+    that there was nothing to continue instead of answering the user.
     """
 
-    original_messages = [
-        _message_copy(message) if isinstance(message, dict) else message
-        for message in messages
-    ]
-    if delivered_text:
+    original_messages = deepcopy(messages)
+    if _responses_output_module._text_has_visible_content(delivered_text):
         original_messages.append({"role": "assistant", "content": delivered_text})
-    original_messages.append({"role": "user", "content": _CONTINUATION_INSTRUCTION})
+        original_messages.append({"role": "user", "content": _CONTINUATION_INSTRUCTION})
     return original_messages
-
-
-def _message_copy(message: dict) -> dict:
-    return deepcopy(message)
 
 
 async def _stream_native_continuation_rounds(
@@ -588,7 +582,7 @@ async def _stream_native_continuation_rounds(
         return
 
     seen_text = delivered_text
-    visible_text_seen = bool(delivered_text.strip())
+    visible_text_seen = _responses_output_module._text_has_visible_content(delivered_text)
     chat_identity = {} if is_anthropic else {
         k: v for k, v in _streaming_module._stream_chunk_dump(ceiling_chunk).items()
         if k in ("id", "created", "model") and v is not None
@@ -671,7 +665,7 @@ async def _stream_native_continuation_rounds(
                         if isinstance(delta, dict) and delta.get("type") == "text_delta":
                             text = str(delta.get("text") or "")
                             round_text_parts.append(text)
-                            if text.strip():
+                            if _responses_output_module._text_has_visible_content(text):
                                 state["visible_text"] = True
                         state["released"] = True
                         yield _anthropic_sse_module._sse_block(event)
@@ -702,19 +696,19 @@ async def _stream_native_continuation_rounds(
                 ):
                     visible, terminal = _split_chat_finish_chunk(chunk)
                     if visible is not None:
-                        visible_text = _responses_output_module._response_text(visible)
+                        visible_text = _responses_execution_module._chat_stream_delta_text(visible)
                         round_text_parts.append(visible_text)
-                        if visible_text.strip():
+                        if _responses_output_module._text_has_visible_content(visible_text):
                             state["visible_text"] = True
                         state["released"] = True
                         yield visible
                     if not state["round_ceiling_hit"]:
                         state["final_terminal"] = terminal
                     continue
-                chunk_text = _responses_output_module._response_text(chunk)
+                chunk_text = _responses_execution_module._chat_stream_delta_text(frame)
                 if chunk_text:
                     round_text_parts.append(chunk_text)
-                    if chunk_text.strip():
+                    if _responses_output_module._text_has_visible_content(chunk_text):
                         state["visible_text"] = True
                 state["released"] = True
                 yield chunk
@@ -832,6 +826,11 @@ async def _stream_native_continuation_rounds(
         verified_ids = _responses_request_module._request_verified_fallback_deployment_ids(
             active_payload
         )
+        if not verified_ids and not _routing_module._deployment_id_from_request(active_payload):
+            # Without an identified route there is no way to exclude this
+            # empty attempt. Do not spend every remaining round repeating it.
+            remember_error(exception)
+            return None, active_payload, False
         if verified_ids:
             excluded_ids = _responses_request_module._request_excluded_deployment_ids(
                 active_payload
@@ -898,6 +897,7 @@ async def _stream_native_continuation_rounds(
             "native_stream_continuation_start",
             request_data,
             round=round_number,
+            retry_original=not visible_text_seen,
             delivered_chars=len(seen_text),
         )
         try:

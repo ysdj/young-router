@@ -537,7 +537,8 @@ class YoungRouterHook(CustomLogger):
             _responses_request_module._with_codex_compaction_controls,
             _responses_surfaces_module._with_responses_native_tool_output_images,
             _responses_request_module._with_responses_native_extra_body,
-            _responses_request_module._with_codex_compaction_headers,
+            _responses_request_module._without_rejected_reasoning,
+            _responses_request_module._with_responses_headers,
             _responses_request_module._with_streaming_plaintext_headers,
             _responses_request_module._with_stream_request_timeout,
             _responses_request_module._with_incoming_user_agent_header,
@@ -992,8 +993,10 @@ class YoungRouterHook(CustomLogger):
         delivery = self._post_call_streaming_iterator_pipeline(
             user_api_key_dict, response, request_data,
         )
-        if _codex_contract_module._is_codex_responses_request(request_data):
-            delivery = _responses_fragments_module.rejoin(delivery, request_data)
+        codex = _codex_contract_module._is_codex_responses_request(request_data)
+        if codex or _web_search_native_module._public_reasoning_is_allowed(request_data):
+            delivery = _responses_fragments_module.rejoin(delivery, request_data, join_messages=codex)
+        if codex:
             delivery = _codex_message_phase_module.drop_empty_activity_messages(delivery)
             workspace_retry = _codex_workspace_module.receipt_state(request_data)
             if workspace_retry is not None:
@@ -1020,6 +1023,8 @@ class YoungRouterHook(CustomLogger):
                     continue
                 dumped = _streaming_module._stream_chunk_dump(chunk)
                 event_type = _streaming_module._stream_chunk_type(dumped)
+                if event_type == "response.completed" and isinstance(dumped.get("response"), dict):
+                    _responses_request_module._record_reasoning_replay(request_data, dumped["response"])
                 if event_type in {
                     "response.created",
                     "response.in_progress",
