@@ -131,11 +131,15 @@ model_list: []
         self.assertEqual(self._document()["accounts"]["workbuddy"]["credits"], {"total": 0.0})
 
     def test_the_published_credit_filters_only_the_accounts_priced_routes(self) -> None:
-        domain = self._domain(_FakeWorkBuddy(credits=0.0))
-        self.assertTrue(domain.refresh_managed_account_credits())
+        worker = _FakeWorkBuddy(credits=150000.0)
+        domain = self._domain(worker)
         priced = self._deployment("openai/minimax-m4")
         free = self._deployment("openai/free-model")
 
+        self.assertTrue(domain.refresh_managed_account_credits())
+        self.assertEqual([priced, free], relay_balance.filter_deployments([priced, free]))
+        worker.credits = 0.0
+        self.assertTrue(domain.refresh_managed_account_credits())
         self.assertEqual([free], relay_balance.filter_deployments([priced, free]))
 
     def test_an_unstated_credit_is_not_a_zero(self) -> None:

@@ -21,9 +21,8 @@
  * credit, and its ``WORKBUDDY_PROVIDERS`` names the route id each registers.
  *
  * The bundle is staged from npm by ``scripts/update_connect_workbuddy.py`` on
- * every artifact build, so this file must not embed product knowledge that the
- * library publishes: no endpoint, header, model list, app path, or credential
- * shape.
+ * every artifact build. The domestic personal balance uses the official app's
+ * summary endpoint because the library exposes a resource inventory instead.
  *
  * Protocol (all routes require ``Authorization: Bearer <--token>``):
  *   GET  /control/status                          account state per region
@@ -43,6 +42,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 
 import { normalizeChatCompletionStreamLine } from './workbuddy_stream.mjs'
+import { fetchPersonalCredits } from './workbuddy_credits.mjs'
 
 const REQUEST_BODY_LIMIT = 64 * 1024 * 1024
 
@@ -407,7 +407,9 @@ class RegionRuntime {
     }
     if (withCredits) {
       try {
-        this.credits = await this.client.fetchCredits(credential)
+        this.credits = this.region === 'cn' && !credential.enterpriseId
+          ? await fetchPersonalCredits(credential)
+          : await this.client.fetchCredits(credential)
       } catch {
         this.credits = null
       }
