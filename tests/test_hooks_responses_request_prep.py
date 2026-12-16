@@ -132,6 +132,7 @@ class HookResponsesRequestPrepTests(HookTestCase):
                                 {"type": "function", "name": "list_agents"},
                                 {"type": "function", "name": "interrupt_agent"},
                                 {"type": "function", "name": "spawn_agent"},
+                                {"type": "function", "name": "followup_task"},
                             ],
                         }
                     ],
@@ -418,6 +419,111 @@ class HookResponsesRequestPrepTests(HookTestCase):
                 hooks._CODEX_DESCENDANT_CLEANUP_METADATA_KEY
             ]["state"],
             "active_descendants",
+        )
+
+    def test_codex_resumes_interrupted_descendants_before_finishing(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._loop_request_with_descendant()
+        self._append_collaboration_call(
+            request,
+            call_id="call-before-restart",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            }),
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-after-restart",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                ]
+            }),
+        )
+
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "interrupted_descendants",
+        )
+        resume = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(resume)
+        assert resume is not None
+        self.assertEqual(
+            resume["tool_choice"],
+            {"type": "function", "name": "followup_task"},
+        )
+        recovery_notes = [
+            item for item in resume["input"]
+            if isinstance(item, dict)
+            and item.get("role") == "developer"
+            and "collaboration.followup_task" in json.dumps(item)
+        ]
+        self.assertEqual(len(recovery_notes), 1)
+        self.assertIn("Do not create a duplicate child", json.dumps(recovery_notes[0]))
+        self.assertIsNone(
+            contract.with_descendant_cleanup_barrier(resume)
+        )
+        self.assertEqual(contract.required_tool_call_choice(resume), "followup_task")
+
+        self._append_collaboration_call(
+            request,
+            call_id="call-resume",
+            name="followup_task",
+            arguments='{"target":"/root/audit","message":"Continue the assigned work."}',
+            output='{"status":"running"}',
+        )
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "snapshot_invalidated",
+        )
+        check_again = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(check_again)
+        assert check_again is not None
+        self.assertEqual(
+            check_again["tool_choice"],
+            {"type": "function", "name": "list_agents"},
+        )
+
+    def test_codex_does_not_resume_a_child_the_root_explicitly_interrupted(self) -> None:
+        hooks, _ = load_hook_module()
+        request = self._loop_request_with_descendant()
+        self._append_collaboration_call(
+            request,
+            call_id="call-before-interrupt",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({"agents": [
+                {"agent_name": "/root", "agent_status": "running"},
+                {"agent_name": "/root/audit", "agent_status": "running"},
+            ]}),
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-interrupt",
+            name="interrupt_agent",
+            arguments='{"target":"/root/audit"}',
+            output='{"status":"interrupted"}',
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-after-interrupt",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({"agents": [
+                {"agent_name": "/root", "agent_status": "running"},
+            ]}),
+        )
+
+        self.assertIsNone(
+            hooks._codex_descendant_cleanup_runtime_state(request)
         )
 
     def test_codex_contract_steps_never_write_a_prompt(self) -> None:

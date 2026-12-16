@@ -105,6 +105,45 @@ _INJECTED_TOOL_CHOICE_KEY = "codex_contract_injected_tool_choice"
 #: Codex turn spent an hour and forty-two minutes emitting them).
 _CODEX_PROGRESS_LOOP_MESSAGES = 2
 
+_INTERRUPTED_DESCENDANT_RECOVERY_MESSAGE = (
+    "A previously running child agent was interrupted when this Codex session "
+    "stopped. Resume the existing child with collaboration.followup_task using "
+    "its exact agent path and ask it to continue its original assignment. "
+    "Then call list_agents again and collect the child's result before answering. "
+    "Do not create a duplicate child with spawn_agent."
+)
+
+
+def _with_interrupted_descendant_recovery(
+    request_kwargs: dict,
+) -> Optional[dict]:
+    items = request_kwargs.get("input")
+    if not isinstance(items, list):
+        return None
+    if any(
+        isinstance(item, dict)
+        and str(item.get("role") or "").casefold() == "developer"
+        and _responses_request_module._codex_message_text(item)
+        == _INTERRUPTED_DESCENDANT_RECOVERY_MESSAGE
+        for item in items
+    ):
+        return None
+    modified = request_kwargs.copy()
+    modified["input"] = [
+        *items,
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": _INTERRUPTED_DESCENDANT_RECOVERY_MESSAGE,
+                }
+            ],
+        },
+    ]
+    return modified
+
 # Chat/Antigravity carries the same tool transcript as Responses, but under
 # ``messages[].tool_calls`` / ``role=tool``.  Keep the recovery threshold and
 # the explicit patch-context cues in this module so both wires share one loop
@@ -578,6 +617,12 @@ def with_descendant_cleanup_barrier(
         modified_kwargs["litellm_metadata"] = next_metadata
         changed = True
 
+    if runtime_state == "interrupted_descendants":
+        recovered = _with_interrupted_descendant_recovery(modified_kwargs)
+        if recovered is not None:
+            modified_kwargs = recovered
+            changed = True
+
     # A protocol fallback reaches this step again after the surface adapter
     # deliberately relaxed a named choice the upstream rejected, so the barrier
     # keeps its state but does not re-inject the refused choice.
@@ -591,6 +636,8 @@ def with_descendant_cleanup_barrier(
         required_tool_choice: Any = "required"
         if runtime_state in {"snapshot_missing", "snapshot_invalidated"}:
             required_tool_choice = {"type": "function", "name": "list_agents"}
+        elif runtime_state == "interrupted_descendants":
+            required_tool_choice = {"type": "function", "name": "followup_task"}
         if request_kwargs.get("tool_choice") != required_tool_choice:
             modified_kwargs = _with_injected_tool_choice(modified_kwargs, required_tool_choice)
             changed = True
@@ -606,9 +653,9 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
     The progress-only tail is evidence of a loop rather than proof that the
     task is unfinished, so it is not enforced here.
 
-    The snapshot states name ``list_agents`` because that is the only recovery
-    action; an active tree accepts any call.  The caller's own forced choice is
-    not part of this contract and is never reported here.
+    Missing or stale snapshots require ``list_agents``; an interrupted child
+    requires ``followup_task``; an active tree accepts any call. The caller's
+    own forced choice is not part of this contract and is never reported here.
     """
 
     if not _is_codex_responses_request(request_kwargs):
@@ -628,7 +675,9 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
         request_choice_name = _responses_request_module._codex_tool_choice_name(
             request_choice
         )
-        if request_choice_name and request_choice_name != "list_agents":
+        if request_choice_name and request_choice_name not in {
+            "list_agents", "followup_task"
+        }:
             return None
     metadata = _request_context_module._request_metadata_dict(
         request_kwargs, "litellm_metadata"
@@ -649,6 +698,8 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
         return None
     if state in {"snapshot_missing", "snapshot_invalidated"}:
         return "list_agents"
+    if state == "interrupted_descendants":
+        return "followup_task"
     return "required"
 
 

@@ -2763,7 +2763,9 @@ def _codex_descendant_status_is_active(status: Any) -> bool:
     return True
 
 
-def _codex_list_agents_active_descendants(output: Any) -> Optional[set[str]]:
+def _codex_list_agents_descendants(
+    output: Any,
+) -> Optional[tuple[set[str], set[str], set[str]]]:
     text = _codex_tool_output_text(output).strip()
     if not text:
         return None
@@ -2775,19 +2777,29 @@ def _codex_list_agents_active_descendants(output: Any) -> Optional[set[str]]:
     if not isinstance(agents, list):
         return None
     active: set[str] = set()
+    interrupted: set[str] = set()
+    listed: set[str] = set()
     for agent in agents:
         if not isinstance(agent, dict):
             return None
         name = agent.get("agent_name")
         if not isinstance(name, str):
             return None
-        if name == "/root":
+        if name == "/root" or not name.startswith("/root/"):
             continue
-        if name.startswith("/root/") and _codex_descendant_status_is_active(
-            agent.get("agent_status")
-        ):
+        listed.add(name)
+        status = agent.get("agent_status")
+        if _codex_descendant_status_is_active(status):
             active.add(name)
-    return active
+        if (
+            isinstance(status, str)
+            and status.strip().casefold() == "interrupted"
+        ) or (
+            isinstance(status, dict)
+            and any(str(key).strip().casefold() == "interrupted" for key in status)
+        ):
+            interrupted.add(name)
+    return active, interrupted, listed
 
 
 def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[str]:
@@ -2821,6 +2833,8 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     batch_open = False
     lifecycle_batches: set[int] = set()
     snapshot_active: set[str] = set()
+    snapshot_interrupted: set[str] = set()
+    known_active_descendants: set[str] = set()
     snapshot_valid = False
     snapshot_invalidated = False
     final_positions: dict[str, int] = {}
@@ -2840,6 +2854,8 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
         if final_author is not None:
             final_positions[final_author] = position
             snapshot_active.discard(final_author)
+            snapshot_interrupted.discard(final_author)
+            known_active_descendants.discard(final_author)
         item_type = item.get("type")
         if isinstance(item_type, str) and item_type in {"function_call", "custom_tool_call"}:
             if not batch_open:
@@ -2853,6 +2869,13 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             if name in _CODEX_DESCENDANT_LIFECYCLE_TOOLS:
                 lifecycle_batches.add(batch)
                 snapshot_invalidated = True
+                if name == "interrupt_agent":
+                    arguments = _codex_call_arguments(item) or {}
+                    target = arguments.get("target")
+                    if isinstance(target, str):
+                        known_active_descendants.discard(target)
+                        snapshot_active.discard(target)
+                        snapshot_interrupted.discard(target)
             continue
         if item_type not in {"function_call_output", "custom_tool_call_output"}:
             continue
@@ -2866,17 +2889,27 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             or call[2] in lifecycle_batches
         ):
             continue
-        active = _codex_list_agents_active_descendants(item.get("output"))
-        if active is None:
+        descendants = _codex_list_agents_descendants(item.get("output"))
+        if descendants is None:
             continue
+        active, interrupted, listed = descendants
+        known_active_descendants.update(active)
+        known_active_descendants.difference_update(listed - active)
         snapshot_active = {
             name for name in active if final_positions.get(name, -1) < call[3]
+        }
+        snapshot_interrupted = {
+            name
+            for name in interrupted | (known_active_descendants - listed)
+            if final_positions.get(name, -1) < call[3]
         }
         snapshot_valid = True
         snapshot_invalidated = False
 
     if snapshot_invalidated:
         return "snapshot_invalidated"
+    if snapshot_interrupted:
+        return "interrupted_descendants"
     if snapshot_valid and snapshot_active:
         return "active_descendants"
     if not snapshot_valid:
