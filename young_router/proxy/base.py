@@ -18,7 +18,6 @@ import weakref
 from urllib.parse import urlparse
 
 from .. import browser_identity as _browser_identity
-from ..lifecycle import app_quit_grace_seconds
 from ..values import int_or_none as _int_or_none
 # The frame limit is stated once, in the module the launcher can import without
 # loading this runtime; a second copy here could only drift from it.
@@ -193,163 +192,11 @@ _WEBSOCKET_FRAME_LIMIT_PATCH_ATTR = "_young_router_websocket_frame_limit_patch"
 
 _UVICORN_SHUTDOWN_PATCH_ATTR = "_young_router_shutdown_patch"
 
-# ``asyncio.wait_for`` never runs its coroutine when the timeout is zero, so the
-# patched timeout must stay above it for this patch to run at all.  The real
-# quit grace is zero; this is only the floor that keeps the coroutine alive.
-_MIN_SHUTDOWN_PATCH_GRACE_SECONDS = 0.001
-
-# LiteLLM drains its own in-flight requests inside the lifespan shutdown, with
-# its own bound (thirty seconds by default) read from this environment variable
-# on every drain.  By then the shutdown patch below has already closed every
-# open stream, so that drain finds nothing in flight; the variable is only
-# cleared, so a value inherited from the host cannot change it.
 _LITELLM_DRAIN_TIMEOUT_ENV = "GRACEFUL_SHUTDOWN_TIMEOUT"
-
-# How long a worker that is shutting down stays alive so an open stream can
-# write the terminal that ends its turn.  This is not a wait for the answer: it
-# is the window in which the streaming task observes the shutdown marker and
-# flushes the one event the client needs before the process goes away.
-_APP_EXIT_TERMINAL_GRACE_SECONDS = 2.0
-
-
-async def _await_open_stream_terminals(server: Any) -> None:
-    """Let open ASGI tasks flush their terminal and final HTTP body frame."""
-
-    pending = [task for task in server.server_state.tasks if not task.done()]
-    if pending:
-        await asyncio.wait(pending, timeout=_APP_EXIT_TERMINAL_GRACE_SECONDS)
-
-
-async def _close_connections_after_terminals(server: Any) -> None:
-    """Close every remaining connection once the terminals have been written.
-
-    Uvicorn closes connections itself a few lines later, so this only has to
-    make that close happen after the flush above rather than before it.
-    """
-
-    try:
-        connections = list(server.server_state.connections)
-    except Exception:  # pragma: no cover - uvicorn internals differ
-        return
-    for connection in connections:
-        try:
-            connection.shutdown()
-        except Exception:  # pragma: no cover - a connection that is already gone
-            continue
-    await asyncio.sleep(0.05)
-
-
-def _keep_litellm_drain_default() -> None:
-    """Leave LiteLLM's own lifespan drain at its default bound.
-
-    Nothing in this app sets the variable; a value the process inherited from
-    its host must not shorten (or stretch) the drain behind this shutdown.
-    """
-
-    os.environ.pop(_LITELLM_DRAIN_TIMEOUT_ENV, None)
-
-
-async def _retire_remaining_streams(server: Any) -> None:
-    """Cancel whatever is still answering, and let it write its terminal.
-
-    The drain gives every in-flight turn the whole window to finish on its own,
-    so a stream that is producing keeps producing.  When the drain gives up,
-    though, the process returns from ``serve`` and the event loop closes with
-    those turns still suspended -- the socket dies mid-body, and the client
-    reads a half-written SSE frame.  Cherry Studio reports that as ``Invalid
-    response: the provider response could not be processed``; the user is told
-    the model answered garbage when the router's own retirement cut the turn.
-
-    Cancelling is how uvicorn ends tasks when its own graceful timeout expires,
-    and a cancelled task whose turn has visible output writes the terminal that
-    closes the answer (the wire wrappers turn this worker's own teardown into
-    the retryable restart stop).  The window afterwards is the flush the client
-    needs to read that frame before the loop goes away.
-    """
-
-    try:
-        remaining = [
-            task
-            for task in list(server.server_state.tasks)
-            if not task.done()
-        ]
-    except Exception:  # pragma: no cover - uvicorn internals differ
-        return
-    if not remaining:
-        return
-    # Stated on the host's own log, like the other background failures this
-    # app writes: a retirement that had to cut a turn is exactly the event
-    # nobody is watching when a client reports a broken answer.
-    try:
-        from ..core.oplog import note as _note
-
-        _note("retiring this worker with %d turn(s) still open" % len(remaining))
-    except Exception:  # pragma: no cover - logging must not stop a shutdown
-        pass
-    for task in remaining:
-        try:
-            task.cancel()
-        except Exception:  # pragma: no cover - a task that is already gone
-            continue
-    deadline = time.monotonic() + _APP_EXIT_TERMINAL_GRACE_SECONDS
-    while time.monotonic() < deadline:
-        if all(task.done() for task in remaining):
-            return
-        await asyncio.sleep(0.02)
-
-
-def _close_connections_without_a_request(server: Any) -> None:
-    """Close every listened connection that is not mid-response.
-
-    Uvicorn's shutdown marks each connection for closing and then waits for
-    ``server_state.connections`` to empty.  A connection leaves that set only
-    when its transport reports ``connection_lost``, and a keep-alive socket
-    whose peer has gone away -- an editor, a probe, or the app's own panes
-    after they let go -- can sit there for as long as the operating system
-    keeps the socket, which is why a quit with nothing in flight still spent
-    the whole drain budget on the last worker.
-
-    A connection with no active request has nothing to drain, so its transport
-    is closed outright: the response it would have carried is already sent, and
-    the only thing left is the half-open socket.  A connection that *is*
-    mid-response is left exactly as uvicorn left it, so an in-flight turn still
-    finishes.  The force flag is what makes this observably different from a
-    plain close for a transport that is already closing: without it the socket
-    stays in the set until the peer cooperates.
-    """
-
-    try:
-        connections = list(server.server_state.connections)
-    except Exception:  # pragma: no cover - uvicorn internals differ
-        return
-    for connection in connections:
-        # ``cycle`` is None before a request and after the response completed,
-        # and ``response_complete`` is set once the bytes are out.  Either means
-        # this socket holds no work for the drain to save.
-        if getattr(connection, "cycle", None) is not None and not getattr(
-            getattr(connection, "cycle", None), "response_complete", False
-        ):
-            continue
-        transport = getattr(connection, "transport", None)
-        if transport is None:
-            continue
-        try:
-            transport.abort()
-        except Exception:  # pragma: no cover - a transport that refuses to close
-            continue
 
 
 def _install_uvicorn_shutdown_marker_patch() -> None:
-    """Record uvicorn's teardown so a stream it truncates is not read as upstream.
-
-    Uvicorn stops accepting new connections, asks every connection to close, and
-    then waits for the active responses up to ``timeout_graceful_shutdown``
-    before it cancels their tasks.  This worker does not wait for them
-    (``app_quit_grace_seconds`` is zero): the shutdown is marked first, each
-    open stream is given the terminal-flush window to close its own turn as
-    completed, and the connections are closed after that.  The bound uvicorn
-    was started with is narrowed to that window for as long as this runs.
-    """
+    """Let replacement workers disconnect active requests for client retry."""
 
     try:
         from uvicorn.server import Server
@@ -363,90 +210,23 @@ def _install_uvicorn_shutdown_marker_patch() -> None:
         return
 
     async def shutdown(self: Any, sockets: Any = None) -> None:
-        original_wait = self._wait_tasks_to_complete
-        had_instance_wait = "_wait_tasks_to_complete" in self.__dict__
-        original_instance_wait = self.__dict__.get("_wait_tasks_to_complete")
+        # A replacement worker is already accepting requests. End the old
+        # connections directly; the client reconnects without receiving a
+        # synthesized server_error response.
+        for connection in list(self.server_state.connections):
+            connection.transport.abort()
         original_timeout = self.config.timeout_graceful_shutdown
-        shutdown_marked = False
-        _keep_litellm_drain_default()
-
-        # Uvicorn's own shutdown closes every client connection before it gives
-        # the in-flight work any grace at all, so a stream that is still
-        # answering has already lost its socket by the time the wait below runs
-        # -- which is why a quit with a turn streaming showed the client a bare
-        # close.  The marker and the flush therefore have to happen first: an
-        # open stream observes the marker, closes its own turn as completed
-        # carrying the output that arrived, and only then is the connection
-        # closed underneath it.
-        if app_quit_grace_seconds() <= 0:
-            _begin_proxy_shutdown()
-            shutdown_marked = True
-            await _await_open_stream_terminals(self)
-            await _close_connections_after_terminals(self)
-
-        async def wait_for_active_requests() -> None:
-            nonlocal shutdown_marked
-            # Uvicorn reaches this after it has marked every connection for
-            # closing.
-            _close_connections_without_a_request(self)
-            # A turn still being written is not waited for: the app is being
-            # replaced and both clients reconnect on their own.  Uvicorn's
-            # graceful timeout is zero for this case, so it would cancel the
-            # stream task the instant this returns and close the socket with no
-            # terminal at all -- which is what the client renders as
-            # ``upstream_route_failure``.  Marking the shutdown instead routes
-            # the cut through the stream's own end-of-response path, so the
-            # answer that did arrive is delivered and the client reconnects.
-            if app_quit_grace_seconds() <= 0:
-                return
-            try:
-                await original_wait()
-            except asyncio.CancelledError:
-                # Uvicorn cancels this waiter when its graceful timeout fires,
-                # then cancels active ASGI tasks. Mark only that forced teardown
-                # window; a real upstream failure during a healthy drain must
-                # still be treated as an upstream failure.
-                _begin_proxy_shutdown()
-                shutdown_marked = True
-                raise
-
-        self._wait_tasks_to_complete = wait_for_active_requests
-        # This is the worker's own shutdown, reached when the app is being
-        # replaced.  Both clients the router serves reconnect on their own, so
-        # the long drain a deliberate proxy replacement needs buys nothing here
-        # and only postpones the replacement: a socket whose cycle has not
-        # finished keeps the worker alive long past the point where anything
-        # more can be written to it.  A turn cut by this bound is closed as a
-        # completed response carrying the output that already arrived, so the
-        # client keeps its partial answer rather than being shown an
-        # interruption, and then reconnects for the rest.
-        # ``asyncio.wait_for`` raises without running its coroutine when the
-        # timeout is zero, so a zero here would disable this patch rather than
-        # skip the wait.  Uvicorn also applies this value as the *outer* bound
-        # on ``_wait_tasks_to_complete``: a bound shorter than the terminal
-        # window inside would cancel the very tasks that window exists to let
-        # finish, and the client would see the truncated socket this patch is
-        # meant to prevent.  It therefore has to cover that window with room to
-        # spare, and the real bound stays inside ``wait_for_active_requests``.
-        self.config.timeout_graceful_shutdown = max(
-            app_quit_grace_seconds(),
-            _APP_EXIT_TERMINAL_GRACE_SECONDS + _MIN_SHUTDOWN_PATCH_GRACE_SECONDS,
-        )
+        previous = os.environ.get(_LITELLM_DRAIN_TIMEOUT_ENV)
+        self.config.timeout_graceful_shutdown = 0
+        os.environ[_LITELLM_DRAIN_TIMEOUT_ENV] = "0"
         try:
             await original_shutdown(self, sockets)
-            if shutdown_marked:
-                # The drain has given up on whatever is left: end those turns
-                # here, with the frame each wire closes a turn with, instead of
-                # letting the process exit truncate their bodies.
-                await _retire_remaining_streams(self)
         finally:
             self.config.timeout_graceful_shutdown = original_timeout
-            if had_instance_wait:
-                self._wait_tasks_to_complete = original_instance_wait
+            if previous is None:
+                os.environ.pop(_LITELLM_DRAIN_TIMEOUT_ENV, None)
             else:
-                del self._wait_tasks_to_complete
-            if shutdown_marked:
-                _end_proxy_shutdown()
+                os.environ[_LITELLM_DRAIN_TIMEOUT_ENV] = previous
 
     setattr(shutdown, _UVICORN_SHUTDOWN_PATCH_ATTR, True)
     setattr(shutdown, "_original_shutdown", original_shutdown)

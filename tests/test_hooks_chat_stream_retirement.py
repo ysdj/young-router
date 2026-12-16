@@ -493,42 +493,5 @@ class ChatStreamRetirementTests(HookTestCase):
             "the aborted row closes this turn's own progress row",
         )
 
-class RetireRemainingStreamsTests(HookTestCase):
-    """The shutdown patch must cancel what the drain could not finish."""
-
-    async def test_pending_tasks_are_cancelled_and_settled(self) -> None:
-        hooks, _proxy_server = load_hook_module()
-        from young_router.proxy import base
-
-        stopped = asyncio.Event()
-
-        async def silent() -> None:
-            try:
-                await asyncio.Event().wait()
-            finally:
-                stopped.set()
-
-        task = asyncio.create_task(silent())
-        await asyncio.sleep(0.01)
-        server = types.SimpleNamespace(
-            server_state=types.SimpleNamespace(tasks={task}),
-        )
-
-        await asyncio.wait_for(base._retire_remaining_streams(server), timeout=3.0)
-
-        self.assertTrue(task.cancelled() or task.done())
-        self.assertTrue(stopped.is_set(), "the task was given its flush window")
-
-    async def test_an_idle_worker_has_nothing_to_cancel(self) -> None:
-        hooks, _proxy_server = load_hook_module()
-        from young_router.proxy import base
-
-        server = types.SimpleNamespace(
-            server_state=types.SimpleNamespace(tasks=set()),
-        )
-
-        await asyncio.wait_for(base._retire_remaining_streams(server), timeout=1.0)
-
-
 if __name__ == "__main__":
     unittest.main()

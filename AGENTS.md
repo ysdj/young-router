@@ -41,6 +41,7 @@
 
 - 下游 header 默认逐字节透传，不改写、不伪造、不剥离；例外必须有聚焦回归测试。只有在切换 Responses/Chat/Anthropic wire 时，才按共享 helper 移除不被目标 wire 接受的 `extra_body` 字段，不要把整个容器误删。
 - 保留 LiteLLM 的路由、Responses 流语义、工具顺序、id 和明确的终止错误；不要为某个请求或 provider 加临时路由 hack。路径错误、客户端 body 错误、上游拒绝、网络失败和本地重启要使用各自的状态与文案，不能用含糊的通用重试句掩盖原因。
+- Proxy worker 的滚动重启是正常生命周期事件：不要等待旧请求完成，也不要给旧请求合成 `response.failed`、`router_restarting` 或其他类似服务故障的终止响应。直接断开旧连接，让 Codex/其他客户端重连到已经接流的新 worker；用真实流请求验证旧连接确实断开、响应未带合成错误，且重试命中新 worker 后成功。
 - fallback 只在仍有可用兄弟部署时移除失败路线；只有一条路线时不能把同一份字节无界重放。派发、首响应和首帧是不同计时阶段；head/first-frame hedge 不用于生图请求，任何已经交付给客户端的输出都不能被重复重放。
 - 对 `response.incomplete`、工具调用、reasoning、搜索和流结束按 wire 的真实事件处理，不按 HTTP 是否正常关闭猜结局。跨 worker 的冷却、终止、重放缩短和 hedge 记账必须放在共享状态中。
 - Codex 流遇到 `response.incomplete`（`max_messages`）时，只结束本次采样。保留已生成的进度和完整工具调用，让 Codex 自动续跑原任务；不重放已交付内容。只有无生成输出且历史过重时才尝试缩短历史；短请求即使空截断也要续跑，不能因此冷却唯一可用的部署。

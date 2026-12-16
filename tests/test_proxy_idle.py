@@ -13,7 +13,6 @@ from unittest import mock
 import uvicorn.server
 from uvicorn.supervisors import multiprocess as uvicorn_multiprocess
 
-from young_router import lifecycle
 from young_router.proxy import proxy_idle
 
 
@@ -272,18 +271,16 @@ class UvicornShutdownMarkerTests(unittest.TestCase):
         server._wait_tasks_to_complete = wait_tasks_to_complete
         return server
 
-    def test_a_replaced_worker_marks_its_own_shutdown(self) -> None:
-        # A worker exits because the app is being replaced, so every stream it
-        # was serving is cut by this teardown rather than by anything upstream.
-        # Marking it is what stops the cut from being classified -- and reported
-        # to the user -- as an upstream failure.
-        self.assertFalse(self.base._proxy_shutdown_in_progress())
-        asyncio.run(uvicorn.server.Server.shutdown(self.server))
-        self.assertEqual(
-            self.server.observed,
-            [True],
-            "a cut by this worker's own teardown must be marked as one",
-        )
+    def test_worker_disconnects_without_marking_shutdown_as_upstream_failure(self) -> None:
+        connection = _FakeConnection(cycle=types.SimpleNamespace(response_complete=False), state=self.server.server_state)
+        self.server.server_state.connections.append(connection)
+        def check_closed():
+            self.assertFalse(self.base._proxy_shutdown_in_progress())
+            connection.on_connection_lost()
+        with mock.patch.object(connection.transport, "abort", side_effect=check_closed) as abort:
+            asyncio.run(uvicorn.server.Server.shutdown(self.server))
+            abort.assert_called_once()
+        self.assertEqual(self.server.observed, [False])
         self.assertFalse(self.base._proxy_shutdown_in_progress())
 
     def test_the_marker_survives_a_failing_teardown(self) -> None:
@@ -301,51 +298,17 @@ class UvicornShutdownMarkerTests(unittest.TestCase):
         self.assertIs(uvicorn.server.Server.shutdown, original)
 
 
-    def test_a_replaced_worker_does_not_wait_out_the_full_drain(self) -> None:
-        # The master's own drain stays long on purpose: a proxy the Core is
-        # replacing deliberately must be given the whole window to finish the
-        # turns it already accepted.  This is the worker's own shutdown, reached
-        # when the app itself is being replaced, and both clients reconnect on
-        # their own -- so it does not wait at all, and the open turn is cut
-        # through the end-of-response path rather than by cancelling the task
-        # (which would close the socket with no terminal, which is exactly what
-        # the client renders as ``upstream_route_failure``).
+    def test_a_replaced_worker_does_not_wait_for_active_turns(self) -> None:
         server = self._server()
-        waited: list[bool] = []
+        waited: list[float | None] = []
 
-        async def record():
-            waited.append(True)
+        async def record() -> None:
+            waited.append(server.config.timeout_graceful_shutdown)
 
         server._wait_tasks_to_complete = record
         asyncio.run(uvicorn.server.Server.shutdown(server))
-
-        self.assertEqual(
-            waited,
-            [],
-            "a replaced app must not wait on an open turn: both clients reconnect",
-        )
-        self.assertEqual(
-            lifecycle.app_quit_grace_seconds(),
-            0.0,
-            "and the bound it is given must be zero",
-        )
-        # Zero cannot be the value uvicorn is handed: ``asyncio.wait_for``
-        # raises without running its coroutine when the timeout is zero, which
-        # would skip this patch entirely instead of skipping the wait.
-        self.assertGreater(
-            self.base._MIN_SHUTDOWN_PATCH_GRACE_SECONDS,
-            0.0,
-            "the patched timeout must stay above zero for the patch to run",
-        )
-        self.assertLess(
-            lifecycle.app_quit_grace_seconds(),
-            lifecycle.proxy_drain_grace_seconds(),
-            "a replaced app must not sit out a full proxy drain",
-        )
-        self.assertFalse(
-            self.base._proxy_shutdown_in_progress(),
-            "the cut must be marked as this worker's own teardown",
-        )
+        self.assertEqual(waited, [])
+        self.assertFalse(self.base._proxy_shutdown_in_progress())
 
 
     def test_a_connection_with_no_request_is_closed_at_shutdown(self) -> None:
@@ -376,9 +339,7 @@ class UvicornShutdownMarkerTests(unittest.TestCase):
 
         self.assertTrue(recycled.transport.aborted)
 
-    def test_a_connection_mid_response_is_left_to_drain(self) -> None:
-        # The boundary in the other direction: a turn still being written must
-        # keep its transport, or the user's answer is cut.
+    def test_a_connection_mid_response_is_disconnected_for_retry(self) -> None:
         streaming = _FakeConnection(
             cycle=types.SimpleNamespace(response_complete=False),
             state=self.server.server_state,
@@ -387,7 +348,7 @@ class UvicornShutdownMarkerTests(unittest.TestCase):
 
         asyncio.run(uvicorn.server.Server.shutdown(self.server))
 
-        self.assertFalse(streaming.transport.aborted)
+        self.assertTrue(streaming.transport.aborted)
 
 
 
