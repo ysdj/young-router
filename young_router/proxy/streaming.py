@@ -1036,6 +1036,7 @@ def _stream_chunk_error_exception(chunk: Any) -> Optional[Exception]:
         error_type == "invalid_request_error"
         or error_code == "invalid_request_error"
         or error_code == "thinking_signature_invalid"
+        or error_code == "invalid_audio_data"
         or "encrypted function output content could not be decrypted or decoded"
         in lowered
     ):
@@ -2692,6 +2693,9 @@ def _synthesized_failed_response_event(
         )
         error_type = "invalid_request_error"
         error_code = "invalid_prompt"
+    elif _routing_module._is_unreadable_audio_input_error(exception):
+        message = _audio_input_module.UNREADABLE_MESSAGE
+        error_type, error_code = "invalid_request_error", "invalid_prompt"
     elif _routing_module._is_audio_input_unsupported_error(exception, request_data):
         message = _audio_input_module.REFUSAL_MESSAGE
         error_type, error_code = "invalid_request_error", "invalid_prompt"
@@ -3002,6 +3006,8 @@ def _native_stream_error_code(
         return _sanitized_failure_wire_pair(exception)[1]
     if _routing_module._is_local_shutdown_exception(exception):
         return "router_restarting"
+    if _routing_module._is_unreadable_audio_input_error(exception):
+        return "invalid_prompt"
     if _routing_module._is_audio_input_unsupported_error(exception, request_data):
         return "invalid_prompt"
     if _routing_module._is_context_size_error(exception):
@@ -3083,6 +3089,8 @@ def _native_stream_error_message(
         original = str(exception).strip()
         if original:
             return original
+    if _routing_module._is_unreadable_audio_input_error(exception):
+        return _audio_input_module.UNREADABLE_MESSAGE
     if _routing_module._is_audio_input_unsupported_error(exception, request_data):
         return _audio_input_module.REFUSAL_MESSAGE
     if _routing_module._is_upstream_model_unavailable_error(exception):

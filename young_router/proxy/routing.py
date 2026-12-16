@@ -8068,6 +8068,8 @@ def _trace_exception(exception: Exception) -> dict[str, Any]:
         reason = "responses-schema-unsupported"
     elif _is_audio_input_unsupported_error(exception):
         reason = "audio-input-unsupported"
+    elif _is_unreadable_audio_input_error(exception):
+        reason = "invalid-audio-data"
     elif _is_upstream_request_unprocessable_error(exception):
         # The upstream's own generic refusal ("The request could not be
         # processed by the model").  Read as an image capability refusal it
@@ -9350,6 +9352,13 @@ def _is_audio_input_unsupported_error(exception: Exception, request_data: Option
     from .audio_input import has_audio
 
     return has_audio(request_data)
+
+
+def _is_unreadable_audio_input_error(exception: Exception) -> bool:
+    if _exception_status_code(exception) != 400:
+        return False
+    text = _exception_text(exception)
+    return "invalid_audio_data" in text or "we couldn't read the audio input" in text
 
 
 def _is_upstream_request_unprocessable_error(exception: Exception) -> bool:

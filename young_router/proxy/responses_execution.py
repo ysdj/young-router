@@ -1611,7 +1611,7 @@ def _wrap_generic_function_for_deployment_failover(
                 if _audio_input_module.has_audio(call_kwargs) else None
             )
             dispatch_kwargs = _routing_module._surface_adapted_dispatch_kwargs(
-                call_kwargs
+                _audio_input_module.with_corrected_wav_preview_type(call_kwargs)
             )
             image_kwargs = (
                 _responses_surfaces_module._with_responses_native_tool_output_images(

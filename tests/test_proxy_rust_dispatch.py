@@ -22,6 +22,64 @@ class RustDispatchTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_codex_audio_tool_preview_repairs_a_wav_mislabeled_as_mp3(self) -> None:
+        self.run_router_probe('''
+            import asyncio
+            import base64
+            import copy
+            from unittest.mock import patch
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+
+            litellm.callbacks = [image_generation_routing_hook]
+            router = Router(model_list=[{
+                "model_name": "probe",
+                "litellm_params": {"model": "openai/fixture", "api_key": "sk-fake"},
+                "model_info": {"id": "wav-route", "upstream_url_surface": "openai/responses"},
+            }], num_retries=0, disable_cooldowns=True)
+            proxy_server.llm_router = router
+            wav = bytes([82, 73, 70, 70, 4, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32])
+            preview = {"type": "input_audio", "audio_url": "data:audio/mpeg;base64," + base64.b64encode(wav).decode()}
+            request = {
+                "model": "probe",
+                "input": [
+                    {"role": "user", "content": "Listen to the generated narration."},
+                    {"type": "custom_tool_call_output", "call_id": "preview", "output": [
+                        {"type": "input_text", "text": "Preview generated as female.mp3"}, preview,
+                    ]},
+                    {"role": "user", "content": "You are performing a CONTEXT CHECKPOINT COMPACTION."},
+                ],
+                "client_metadata": {"x-codex-turn-metadata": '{"request_kind":"compaction"}'},
+            }
+            original = copy.deepcopy(request["input"])
+
+            async def main():
+                calls = []
+
+                async def provider(**kwargs):
+                    data = next(part["audio_url"] for item in kwargs["input"]
+                                if item.get("type") == "custom_tool_call_output"
+                                for part in item.get("output", []) if part.get("type") == "input_audio")
+                    calls.append(data)
+                    if data.startswith("data:audio/mpeg;"):
+                        raise litellm.BadRequestError(
+                            message="We couldn't read the audio input. invalid_audio_data",
+                            model="fixture", llm_provider="openai",
+                        )
+                    return {"status": "completed", "output": []}
+
+                with patch.object(litellm, "aresponses", provider):
+                    result = await router.aresponses(**request)
+                assert result["output"] == [], result
+                assert calls == ["data:audio/wav;base64," + base64.b64encode(wav).decode()], calls
+                assert request["input"] == original
+
+            asyncio.run(main())
+        ''')
+
     def test_codex_can_resume_after_an_old_tool_audio_preview_is_refused(self) -> None:
         self.run_router_probe('''
             import asyncio

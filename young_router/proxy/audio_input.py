@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import time
 from contextvars import ContextVar
@@ -28,6 +30,45 @@ REFUSAL_MESSAGE = (
     "The upstream route rejected audio in this conversation. "
     "Try a model that supports audio input, or start a new conversation with a transcript."
 )
+UNREADABLE_MESSAGE = (
+    "The upstream could not read an audio attachment in this conversation. "
+    "Send a valid audio file or use a transcript instead."
+)
+
+
+def with_corrected_wav_preview_type(request: dict) -> dict:
+    """Correct mislabeled WAV tool previews without changing their bytes."""
+    items = request.get("input")
+    if not isinstance(items, list):
+        return request
+    replay = None
+    prefix = "data:audio/mpeg;base64,"
+    for index, item in enumerate(items):
+        if not isinstance(item, dict) or item.get("type") not in ("function_call_output", "custom_tool_call_output"):
+            continue
+        parts = item.get("output")
+        if not isinstance(parts, list):
+            continue
+        updated = None
+        for offset, part in enumerate(parts):
+            if not _is_audio_part(part):
+                continue
+            url = part.get("audio_url")
+            if not isinstance(url, str) or not url.startswith(prefix):
+                continue
+            try:
+                header = base64.b64decode(url[len(prefix):len(prefix) + 16], validate=True)
+            except (ValueError, binascii.Error):
+                continue
+            if header[:4] == b"RIFF" and header[8:12] == b"WAVE":
+                if updated is None:
+                    updated = list(parts)
+                updated[offset] = {**part, "audio_url": "data:audio/wav;base64," + url[len(prefix):]}
+        if updated is not None:
+            if replay is None:
+                replay = list(items)
+            replay[index] = {**item, "output": updated}
+    return {**request, "input": replay} if replay is not None else request
 
 
 def codex_audio_replay_without_old_previews(

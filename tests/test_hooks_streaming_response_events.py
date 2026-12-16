@@ -1338,6 +1338,25 @@ class HookStreamingResponseEventTests(HookTestCase):
         self.assertFalse(hooks._is_audio_input_unsupported_error(limited, {"input": "text"}))
         self.assertTrue(hooks._is_audio_input_unsupported_error(limited, request))
 
+    async def test_unreadable_audio_data_has_an_audio_error_not_a_body_shape_error(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        from young_router.proxy import audio_input
+
+        request = {
+            "model": "fixture",
+            "stream": True,
+            "input": [{"role": "user", "content": [{"type": "input_audio"}]}],
+        }
+        failure = Exception("OpenAIException - invalid_audio_data: we couldn't read the audio input")
+        failure.status_code = 400
+        self.assertTrue(hooks._is_unreadable_audio_input_error(failure))
+        self.assertFalse(hooks._is_audio_input_unsupported_error(failure, request))
+        event = jsonable_stream_chunk(hooks._synthesized_failed_response_event(request, failure))
+        self.assertEqual(event["type"], "response.failed")
+        self.assertEqual(event["response"]["error"]["code"], "invalid_prompt")
+        self.assertEqual(event["response"]["error"]["message"], audio_input.UNREADABLE_MESSAGE)
+        self.assertEqual(hooks._native_stream_error_message("fixture", failure, request), audio_input.UNREADABLE_MESSAGE)
+
     async def test_streamed_audio_refusal_from_every_route_completes_with_notice(self) -> None:
         hooks, proxy_server = load_hook_module()
         from young_router.proxy import audio_input
