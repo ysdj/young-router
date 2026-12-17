@@ -78,7 +78,7 @@ const zh: Record<string, RuntimeCopy> = {
   YOUNG_ROUTER_CATALOG_BASE_PROFILE: { label: "模型目录基础配置", help: "内部记录：第三方 Codex 模型别名继承的原生配置。由 Core 写入，仅当已安装客户端不再提供该配置时才会更新；请勿手动修改。" },
   YOUNG_ROUTER_MODEL_CONCURRENCY_LIMIT: { label: "模型并发上限", help: "同一条路由最多同时服务多少个请求，超过后由同一公开模型的下一条路由接手，和路由冷却一样被跳过。某个模型的每条路由都满时，这一轮会排队等待（客户端流保持开启），名额空出来后给等待最久的那一轮，而不是改用别的模型或直接报错。模型详情里可以给单条路由单独设置数字；没有单独设置的路由都会跟随这里的值，所以修改它会改变所有没单独设置的路由。设为 0 可完全关闭该限制。" },
   YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES: { label: "冷却失败阈值", help: "同一部署连续失败多少次后临时跳过。设为 0 可关闭冷却。" },
-  YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES: { label: "并行请求断开阈值", help: "启动并行请求后，原线路仍未返回响应头，客户端就在其他线路响应前断开。连续发生指定次数后，原线路进入冷却。设为 0 时不计入这类中断，其他失败仍按「冷却失败阈值」处理。" },
+  YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES: { label: "并行线路冷却阈值", help: "启动并行请求后，若两条线路均未返回响应头时客户端就断开，累计达到阈值即冷却原线路。设为 0 可忽略这类断开。若另一条线路先返回响应头，而原线路仍未响应，达到该阈值后冷却原线路；默认值 1 表示第一次落败就冷却。" },
   YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS: { label: "冷却时长", help: "失败的部署达到阈值后被跳过的时长。设为 0 可关闭冷却。" },
   YOUNG_ROUTER_STREAM_START_TIMEOUT_COOLDOWN_SECONDS: { label: "重前缀超时冷却", help: "重前缀线路花完整个重前缀首事件预算、始终没有产出事件时，被停用的时长。其他首事件超时使用「冷却时长」。" },
   YOUNG_ROUTER_QUOTA_RESET_COOLDOWN_HORIZON_SECONDS: { label: "429 恢复阈值", help: "当 429 给出恢复时间时，等待长于该值就按「冷却时长」停用该路由，不再优先重试；更短、或未说明恢复时间的 429 仍按「限流 / 过载」处理。设为 0 表示只要说明恢复时间就停用。" },

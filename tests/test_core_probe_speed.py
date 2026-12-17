@@ -382,11 +382,12 @@ class SpeedMeasurementTests(unittest.TestCase):
                 return Response()
 
         events = [
-            ("", 0),
-            ("", 0),
-            ("one ", 0),
-            ("two ", 0),
-            ("three ", 0),
+            ("", 0, False),
+            ("", 0, False),
+            ("", 0, True),
+            ("one ", 0, False),
+            ("two ", 0, False),
+            ("three ", 0, False),
         ]
         from unittest import mock
 

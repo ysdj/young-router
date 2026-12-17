@@ -2107,7 +2107,8 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             "young_router.core.domains.providers_models.isolated_http_opener",
             return_value=Opener(),
         ), mock.patch.object(
-            ProvidersModelsDomain, "_speed_test_events", return_value=iter(events)
+            ProvidersModelsDomain, "_speed_test_events",
+            return_value=((piece, count, False) for piece, count in events),
         ), mock.patch.object(
             ProvidersModelsDomain, "_count_tokens", return_value=tokens
         ), mock.patch.object(

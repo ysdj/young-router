@@ -5183,8 +5183,8 @@ def _charge_lost_head_race(
     route is not handled by the failure path.  But a route that keeps losing
     has produced nothing for the whole hedge delay, and leaving it uncharged
     would keep it first in the next selection and keep paying a duplicate
-    prefill.  The charge uses the configured cooldown threshold and the
-    ordinary cooldown duration.
+    prefill. A confirmed loss uses the configured parallel-route threshold
+    (one strike by default) and the ordinary cooldown duration.
     """
 
     primary_request = request_data.copy()
@@ -5755,7 +5755,11 @@ async def _stream_with_idle_timeout_reader(
             )
         if (
             _routing_module._FIRST_STREAM_OUTPUT_TIME_KEY not in request_data
-            and _stream_chunk_has_meaningful_delta(chunk)
+            and any(
+                _stream_chunk_has_visible_text_output(frame)
+                or _stream_chunk_is_public_reasoning_delta(frame, request_data)
+                for frame in _stream_chunk_dumps(chunk) or [chunk]
+            )
         ):
             observed_at = datetime.now(timezone.utc)
             request_data[_routing_module._FIRST_STREAM_OUTPUT_TIME_KEY] = observed_at

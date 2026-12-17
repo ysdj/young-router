@@ -751,10 +751,11 @@ def _record_first_stream_output_time(
         observed_at = request_kwargs.get(_FIRST_STREAM_OUTPUT_TIME_KEY)
     if not isinstance(observed_at, datetime):
         return
-    request_id = _trace_request_id(request_kwargs)
-    if not request_id:
-        return
-    _remember_request_time(_FIRST_STREAM_OUTPUT_TIMES, request_id, observed_at)
+    request_id = _pending_request_log_id_from_marker(
+        _selected_deployment_marker_from_box()
+    ) or _trace_request_id(request_kwargs)
+    if request_id:
+        _remember_request_time(_FIRST_STREAM_OUTPUT_TIMES, request_id, observed_at, replace=False)
 
 
 def _correlated_request_time(
@@ -2091,12 +2092,11 @@ def _deployment_cooldown_failure_threshold() -> int:
 
 
 def _head_hedge_abandoned_cooldown_failure_threshold() -> int:
-    """Strikes an abandoned head race gets before its route is skipped.
+    """Strikes of parallel-route silence before the route is skipped.
 
-    This is deliberately separate from the ordinary threshold.  A reader gave
-    up after the route had already missed the head-hedge trigger, so one such
-    turn is enough; a lost race (a sibling actually answered) still uses the
-    ordinary threshold, and so does every other failure shape.
+    A client leaving before either route responds and a sibling winning the
+    response-head race both show the original route stayed silent past the
+    hedge trigger. The ordinary failure threshold applies elsewhere.
     """
 
     value = os.getenv(_HEAD_HEDGE_ABANDONED_FAILURES_ENV, "").strip()
@@ -10875,11 +10875,8 @@ def _record_deployment_failure_for_cooldown(
     # dispatch expiry is charged like any other transient failure, to the
     # configured threshold (2 by default).
     #
-    # A head-race loss is the third shape: a sibling produced the head while
-    # this route had produced none.  That is charged to the configured
-    # threshold too, and to the ordinary cooldown -- a route that loses the
-    # race is not the 300 s zero-byte replay silence, and parking it for that
-    # would be a different verdict than the evidence supports.
+    # A head-race loss uses the ordinary cooldown duration rather than the
+    # heavy-replay timeout duration: a sibling actually answered this request.
     dispatch_timeout = start_timeout and (
         getattr(exception, _STREAM_START_TIMEOUT_PHASE_ATTR, "")
         == _STREAM_START_TIMEOUT_DISPATCH_PHASE
@@ -10896,20 +10893,18 @@ def _record_deployment_failure_for_cooldown(
     item_cap_cut = bool(getattr(exception, "item_cap_cut", False))
     if item_cap_cut:
         threshold = _deployment_cooldown_failure_threshold()
-    elif hedge_abandoned:
-        # The reader gave up after this route had already missed the hedge
-        # trigger; it gets its own count (default one) rather than the ordinary
-        # two.  The row keeps its client_disconnect ending; this is the route
-        # health charge, not a second turn failure.
+    elif hedge_loss or hedge_abandoned:
+        # Both shapes mean this route stayed silent beyond the parallel-route
+        # trigger. A sibling win is stronger evidence than a client disconnect.
         threshold = _head_hedge_abandoned_cooldown_failure_threshold()
     elif _is_route_cut_stream_error(exception) or (
-        start_timeout
-        and not hedge_loss
-        and (not dispatch_timeout or heavy_start_timeout)
+        start_timeout and (not dispatch_timeout or heavy_start_timeout)
     ):
         threshold = 1
     else:
         threshold = _deployment_cooldown_failure_threshold()
+    if not threshold:
+        return
     cooldown_seconds = (
         _stream_start_timeout_cooldown_seconds()
         if heavy_start_timeout and not hedge_loss and not hedge_abandoned

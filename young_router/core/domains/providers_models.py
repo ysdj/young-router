@@ -3173,9 +3173,11 @@ class ProvidersModelsDomain:
                 with isolated_http_opener().open(
                     http_request, timeout=max(1.0, remaining)
                 ) as response:
-                    for piece, usage in self._speed_test_events(response):
+                    for piece, usage, reasoning in self._speed_test_events(response):
                         now = time.monotonic()
                         round_stated = max(round_stated, usage)
+                        if ttft_seconds is None and rounds == 1 and (reasoning or piece.strip()):
+                            ttft_seconds = max(now - started, 0.0)
                         if piece:
                             round_text.append(piece)
                             text.append(piece)
@@ -3188,14 +3190,6 @@ class ProvidersModelsDomain:
                                     # measurement the reading promises.
                                     window_shared = True
                                     deadline = now + window
-                                # Time to first token, taken on the first round
-                                # only: that is the wait before this route says
-                                # anything at all.  Later rounds re-prefill the
-                                # same prompt, so their first token measures the
-                                # queue on the second request rather than the
-                                # route's own startup.
-                                if rounds == 1:
-                                    ttft_seconds = max(now - started, 0.0)
                             round_last = now
                         # The window is the stop condition, not the model's own
                         # end of turn: reading past it would report a rate the
@@ -3462,8 +3456,9 @@ class ProvidersModelsDomain:
                 return
             usage = cls._speed_test_reported_tokens(event)
             piece = cls._speed_test_delta_text(event)
-            if piece or usage:
-                yield piece, usage
+            reasoning = cls._speed_test_delta_text(event, reasoning=True)
+            if piece or usage or reasoning:
+                yield piece, usage, bool(reasoning.strip())
             if str(event.get("type", "")).strip() in {
                 "response.completed",
                 "response.failed",
@@ -3496,16 +3491,20 @@ class ProvidersModelsDomain:
         return 0
 
     @staticmethod
-    def _speed_test_delta_text(event: Mapping[str, Any]) -> str:
+    def _speed_test_delta_text(event: Mapping[str, Any], *, reasoning: bool = False) -> str:
         """The text one streamed event contributes, across the three wires."""
 
         kind = str(event.get("type", "")).strip()
-        if kind in {"response.output_text.delta", "content_block_delta"}:
+        responses_types = (
+            {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}
+            if reasoning else {"response.output_text.delta"}
+        )
+        if kind in responses_types or kind == "content_block_delta":
             value = event.get("delta")
             if isinstance(value, str):
-                return value
+                return value if kind in responses_types else ""
             if isinstance(value, Mapping):
-                text = value.get("text")
+                text = value.get("thinking" if reasoning else "text")
                 if isinstance(text, str):
                     return text
             return ""
@@ -3518,9 +3517,11 @@ class ProvidersModelsDomain:
                 delta = block.get("delta")
                 if not isinstance(delta, Mapping):
                     continue
-                content = delta.get("content")
-                if isinstance(content, str):
-                    parts.append(content)
+                keys = ("reasoning_content", "reasoning") if reasoning else ("content",)
+                for key in keys:
+                    content = delta.get(key)
+                    if isinstance(content, str):
+                        parts.append(content)
             if parts:
                 return "".join(parts)
         return ""

@@ -3200,10 +3200,9 @@ class HookHeadHedgeTests(HookTestCase):
         """A hung primary must not keep being selected first forever.
 
         The hedge winner serves the turn, so the losing route is cancelled
-        rather than failed -- but it produced no head for the whole delay.  The
-        loss is one ordinary failure: the configured threshold (2) parks it for
-        the ordinary cooldown, and the loss never inherits the heavy-replay
-        300 s park.
+        because it produced no head for the whole delay.
+        A sibling win cools it after one strike despite the ordinary failure
+        threshold being two, and it never inherits the heavy-replay park.
         """
 
         hooks, _ = load_hook_module()
@@ -3230,20 +3229,19 @@ class HookHeadHedgeTests(HookTestCase):
             return "primary-response"
 
         with mock.patch.object(streaming, "_dispatch_stream_hedge", dispatch):
-            for attempt in range(2):
-                hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set({})
-                request = self._request()
-                response = await asyncio.wait_for(
-                    streaming._await_upstream_dispatch_with_head_hedge(
-                        hung_primary(), request
-                    ),
-                    2,
-                )
-                self.assertIs(hedge_response, response)
-                state = hooks._DEPLOYMENT_COOLDOWNS.get("id:order1-a")
-                self.assertIsNotNone(state, attempt)
-                self.assertEqual(attempt + 1, state["failures"])
-                self.assertEqual("head_hedge_lost", state["last_failure_reason"])
+            hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set({})
+            request = self._request()
+            response = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    hung_primary(), request
+                ),
+                2,
+            )
+            self.assertIs(hedge_response, response)
+            state = hooks._DEPLOYMENT_COOLDOWNS.get("id:order1-a")
+            self.assertIsNotNone(state)
+            self.assertEqual(1, state["failures"])
+            self.assertEqual("head_hedge_lost", state["last_failure_reason"])
 
         self.assertGreater(float(state["cooldown_until"]), time.time())
         self.assertLessEqual(
@@ -3699,19 +3697,7 @@ class HookHeadHedgeTests(HookTestCase):
         self.assertEqual("primary-response", response)
         self.assertEqual([[], ["order1-b"]], exclusions)
 
-    async def test_a_route_that_keeps_losing_the_head_race_gets_parked(self) -> None:
-        """Being overtaken is charged, and a success in between cannot erase it.
-
-        A lost race on its own is weak evidence -- this group's healthy turns
-        prefill for 15-94 s and the hedge fires at 10-20 s -- so it is charged to
-        the configured threshold rather than parked outright.  But the tally has
-        to survive the next turn that answers, or "keeps losing" is never
-        observable: live 2026-12-09 the order-0 relay was overtaken four times
-        in one session, every success in between erased the count
-        (``deployment_cooldown_cleared failures=1``), and it was never parked,
-        so every slow turn paid it first again.  Two losses inside the window
-        park it.
-        """
+    async def test_a_hedge_loss_cools_after_one_strike_and_survives_success(self) -> None:
 
         hooks, _ = load_hook_module()
         streaming = sys.modules["young_router.proxy.streaming"]
@@ -3735,30 +3721,27 @@ class HookHeadHedgeTests(HookTestCase):
 
         lose_the_race()
         self.assertEqual(1, state().get("failures"))
-        self.assertFalse(state().get("cooldown_until"))
+        until = state().get("cooldown_until")
+        self.assertGreater(until, time.time())
 
-        # The route answers the next turn: that is not evidence it can win a
-        # race, and erasing the strike here is what hid the pattern.
+        # A concurrent success must not remove the cooldown before selection.
         routing._record_deployment_success_for_cooldown(request)
         self.assertEqual(1, state().get("failures"))
-        self.assertFalse(state().get("cooldown_until"))
+        self.assertEqual(until, state().get("cooldown_until"))
 
-        lose_the_race()
-        self.assertEqual(2, state().get("failures"))
-        self.assertTrue(state().get("cooldown_until"))
-
-    async def test_an_old_lost_race_does_not_count_against_the_route(self) -> None:
-        """Only losses inside the window are evidence about right now."""
+    async def test_a_parallel_route_cooldown_threshold_can_be_configured(self) -> None:
+        """The parallel-route threshold stays user-configurable."""
 
         hooks, _ = load_hook_module()
         streaming = sys.modules["young_router.proxy.streaming"]
         routing = sys.modules["young_router.proxy.routing"]
         hooks._DEPLOYMENT_COOLDOWNS.clear()
         self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
-        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, None)
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(hooks._HEAD_HEDGE_ABANDONED_FAILURES_ENV, "2")
         self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
         request = self._chat_request()
-        request.update(model="openai/wire-model", request_id="turn-old-loss")
+        request.update(model="openai/wire-model", request_id="turn-configurable-loss")
         request["model_info"]["route_key"] = "model=public-alias / order=0"
 
         def lose_the_race() -> None:
@@ -3769,19 +3752,13 @@ class HookHeadHedgeTests(HookTestCase):
             )
 
         lose_the_race()
-        # Age the strike in the shared document, which is what the next write
-        # reads: the in-process map is only a cache of it.
-        stale = time.time() - routing._HEDGE_LOSS_COOLDOWN_WINDOW_SECONDS - 100
-        routing._deployment_cooldown_update_shared(
-            lambda cooldowns, _now: cooldowns["id:order1-a"].update(
-                hedge_loss_strikes=[stale]
-            )
-        )
-
+        state = hooks._DEPLOYMENT_COOLDOWNS["id:order1-a"]
+        self.assertEqual(1, state["failures"])
+        self.assertFalse(state.get("cooldown_until"))
         lose_the_race()
         state = hooks._DEPLOYMENT_COOLDOWNS["id:order1-a"]
-        self.assertEqual(1, len(state.get("hedge_loss_strikes") or []))
-        self.assertFalse(state.get("cooldown_until"))
+        self.assertEqual(2, state["failures"])
+        self.assertGreater(state["cooldown_until"], time.time())
 
     async def test_a_sibling_that_won_keeps_its_claim(self) -> None:
         """A turn that is being answered must not buy another prefill."""
