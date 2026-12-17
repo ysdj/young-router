@@ -334,6 +334,10 @@ def run(argv: list[str] | None = None) -> int:
             # without reading a log.
             _publish_web_url(args.web_url_file, server.web_host_url)
             print(server.web_host_url, flush=True)
+        # A server has no desktop starter. Give the first supervision pass
+        # priority over background refreshes that can schedule a reload.
+        if args.manage_service and service_supervisor is not None:
+            service_supervisor.start()
         webdav_scheduler.start()
         relay_balance_scheduler.start()
         if managed_account_credit_refresh is not None:
@@ -342,7 +346,7 @@ def run(argv: list[str] | None = None) -> int:
         if client_model_sync is not None:
             client_model_sync.start()
         image_context_sweeper.start()
-        if service_supervisor is not None:
+        if not args.manage_service and service_supervisor is not None:
             service_supervisor.start()
         if args.endpoint_file is not None:
             _write_endpoint(args.endpoint_file, server)

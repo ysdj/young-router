@@ -10,7 +10,24 @@ Keep this module import-only: the launcher preloads it in the forkserver, so
 everything it imports is imported once for every worker.
 """
 
-from litellm.proxy.proxy_server import app as app  # noqa: F401  (uvicorn target)
+import gc
+import os
+
+
+def _load_app():
+    # The preloader constructs thousands of long-lived models and routes.
+    # Avoid repeatedly scanning the growing object graph during this import.
+    thresholds = gc.get_threshold()
+    try:
+        if os.environ.get("YOUNG_ROUTER_CONTAINER_LISTEN_SOCKET") == "1":
+            gc.set_threshold(50_000, 30, 30)
+        from litellm.proxy.proxy_server import app
+        return app
+    finally:
+        gc.set_threshold(*thresholds)
+
+
+app = _load_app()
 
 from . import agent_listing as _agent_listing
 from . import antigravity as _antigravity

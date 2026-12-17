@@ -66,6 +66,6 @@ USER 1000:1000
 WORKDIR /data
 EXPOSE 12390
 VOLUME ["/data"]
-HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
-    CMD python -c 'import os, urllib.request; urllib.request.urlopen("http://127.0.0.1:" + os.environ["LITELLM_PORT"] + "/health/liveliness", timeout=3).close()'
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --start-interval=1s --retries=3 \
+    CMD python -S -c 'import os, urllib.request; urllib.request.urlopen("http://127.0.0.1:" + os.environ["LITELLM_PORT"] + "/health/liveliness", timeout=3).close()'
 ENTRYPOINT ["python", "-m", "young_router.container"]
