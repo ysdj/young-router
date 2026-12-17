@@ -716,7 +716,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has("const stagedEditGeneration = useRef(0);")
         self.assert_ui_has("if (!isNonStagingAction(type)) stagedEditGeneration.current += 1;")
         self.assert_ui_has("stagedEditGeneration.current += 1;")
-        settle = self.ui.split("options?.quiet ? (failure) => ({ failure }) : undefined, options?.holdStatus).then((outcome) => {", 1)[1].split(
+        settle = self.ui.split("options?.quiet ? (failure) => ({ failure }) : undefined, options?.holdStatus, optimisticChangeKeys).then((outcome) => {", 1)[1].split(
             "}).finally(() => {",
             1,
         )[0]
@@ -952,7 +952,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'const apiKeyID = stringValue(summary.slot_id);',
             '<ProtocolPicker providerId={providerId}',
             'function ProtocolPicker(',
-            'const mode = stringValue(model.upstream_protocol_mode, "fallback");',
+            'const storedMode = stringValue(model.upstream_protocol_mode, "fallback");',
+            'const mode = chosenMode ?? storedMode;',
             'const singleSurface = stringList(model.probe_surfaces);',
             'const onlySurface = singleSurface.length === 1 ? singleSurface[0] : "";',
             'if (onlySurface) {',
@@ -1257,8 +1258,15 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('windowsButtonRing: { width: 13, height: 13, borderRadius: 6.5, borderWidth: 1', controls_source)
         self.assertIn('symbol == "help"', (ROOT / "rn/apps/macos/src/native/macos/AppKitControlViews.mm").read_text(encoding="utf-8"))
         # The tip follows the live mode, and a chosen value answers it.
-        self.assert_ui_has('setTipOpen(false);\n    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_protocol_mode } });')
-        self.assert_ui_has('setTipOpen(false);\n    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_url_surface } });')
+        self.assert_ui_has('setTipOpen(false);\n    const choice = ++modeChoice.current;')
+        self.assert_ui_has('setChosenMode(upstream_protocol_mode);')
+        self.assert_ui_has('void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_protocol_mode } }).then((accepted) => {')
+        self.assert_ui_has('setTipOpen(false);\n    const choice = ++protocolChoice.current;')
+        self.assert_ui_has('setChosenProtocol(upstream_url_surface);')
+        self.assert_ui_has('void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_url_surface } }).then((accepted) => {')
+        self.assert_ui_has('const protocolKey = `${id}:upstream_url_surface`;')
+        self.assert_ui_has('writeOutcome.changeKeys.includes(protocolKey)')
+        self.assert_ui_has('setChosenProtocol(protocolRollback.current);')
         # A route Core says answers on one surface only gets no pickers: both
         # would offer a choice the route cannot honour.  The fact stays readable
         # as one value row, with the sentence explaining why on its mark.  Two

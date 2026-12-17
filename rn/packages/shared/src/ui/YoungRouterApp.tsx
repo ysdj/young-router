@@ -784,6 +784,7 @@ const WEBDAV_SYNC_DOMAINS: readonly ConfigDomain[] = ["providers_models", "relay
 const LANGUAGE_PREFERENCES: readonly LanguagePreference[] = ["system", "en", "zh-Hans"];
 
 const PendingFieldContext = createContext<PendingFieldRegistry | undefined>(undefined);
+const OptimisticWriteOutcomeContext = createContext<{ epoch: number; applied: boolean; changeKeys: readonly string[] }>({ epoch: 0, applied: true, changeKeys: [] });
 const TranslationContext = createContext<Translate | undefined>(undefined);
 const ProviderWorkspaceDraftContext = createContext<ProviderWorkspaceDraftProjection | undefined>(undefined);
 
@@ -3215,6 +3216,8 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // that can hide the other assistant's draft.
   const domain = settingsRoute ? undefined : domainForRoute(route);
   const [busy, setBusy] = useState(false);
+  const [optimisticWriteOutcome, setOptimisticWriteOutcome] = useState({ epoch: 0, applied: true, changeKeys: [] as string[] });
+  const pendingOptimisticChangeKeys = useRef(new Set<string>());
   const [result, setResult] = useState<string>();
   const [providerDeletionPending, setProviderDeletionPending] = useState(false);
   // Dispatch can acknowledge a switch before Core can project all domains.
@@ -3477,6 +3480,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     // Clearing it first made an instant-apply edit flash 就绪 between the
     // control it changed and the sentence about that change.
     keepStatus = false,
+    reportOptimisticChangeKeys: readonly string[] = [],
   ): Promise<T | undefined> => {
     const publishResult = (next: string | undefined): void => {
       if (reportQuietFailure) return;
@@ -3506,6 +3510,11 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     try {
       const value = await operation();
       const cancelled = asRecord(value).cancelled === true;
+      if (reportOptimisticChangeKeys.length > 0 && isApplyResult(value)) {
+        setOptimisticWriteOutcome((current) => ({ epoch: current.epoch + 1, applied: value.status === "applied", changeKeys: [...reportOptimisticChangeKeys] }));
+      } else if (reportOptimisticChangeKeys.length > 0 && cancelled) {
+        setOptimisticWriteOutcome((current) => ({ epoch: current.epoch + 1, applied: asRecord(value).empty === true, changeKeys: [...reportOptimisticChangeKeys] }));
+      }
       if (cancelled) {
         // A cancelled action wrote nothing: the picker was dismissed, or the
         // draft it would have applied was empty.  There is no revision to learn,
@@ -3543,6 +3552,9 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       }
       return value as T;
     } catch (reason: unknown) {
+      if (reportOptimisticChangeKeys.length > 0) {
+        setOptimisticWriteOutcome((current) => ({ epoch: current.epoch + 1, applied: false, changeKeys: [...reportOptimisticChangeKeys] }));
+      }
       const validationStatus = await validationStatusAfterFailure(reason);
       // A refused linked write names the row that refused it — the same
       // sentence the marked key or route carries — instead of the generic
@@ -3672,6 +3684,12 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     const providerID = stringValue(payload.provider_id);
     const staged = await runOutcome(async () => {
       const result = await enqueueDispatch(type, payload, targetDomain);
+      if (targetDomain === "providers_models" && type === "model.patch") {
+        const changes = asRecord(payload.changes);
+        const modelID = stringValue(payload.model_id);
+        if (modelID && typeof changes.upstream_protocol_mode === "string") pendingOptimisticChangeKeys.current.add(`${modelID}:upstream_protocol_mode`);
+        if (modelID && typeof changes.upstream_url_surface === "string") pendingOptimisticChangeKeys.current.add(`${modelID}:upstream_url_surface`);
+      }
       if (targetDomain === "providers_models" && providerID && typeof enabled === "boolean"
           && result.revision > (snapshotProjectionRevision(latestSnapshot.current) ?? -1)) {
         setProviderToggles((current) => ({ ...current, [providerID]: { enabled, revision: result.revision } }));
@@ -3997,6 +4015,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     // The edit this Apply answers.  A refusal is remembered against it, so a
     // revision that no edit moved cannot arm the debounce again.
     const applyGeneration = stagedEditGeneration.current;
+    const optimisticChangeKeys = [...pendingOptimisticChangeKeys.current];
     let rearmed = false;
     const started = runOutcome<ApplyOutcome>(async () => {
       await flushPendingFields();
@@ -4136,7 +4155,8 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
       // What the commit changed still arrives as its own patch.
       if (result) revision.current = result.revision;
       return result;
-    }, options?.silent ? null : (options?.message ?? "common.saved"), true, true, undefined, options?.quiet ? (failure) => ({ failure }) : undefined, options?.holdStatus).then((outcome) => {
+    }, options?.silent ? null : (options?.message ?? "common.saved"), true, true, undefined, options?.quiet ? (failure) => ({ failure }) : undefined, options?.holdStatus, optimisticChangeKeys).then((outcome) => {
+      for (const changeKey of optimisticChangeKeys) pendingOptimisticChangeKeys.current.delete(changeKey);
       // A write that did not take leaves its draft staged.  Remember the edit
       // that asked for it: the revision moves on its own (a live projection,
       // and Core advances it even to report a partial write), so without this
@@ -4882,7 +4902,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   if (directApiClient) return <View style={[styles.windowSurface, styles.childRouteContent]}>
     <DirectApiSettings key={directApiClient} client={directApiClient} native={native} ipc={ipc} translate={translate} nativeAction={nativeAction} onClose={closeRoute} />
   </View>;
-  return <TranslationContext.Provider value={settingsRoute ? translate : undefined}><PendingFieldContext.Provider value={fieldRegistry}><View style={[styles.windowSurface, shell && isWindowsShell && styles.windowSurfaceShellWindows]}>
+  return <OptimisticWriteOutcomeContext.Provider value={optimisticWriteOutcome}><TranslationContext.Provider value={settingsRoute ? translate : undefined}><PendingFieldContext.Provider value={fieldRegistry}><View style={[styles.windowSurface, shell && isWindowsShell && styles.windowSurfaceShellWindows]}>
     {!shell && route !== "providers-models" && route !== "logs" && route !== "provider-wizard" && route !== "file-editor" && route !== "data-management" && route !== "webdav-settings" && route !== "route-note" ? <WindowTitle title={windowTitle} /> : null}
     {route === "providers-models" || route === "provider-wizard" || route === "file-editor" || route === "webdav-settings" || route === "route-note" || settingsRoute || route === "logs" || route === "runtime-settings" || route === "data-management" || route === "general-settings" ? <View style={[styles.windowContent, compactStyles.windowContent, styles.windowContentFixed, route === "file-editor" && styles.fileEditorRouteContent, route === "providers-models" && styles.providersContent, (route === "provider-wizard" || route === "webdav-settings" || route === "route-note") && styles.childRouteContent, (settingsRoute || route === "runtime-settings" || route === "data-management" || route === "general-settings") && SETTINGS_PANE_ROUTE, route === "logs" && styles.logsContent]}>
     {route === "providers-models" ? <ProviderWorkspace snapshot={snapshot} providerToggles={providerToggles} ipc={ipc} onSnapshot={onSnapshot} native={native} busy={busy} translate={translate} dispatch={dispatch} deleteProvider={deleteProvider} dispatchWithOutcome={dispatchWithOutcome} dispatchModelPick={(type, payload) => enqueueDispatch(type, payload, "providers_models")} withModelPickSave={withModelPickSave} onStatus={setResult} onSecretState={onSecretState} applyProbedSurface={applyProbedSurface} applyStagedQuietly={applyStagedQuietly} onOpenWizard={() => { native.window.open("provider-wizard"); native.window.focus("provider-wizard"); }} relay={relayBridge} /> : null}
@@ -4920,7 +4940,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
         keeps no strip of its own: it states its result beside its own footer
         buttons instead. */}
     {shell ? <View style={[styles.routeStatusBar, isWindowsShell && styles.routeStatusBarWindows]}><View style={styles.routeStatusLead}>{busy ? <NativeBusySpinner label={translate("common.working")} /> : null}<Text accessible accessibilityLabel={routeStatus} accessibilityLiveRegion="polite" numberOfLines={2} style={[styles.routeStatusText, isWindowsShell && styles.routeStatusTextWindows]}>{routeStatus}</Text></View>{statusBarControls}</View> : null}
-  </View></PendingFieldContext.Provider></TranslationContext.Provider>;
+  </View></PendingFieldContext.Provider></TranslationContext.Provider></OptimisticWriteOutcomeContext.Provider>;
 }
 
 function isValidation(value: unknown): value is ValidationSummary {
@@ -10240,9 +10260,51 @@ function RouteConcurrencyField({ providerId, model, busy, globalLimit, translate
 
 function ProtocolPicker({ providerId, model, busy, translate, dispatch }: { providerId: string; model: UnknownRecord; busy: boolean; translate: Translate; dispatch: Dispatch }): React.JSX.Element {
   const id = editorIdentifier(model);
-  const mode = stringValue(model.upstream_protocol_mode, "fallback");
-  const protocol = stringValue(model.upstream_url_surface, "openai/chat");
+  const storedMode = stringValue(model.upstream_protocol_mode, "fallback");
+  const storedProtocol = stringValue(model.upstream_url_surface, "openai/chat");
+  const [chosenMode, setChosenMode] = useState<string>();
+  const [chosenProtocol, setChosenProtocol] = useState<string>();
+  const writeOutcome = useContext(OptimisticWriteOutcomeContext);
+  const seenOutcomeEpoch = useRef(writeOutcome.epoch);
+  const modeChoice = useRef(0);
+  const protocolChoice = useRef(0);
+  const modeRollback = useRef(storedMode);
+  const protocolRollback = useRef(storedProtocol);
+  const modeApplySucceeded = useRef(false);
+  const protocolApplySucceeded = useRef(false);
+  const mode = chosenMode ?? storedMode;
+  const protocol = chosenProtocol ?? storedProtocol;
   const [tipOpen, setTipOpen] = useState(false);
+  useEffect(() => {
+    if (modeApplySucceeded.current && chosenMode === storedMode) setChosenMode(undefined);
+  }, [chosenMode, storedMode]);
+  useEffect(() => {
+    if (protocolApplySucceeded.current && chosenProtocol === storedProtocol) setChosenProtocol(undefined);
+  }, [chosenProtocol, storedProtocol]);
+  useEffect(() => {
+    if (seenOutcomeEpoch.current === writeOutcome.epoch) return;
+    seenOutcomeEpoch.current = writeOutcome.epoch;
+    const modeKey = `${id}:upstream_protocol_mode`;
+    const protocolKey = `${id}:upstream_url_surface`;
+    if (writeOutcome.changeKeys.includes(modeKey)) {
+      modeApplySucceeded.current = writeOutcome.applied;
+      if (writeOutcome.applied) {
+        if (chosenMode === storedMode) setChosenMode(undefined);
+      } else {
+        setChosenMode(modeRollback.current);
+      }
+      modeChoice.current += 1;
+    }
+    if (writeOutcome.changeKeys.includes(protocolKey)) {
+      protocolApplySucceeded.current = writeOutcome.applied;
+      if (writeOutcome.applied) {
+        if (chosenProtocol === storedProtocol) setChosenProtocol(undefined);
+      } else {
+        setChosenProtocol(protocolRollback.current);
+      }
+      protocolChoice.current += 1;
+    }
+  }, [writeOutcome.epoch, chosenMode, chosenProtocol, storedMode, storedProtocol]);
   const options: AssistantSettingOption[] = [
     { value: "openai/responses", label: translate("providers.responses") },
     { value: "openai/chat", label: translate("providers.chat") },
@@ -10266,11 +10328,23 @@ function ProtocolPicker({ providerId, model, busy, translate, dispatch }: { prov
   // panel closes with the change instead of lingering over the next row.
   const selectMode = (upstream_protocol_mode: string): void => {
     setTipOpen(false);
-    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_protocol_mode } });
+    const choice = ++modeChoice.current;
+    if (chosenMode === undefined) modeRollback.current = storedMode;
+    modeApplySucceeded.current = false;
+    setChosenMode(upstream_protocol_mode);
+    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_protocol_mode } }).then((accepted) => {
+      if (!accepted && modeChoice.current === choice) setChosenMode(undefined);
+    });
   };
   const selectProtocol = (upstream_url_surface: string): void => {
     setTipOpen(false);
-    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_url_surface } });
+    const choice = ++protocolChoice.current;
+    if (chosenProtocol === undefined) protocolRollback.current = storedProtocol;
+    protocolApplySucceeded.current = false;
+    setChosenProtocol(upstream_url_surface);
+    void dispatch("model.patch", { provider_id: providerId, model_id: id, changes: { upstream_url_surface } }).then((accepted) => {
+      if (!accepted && protocolChoice.current === choice) setChosenProtocol(undefined);
+    });
   };
   if (onlySurface) {
     const surfaceLabel = probeSurfaceLabel(onlySurface, translate);

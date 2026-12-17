@@ -41,6 +41,8 @@ const routeNavigationIndex = process.argv.indexOf("--route-navigation");
 const routeNavigation = routeNavigationIndex >= 0 ? process.argv[routeNavigationIndex + 1] : undefined;
 const groupSelection = process.argv.includes("--group-selection");
 const traceSelectionIndex = process.argv.indexOf("--trace-selection");
+const protocolSelectionIndex = process.argv.indexOf("--protocol-selection");
+const protocolSelection = protocolSelectionIndex >= 0 ? process.argv[protocolSelectionIndex + 1] : undefined;
 // Optional link shaping, so a local run states the same defect a published page
 // shows: `--latency 250 --downstream 125000` is the round trip and the bandwidth
 // measured between a home connection and a gateway in another country.
@@ -101,9 +103,9 @@ async function openTarget(port, url, shaping) {
   await cdp.send("Network.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1400, height: 950, deviceScaleFactor: 1, mobile: false });
-  if (resizeColumnsIndex >= 0 || modelSelection || sessionLimitRetry || confirmedLogout || automaticLoginRelease || rowChange || routeNavigation || groupSelection || traceSelectionIndex >= 0) {
+  if (resizeColumnsIndex >= 0 || modelSelection || sessionLimitRetry || confirmedLogout || automaticLoginRelease || rowChange || routeNavigation || groupSelection || traceSelectionIndex >= 0 || protocolSelection) {
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: `Object.defineProperty(navigator, "languages", { get: () => [${modelSelection || rowChange || routeNavigation || groupSelection || traceSelectionIndex >= 0 ? '"en"' : '"zh-CN"'}] });`,
+      source: `Object.defineProperty(navigator, "languages", { get: () => [${modelSelection || rowChange || routeNavigation || groupSelection || traceSelectionIndex >= 0 || protocolSelection ? '"en"' : '"zh-CN"'}] });`,
     });
   }
   if (confirmedLogout) {
@@ -145,6 +147,39 @@ async function openTarget(port, url, shaping) {
           if (body.includes('trace-model-29') && !body.includes('trace-model-28')) window.traceUpdateArrived = true;
         }
         return response;
+      };` });
+  }
+  if (protocolSelection) {
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      const fetchCore = window.fetch.bind(window);
+      const releaseDispatch = new Promise((resolve) => { window.releaseProtocolDispatch = resolve; });
+      const releaseApply = new Promise((resolve) => { window.releaseProtocolApply = resolve; });
+      window.fetch = async (url, init) => {
+        const path = new URL(url, location.href).pathname;
+        const request = path === '/ipc' && init?.body ? JSON.parse(init.body) : null;
+        const action = request?.params?.action;
+        const protocolEdit = request?.method === 'dispatch' && action?.type === 'model.patch'
+          && typeof action?.payload?.changes?.upstream_url_surface === 'string';
+        if (protocolEdit) {
+          window.protocolDispatchWaiting = true;
+          await releaseDispatch;
+          if (${protocolSelection === "dispatch-failure"}) {
+            return new Response(JSON.stringify({ protocol_version: 1, request_id: request.request_id, ok: false,
+              error: { code: 'validation_failed', message: 'fixture dispatch refusal', retryable: false } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          return fetchCore(url, init);
+        }
+        if (request?.method === 'apply') {
+          window.protocolApplyWaiting = true;
+          await releaseApply;
+          if (${protocolSelection === "failure"}) {
+            return new Response(JSON.stringify({ protocol_version: 1, request_id: request.request_id, ok: false,
+              error: { code: 'apply_failed', message: 'fixture apply refusal', retryable: false } }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+        }
+        return fetchCore(url, init);
       };` });
   }
   if (modelSelection) {
@@ -526,6 +561,47 @@ async function checkTraceSelection(cdp) {
   return { selections };
 }
 
+async function checkProtocolSelection(cdp, failApply) {
+  await clickControl(cdp, 'button[aria-label^="upstream-0-2,"]');
+  const picker = 'select[aria-label="Backup protocol"]';
+  await waitForValue(cdp, `document.querySelectorAll("select").length > 0`);
+  const controls = await evaluate(cdp, `Array.from(document.querySelectorAll("select")).map((node) => ({ label: node.getAttribute("aria-label"), value: node.value, options: Array.from(node.options).map((option) => option.textContent) }))`);
+  if (!controls.some((control) => control.label === "Backup protocol")) throw new Error(`protocol picker missing: ${JSON.stringify(controls)}`);
+  if (!controls.some((control) => control.label === "Backup protocol" && control.value === "OpenAI Responses")) throw new Error(`protocol picker has unexpected value: ${JSON.stringify(controls)}`);
+  await evaluate(cdp, `(() => {
+    const picker = document.querySelector(${JSON.stringify(picker)});
+    picker.value = "Anthropic Messages";
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await waitForValue(cdp, "window.protocolDispatchWaiting === true");
+  await evaluate(cdp, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+  const whileDispatchPending = await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`);
+  assert.equal(whileDispatchPending, "Anthropic Messages", "the protocol picker did not show the chosen value while the write was pending");
+  await evaluate(cdp, "window.releaseProtocolDispatch()");
+  if (failApply === "dispatch") {
+    await waitForValue(cdp, `document.querySelector(${JSON.stringify(picker)})?.value === "OpenAI Responses"`);
+    return { whileDispatchPending, final: await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`) };
+  }
+  await waitForValue(cdp, "window.protocolApplyWaiting === true");
+  await evaluate(cdp, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+  const whileApplyPending = await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`);
+  assert.equal(whileApplyPending, "Anthropic Messages", "the protocol picker lost the chosen value before Apply answered");
+  await evaluate(cdp, "window.releaseProtocolApply()");
+  if (failApply) {
+    await waitForValue(cdp, `document.body.innerText.includes("not applied")`);
+    await sleep(250);
+    const rolledBack = await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`);
+    assert.equal(rolledBack, "OpenAI Responses", "the protocol picker did not roll back after Apply failed");
+    await clickControl(cdp, 'button[aria-label^="upstream-0-3,"]');
+    await waitForValue(cdp, `document.querySelector(${JSON.stringify(picker)})?.value === "OpenAI Responses"`);
+    assert.equal(await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`), "OpenAI Responses", "a previous row's Apply result changed the next row's protocol");
+  } else {
+    await waitForValue(cdp, `document.querySelector(${JSON.stringify(picker)})?.value === "Anthropic Messages"`);
+    await waitForValue(cdp, 'document.body.innerText.includes("Saved")');
+  }
+  return { whileDispatchPending, whileApplyPending, final: await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`) };
+}
+
 /**
  * Clicks the provider's enable box and reports what the page asked Core for,
  * what it downloaded, how long the box took to show the new value, and whether
@@ -868,6 +944,13 @@ async function main() {
     if (traceSelectionIndex >= 0) {
       cdp = await openTarget(port, new URL("#/logs", pageUrl).href);
       result.measured = await checkTraceSelection(cdp);
+      result.ok = true;
+      return;
+    }
+
+    if (protocolSelection) {
+      cdp = await openTarget(port, pageUrl);
+      result.measured = await checkProtocolSelection(cdp, protocolSelection === "failure" ? "apply" : protocolSelection === "dispatch-failure" ? "dispatch" : false);
       result.ok = true;
       return;
     }

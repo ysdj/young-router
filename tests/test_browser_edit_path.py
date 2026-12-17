@@ -246,6 +246,65 @@ class BrowserEditCostTests(_CorePageFixture):
         )
         self.assertIn("已保存", slow["strip"], f"the slow link's edit never stated the save: {slow}")
 
+    def test_protocol_picker_is_optimistic_and_reverts_a_refused_apply(self) -> None:
+        self._start_core(_provider_document())
+        endpoint = self.server.endpoint
+        completed = run_browser_driver(
+            DRIVER,
+            f"http://{endpoint.address}:{endpoint.port}/ui/",
+            "--json",
+            "--protocol-selection",
+            "failure",
+            timeout=60,
+        )
+        payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
+        self.assertEqual(completed.returncode, 0, payload + "\n" + completed.stderr)
+        measured = json.loads(payload)["measured"]
+        self.assertEqual("Anthropic Messages", measured["whileDispatchPending"])
+        self.assertEqual("Anthropic Messages", measured["whileApplyPending"])
+        self.assertEqual("OpenAI Responses", measured["final"])
+        document = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        route = next(row for row in document["model_list"] if row["model_name"] == "public-0-2")
+        self.assertEqual("openai/responses", route["model_info"]["upstream_url_surface"])
+
+    def test_protocol_picker_keeps_the_chosen_value_after_apply(self) -> None:
+        self._start_core(_provider_document())
+        endpoint = self.server.endpoint
+        completed = run_browser_driver(
+            DRIVER,
+            f"http://{endpoint.address}:{endpoint.port}/ui/",
+            "--json",
+            "--protocol-selection",
+            "success",
+            timeout=60,
+        )
+        payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
+        self.assertEqual(completed.returncode, 0, payload + "\n" + completed.stderr)
+        measured = json.loads(payload)["measured"]
+        self.assertEqual("Anthropic Messages", measured["whileDispatchPending"])
+        self.assertEqual("Anthropic Messages", measured["whileApplyPending"])
+        self.assertEqual("Anthropic Messages", measured["final"])
+        document = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        route = next(row for row in document["model_list"] if row["model_name"] == "public-0-2")
+        self.assertEqual("anthropic", route["model_info"]["upstream_url_surface"])
+
+    def test_protocol_picker_reverts_when_dispatch_is_refused(self) -> None:
+        self._start_core(_provider_document())
+        endpoint = self.server.endpoint
+        completed = run_browser_driver(
+            DRIVER,
+            f"http://{endpoint.address}:{endpoint.port}/ui/",
+            "--json",
+            "--protocol-selection",
+            "dispatch-failure",
+            timeout=60,
+        )
+        payload = completed.stdout.strip().splitlines()[-1] if completed.stdout.strip() else "{}"
+        self.assertEqual(completed.returncode, 0, payload + "\n" + completed.stderr)
+        measured = json.loads(payload)["measured"]
+        self.assertEqual("Anthropic Messages", measured["whileDispatchPending"])
+        self.assertEqual("OpenAI Responses", measured["final"])
+
     def test_model_import_keeps_the_selection_until_the_new_row_arrives(self) -> None:
         self._check_model_import("answer-first")
 
