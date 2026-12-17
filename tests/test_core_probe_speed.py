@@ -225,6 +225,21 @@ class FakeStream(BaseHTTPRequestHandler):
 
 
 class SpeedMeasurementTests(unittest.TestCase):
+    def test_speed_stream_separates_reasoning_from_answer(self) -> None:
+        reasoning = {
+            "type": "response.reasoning_summary_text.delta",
+            "delta": "thinking",
+        }
+        answer = {"type": "response.output_text.delta", "delta": "answer"}
+
+        self.assertEqual(
+            "thinking",
+            ProvidersModelsDomain._speed_test_delta_text(reasoning, reasoning=True),
+        )
+        self.assertEqual("", ProvidersModelsDomain._speed_test_delta_text(reasoning))
+        self.assertEqual("answer", ProvidersModelsDomain._speed_test_delta_text(answer))
+        self.assertEqual("", ProvidersModelsDomain._speed_test_delta_text(answer, reasoning=True))
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeStream)
