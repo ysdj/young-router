@@ -29,6 +29,13 @@
 
 - (void)sendEvent:(NSEvent *)event
 {
+  if (event.type == NSEventTypeLeftMouseDown && event.clickCount == 2 && [self pressIsOnNativeTitleBar:event]) {
+    if (!self.isKeyWindow) {
+      [self makeKeyAndOrderFront:nil];
+    }
+    [self zoom:nil];
+    return;
+  }
   if (event.type == NSEventTypeLeftMouseDown && [self pressIsOnPaintedTitleBand:event]) {
     if (!self.isKeyWindow) {
       // The band is the title bar: its first press brings the window forward
@@ -45,8 +52,27 @@
   [super sendEvent:event];
 }
 
-/// The band under AppKit's title bar, not the title bar: the traffic lights and
-/// a press on AppKit's own strip stay AppKit's.
+/// The native title-bar strip above the painted band, excluding its controls.
+- (BOOL)pressIsOnNativeTitleBar:(NSEvent *)event
+{
+  const CGFloat titlebarHeight = NSHeight(self.frame) - NSHeight(self.contentLayoutRect);
+  if (titlebarHeight <= 0 || event.locationInWindow.y < NSHeight(self.frame) - titlebarHeight) {
+    return NO;
+  }
+  for (NSNumber *type in @[ @(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton) ]) {
+    NSButton *button = [self standardWindowButton:(NSWindowButton)type.integerValue];
+    if (button == nil || button.isHidden || button.superview == nil) {
+      continue;
+    }
+    NSRect buttonFrame = [button.superview convertRect:button.frame toView:nil];
+    if (NSPointInRect(event.locationInWindow, buttonFrame)) {
+      return NO;
+    }
+  }
+  return YES;
+}
+
+/// The painted band beneath the native strip, excluding the traffic lights.
 - (BOOL)pressIsOnPaintedTitleBand:(NSEvent *)event
 {
   const CGFloat titlebarHeight = NSHeight(self.frame) - NSHeight(self.contentLayoutRect);
@@ -61,19 +87,10 @@
   return LiteLLMViewIsWindowDragBand(hitView);
 }
 
-/// The double-click action a title bar has and the painted band replaces, read
-/// from the same system setting the title bar reads.  Sequoia's "Fill" has no
-/// public window action, so it zooms, the action it is closest to.
+/// Double-clicking the painted title band zooms the window, matching the
+/// expected title-bar maximize behavior.
 - (void)performPaintedTitleBandDoubleClick
 {
-  NSString *action = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleActionOnDoubleClick"];
-  if ([action isEqualToString:@"None"]) {
-    return;
-  }
-  if ([action isEqualToString:@"Minimize"]) {
-    [self performMiniaturize:nil];
-    return;
-  }
   [self zoom:nil];
 }
 

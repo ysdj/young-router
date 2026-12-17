@@ -1499,9 +1499,12 @@ class ReactNativeNativeAcceptanceTests(unittest.TestCase):
         self.assertIn("[[YoungRouterRouteWindow alloc] initWithContentRect:", app_delegate)
         self.assertIn("[self performWindowDragWithEvent:event];", app_delegate)
         self.assertIn("return LiteLLMViewIsWindowDragBand(hitView);", app_delegate)
-        # A double-click on the band keeps the title bar's system action, and
-        # AppKit's own strip stays AppKit's.
-        self.assertIn('stringForKey:@"AppleActionOnDoubleClick"', app_delegate)
+        # A double-click in either the native strip or the painted band zooms
+        # the window, while title-bar controls remain owned by AppKit.
+        self.assertIn('[self zoom:nil];', app_delegate)
+        self.assertIn('[self pressIsOnNativeTitleBar:event]', app_delegate)
+        self.assertIn('standardWindowButton:(NSWindowButton)type.integerValue', app_delegate)
+        self.assertNotIn('AppleActionOnDoubleClick', app_delegate)
         self.assertIn("NSHeight(self.frame) - NSHeight(self.contentLayoutRect)", app_delegate)
 
     def test_macos_child_windows_share_one_attachment_path(self) -> None:
