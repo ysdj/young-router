@@ -418,7 +418,7 @@ def _published_effort_levels(name: str) -> tuple[str, ...]:
 
 
 def with_anthropic_capabilities(response: Mapping[str, object]) -> dict[str, object]:
-    """Publish the reasoning dial in Anthropic's ``capabilities`` shape.
+    """Publish input modalities and the Anthropic reasoning dial.
 
     Anthropic-shaped discovery reads ``capabilities.effort`` and
     ``capabilities.thinking``; ``supported_efforts`` is Pi's spelling and only
@@ -452,6 +452,9 @@ def with_anthropic_capabilities(response: Mapping[str, object]) -> dict[str, obj
         ):
             filled.append(current)
             continue
+        from .reasoning import published_input_capabilities
+
+        current.update(published_input_capabilities(model_id))
         existing = current.get("capabilities")
         capabilities = dict(existing) if isinstance(existing, Mapping) else {}
         if isinstance(capabilities.get("effort"), Mapping):

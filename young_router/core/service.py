@@ -7779,6 +7779,10 @@ class CoreStore:
 
     def _dispatch_service(self, action: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         operation = action.removeprefix("service.")
+        # Hosts may submit a start as start_async. It still needs the real
+        # controller and the same transition guard, never the test-only state.
+        if operation == "start_async" and operation not in self._service_handlers:
+            operation = "start"
         handler = self._service_handlers.get(operation)
         if handler is None:
             # Test-only stores can use an injected handler. Never use this
@@ -7915,10 +7919,9 @@ class CoreStore:
 
         if self._service.get("state") == "starting":
             return
+        # The last boot diagnosis, like the port, still applies during a
+        # retry. The controller clears it on recovery or an explicit stop.
         self._service["state"] = "starting"
-        # ``detail`` describes the state being left; keeping it would caption
-        # the transition with the failure that preceded it.
-        self._service.pop("detail", None)
 
     def _project_service_dispatch(self, previous_service: Mapping[str, Any], payload: Mapping[str, Any]) -> dict[str, Any]:
         """Apply one service answer to the public projection.
@@ -8302,10 +8305,9 @@ class CoreStore:
         )
         self._persist_metadata()
 
-    def _project_service_reload_failure(self) -> None:
-        """Project the controller's real state after a failed background restart."""
+    def _service_after_failure(self) -> Mapping[str, Any]:
+        """Read the controller's diagnosis, not the text of a raised exception."""
 
-        result: Mapping[str, Any] | None = None
         for operation in ("health", "status"):
             handler = self._service_handlers.get(operation)
             if handler is None:
@@ -8317,13 +8319,15 @@ class CoreStore:
             except Exception:
                 continue
             if isinstance(candidate, Mapping):
-                result = candidate
-                break
+                return candidate
+        return {"state": "unhealthy"}
+
+    def _project_service_reload_failure(self) -> None:
+        result = self._service_after_failure()
         with self._lock:
-            self._set_service_from_result(
-                result if result is not None else {"state": "unhealthy"},
-                increment=False,
-            )
+            # A patch at the revision that announced 'starting' is dropped.
+            # Failed dispatches never reach _project_service_dispatch.
+            self._set_service_from_result(result, increment=True)
         self._request_emit()
 
     def supervise_service_once(self) -> TaskResult:
@@ -8455,10 +8459,13 @@ class CoreStore:
                     _note("the proxy recovery (%s) failed" % operation, trace=exc)
                     recovery_detail.update(task_exception_detail(exc, phase=operation))
                     result = None
+                # Settle the transition before another recovery can claim it.
+                # Even a fast exit must reach subscribed windows and the next
+                # retry's starting row without relying on a poll in between.
+                settled = result if isinstance(result, Mapping) else self._service_after_failure()
                 with self._lock:
-                    if isinstance(result, Mapping):
-                        self._set_service_from_result(result, increment=False)
-                        recovery_detail["state"] = self._service["state"]
+                    self._set_service_from_result(settled, increment=True)
+                    recovery_detail["state"] = self._service["state"]
                     recovered = isinstance(result, Mapping) and str(result.get("state")) == "running"
                     if recovered:
                         self._service_supervision_unhealthy_since = None
@@ -8494,9 +8501,8 @@ class CoreStore:
                             pass
         if reconcile:
             self._reconcile_client_documents_after_reload()
-        # ``snapshot`` re-reads the controller once no replacement is in
-        # flight, so a failed pass publishes the real state instead of
-        # leaving the 启动中 it had to claim while it tried.
+        # The service patch reports the result, including a cleared diagnosis
+        # when this pass brought the proxy back.
         self._request_emit()
         if recovered:
             return TaskResult("succeeded", recovery_detail)

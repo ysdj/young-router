@@ -19,6 +19,7 @@ import { displayUpstreamModel, groupRoutesByPublicModel, importNeedsNameCase, pu
 import { apiKeyDisplayName, providerKeyChoiceLabel, relaySourceName } from "./providerKeyLabels";
 import { AccountsTable } from "./AccountsTable";
 import { usePendingAction } from "./pendingAction";
+import { serviceStartupFailure } from "./serviceStartupFailure";
 import {
   accountDisplayName,
   accountKeyPrefix,
@@ -2149,7 +2150,8 @@ export function YoungRouterApp({ ipc, native, translate: hostTranslate, initialS
       await refreshSnapshot();
       return;
     }
-    if (plan.revision === held.revision && plan.service.state === held.service.state) return;
+    if (plan.revision === held.revision && plan.service.state === held.service.state
+      && plan.service.detail === held.service.detail && plan.service.port_conflict?.port === held.service.port_conflict?.port) return;
     receiveSnapshot({ ...held, revision: plan.revision, service: plan.service });
   }, [ipc, receiveSnapshot, refreshSnapshot]);
 
@@ -4882,7 +4884,11 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // so a window whose controls are held by an in-flight action would otherwise
   // read 就绪 while nothing answered it — the one word that must not describe a
   // window that is still waiting.
-  const routeStatus = result ?? translate(busy ? "common.working" : "common.ready");
+  // Launch opens Providers, not General. Show a failed automatic start in
+  // the idle strip there; General has the full, wrapping service row below.
+  const serviceNotice = route === "general-settings" ? undefined
+    : snapshot?.service.port_conflict ? translate("error.portOccupied") : serviceStartupFailure(snapshot?.service, translate);
+  const routeStatus = result ?? (busy ? translate("common.working") : serviceNotice ?? translate("common.ready"));
   // A route may put controls in this strip instead of drawing a bar of its own:
   // the usage pager belongs beside the status it changes, not in a second row
   // above an empty strip.
@@ -13127,6 +13133,7 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
     if (!(parsed >= 1 && parsed <= 65535)) return translate("runtime.outOfRange", { min: "1", max: "65535" });
     return undefined;
   };
+  const serviceFailure = serviceStartupFailure(snapshot?.service, translate);
   const serviceLabel = serviceState === "running"
     ? translate("service.runningOnPort", { port: String(snapshot?.service.port ?? "") })
     : serviceState === "starting" ? translate("service.starting")
@@ -13193,11 +13200,18 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
     onStatus(undefined);
     try {
       await dispatchServiceAction(serviceReclaim ? "service.reclaim_port" : serviceRestart ? "service.restart" : "service.start");
-      onSnapshot(await ipc.snapshot());
+      const next = await ipc.snapshot();
+      onSnapshot(next);
+      if (next.service.state !== "running") return;
       // The 服务 row states the state itself; the strip names the action that
       // just landed instead of repeating the state word beside it.
       onStatus(translate(serviceReclaim ? "service.reclaimedPort" : serviceRestart ? "service.restarted" : "service.started", { port: portConflictPort }));
     } catch (reason: unknown) {
+      // A failed dispatch has no result snapshot. Read the same live row as
+      // launch does, instead of pinning an English exception past recovery.
+      const next = await ipc.snapshot().catch(() => undefined);
+      if (next) onSnapshot(next);
+      if (stringValue(asRecord(reason).code) === "service_error" && serviceStartupFailure(next?.service, translate)) return;
       onStatus(errorMessage(reason, translate));
     } finally {
       setServiceBusy(false);
@@ -13353,6 +13367,7 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
                 text happens to end. */}
             <View style={SETTINGS_FIELD_ACTION_SLOT}>{serviceActionAvailable ? <NativeButton compact primary={!serviceRestart} busy={serviceBusy} disabled={snapshot === undefined || (busy && !serviceBusy)} title={serviceReclaim ? translate("service.reclaimPort") : serviceRestart ? translate("service.restart") : translate("service.start")} accessibilityLabel={serviceReclaim ? translate("service.reclaimPort") : serviceRestart ? translate("service.restart") : translate("service.start")} onPress={() => { void runServiceAction(); }} style={styles.generalServiceAction} /> : null}</View>
           </View>
+          {serviceFailure ? <View style={SETTINGS_FIELD_HELP_SLOT}><Text accessibilityLiveRegion="polite" selectable style={[SETTINGS_FIELD_HELP_TEXT, styles.settingsActionRowFactFailed]}>{serviceFailure}</Text></View> : null}
         </View>
         <View style={SETTINGS_FIELD}>
           <View style={SETTINGS_FIELD_ROW_INDENTED}>
@@ -13361,7 +13376,7 @@ function GeneralWorkspace({ snapshot, ipc, native, busy, dispatch, dispatchServi
               <RuntimeValueField label={translate("general.port")} width="number" value={portValue} keyboardType="numeric" editable={!portStated} validate={validatePort} onCommit={(next) => dispatch("set_setting", { key: "LITELLM_PORT", value: next }, "runtime")} />
             </View>
           </View>
-          <View style={SETTINGS_FIELD_HELP_SLOT}><Text style={SETTINGS_FIELD_HELP_TEXT}>{serviceReclaim ? translate("general.portOccupied", { port: portConflictPort }) : portStated ? translate("general.portHostStated") : translate("general.portHint", { default: portDefault })}</Text></View>
+          <View style={SETTINGS_FIELD_HELP_SLOT}><Text style={SETTINGS_FIELD_HELP_TEXT}>{portConflictPort ? translate("general.portOccupied", { port: portConflictPort }) : portStated ? translate("general.portHostStated") : translate("general.portHint", { default: portDefault })}</Text></View>
         </View>
         <View style={SETTINGS_FIELD}>
           <View style={SETTINGS_FIELD_ROW_INDENTED}>

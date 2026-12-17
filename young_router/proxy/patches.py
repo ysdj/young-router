@@ -1157,7 +1157,10 @@ def _install_relay_balance_selection_patch() -> None:
     if not _rust_router_subsystem():
         return
     from litellm.router_rust.core import RustCore
-    from litellm.rust_bridge._native import RouterCoreHandle
+    try:
+        from litellm.rust_bridge._rust import RouterCoreHandle
+    except ImportError:  # Before LiteLLM 1.114 the handle lived in _native.
+        from litellm.rust_bridge._native import RouterCoreHandle
 
     original_select = RustCore._answer_select_sync
     original_filter = RustCore._answer_callback_filters
@@ -4476,6 +4479,7 @@ def _install_model_listing_efforts_patch() -> None:
                 if route_serves_only_generation(name, registry=registry):
                     response["conversation"] = False
                 else:
+                    response.update(_reasoning_module.published_input_capabilities(name, registry=registry))
                     capability = registry.catalog_reasoning_for(name)
                     response[_reasoning_module._MODEL_LISTING_EFFORTS_KEY] = published_reasoning_levels(
                         capability.supported_levels, pi_spelling=True

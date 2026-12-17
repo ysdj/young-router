@@ -1646,6 +1646,36 @@ class ModelCatalogTests(unittest.TestCase):
             self.assertIn(MODEL_CONTEXT_SOURCES[0], fetched)
             self.assertEqual(272_000, registry.record_for("openai/gpt-5.6-sol").context_window)
 
+    def test_legacy_pi_cache_backfills_inputs_and_keeps_them_on_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "contexts.json"
+            cache.write_text(json.dumps({
+                "fetched_at": 1000,
+                "records": {"vendor/eye": {
+                    "context_window": 4096, "source": MODEL_CONTEXT_SOURCES[0], "priority": 40,
+                }},
+            }), encoding="utf-8")
+            sources = {
+                MODEL_CONTEXT_SOURCES[0]: {"vendor": {"eye": {
+                    "id": "eye", "contextWindow": 4096, "input": ["text", "image"],
+                }}},
+                MODEL_CONTEXT_SOURCES[1]: {"models": [
+                    {"slug": "plain", "context_window": 2048, "input_modalities": ["text"]},
+                ]},
+                MODEL_CONTEXT_SOURCES[2]: {
+                    "vendor/other": {"limit": {"context": 8192}, "modalities": {"input": ["text", "image"]}},
+                },
+            }
+            registry = ModelContextRegistry(cache_path=cache, refresh_enabled=True, fetcher=sources.get, clock=lambda: 1000)
+            self.assertTrue(registry.refresh_if_due())
+            reader = ModelContextRegistry(cache_path=cache, refresh_enabled=True, fetcher=sources.get, clock=lambda: 1001)
+            self.assertFalse(reader.refresh_if_due())
+            self.assertIs(reader.vision_for("vendor/eye"), True)
+            self.assertIs(reader.vision_for("vendor/other"), True)
+            self.assertIs(reader.vision_for("plain"), False)
+            self.assertIsNone(reader.vision_for("no-profile"))
+            self.assertFalse(reader.states_image_generation(["vendor/eye"]))
+
     def test_pi_thinking_level_map_controls_catalog_levels_and_survives_cache_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

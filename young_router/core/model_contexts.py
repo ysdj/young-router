@@ -212,6 +212,31 @@ def _stated_reasoning_fields(value: object) -> dict[str, Any] | None:
     return fields
 
 
+def _input_modalities(value: Mapping[str, Any]) -> list[Any]:
+    """Pi, Codex and models.dev describe inputs separately from generation."""
+
+    architecture = value.get("architecture")
+    modalities = value.get("modalities")
+    for items in (
+        value.get("input_modalities"),
+        architecture.get("input_modalities") if isinstance(architecture, Mapping) else None,
+        modalities.get("input") if isinstance(modalities, Mapping) else None,
+        value.get("input"),
+    ):
+        if isinstance(items, list) and items:
+            return items
+    return []
+
+
+def _vision_from_payload(value: Mapping[str, Any]) -> bool | None:
+    flags = [value.get(key) for key in ("supports_vision", "supports_responses_image_input")]
+    stated = [flag for flag in flags if isinstance(flag, bool)]
+    if stated:
+        return all(stated)
+    inputs = {item.strip().casefold() for item in _input_modalities(value) if isinstance(item, str)}
+    return "image" in inputs if inputs & {"text", "image"} else None
+
+
 def _image_model_metadata_from_payload(value: Mapping[str, Any]) -> dict[str, Any]:
     """Extract the bounded public image-model contract from a catalog record.
 
@@ -279,10 +304,8 @@ def _image_metadata_contract(value: Mapping[str, Any]) -> dict[str, Any]:
     architecture = architecture if isinstance(architecture, Mapping) else {}
     modalities = value.get("modalities")
     modalities = modalities if isinstance(modalities, Mapping) else {}
-    input_modalities = value.get("input_modalities", architecture.get("input_modalities", modalities.get("input")))
+    input_modalities = _input_modalities(value)
     output_modalities = value.get("output_modalities", architecture.get("output_modalities", modalities.get("output")))
-    if not isinstance(input_modalities, list):
-        input_modalities = []
     if not isinstance(output_modalities, list):
         output_modalities = []
     metadata: dict[str, Any] = {"type": "image"}
@@ -494,6 +517,9 @@ def _record_from_payload(value: object, *, source: str, priority: int) -> dict[s
         result["image_model_metadata"] = image_metadata
     if video_generation:
         result["generates_video"] = True
+    vision = _vision_from_payload(value)
+    if vision is not None:
+        result["supports_vision"] = vision
     result.update(_reasoning_fields_from_payload(value))
     return result
 
@@ -587,9 +613,9 @@ def _merge_records(target: dict[str, dict[str, Any]], incoming: Mapping[str, Map
             merged.update(record)
 
         # A hard-limit source can win the context fields while carrying no
-        # provider-specific reasoning policy. Keep the highest-priority value
-        # for each Pi/Codex reasoning field independently.
+        # provider-specific policy. Keep each stated capability independently.
         for key in (
+            "supports_vision",
             "reasoning",
             "thinking_level_map",
             "supported_reasoning_levels",
@@ -1064,6 +1090,9 @@ def _lookup(records: Mapping[str, Mapping[str, Any]], model_id: str) -> dict[str
         selected["context_window"] = context
         selected["max_context_window"] = maximum
         selected["effective_context_window_percent"] = percent
+        vision = [r["supports_vision"] for r in top_records if isinstance(r.get("supports_vision"), bool)]
+        if vision:
+            selected["supports_vision"] = all(vision)
         consensus = _consensus_reasoning(top_records)
         if consensus:
             for key in _REASONING_RECORD_KEYS:
@@ -2021,8 +2050,10 @@ class ModelContextRegistry:
         if not isinstance(cached, Mapping):
             return
         self._records.invalidate_tail_index()
-        cache_has_pi_profiles = any(
-            isinstance(record, Mapping) and record.get("source") == _PI_SOURCE
+        cache_has_pi_inputs = any(
+            isinstance(record, Mapping)
+            and record.get("source") == _PI_SOURCE
+            and isinstance(record.get("supports_vision"), bool)
             for record in cached.values()
         )
         parsed: dict[str, dict[str, Any]] = {}
@@ -2034,10 +2065,9 @@ class ModelContextRegistry:
             if record is not None:
                 parsed[model_id.casefold()] = record
         _merge_records(self._records, parsed)
-        # The pre-Pi cache contains only hard-limit sources.  Do not make an
-        # installed upgrade wait for its previous refresh interval
-        # before adopting provider-specific agent profiles.
-        if self._cache_fetched_at is not None and not cache_has_pi_profiles:
+        # Older caches discarded Pi's inputs. Let Core's next background
+        # refresh backfill them without doing network I/O on listing requests.
+        if self._cache_fetched_at is not None and not cache_has_pi_inputs:
             self._cache_fetched_at = None
 
     def _runtime_values(self) -> tuple[int, int]:
@@ -2152,25 +2182,27 @@ class ModelContextRegistry:
         return [dict(deployment) for deployment in deployments]
 
     def vision_for(self, public_name: str) -> bool | None:
-        """Whether every route of this public model accepts image input.
+        """An explicit deployment setting wins over its wire model's profile.
 
-        ``None`` means no route states the capability.  A mixed group answers
-        ``False``: a client offered an image on a route that cannot read it
-        would fail the turn, so the conservative answer is the one that keeps
-        the image out.  The routes' own ``model_info`` is the only source; a
-        model's public name may be an alias the provider catalog never saw.
+        Public names can be arbitrary aliases. Consult the public spelling only
+        if no deployment has a reading. Any known text-only sibling vetoes
+        image input; unknown is not a declaration of text-only support.
         """
 
+        self._sync_cache()
         values: list[bool] = []
         for deployment in self._load_route_deployments(public_name):
-            model_info = deployment.get("model_info")
-            if not isinstance(model_info, Mapping):
-                continue
-            for key in ("supports_vision", "supports_responses_image_input"):
-                value = model_info.get(key)
-                if isinstance(value, bool):
-                    values.append(value)
-        return all(values) if values else None
+            info = deployment.get("model_info")
+            vision = _vision_from_payload(info) if isinstance(info, Mapping) else None
+            if vision is None:
+                record = _lookup(self._records, self._deployment_model_id(deployment))
+                vision = record.get("supports_vision") if record else None
+            if isinstance(vision, bool):
+                values.append(vision)
+        if values:
+            return all(values)
+        record = _lookup(self._records, public_name)
+        return record.get("supports_vision") if record else None
 
     def search_tool_capability_for(self, public_name: str) -> str | None:
         """Resolve how this public model can search the web."""

@@ -166,7 +166,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # A counted run clears its result before it starts, so the strip has to
         # state the wait itself or a held window reads 就绪 while it answers
         # nothing.
-        self.assert_ui_has('const routeStatus = result ?? translate(busy ? "common.working" : "common.ready");')
+        self.assert_ui_has('const routeStatus = result ?? (busy ? translate("common.working") : serviceNotice ?? translate("common.ready"));')
         self.assertIn('"common.working": "Working…"', self.en)
         self.assertIn('"common.working": "处理中…"', self.zh)
         self.assert_ui_has('{busy ? <NativeBusySpinner label={translate("common.working")} /> : null}')
@@ -3387,7 +3387,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'statuses={dataManagementStatuses}',
             'const actionRow = (controls: React.ReactNode, result?: string, hint?: string): React.JSX.Element => <View style={SETTINGS_FIELD}>',
             '<Text numberOfLines={2} style={styles.dataManagementActionStatus}>{result ?? ""}</Text>',
-            'const routeStatus = result ?? translate(busy ? "common.working" : "common.ready");',
+            'const routeStatus = result ?? (busy ? translate("common.working") : serviceNotice ?? translate("common.ready"));',
             'accessibilityLabel={routeStatus}',
         ):
             self.assert_ui_has(marker)
@@ -7812,6 +7812,23 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # The strip names the action that landed; the 服务 row already states the
         # state, so the same word is never printed twice on one screen.
         self.assertIn('onStatus(translate(serviceReclaim ? "service.reclaimedPort" : serviceRestart ? "service.restarted" : "service.started", { port: portConflictPort }));', general)
+
+    def test_automatic_and_manual_starts_draw_the_live_service_diagnosis(self) -> None:
+        # Launch lands in Providers. General keeps the diagnosis in its own
+        # service row even while the strip is busy with an unrelated action.
+        self.assert_ui_has('snapshot?.service.port_conflict ? translate("error.portOccupied") : serviceStartupFailure(snapshot?.service, translate)')
+        self.assert_ui_has('plan.service.detail === held.service.detail')
+        general = self.ui.split("function GeneralWorkspace(", 1)[1].split("function RuntimeWorkspace(", 1)[0]
+        self.assertIn("const serviceFailure = serviceStartupFailure(snapshot?.service, translate);", general)
+        service_row = general.split('translate("general.serviceState")', 1)[1].split('translate("general.port")', 1)[0]
+        self.assertIn('>{serviceFailure}</Text>', service_row)
+        self.assertIn('portConflictPort ? translate("general.portOccupied"', general)
+        action = general.split("const runServiceAction =", 1)[1].split("setServiceBusy(false)", 1)[0]
+        self.assertIn('if (next.service.state !== "running") return;', action)
+        failure = action.split('catch (reason: unknown)', 1)[1]
+        self.assertIn('await ipc.snapshot()', failure)
+        self.assertIn('if (next) onSnapshot(next);', failure)
+        self.assertIn('serviceStartupFailure(next?.service, translate)', failure)
 
     def test_the_web_page_is_one_key_and_no_second_port(self) -> None:
         """The page lives on the proxy's own port, so General states no port.

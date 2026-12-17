@@ -94,7 +94,8 @@ def sync_development_venv(version: str) -> None:
         print(f"LiteLLM proxy sync skipped for {venv}: uv is unavailable.", file=sys.stderr)
         return
     subprocess.run(
-        [uv, "pip", "install", "--python", str(venv), f"litellm[proxy]=={version}"],
+        [uv, "pip", "install", "--python", str(venv), f"litellm[proxy]=={version}",
+         "-r", str(ROOT / "scripts/runtime/proxy-requirements.txt")],
         check=True,
     )
 

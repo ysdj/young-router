@@ -174,6 +174,43 @@ class ModelListingEffortsTests(HookTestCase):
         image = builder("gpt-image-2.5")
         self.assertNotIn("supported_efforts", image)
         self.assertIs(image["conversation"], False)
+        self.assertNotIn("input_modalities", image)
+        self.assertNotIn("supports_vision", image)
+
+    def test_both_listing_shapes_publish_wire_inputs_not_alias_guesses(self) -> None:
+        from young_router.proxy.claude_desktop_listing import with_anthropic_capabilities
+
+        hooks, _ = load_hook_module()
+        root = self._runtime(
+            {
+                "vendor/sight": {**self._default_record(), "input": ["text", "image"]},
+                "vendor/plain": {**self._default_record(), "input_modalities": ["text"]},
+            },
+            ("alias(pro)", "vendor/sight"),
+            ("alias(a/b)", "openai/sight"),
+            ("mixed", "vendor/sight"),
+            ("mixed", "vendor/plain"),
+            ("unknown", "vendor/unknown"),
+            ("disabled", "vendor/sight"),
+        )
+        with (root / "config.yaml").open("a", encoding="utf-8") as stream:
+            stream.write("    model_info:\n      supports_vision: false\n")
+        builder = self._install_listing_patch(hooks, {})
+        for name, vision in (
+            ("alias(pro)", True), ("alias(a/b)", True), ("mixed", False),
+            ("disabled", False), ("unknown", None),
+        ):
+            with self.subTest(name=name):
+                anthropic = with_anthropic_capabilities({
+                    "data": [{"id": name, "capabilities": {"effort": {"supported": True}}}],
+                })["data"][0]
+                for row in (builder(name), anthropic):
+                    if vision is None:
+                        self.assertNotIn("input_modalities", row)
+                        self.assertNotIn("supports_vision", row)
+                    else:
+                        self.assertEqual(["text", "image"] if vision else ["text"], row["input_modalities"])
+                        self.assertIs(vision, row["supports_vision"])
 
     def test_known_models_get_only_their_catalog_levels(self) -> None:
         """Only unknown IDs get the full dial; Pi's disabled step is spelled off."""

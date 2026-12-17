@@ -258,14 +258,14 @@ try {
       Remove-Item -Recurse -Force
   }
   function Install-LiteLLM {
-    & uv pip install --python $RuntimePython --target "$RuntimeSitePackages" --upgrade "litellm[proxy]==$LiteLLMVersion" "fastapi==0.140.3" PyYAML
+    & uv pip install --python $RuntimePython --target "$RuntimeSitePackages" --upgrade -r (Join-Path $ProjectRoot "scripts\runtime\proxy-requirements.txt") "litellm[proxy]==$LiteLLMVersion" "fastapi==0.140.3" PyYAML
     if ($LASTEXITCODE -ne 0) { throw "Could not install the bundled Windows runtime dependencies." }
     Remove-Stale-LiteLLM-Metadata
   }
   if ($RuntimeSeedUsable) {
     $SeedCheck = & $RuntimePython -c "from importlib.metadata import version; print(version('litellm'))"
     $SeedVersion = if ($LASTEXITCODE -eq 0) { $SeedCheck.Trim() } else { "none" }
-    if ($SeedVersion -ne $LiteLLMVersion) {
+    if ($SeedVersion -ne $LiteLLMVersion -or -not (Test-Path (Join-Path $RuntimeSitePackages "a2a\client\__init__.py"))) {
       # Keep the large native/Python seed reusable while refreshing the small
       # fast-moving LiteLLM layer when its release lock advances -- or when the
       # seed carries no metadata at all, which is what an interrupted install

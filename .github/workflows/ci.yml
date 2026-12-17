@@ -60,7 +60,7 @@ jobs:
         run: |
           brew install uv
           uv venv --python 3.12 "$RUNNER_TEMP/young-router-ci"
-          uv pip install --python "$RUNNER_TEMP/young-router-ci/bin/python" "litellm[proxy]==$(tr -d '[:space:]' < LITELLM_VERSION)" "fastapi==0.140.3" PyYAML Pillow pytest
+          uv pip install --python "$RUNNER_TEMP/young-router-ci/bin/python" -r scripts/runtime/proxy-requirements.txt "litellm[proxy]==$(tr -d '[:space:]' < LITELLM_VERSION)" "fastapi==0.140.3" PyYAML Pillow pytest
 
       - name: Run full test suite
         env:

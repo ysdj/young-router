@@ -24,6 +24,8 @@ from young_router.core import CoreStore
 from young_router.core.operations import CoreServiceController, SERVICE_STARTUP_GRACE_SECONDS
 from young_router.core.scheduled_tasks import TaskResult
 from young_router.core.service import (
+    CoreError,
+    MemoryDomain,
     SERVICE_RECOVERY_PATIENCE_SECONDS,
     SERVICE_RECOVERY_RETRY_SECONDS,
 )
@@ -77,6 +79,105 @@ class ServiceStartupGraceTests(unittest.TestCase):
 
             self.assertEqual("starting", answer["state"])
             popen.assert_not_called()
+
+
+class ServiceStartupFailureTests(unittest.TestCase):
+    """Drive the controller, Core's two launch paths and the window's event stream."""
+
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = root / "server.log"
+        self.controller = controller = CoreServiceController(root)
+        self.pid = self.enterContext(mock.patch.object(controller, "_pid", return_value=None))
+        self.healthy = self.enterContext(mock.patch.object(controller, "_health", return_value=False))
+        self.available = self.enterContext(mock.patch.object(controller, "_port_available", return_value=True))
+        self.enterContext(mock.patch.object(controller, "_stage_runtime_config"))
+        self.enterContext(mock.patch.object(controller, "_runtime_env", return_value={"LITELLM_PORT": "4401"}))
+        self.enterContext(mock.patch.object(controller, "_stop_process_group"))
+        self.process = mock.Mock(pid=4242)
+        self.process.poll.return_value = 3
+        self.output = ""
+
+        def spawn(*args, stdout, **kwargs):
+            stdout.write(self.output)
+            return self.process
+
+        self.spawn = self.enterContext(mock.patch("young_router.core.operations.subprocess.Popen", side_effect=spawn))
+        self.core = CoreStore(
+            domains=[MemoryDomain("runtime")],
+            service_handlers={op: controller.dispatch for op in ("status", "health", "start", "stop", "restart")},
+        )
+        self.events = []
+        self.addCleanup(self.core.subscribe(self.events.append))
+        self.addCleanup(self.core._emitter.stop)
+
+    def test_exit_before_owner_record_and_automatic_retry_reach_subscribers(self) -> None:
+        # A child can already have exited when _write_owner_record first polls.
+        self.output = "private-output\nModuleNotFoundError: No module named 'missing_dep'\n"
+        self.assertEqual("failed", self.core.supervise_service_once().outcome)
+        self.core._emitter.flush()
+        transition, failed = self.events
+        self.assertEqual("starting", transition["snapshot"]["service"]["state"])
+        self.assertEqual("patch", failed["event"])
+        self.assertGreater(failed["revision"], transition["revision"])
+        self.assertEqual("stopped", failed["service"]["state"])
+        reason = "ModuleNotFoundError: missing_dep"
+        self.assertEqual(reason, failed["service"]["detail"])
+        self.assertNotIn("private-output", str(self.events))
+        self.assertEqual(reason, self.core.commit_plan(["runtime"])["service"]["detail"])
+
+        def registered(*args):
+            self.pid.return_value = self.process.pid
+            self.healthy.return_value = True
+
+        self.core._service_supervision_retry_at = 0
+        with mock.patch.object(self.controller, "_write_owner_record", side_effect=registered), mock.patch.object(
+            self.core, "_reconcile_client_documents_after_reload"
+        ):
+            self.assertEqual("succeeded", self.core.supervise_service_once().outcome)
+        self.core._emitter.flush()
+        retry, running = self.events[2:]
+        self.assertEqual("starting", retry["service"]["state"])
+        self.assertEqual(reason, retry["service"]["detail"])
+        self.assertEqual("running", running["service"]["state"])
+        self.assertNotIn("detail", running["service"])
+        self.pid.return_value = None
+        self.healthy.return_value = False
+        self.assertNotIn("detail", self.controller.status())
+
+    def test_internal_restart_stop_is_not_an_explicit_stop(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "exit 3"):
+            self.controller.dispatch("start_async")
+        with mock.patch.object(self.controller, "start", side_effect=self.controller.status):
+            self.assertEqual("exit 3", self.controller.restart()["detail"])
+        self.assertNotIn("detail", self.controller.stop())
+
+    def test_manual_starts_use_only_new_bytes_and_stop_clears_the_reason(self) -> None:
+        # A character offset would still include the old exception.
+        self.log.write_text("旧" * 100 + "\nValueError: older attempt\n", encoding="utf-8")
+        with mock.patch.object(self.controller, "_write_owner_record"):
+            for operation, code in (("start", 3), ("start_async", 4)):
+                self.process.poll.return_value = code
+                with self.assertRaises(CoreError) as failed:
+                    self.core.dispatch({"type": f"service.{operation}"})
+                self.assertEqual("service_error", failed.exception.code)
+                self.core._emitter.flush()
+                row = self.events[-1]["service"]
+                self.assertEqual("stopped", row["state"])
+                self.assertEqual(f"exit {code}", row["detail"])
+                self.assertEqual(row, self.core.snapshot()["service"])
+        self.assertEqual(2, self.spawn.call_count)
+        self.available.return_value = False
+        with self.assertRaises(CoreError) as occupied:
+            self.core.dispatch({"type": "service.start"})
+        self.assertEqual("port_occupied", occupied.exception.code)
+        row = self.core.snapshot()["service"]
+        self.assertEqual({"port": 4401}, row["port_conflict"])
+        self.assertNotIn("detail", row)
+        self.available.return_value = True
+        self.assertEqual("exit 4", self.core.snapshot()["service"]["detail"])
+        self.core.dispatch({"type": "service.stop"})
+        self.assertNotIn("detail", self.core.snapshot()["service"])
 
 
 class OrphanedProxyGroupTests(unittest.TestCase):

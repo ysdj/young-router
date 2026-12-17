@@ -33,6 +33,9 @@ class BuildRestartTests(unittest.TestCase):
         for relative in ("young_router", "rn/packages/shared/src", "rn/apps/web/dist", "rn/apps/macos/macos"):
             (self.root / relative).mkdir(parents=True)
         (self.core / "young_router/adapters/modelprint").mkdir(parents=True)
+        sdk = self.core / "runtime/site-packages/a2a/client"
+        sdk.mkdir(parents=True)
+        (sdk / "__init__.py").touch()
         for relative in ("bin/vision_ocr", "runtime/bin/python", "runtime/bin/litellm", "runtime/bin/node",
                          "runtime/bin/bun", "runtime/python/bin/python3.12", "../../MacOS/YoungRouter"):
             executable = self.core / relative
@@ -63,6 +66,12 @@ class BuildRestartTests(unittest.TestCase):
         self.run_loop()
         self.assertEqual((self.root / "events").read_text().splitlines(), ["restart", "restart"])
         self.run_loop(1, RESTART_RESULT="1")  # failed restart is not a deploy request
+
+    def test_matching_release_without_config_loader_dependency_requires_full_build(self) -> None:
+        (self.core / "runtime/site-packages/a2a/client/__init__.py").unlink()
+        self.run_loop(78)
+        self.assertFalse((self.root / "events").exists())
+        self.assertFalse((self.core / "young_router/example.py").exists())
 
     def test_runtime_or_native_mismatch_refuses_before_writing(self) -> None:
         (self.core / "runtime/LITELLM_VERSION").write_text("0.9.0\n")

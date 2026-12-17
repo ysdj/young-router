@@ -10,6 +10,8 @@
  * one domain, and the rule that removes the third full read after an action.
  */
 import assert from "node:assert/strict";
+import { createTranslator } from "../rn/packages/shared/src/i18n/index.ts";
+import { serviceStartupFailure } from "../rn/packages/shared/src/ui/serviceStartupFailure.ts";
 import { applyPatch, mergeSnapshot, snapshotProjectionRevision } from "../rn/packages/shared/src/applyPatch.ts";
 import {
   getDomain,
@@ -217,6 +219,30 @@ assert.equal(carried.action_summaries, base.action_summaries, "an omitted top-le
 assert.equal(carried.providers_models, base.providers_models, "an untouched derived summary was rebuilt");
 // A replace op replaces that domain wholesale.
 assert.deepEqual(carried.domains.runtime, { domain: "runtime", revision: 8, settings: [{ key: "choice", value: "en" }] });
+
+// Fast failures and their retries are service-only patches. Both panes read
+// the diagnosis from that row, never from a local copy of a dispatch error.
+for (const [language, prefix, exit, timeout] of [
+  ["en", "Last service start failed", "exit code -9", "health check timed out"],
+  ["zh-Hans", "服务上次启动失败", "退出码 -9", "健康检查超时"],
+]) {
+  const translate = createTranslator(language);
+  let held = carried;
+  const show = (service) => {
+    held = applyPatch(held, patch(held.revision, [], { service }));
+    return serviceStartupFailure(held.service, translate);
+  };
+  const detail = "ModuleNotFoundError: missing_dep (resolver.py:229)";
+  const failed = show({ state: "stopped", detail });
+  assert.ok(failed.startsWith(prefix) && failed.includes(detail) && failed.includes("server.log"));
+  assert.equal(show({ state: "starting", detail }), failed);
+  assert.ok(show({ state: "stopped", detail: "exit -9" }).includes(exit));
+  assert.ok(show({ state: "stopped", detail: "timeout" }).includes(timeout));
+  assert.equal(show({ state: "stopped", detail, port_conflict: { port: 4401 } }), undefined);
+  assert.equal(show({ state: "running", detail }), undefined);
+  assert.equal(show({ state: "stopped" }), undefined);
+  assert.equal(show({ state: "starting" }), undefined);
+}
 
 // The snapshot the window held is never modified: a pane still pointing at the
 // previous state must not start drawing rows the patch added.

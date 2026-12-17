@@ -29,6 +29,7 @@ APP_ROOT="$RN_ROOT/apps/macos"
 # The stop this installer performs is the same one a restart performs, so it
 # calls the same helper rather than carrying its own copy of the policy.
 APP_PROCESSES="$ROOT/scripts/app-processes.sh"
+source "$ROOT/scripts/startup-diagnostics.sh"
 if [[ ! -x "$APP_PROCESSES" ]]; then
   echo "Young Router: $APP_PROCESSES is missing; not touching a running app" >&2
   exit 1
@@ -357,6 +358,7 @@ wait_for_started_app() {
   local rejected_pids="$1"
   local launch_deadline=$((SECONDS + START_TIMEOUT_SECONDS)) global_deadline=$((SECONDS + PROXY_READY_TIMEOUT_SECONDS))
   local app_pids app_pid candidate_pid ready_pid next_launch_at=0 state
+  startup_log_begin
   while :; do
     app_pids="$(installed_pids)"
     candidate_pid=""
@@ -377,6 +379,9 @@ wait_for_started_app() {
       NEW_PIDS="$app_pids"
       return 0
     fi
+    if startup_log_check poll; then
+      return 1
+    fi
     (( SECONDS >= global_deadline )) && break
     if [[ -z "$candidate_pid" && $SECONDS -ge $launch_deadline ]]; then
       break
@@ -392,7 +397,8 @@ wait_for_started_app() {
     fi
     sleep 0.05
   done
-  report_startup_state "failed (startup timeout)"
+  echo "Young Router: startup timeout; last state: $LAST_STARTUP_STATE" >&2
+  startup_log_check timeout
   return 1
 }
 
@@ -560,6 +566,7 @@ if [[ -z "$RUNTIME_SOURCE" ]]; then
   if [[ -x "$INSTALLED_RUNTIME/python/bin/python3.12" \
     && -x "$INSTALLED_RUNTIME/bin/python" \
     && -x "$INSTALLED_RUNTIME/bin/litellm" \
+    && -f "$INSTALLED_RUNTIME/site-packages/a2a/client/__init__.py" \
     && -f "$INSTALLED_RUNTIME/LITELLM_VERSION" \
     && "$(tr -d '[:space:]' < "$INSTALLED_RUNTIME/LITELLM_VERSION")" == "$LITELLM_VERSION" ]]; then
     export YOUNG_ROUTER_CORE_RUNTIME_SOURCE="$INSTALLED_RUNTIME"
@@ -587,7 +594,7 @@ fi
 prepare_runtime() {
   local python_bin PYTHON_SOURCE
   if [[ ! -x "$RUNTIME_CACHE_ENTRY/python/bin/python3.12" \
-    || ! -d "$RUNTIME_CACHE_ENTRY/site-packages" \
+    || ! -f "$RUNTIME_CACHE_ENTRY/site-packages/a2a/client/__init__.py" \
     || ! -f "$RUNTIME_CACHE_ENTRY/.complete" ]]; then
     rm -rf "$RUNTIME_CACHE_ENTRY"
     mkdir -p "$RUNTIME_CACHE_ENTRY/bin" "$RUNTIME_CACHE_ENTRY/site-packages"
@@ -613,6 +620,7 @@ prepare_runtime() {
     "$UV_BIN" pip install "${excludes[@]+"${excludes[@]}"}" \
       --python "$RUNTIME_CACHE_ENTRY/python/bin/python3.12" \
       --target "$RUNTIME_CACHE_ENTRY/site-packages" \
+      -r "$PROJECT_ROOT/scripts/runtime/proxy-requirements.txt" \
       "litellm[proxy]==$LITELLM_VERSION" \
       "fastapi==0.140.3" \
       Pillow \
@@ -951,6 +959,12 @@ fi
 # bin/ is also in the installed runtime. Overlay the new downloads only
 # after that copy has finished, otherwise the old binaries can win the race.
 copy_tree "$NODE_RUNTIME_WORK" "$CORE/runtime/bin"
+# An explicitly supplied runtime bypasses both reuse checks above. Never stamp
+# a different wheel with the requested release, even on a smoke-cache hit.
+if [[ ! -d "$CORE/runtime/site-packages/litellm-$LITELLM_VERSION.dist-info" || ! -f "$CORE/runtime/site-packages/a2a/client/__init__.py" ]]; then
+  echo "The supplied Core runtime requires LiteLLM $LITELLM_VERSION and a2a-sdk. Rebuild without YOUNG_ROUTER_CORE_RUNTIME_SOURCE." >&2
+  exit 5
+fi
 # The release lock is written after the runtime lands, so a copied runtime can
 # never overwrite the claim for the release this build is packaging.
 cp "$PROJECT_ROOT/LITELLM_VERSION" "$CORE/runtime/LITELLM_VERSION"
@@ -1254,12 +1268,16 @@ PYTHONPATH="$CORE:$CORE/runtime/site-packages" \
 YOUNG_ROUTER_PROXY_PROCESS=1 \
 LITELLM_TEMPLATE_ROOT="$CORE" \
   "$CORE/runtime/python/bin/python3.12" -c '
+import asyncio
 from litellm import run_server
-from litellm.proxy.proxy_server import app
+from litellm.proxy.proxy_server import app, ProxyConfig
 from litellm.proxy.types_utils.utils import get_instance_fn
 from gunicorn.app.base import BaseApplication
 from uvicorn.workers import UvicornWorker
 
+# The ASGI import alone misses dependencies first loaded by the worker
+# when it reads YAML. Exercise that path with the built-in empty config.
+asyncio.run(ProxyConfig().get_config())
 callback = get_instance_fn(
     "young_router.callbacks.image_generation_routing_hook",
     config_file_path="runtime/config.yaml",

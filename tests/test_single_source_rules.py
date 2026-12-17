@@ -122,6 +122,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"toolMediaIndexes\.push\(messages\.length\)",
         ),
         Producer(
+            "a route's image input declaration on both model listings",
+            ROOT / "young_router/proxy/reasoning.py",
+            r"def published_input_capabilities\(",
+        ),
+        Producer(
             "the route's provider reasoning ladder",
             ROOT / "young_router/core/model_contexts.py",
             r"def catalog_reasoning_for\(",
@@ -160,6 +165,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             "the word a key with no group falls back to",
             UI_DIR / "providedKeyName.ts",
             r'resource\.(?:name|apiName).*translate\("relay\.apiKeyUngrouped"\)',
+        ),
+        Producer(
+            "the localized explanation of the proxy's last startup failure",
+            UI_DIR / "serviceStartupFailure.ts",
+            r'translate\("service\.(?:lastStartFailed|startTimeout|exitCode)"',
         ),
         Producer(
             "the last and next run times printed together in a task row",

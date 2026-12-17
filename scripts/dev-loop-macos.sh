@@ -316,12 +316,16 @@ done
 if [[ "$MODE" == buildrestart ]]; then
   for input in "$ROOT"/{VERSION,BUILD_NUMBER} "$RN_ROOT"/{pnpm-lock.yaml,pnpm-workspace.yaml,package.json,apps/macos/package.json,apps/web/package.json,packages/shared/package.json,vendor/react-native-macos-0.85.json} \
     "$RN_ROOT"/packages/shared/src/ui/macos/*NativeComponent.ts \
-    "$ROOT"/scripts/{runtime/*.sh,update_*.py,prune-macos-core.py,prune_our_free_model.py,antigravity_bridge/*.mjs,antigravity_bridge/src/*}; do
+    "$ROOT"/scripts/{runtime/*.sh,runtime/proxy-requirements.txt,update_*.py,prune-macos-core.py,prune_our_free_model.py,antigravity_bridge/*.mjs,antigravity_bridge/src/*}; do
     if [[ "$input" -nt "$host_executable" ]]; then native_files+=("$input"); fi
   done
   for binary in "$CORE/bin/vision_ocr" "$CORE/runtime/bin/"{python,litellm,node,bun} "$CORE/runtime/python/bin/python3.12"; do
     if [[ ! -x "$binary" ]]; then echo "Missing $binary" >&2; exit 78; fi
   done
+  if [[ ! -f "$CORE/runtime/site-packages/a2a/client/__init__.py" ]]; then
+    echo 'dev-loop-macos: installed proxy is missing a2a-sdk' >&2
+    exit 78
+  fi
   if ! cmp -s "$ROOT/LITELLM_VERSION" "$CORE/runtime/LITELLM_VERSION" || \
     [[ "$(plutil -extract YoungRouterReleaseChannel raw "$APP/Contents/Info.plist" 2>/dev/null)" != dev ]]; then
     echo 'dev-loop-macos: runtime version or release channel changed' >&2

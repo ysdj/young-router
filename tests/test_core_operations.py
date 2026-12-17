@@ -1989,6 +1989,8 @@ class CoreOperationsTests(unittest.TestCase):
             with mock.patch.object(controller, "status", side_effect=[{"state": "stopped"}]), mock.patch.object(
                 controller, "_stage_runtime_config"
             ), mock.patch.object(controller, "_runtime_env", return_value={"LITELLM_HEALTH_WAIT_SECONDS": "1"}), mock.patch.object(
+                controller, "_port_available", return_value=True
+            ), mock.patch.object(
                 controller, "_configured_port", return_value=4000
             ), mock.patch(
                 "young_router.core.operations.subprocess.Popen", return_value=process
@@ -1999,7 +2001,7 @@ class CoreOperationsTests(unittest.TestCase):
             ), mock.patch(
                 "young_router.core.operations.time.monotonic", side_effect=[0, 0, 2]
             ):
-                with self.assertRaisesRegex(RuntimeError, "did not become healthy"):
+                with self.assertRaisesRegex(RuntimeError, "did not become healthy: timeout"):
                     controller.start()
 
             stop_group.assert_called_once_with(4242)
@@ -2073,6 +2075,7 @@ class CoreOperationsTests(unittest.TestCase):
             controller.paths.pid.write_text("4242\n", encoding="utf-8")
             controller.paths.owner.write_text("owner\n", encoding="utf-8")
             process = mock.Mock(pid=4242)
+            process.poll.return_value = None  # A live child, not a startup exit.
 
             with mock.patch.object(controller, "status", return_value={"state": "stopped"}), mock.patch.object(
                 controller, "_stage_runtime_config"

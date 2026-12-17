@@ -82,10 +82,25 @@ def _reasoning_registry() -> ModelContextRegistry:
 # OpenAI-compatible ``/v1/models`` entry to decide which thinking levels a
 # custom endpoint offers: a level the array omits becomes an explicit ``null``
 # in the model's ``thinkingLevelMap``, which is Pi's way of saying "not
-# supported".  The spelling is Pi's, not LiteLLM's, and it is deliberately the
-# only field this app adds to the vendor listing shape (see
-# ``proxy.patches._install_model_listing_efforts_patch``).
+# supported". The spelling is Pi's, not LiteLLM's.
 _MODEL_LISTING_EFFORTS_KEY = "supported_efforts"
+
+
+def published_input_capabilities(
+    name: str, *, registry: ModelContextRegistry | None = None,
+) -> dict[str, Any]:
+    """Both discovery formats publish the same Pi inputs and vision flag."""
+
+    try:
+        vision = (registry or _reasoning_registry()).vision_for(name)
+    except Exception:
+        return {}
+    if not isinstance(vision, bool):
+        return {}
+    return {
+        "input_modalities": ["text", "image"] if vision else ["text"],
+        "supports_vision": vision,
+    }
 
 
 #: Distinguishes "this record says nothing about the level" (leave it to the

@@ -36,9 +36,9 @@ RUN apt-get update \
     && groupadd --gid 1000 young-router \
     && useradd --uid 1000 --gid 1000 --home-dir /data --no-create-home --shell /usr/sbin/nologin young-router \
     && install -d -m 0700 -o 1000 -g 1000 /data
-COPY LITELLM_VERSION runtime/LITELLM_VERSION
+COPY LITELLM_VERSION scripts/runtime/proxy-requirements.txt runtime/
 RUN python -m pip install --no-cache-dir \
-    "litellm[proxy]==$(cat runtime/LITELLM_VERSION)" 'fastapi==0.140.3' Pillow PyYAML
+    -r runtime/proxy-requirements.txt "litellm[proxy]==$(cat runtime/LITELLM_VERSION)" 'fastapi==0.140.3' Pillow PyYAML
 
 COPY LICENSE VERSION sitecustomize.py ./
 COPY young_router young_router

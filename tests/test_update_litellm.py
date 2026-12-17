@@ -123,7 +123,8 @@ class UpdateLiteLLMTests(unittest.TestCase):
                     self.assertEqual(update_litellm.main(["--sync-venv"]), 0)
                     if platform == "win-amd64":
                         install.assert_called_once_with(
-                            ["uv", "pip", "install", "--python", str(venv), "litellm[proxy]==1.92.0"],
+                            ["uv", "pip", "install", "--python", str(venv), "litellm[proxy]==1.92.0",
+                             "-r", str(checkout / "scripts/runtime/proxy-requirements.txt")],
                             check=True,
                         )
                     else:

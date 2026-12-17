@@ -24,6 +24,7 @@ APP="/Applications/Young Router.app"
 # shell, a log viewer -- and a captured pid that will never exit spends the
 # whole stop budget below with the app down.
 APP_PROCESSES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/app-processes.sh"
+source "$(dirname "$APP_PROCESSES")/startup-diagnostics.sh" || exit 1
 if [[ ! -x "$APP_PROCESSES" ]]; then
   echo "Young Router: $APP_PROCESSES is missing; not touching a running app" >&2
   exit 1
@@ -56,8 +57,7 @@ trap relaunch EXIT INT TERM
 # actually listening on, not the preference, and the health check below has to
 # ask the same port on both paths through this script -- so it is resolved here
 # rather than inside the stop.
-RUNTIME_ROOT="${LITELLM_RUNTIME_ROOT:+$LITELLM_RUNTIME_ROOT/.litellm-runtime}"
-RUNTIME_ROOT="${RUNTIME_ROOT:-$HOME/.young-router/.litellm-runtime}"
+RUNTIME_ROOT="${YOUNG_ROUTER_HOME:-${LITELLM_RUNTIME_ROOT:-$HOME/.young-router}}/.litellm-runtime"
 recorded_port="$(cat "${YOUNG_ROUTER_PORT_FILE:-$RUNTIME_ROOT/litellm.port}" 2>/dev/null || true)"
 [[ "$recorded_port" =~ ^[0-9]{1,5}$ ]] || recorded_port=12390
 
@@ -116,7 +116,11 @@ if [[ "${1:-}" == "--stop" ]]; then
   exit 0
 fi
 
-open -g -a "$APP" >/dev/null 2>&1 || true
+startup_log_begin
+if ! open -g -a "$APP"; then
+  echo "Young Router: LaunchServices failed to open $APP" >&2
+  exit 1
+fi
 ARMED=0
 echo "Young Router: starting"
 
@@ -127,14 +131,20 @@ START_TIMEOUT_SECONDS="${YOUNG_ROUTER_START_TIMEOUT_SECONDS:-70}"
 deadline=$(( SECONDS + START_TIMEOUT_SECONDS ))
 while (( SECONDS < deadline )); do
   if [[ -n "$("$APP_PROCESSES" hosts "$APP")" ]]; then
-    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${recorded_port}/health/liveliness" 2>/dev/null || echo 000)"
+    code="$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${recorded_port}/health/liveliness")"
     if [[ "$code" == "200" ]]; then
       echo "Young Router: running (proxy health check passed)"
       exit 0
     fi
   fi
+  if startup_log_check poll; then exit 1; fi
   sleep 0.2
 done
 
-echo "Young Router: started but the proxy did not answer in time" >&2
+if [[ -z "$("$APP_PROCESSES" hosts "$APP")" ]]; then
+  echo "Young Router: host not running after launch" >&2
+else
+  echo "Young Router: proxy readiness timeout on port $recorded_port (HTTP ${code:-000})" >&2
+fi
+startup_log_check timeout
 exit 1

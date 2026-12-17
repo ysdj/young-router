@@ -397,6 +397,9 @@ class CoreServiceController:
         self.litellm_bin = configured_bin
         self._environment = dict(environment or {})
         self._status_cache: tuple[float, dict[str, Any]] | None = None
+        # A retry is not a recovery: every status read until an owned proxy
+        # answers (or the user stops it) still describes the last failed boot.
+        self._startup_failure: str | None = None
         # The last positive liveness answer: (port, when, healthy).  Reset with
         # the status cache so an operation's own probe starts clean.
         self._health_cache: tuple[int, float, bool] | None = None
@@ -1657,6 +1660,7 @@ class CoreServiceController:
         if pid is not None:
             result["pid"] = pid
         if state == "running":
+            self._startup_failure = None
             result["port"] = port
         else:
             # A port this machine will not let this installation bind is the
@@ -1668,6 +1672,8 @@ class CoreServiceController:
             conflict = self._port_conflict() if pid is None else None
             if conflict is not None:
                 result["port_conflict"] = conflict
+            elif self._startup_failure:
+                result["detail"] = self._startup_failure
         result["route_recovery"] = self._recovery_summary()
         result["webdav"] = self._webdav_summary()
         self._status_cache = (now, copy.deepcopy(result))
@@ -1700,6 +1706,7 @@ class CoreServiceController:
         normalized = operation.strip().replace("-", "_")
         methods = {
             "start": self.start,
+            "start_async": self.start,
             "stop": self.stop,
             "restart": self.restart,
             "reclaim_port": self.reclaim_port,
@@ -1860,8 +1867,13 @@ class CoreServiceController:
             ]
         server_log = self.paths.root / "server.log"
         server_log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        process = None
+        launch_error = None
         try:
             with server_log.open("a", encoding="utf-8") as server_log_handle:
+                # Byte boundary on the actual descriptor inherited by the child,
+                # before even a process that exits during owner registration runs.
+                offset = os.fstat(server_log_handle.fileno()).st_size
                 process = subprocess.Popen(
                     command,
                     cwd=self.paths.root,
@@ -1879,24 +1891,33 @@ class CoreServiceController:
             atomic_write_text(self.paths.port, f"{port}\n")
             self._invalidate_status_cache()
         except (OSError, PersistenceError) as exc:
-            if "process" in locals():
-                self._stop_process_group(process.pid)
-            self._remove_owner_files()
-            raise RuntimeError("LiteLLM service could not start") from exc
-        deadline = time.monotonic() + min(
-            max(float(environment.get("LITELLM_HEALTH_WAIT_SECONDS", DEFAULT_SERVICE_HEALTH_WAIT_SECONDS)), 1),
-            MAX_SERVICE_HEALTH_WAIT_SECONDS,
-        )
-        while time.monotonic() < deadline:
-            if self._health():
-                return self.status(force=True)
-            if process.poll() is not None:
-                break
-            time.sleep(0.1)
-        self._stop_process_group(process.pid)
+            # _write_owner_record polls the child itself. A fast import error
+            # can therefore look like an ownership write failure.
+            launch_error = exc
+        else:
+            deadline = time.monotonic() + min(
+                max(float(environment.get("LITELLM_HEALTH_WAIT_SECONDS", DEFAULT_SERVICE_HEALTH_WAIT_SECONDS)), 1),
+                MAX_SERVICE_HEALTH_WAIT_SECONDS,
+            )
+            while time.monotonic() < deadline:
+                if self._health():
+                    return self.status(force=True)
+                if process.poll() is not None:
+                    break
+                time.sleep(0.1)
+        # Poll before teardown can turn a timeout (None) into a signal. A
+        # spawn or persistence error without a child exit is not a timeout.
+        returncode = process.poll() if process is not None else None
+        if process is not None:
+            self._stop_process_group(process.pid)
         self._remove_owner_files()
         self._invalidate_status_cache()
-        raise RuntimeError("LiteLLM service did not become healthy")
+        if launch_error is not None and returncode is None:
+            raise RuntimeError("LiteLLM service could not start") from launch_error
+        from ..startup_diagnostics import startup_failure
+
+        self._startup_failure = startup_failure(server_log, offset, returncode)
+        raise RuntimeError(f"LiteLLM service did not become healthy: {self._startup_failure}")
 
     @staticmethod
     def _rolling_restart(pid: int) -> bool:
@@ -2012,6 +2033,10 @@ class CoreServiceController:
             time.sleep(0.05)
 
     def stop(self) -> dict[str, Any]:
+        self._startup_failure = None
+        return self._stop_proxy()
+
+    def _stop_proxy(self) -> dict[str, Any]:
         pid = self._pid() or self._recorded_proxy_is_orphaned()
         if pid is None:
             # Do not erase an active replacement Core's ownership evidence.
@@ -2025,7 +2050,7 @@ class CoreServiceController:
         # Kill, then start.  A replacement has nothing to serve with while it
         # waits for the old tree to finish what it accepted, and a client that
         # is mid-turn retries either way.
-        self.stop()
+        self._stop_proxy()
         return self.start()
 
     def reclaim_port(self) -> dict[str, Any]:
