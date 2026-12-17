@@ -352,6 +352,38 @@ class HookStreamingTimeoutTests(HookTestCase):
             datetime,
         )
 
+    async def test_first_output_time_uses_whichever_visible_channel_arrives_first(self) -> None:
+        hooks, _ = load_hook_module()
+
+        for first, later in (
+            (
+                {"type": "response.reasoning_summary_text.delta", "delta": "thinking"},
+                {"type": "response.output_text.delta", "delta": "answer"},
+            ),
+            (
+                {"type": "response.output_text.delta", "delta": "answer"},
+                {"type": "response.reasoning_summary_text.delta", "delta": "thinking"},
+            ),
+        ):
+            with self.subTest(first=first["type"]):
+                request_data = {"model": "default-chat"}
+
+                async def upstream():
+                    yield {"type": "response.created"}
+                    yield first
+                    yield later
+
+                stream = hooks._stream_with_idle_timeout(upstream(), request_data)
+                key = hooks._FIRST_STREAM_OUTPUT_TIME_KEY
+                await anext(stream)
+                self.assertNotIn(key, request_data)
+                self.assertEqual(await anext(stream), first)
+                observed = request_data[key]
+                self.assertIsInstance(observed, datetime)
+                self.assertEqual(await anext(stream), later)
+                self.assertIs(request_data[key], observed)
+                await stream.aclose()
+
     async def test_codex_responses_initial_keepalive_opens_stream_without_cancelling_upstream_read(self) -> None:
         hooks, _ = load_hook_module()
         original_grace = hooks._CODEX_RESPONSES_INITIAL_SSE_GRACE_SECONDS
