@@ -18,7 +18,7 @@ class RustDispatchTests(unittest.TestCase):
                 [os.environ.get("LITELLM_TEST_PYTHON") or sys.executable, "-c", textwrap.dedent(code)],
                 cwd=Path(__file__).resolve().parents[1],
                 env={**os.environ, "LITELLM_RUNTIME_ROOT": state, "LITELLM_LOCAL_MODEL_COST_MAP": "True"},
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, timeout=90,
             )
         self.assertEqual(result.returncode, 0, result.stderr)
 

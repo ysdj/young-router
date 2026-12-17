@@ -21,9 +21,12 @@ if command -v node >/dev/null 2>&1 \
 fi
 
 # A runtime-only bundle cannot collect the standalone pytest functions.
+# Never let a stale installed app verify a newer LITELLM_VERSION lock: the
+# suite would pass on the old router while the release ships the new one.
+LITELLM_VERSION="$(tr -d '[:space:]' < LITELLM_VERSION)"
 bundled_python="${YOUNG_ROUTER_BUNDLED_TEST_PYTHON:-/Applications/Young Router.app/Contents/Resources/Core/runtime/bin/python}"
 if [[ -z "${LITELLM_TEST_PYTHON:-}" && -x "$bundled_python" ]] \
-  && "$bundled_python" -c 'import pytest, yaml, litellm' >/dev/null 2>&1; then
+  && "$bundled_python" -c 'import sys; from importlib.metadata import version; import pytest, yaml, litellm; raise SystemExit(0 if version("litellm") == sys.argv[1] else 1)' "$LITELLM_VERSION" >/dev/null 2>&1; then
   LITELLM_TEST_PYTHON="$bundled_python"
 fi
 if [[ -n "${LITELLM_TEST_PYTHON:-}" ]]; then
@@ -33,7 +36,7 @@ if [[ -n "${LITELLM_TEST_PYTHON:-}" ]]; then
 elif command -v uv >/dev/null 2>&1; then
   TEST_COMMAND=(
     uv run --no-project --python 3.12
-    --with "litellm[proxy]==$(tr -d '[:space:]' < LITELLM_VERSION)"
+    --with "litellm[proxy]==$LITELLM_VERSION"
     --with-requirements scripts/runtime/proxy-requirements.txt
     --with "fastapi==0.140.3"
     --with PyYAML --with Pillow --with pytest

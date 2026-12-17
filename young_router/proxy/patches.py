@@ -2771,9 +2771,18 @@ def _install_rust_dispatch_patch() -> None:
     images_ops = _SETTLE_ONLY_DISPATCH_OPS - routed_ops
 
     @wraps(original_open_stream)
-    async def open_attempt_stream(attempt: Any, response: Any) -> Any:
+    async def open_attempt_stream(
+        attempt: Any,
+        response: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
         try:
-            stream = await original_open_stream(attempt, response)
+            # Forward the whole upstream signature. LiteLLM 1.114 added the
+            # ``first_output`` deadline after ``response``; versions before it
+            # call this hook with two arguments. The wrapper must not pin the
+            # arity, or every routed stream fails before reaching the provider.
+            stream = await original_open_stream(attempt, response, *args, **kwargs)
         except asyncio.CancelledError:
             # The Chat driver may still be reading the first chunk after the
             # HTTP head. The race has no stream result it can close yet.

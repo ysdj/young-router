@@ -75,6 +75,13 @@ class ShardDriverInterpreterTests(unittest.TestCase):
         self.assertIn('interpreter+=("--python-arg=$word")', script)
         self.assertNotIn('--python "${TEST_COMMAND[0]}"', script)
 
+    def test_the_gate_only_reuses_a_bundled_runtime_for_the_locked_litellm(self) -> None:
+        script = (ROOT / "scripts" / "test.sh").read_text(encoding="utf-8")
+        # The installed app can lag a LITELLM_VERSION bump. Using its runtime
+        # silently tests the old router and lets release-breaking changes pass.
+        self.assertIn('version("litellm") == sys.argv[1]', script)
+        self.assertIn('"$LITELLM_VERSION" >/dev/null 2>&1', script)
+
 
 if __name__ == "__main__":
     unittest.main()
