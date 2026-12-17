@@ -253,12 +253,9 @@ def _chat_bridge_stream_payload(
         "response_format",
         "metadata",
         "litellm_metadata",
-        "api_base",
-        "api_key",
-        "api_version",
-        "custom_llm_provider",
+        # acompletion reselects a deployment by group. Provider overrides
+        # from the Responses attempt would override every sibling's auth.
         "extra_body",
-        "extra_headers",
         "_target_order",
         "_excluded_deployment_ids",
     ):

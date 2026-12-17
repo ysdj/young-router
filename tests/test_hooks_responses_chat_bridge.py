@@ -153,6 +153,9 @@ class HookResponsesChatBridgeTests(HookTestCase):
                 "input": "Summarize this thread.",
                 "stream": True,
                 "max_output_tokens": 4096,
+                "api_base": "https://first.invalid",
+                "api_key": "first-route-only",
+                "extra_headers": {"Authorization": "first-route-only"},
                 "model_info": {
                     "id": "chat-only",
                     "upstream_url_surface": "openai/chat",
@@ -165,6 +168,7 @@ class HookResponsesChatBridgeTests(HookTestCase):
         assert payload is not None
         self.assertEqual(payload.get("max_completion_tokens"), 4096)
         self.assertNotIn("max_tokens", payload)
+        self.assertTrue({"api_base", "api_key", "extra_headers"}.isdisjoint(payload))
 
     def test_selected_responses_route_ignores_stale_outer_chat_surface(self) -> None:
         hooks, _ = load_hook_module()
