@@ -1200,6 +1200,7 @@ def _safe_request_record(
         # written by a runtime that guessed that wire from the body's shape.
         "call_type",
         "duration_ms",
+        "time_to_first_token_ms",
         "route_key",
         "routing_state",
         # The hop's identity.  Not a column: it is what keeps one turn's failed

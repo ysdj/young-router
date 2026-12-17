@@ -11,7 +11,7 @@ import { modelGroupRowKey, modelIDFromRowKey, modelRowKey } from "./modelRowKeys
 import { orderedModelGroupIDs } from "./modelGroupOrder";
 import { useRowSelection } from "./rowSelection";
 import {
-  PARALLEL_REASON_KEYS, requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState,
+  PARALLEL_REASON_KEYS, formatLogTokenSpeed, requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState,
   type TraceOutcome, type TraceState,
 } from "./requestLog";
 import { LIST_SELECTION_KEYS, listSelectionActionForKey, listSelectionEqual, listSelectionModifiers, normalizeListSelection, reduceListSelection, type ListSelectionKeyboardEvent } from "./listSelection";
@@ -14590,7 +14590,9 @@ type RenderedLogRecord = {
   apiKeyName: string;
   event: string;
   action: string;
+  firstToken: string;
   duration: string;
+  tokenSpeed: string;
   tokens: string;
   /**
    * The share of this turn's input the upstream served from cache, as `62%`.
@@ -15392,7 +15394,9 @@ function parseTextLogRecord(record: string, tab: LogTab, _index: number, transla
     apiKeyName: "",
     event: "",
     action,
+    firstToken: "",
     duration: "",
+    tokenSpeed: "",
     tokens,
     cacheHit: "",
     // A plain-text line states no money: the column is only ever filled by a
@@ -15513,10 +15517,12 @@ function renderOnlineUsageRecord(record: unknown, value: UnknownRecord, translat
     apiKeyName: compactLogValue(value.key_name),
     event: "",
     action: "",
+    firstToken: "",
     // The ledger records milliseconds; the column is labelled (s).  Formatting
     // it here keeps the raw value in the double-click detail while the cell
     // states the same seconds every other tab shows.
     duration: formatLogDuration(compactLogValue(value.duration)),
+    tokenSpeed: "",
     tokens,
     // The relay states the cached count beside the prompt it was cached from,
     // so this tab reads the same rate cell the requests tab does.
@@ -15588,7 +15594,8 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
   const rawEvent = compactLogValue(value.event);
   const event = tab === "route-trace" ? routeTraceEventLabel(rawEvent, translate) : rawEvent;
   const action = tab === "actions" ? menuActionLabel(compactLogValue(value.action), translate) : compactLogValue(value.action);
-  const duration = formatLogDuration(compactLogValue(value.duration_ms));
+  const durationMs = compactLogValue(value.duration_ms);
+  const firstTokenMs = request ? compactLogValue(value.time_to_first_token_ms) : "";
   const usage = asRecord(value.usage);
   const sentTokens = compactLogValue(usage.input_tokens ?? usage.prompt_tokens ?? value.input_tokens ?? value.prompt_tokens);
   const receivedTokens = compactLogValue(usage.output_tokens ?? usage.completion_tokens ?? value.output_tokens ?? value.completion_tokens);
@@ -15623,7 +15630,7 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
       : tab === "recovery" ? recoveryDetailLabel(directDetail, translate) : directDetail,
   );
   if (request) details.push(...request.details);
-  const used = new Set(["ts", "timestamp", "time", "created_at", "updated_at", "checked_at", "started_at", "heartbeat_at", "source", "provider", "api_key_name", "model_group", "public_model", "route_key", "routing_state", "status", "result", "detail", "message", "event", "action", "error", "aborted", "late_callback", "heartbeat", "attempt_call_id", "attempt_outcome", "hedge_target", "queue_wait", "has_image_input", "has_image_generation_tool", "call_type", "upstream_model", "model", "client_surface", "upstream_surface", "stream", "duration_ms", "usage", "total_tokens", "request_id", "requestId", "session", "session_id", "deployment_id", "deployment_order", "target_order", "route", "failed_route", "failed_route_key", "failed_deployment_id", "candidate_routes", "candidates", "after_constraints", "selected_candidates", "cooldown_deployments", "internal_attempt", "dispatch_mode", "hedge_parent", "parallel_attempt_active"]);
+  const used = new Set(["ts", "timestamp", "time", "created_at", "updated_at", "checked_at", "started_at", "heartbeat_at", "source", "provider", "api_key_name", "model_group", "public_model", "route_key", "routing_state", "status", "result", "detail", "message", "event", "action", "error", "aborted", "late_callback", "heartbeat", "attempt_call_id", "attempt_outcome", "hedge_target", "queue_wait", "has_image_input", "has_image_generation_tool", "call_type", "upstream_model", "model", "client_surface", "upstream_surface", "stream", "duration_ms", "time_to_first_token_ms", "usage", "total_tokens", "request_id", "requestId", "session", "session_id", "deployment_id", "deployment_order", "target_order", "route", "failed_route", "failed_route_key", "failed_deployment_id", "candidate_routes", "candidates", "after_constraints", "selected_candidates", "cooldown_deployments", "internal_attempt", "dispatch_mode", "hedge_parent", "parallel_attempt_active"]);
   for (const [key, item] of Object.entries(value)) {
     if (used.has(key)) continue;
     const display = compactLogValue(item);
@@ -15682,7 +15689,9 @@ function renderLogRecord(record: unknown, tab: LogTab, index: number, translate:
     apiKeyName: apiKeyName || recoveryFallback,
     event,
     action,
-    duration,
+    firstToken: formatLogDuration(firstTokenMs),
+    duration: formatLogDuration(durationMs),
+    tokenSpeed: formatLogTokenSpeed(firstTokenMs, durationMs, receivedTokens),
     tokens,
     cacheHit,
     cost: "",
@@ -15943,9 +15952,9 @@ function logColumns(
     { label: translate("logs.apiKeyName"), width: LOG_KEY_COLUMN_WIDTH, value: (row) => row.apiKeyName },
     // Route roles and causes belong to the flexible detail column.
     { ...status, width: 160, tooltip: (row) => row.detail },
-    // `耗时(s)` is 45.1 pt semibold in the header (48.5 by the estimator) and
-    // the widest cell is `12.7`: the header decides at 66.
-    { label: translate("logs.duration"), width: 66, value: (row) => row.duration },
+    { label: translate("logs.firstToken"), width: 96, value: (row) => row.firstToken },
+    { label: translate("logs.totalTime"), width: 76, value: (row) => row.duration },
+    { label: translate("logs.tokenSpeed"), width: 96, value: (row) => row.tokenSpeed },
     // A five-digit pair (`1183.4 / 12.5`) measures 80.3 pt in the table's
     // 13 pt face, and the estimator this pane sizes with reads 90.5, so
     // LOG_TOKEN_PAIR_COLUMN_WIDTH (108) is the ceiling that shows both counts
@@ -16044,7 +16053,6 @@ function logColumns(
     // expensive, and why" without opening it.  A station that states no money
     // leaves the column out instead of filling it with a credit count.
     ...(hasCost ? [{ label: translate("logs.cost"), width: LOG_COST_COLUMN_WIDTH, value: (row: RenderedLogRecord) => row.cost }] : []),
-    // The same header as the requests tab's duration column, so the same 66:
     // `耗时(s)` needs 48.5 pt and the widest cell `34113.8` needs 63, and 62
     // ellipsized the header of a column that is only four characters wide.
     { label: translate("logs.duration"), width: 66, value: (row) => row.duration },

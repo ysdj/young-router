@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { createTranslator } from "../rn/packages/shared/src/i18n/index.ts";
-import { requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState } from "../rn/packages/shared/src/ui/requestLog.ts";
+import { formatLogTokenSpeed, requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState } from "../rn/packages/shared/src/ui/requestLog.ts";
+
+assert.equal(formatLogTokenSpeed("1200", "3200", "123"), "61.5");
+assert.equal(formatLogTokenSpeed("1010", "1040", "4"), "133.3");
+assert.equal(formatLogTokenSpeed("0", "1000", "20"), "20");
+for (const input of [["", "3200", "123"], ["1200", "", "123"], ["1200", "3200", ""], ["1200", "1200", "10"], ["1200", "1100", "10"], ["1200", "3200", "0"]]) {
+  assert.equal(formatLogTokenSpeed(...input), "");
+}
 
 const zh = createTranslator("zh-Hans");
 const en = createTranslator("en");

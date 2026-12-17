@@ -30,6 +30,17 @@ type Attempt = {
   error?: { retry_after_seconds?: number };
 };
 
+/** Use raw milliseconds: rounding the two times first can erase a short generation. */
+export function formatLogTokenSpeed(firstTokenMs: string, durationMs: string, outputTokens: string): string {
+  if (!firstTokenMs || !durationMs || !outputTokens) return "";
+  const wait = Number(firstTokenMs);
+  const generationMs = Number(durationMs) - wait;
+  if (wait < 0 || generationMs <= 0) return "";
+  const rate = Number(outputTokens) * 1000 / generationMs;
+  if (!Number.isFinite(rate) || rate <= 0) return "";
+  return rate < 0.1 ? "<0.1" : String(Math.round(rate * 10) / 10);
+}
+
 export function requestStatusLabel(value: string, translate: Translator): string {
   const key = STATUS_KEYS[value.trim().toLowerCase()];
   return key ? translate(key) : value;

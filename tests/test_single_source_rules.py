@@ -182,6 +182,11 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"claude-cli/2\.1\.309",
         ),
         Producer(
+            "the output token rate after the first token in a request log row",
+            UI_DIR / "requestLog.ts",
+            r"function formatLogTokenSpeed\(",
+        ),
+        Producer(
             "the dispatch role and outcome shown for a request log row",
             UI_DIR / "requestLog.ts",
             r'"(?:head_hedge_lost|hedge_winner|hedge_in_flight|hedge_loser|fallback_winner|fallback_in_flight)"',

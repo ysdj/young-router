@@ -213,6 +213,7 @@ class LogsDomainTests(unittest.TestCase):
                         "upstream_model": "openai/public-chat",
                         "route_key": route_key,
                         "duration_ms": 12,
+                        "time_to_first_token_ms": 4,
                         "usage": {"prompt_tokens": 3, "cache_write_tokens": 7},
                         "error": {"reason": f"failed at {root} {secret}"},
                         "aborted": {"reason": f"closed {secret}"},
@@ -270,6 +271,7 @@ class LogsDomainTests(unittest.TestCase):
 
             # The cache counters are quantities the row states, not credentials:
             # the envelope rule used to rewrite this one as the presence marker.
+            self.assertEqual(4, domain.view("requests")["log"]["records"][0]["time_to_first_token_ms"])
             self.assertEqual(
                 7,
                 domain.view("requests")["log"]["records"][0]["usage"]["cache_write_tokens"],
