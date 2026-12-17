@@ -337,6 +337,24 @@ class ServiceSupervisionTests(unittest.TestCase):
 
 
 class ServiceSupervisorLoopTests(unittest.TestCase):
+    def test_server_rechecks_after_startup_reload_then_resumes_normal_interval(self) -> None:
+        core = CoreStore(service_handlers=_service_handlers({"state": "stopped"}, calls := []))
+        loop = core.service_supervisor(initial_delay=0.0)
+        reload_thread = mock.Mock()
+        core._service_reload_thread = reload_thread
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            reload_thread.is_alive.return_value = len(waits) == 1
+            return len(waits) == 3
+
+        with mock.patch.object(loop._stop, "wait", side_effect=wait):
+            loop._loop()
+        self.assertEqual(calls, ["start"])
+        self.assertLess(waits[1], 1)
+        self.assertEqual(waits[2], loop._interval)
+
     def test_a_host_with_no_window_can_ask_for_an_immediate_first_pass(self) -> None:
         """The head start belongs to a window, not to every machine.
 

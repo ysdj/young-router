@@ -8369,7 +8369,7 @@ class CoreStore:
                 return TaskResult("skipped")
             reload_thread = self._service_reload_thread
             if reload_thread is not None and reload_thread.is_alive():
-                return TaskResult("skipped")
+                return TaskResult("skipped", {"phase": "reload_in_progress"})
             handlers = dict(self._service_handlers)
         # A forced read: the settled cache would hide the death this pass is
         # looking for until it expired.
@@ -8421,7 +8421,7 @@ class CoreStore:
                 if self._service_proxy_operations > 0:
                     return TaskResult("skipped")
                 if self._service_reload_thread is not None and self._service_reload_thread.is_alive():
-                    return TaskResult("skipped")
+                    return TaskResult("skipped", {"phase": "reload_in_progress"})
                 # Hold the replacement count for this pass exactly as an
                 # explicit operation does: every window must draw 启动中
                 # while the proxy is being replaced, never the failure it

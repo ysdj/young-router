@@ -71,7 +71,7 @@ class ServiceSupervisor:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=timeout)
 
-    def run_once(self) -> None:
+    def run_once(self) -> TaskResult:
         if self._tasks is not None:
             self._tasks.begin(PROXY_SUPERVISION)
         try:
@@ -85,6 +85,7 @@ class ServiceSupervisor:
             result = TaskResult("failed", task_exception_detail(exc, phase="supervise"))
         if self._tasks is not None:
             self._tasks.finish(PROXY_SUPERVISION, result.outcome, detail=result.detail)
+        return result
 
     def _plan(self, delay: float | None) -> None:
         if self._tasks is not None:
@@ -92,9 +93,13 @@ class ServiceSupervisor:
 
     def _loop(self) -> None:
         delay = self._initial_delay
+        starting = delay == 0
         self._plan(delay)
         while not self._stop.wait(delay):
-            self.run_once()
-            delay = self._interval
+            result = self.run_once()
+            # A settings refresh racing the first server pass cannot launch
+            # a stopped proxy. Retry once the reload releases the controller.
+            starting = starting and (result.detail or {}).get("phase") == "reload_in_progress"
+            delay = 0.5 if starting else self._interval
             self._plan(delay)
         self._plan(None)
