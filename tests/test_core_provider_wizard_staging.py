@@ -688,33 +688,17 @@ class ProviderWizardStagingTests(unittest.TestCase):
             domain.dispatch("provider.discard_pending_key", {"pending_api_key": "wizard-8"})
             self.assertFalse(domain.secret_present("api_key", target))
 
-    def test_a_dropped_listing_connection_is_retried_instead_of_reported_unreachable(self) -> None:
-        """An edge that drops a fresh TLS connection must not read as unreachable.
-
-        The same edge that resets a probe's connection resets a ``/v1/models``
-        read, and a listing that answered on its second attempt is the same
-        answer as one that answered on its first: pressing 获取模型 twice must
-        not be how a user learns their provider is fine.  Only the transport is
-        retried — an HTTP status is the upstream's verdict and is reported as
-        such on the first answer.
-        """
+    def test_a_dropped_listing_connection_is_one_upstream_request(self) -> None:
+        """One press makes one GET and reports a dropped connection directly."""
 
         attempts: list[int] = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 attempts.append(1)
-                if len(attempts) == 1:
-                    # A dropped connection, exactly as a relay edge drops one.
-                    self.close_connection = True
-                    self.wfile.close()
-                    return
-                body = json.dumps({"object": "list", "data": [{"id": "model-a"}]}).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                # A dropped connection, exactly as a relay edge drops one.
+                self.close_connection = True
+                self.wfile.close()
 
             def log_message(self, _format: str, *_args: object) -> None:
                 return
@@ -742,9 +726,10 @@ class ProviderWizardStagingTests(unittest.TestCase):
                     },
                 )["operation_summary"]
 
-                self.assertTrue(fetched["available"], fetched.get("detail"))
-                self.assertEqual(["model-a"], fetched["models"])
-                self.assertEqual(2, len(attempts))
+                self.assertFalse(fetched["available"])
+                self.assertEqual(1, fetched["attempts"])
+                self.assertEqual("The provider model endpoint is unavailable", fetched["detail"])
+                self.assertEqual(1, len(attempts))
         finally:
             server.shutdown()
 

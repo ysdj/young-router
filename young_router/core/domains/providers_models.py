@@ -407,16 +407,8 @@ class ProvidersModelsDomain:
     # timeout are verdicts.
     _MODEL_PROBE_ATTEMPTS = 3
     _MODEL_PROBE_RETRY_DELAY_SECONDS = 0.4
-    # A dropped connection is not only the probe's problem.  ``/v1/models`` on
-    # the same edge is reset just as often, and a listing that answered on its
-    # second attempt is the same answer as one that answered on its first: the
-    # button must report the provider's catalog, not how many TLS handshakes
-    # this host happened to lose first.  The listing is a read, so it spends a
-    # smaller budget than a probe and gives a request refused before it was
-    # read a moment to clear.  Only the transport is retried - an HTTP status
-    # (401, 404, 429) is the upstream's verdict and is returned as such.
-    _MODEL_LIST_ATTEMPTS = 3
-    _MODEL_LIST_RETRY_DELAY_SECONDS = 0.25
+    # A listing is a user-triggered read, so each press sends one request.
+    # Transport failures and HTTP statuses are returned directly.
     # A relay that answers its first byte slowly still answers; deployments can
     # raise this without a rebuild when their edge is consistently slower.
     _MODEL_PROBE_TIMEOUT_ENV = "YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"
@@ -2213,51 +2205,37 @@ class ProvidersModelsDomain:
 
     def _read_provider_models(self, endpoint: str, headers: Mapping[str, str], summary: dict[str, Any]) -> dict[str, Any]:
         request = urllib.request.Request(endpoint, headers=headers, method="GET")
-        # An edge that drops a fresh connection answers the retry, so a single
-        # reset must not be reported as an unreachable provider: the same
-        # retry policy the probe uses, with the listing's own budget.
+        # A user-triggered listing is one upstream read.  Returning a transport
+        # failure directly keeps one press from silently issuing more GETs.
         status: int | None = None
         body = b""
-        # Every request this one listing made.  A press is one listing, so a
-        # number above one is a transport retry the person never asked for:
-        # stating it in the answer is what makes a flaky edge visible instead of
-        # silent, and it is the count a test reads to hold "one press, one
-        # request" to the station.
-        attempts = 0
-        for attempt in range(self._MODEL_LIST_ATTEMPTS):
-            attempts = attempt + 1
-            try:
-                # Keep credential-bearing requests isolated from ambient proxies
-                # and reject redirects before an Authorization header can travel.
-                with isolated_http_opener().open(request, timeout=self._MODEL_LIST_TIMEOUT_SECONDS) as response:
-                    status = getattr(response, "status", None)
-                    if status is None:
-                        status = response.getcode()
-                    body = response.read(self._MAX_MODEL_LIST_BYTES + 1)
-                break
-            except urllib.error.HTTPError:
-                return {
-                    **summary,
-                    "available": False,
-                    "attempts": attempts,
-                    "detail": "The provider model endpoint rejected the request",
-                    "models": [],
-                    "model_count": 0,
-                }
-            except Exception as exc:
-                if (
-                    attempt + 1 >= self._MODEL_LIST_ATTEMPTS
-                    or not self._probe_transport_retryable(exc)
-                ):
-                    return {
-                        **summary,
-                        "available": False,
-                        "attempts": attempts,
-                        "detail": "The provider model endpoint is unavailable",
-                        "models": [],
-                        "model_count": 0,
-                    }
-                time.sleep(self._MODEL_LIST_RETRY_DELAY_SECONDS)
+        attempts = 1
+        try:
+            # Keep credential-bearing requests isolated from ambient proxies
+            # and reject redirects before an Authorization header can travel.
+            with isolated_http_opener().open(request, timeout=self._MODEL_LIST_TIMEOUT_SECONDS) as response:
+                status = getattr(response, "status", None)
+                if status is None:
+                    status = response.getcode()
+                body = response.read(self._MAX_MODEL_LIST_BYTES + 1)
+        except urllib.error.HTTPError:
+            return {
+                **summary,
+                "available": False,
+                "attempts": attempts,
+                "detail": "The provider model endpoint rejected the request",
+                "models": [],
+                "model_count": 0,
+            }
+        except Exception:
+            return {
+                **summary,
+                "available": False,
+                "attempts": attempts,
+                "detail": "The provider model endpoint is unavailable",
+                "models": [],
+                "model_count": 0,
+            }
 
         if not isinstance(status, int) or status < 200 or status >= 300 or len(body) > self._MAX_MODEL_LIST_BYTES:
             return {
