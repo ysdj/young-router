@@ -5532,6 +5532,14 @@ def _request_log_streamed(request_kwargs: Optional[dict]) -> Optional[bool]:
     return value if isinstance(value, bool) else None
 
 
+def _successful_attempt_outcome(record: dict[str, Any]) -> str:
+    if record.get("internal_attempt") == "head_hedge":
+        return "hedge_winner"
+    if record.get("dispatch_mode") == "fallback":
+        return "fallback_winner"
+    return "direct_delivery"
+
+
 def _request_log_record(
     status: str,
     request_kwargs: Optional[dict],
@@ -5722,12 +5730,7 @@ def _request_log_record(
         elif record.get("dispatch_mode") == "fallback":
             record["attempt_outcome"] = "fallback_in_flight"
     elif status in {"success", "succeeded"}:
-        if record.get("internal_attempt") == "head_hedge":
-            record["attempt_outcome"] = "hedge_winner"
-        elif record.get("dispatch_mode") == "fallback":
-            record["attempt_outcome"] = "fallback_winner"
-        else:
-            record["attempt_outcome"] = "direct_delivery"
+        record["attempt_outcome"] = _successful_attempt_outcome(record)
     if status == "pending":
         started_at = _event_time(request_started_at or start_time)
         if started_at:

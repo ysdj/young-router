@@ -34,6 +34,12 @@ from ..claude_aliases import public_model_names
 _LISTING_PATHS: Final = frozenset({"/v1/models", "/models"})
 _REGISTERED_ATTR: Final = "_young_router_antigravity_catalog_registered"
 _TOOL_MEDIA_HEADER: Final = "x-young-router-antigravity-tool-media"
+_PLAN_GUIDANCE: Final = (
+    "Your current update_steps checklist still has unfinished work. Continue the user's request "
+    "with a real tool call. For requested files, write and verify them before marking them done; "
+    "chat text is not a saved file. Do not repeat completed writes. If blocked, report the failure "
+    "in update_steps or ask for missing input. Close the checklist before the final answer."
+)
 
 
 def _bridge_headers(data: dict[str, Any]) -> Any:
@@ -72,6 +78,58 @@ def _tool_media_positions(bridge: Any) -> set[str]:
     return set((responses._header_value(bridge, _TOOL_MEDIA_HEADER) or "").split(","))
 
 
+def continue_open_plan(data: dict[str, Any]) -> dict[str, Any] | None:
+    """AGY replaces its whole checklist on each successful update_steps call."""
+    if data.get("tool_choice") not in (None, "auto") or not is_bridge_tool_followup(data):
+        return None
+    if not any(
+        isinstance(tool, Mapping)
+        and isinstance(tool.get("function"), Mapping)
+        and tool["function"].get("name") == "update_steps"
+        for tool in data.get("tools") or []
+    ):
+        return None
+    messages = data["messages"]
+    users, _ = chat_image_replay(data, messages)
+    if not users:
+        return None
+    results = {}
+    for message in reversed(messages[max(users) + 1:]):
+        if not isinstance(message, Mapping):
+            continue
+        if message.get("role") == "tool":
+            results[message.get("tool_call_id")] = message.get("content")
+            continue
+        if message.get("role") != "assistant":
+            continue
+        for call in reversed(message.get("tool_calls") or []):
+            if not isinstance(call, Mapping) or not call.get("id"):
+                continue
+            fn = call.get("function")
+            if not isinstance(fn, Mapping) or fn.get("name") != "update_steps":
+                continue
+            result = results.get(call["id"])
+            if not isinstance(result, str):
+                return None
+            try:
+                if result.startswith("{"):
+                    result = json.loads(result).get("output")
+                args = json.loads(fn["arguments"])
+            except (KeyError, TypeError, json.JSONDecodeError):
+                return None
+            steps = args.get("steps") if isinstance(args, dict) else None
+            if result != "OK" or not isinstance(steps, list):
+                return None
+            if not any(isinstance(step, dict) and step.get("status") in ("in_progress", "pending")
+                       for step in steps):
+                return None
+            # Keep the last tool result and all call/result pairs intact. The normal
+            # required-call path validates every attempt, including hedges and retries.
+            note = {"role": "system", "content": _PLAN_GUIDANCE}
+            return {**data, "messages": [note, *messages], "tool_choice": "required"}
+    return None
+
+
 def needs_complete_sample(data: dict[str, Any]) -> bool:
     return (data.get("tool_choice") == "required" and _bridge_headers(data) is not None) or is_bridge_tool_followup(data)
 
@@ -91,7 +149,8 @@ class BridgeOpening:
     def starts_with_prose(self, choices: list[dict]) -> bool | None:
         from .responses_transcript import _TOOL_PREFIX
 
-        markers = ("```tool_call", "~~~tool_call", _TOOL_PREFIX)
+        markers = ("```tool_call", "~~~tool_call", "<tool_call>", "<gp_tool_call>",
+                   "[Tool Result name=", _TOOL_PREFIX)
         for choice in choices:
             delta = choice.get("delta") or choice.get("message") or {}
             if delta.get("tool_calls"):
@@ -112,6 +171,24 @@ class BridgeOpening:
 _TEXT_CALL = re.compile(
     r'^\s*(?:```|~~~)tool_call[ \t]*\r?\n\s*\{\s*"name"\s*:\s*"[\w.:-]+"\s*,\s*"arguments"\s*:'
 )
+_TEXT_RELAY = re.compile(
+    r'^(?:\[Tool Result name="[\w.:-]+" call_id="[\w.:-]*"\]:'
+    r'|<(?:gp_)?tool_call>[ \t]*\{\s*"(?:id|name|arguments)"\s*:)'
+)
+
+
+def _has_relay_transcript(text: str) -> bool:
+    from .responses_transcript import _fence_after
+
+    fence = ""
+    for line in text.split("\n"):
+        probe = line.lstrip(" ")
+        if len(line) - len(probe) > 3:
+            continue
+        if not fence and _TEXT_RELAY.match(probe):
+            return True
+        fence = _fence_after(fence, probe)
+    return False
 
 
 def bridge_completion_error(choices: list[dict], tools: list, *, required: bool) -> str | None:
@@ -143,7 +220,7 @@ def bridge_completion_error(choices: list[dict], tools: list, *, required: bool)
         answer = "".join(text)
         if _TEXT_CALL.match(answer):
             return "Antigravity received a Markdown tool_call instead of a structured call."
-        if has_simulated_tool_result(answer):
+        if has_simulated_tool_result(answer) or _has_relay_transcript(answer):
             return "Antigravity received a simulated tool result without a structured call."
         if not answer.strip():
             return "Upstream completed without assistant text or structured tool calls"
@@ -158,9 +235,11 @@ def bridge_completion_error(choices: list[dict], tools: list, *, required: bool)
             args = json.loads("".join(arguments[index]) or "{}")
         except json.JSONDecodeError:
             return "Antigravity received malformed tool arguments."
-        parameters = declared[name].get("parameters") or {}
-        if not isinstance(args, dict) or any(key not in args for key in parameters.get("required") or []):
-            return "Antigravity received invalid or missing required tool arguments."
+        # The local Antigravity tool runner owns schema validation and can return
+        # an invalid-arguments result for the model to repair. Missing fields are
+        # a tool-result recovery case, not an upstream failure to retry elsewhere.
+        if not isinstance(args, dict):
+            return "Antigravity received non-object tool arguments."
     return None
 
 

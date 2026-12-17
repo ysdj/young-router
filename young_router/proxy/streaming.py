@@ -5490,6 +5490,11 @@ async def _hedged_first_chunk(
                             hedge_marker,
                             surface=str(hedge_marker.get("surface") or ""),
                         )
+                        # Rebuilding the marker above copies route fields only.
+                        # The winner owns a different log row from the parent.
+                        _routing_module._remember_pending_request_log_id(
+                            _routing_module._pending_request_log_id_from_marker(hedge_marker)
+                        )
                     await _settle_task(primary_task)
                     await _close_async_iterator_safely(iterator)
                     _routing_module._release_request_concurrency_slots(

@@ -220,9 +220,24 @@ test('generation maps text, reasoning, tools, images and the session identity', 
       }
       return res.end('data: [DONE]\n\n');
     }
+    if (scenario === 'mixed-relay') {
+      chunk({ content: 'Checking.\n<tool_' });
+      chunk({ content: 'call>{"id":"fake","name":"lookup","arguments":{}}</gp_tool_call>\n' });
+      chunk({ content: '[Tool Result name="lookup" call_id=""]: invalid arguments' });
+      chunk({ tool_calls: [{ index: 0, id: 'real', function: { name: 'lookup', arguments: '{"q":"check"}' } }] });
+      chunk({}, 'tool_calls');
+      return res.end('data: [DONE]\n\n');
+    }
     if (scenario === 'incomplete-args' || scenario === 'missing-args') {
       const args = scenario === 'incomplete-args' ? '{"q":' : '{}';
       chunk({ tool_calls: [{ index: 0, id: 'bad', function: { name: 'lookup', arguments: args } }] });
+      chunk({}, 'tool_calls');
+      return res.end('data: [DONE]\n\n');
+    }
+    if (scenario === 'normalize-keys') {
+      chunk({ tool_calls: [{ index: 0, id: 'path', function: {
+        name: 'read_file', arguments: '{"path":"/tmp/source.md","startline":3}',
+      } }] });
       chunk({}, 'tool_calls');
       return res.end('data: [DONE]\n\n');
     }
@@ -280,13 +295,30 @@ test('generation maps text, reasoning, tools, images and the session identity', 
         ],
         tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'object', required: ['q'] } }] }],
       } });
-      for (const scenario of ['receipt-only', 'incomplete-args', 'missing-args']) {
+      for (const scenario of ['receipt-only', 'incomplete-args']) {
         const rejected = await followup(scenario);
         assert.equal(rejected.status, 502, scenario);
         const error = await rejected.text();
         assert.match(error, scenario === 'receipt-only' ? /simulated tool result/ : /invalid tool arguments/);
         assert.doesNotMatch(error, /draft.md|functionCall|STOP/);
       }
+      const mixed = await followup('mixed-relay');
+      assert.deepEqual(parts(parseFrames(await mixed.text())), [
+        { text: 'Checking.' }, { functionCall: { name: 'lookup', id: 'real', args: { q: 'check' } } },
+      ]);
+      const missingArgs = await followup('missing-args');
+      assert.deepEqual(parts(parseFrames(await missingArgs.text())), [
+        { functionCall: { name: 'lookup', id: 'bad', args: {} } },
+      ]);
+      const normalized = await post({ model: id, request: {
+        contents: [{ role: 'user', parts: [{ text: 'normalize-keys' }] }],
+        tools: [{ functionDeclarations: [{ name: 'read_file', parameters: {
+          type: 'object', properties: { Path: { type: 'string' }, StartLine: { type: 'integer' } }, required: ['Path'],
+        } }] }],
+      } });
+      assert.deepEqual(parts(parseFrames(await normalized.text())).filter(part => part.functionCall), [
+        { functionCall: { name: 'read_file', id: 'path', args: { Path: '/tmp/source.md', startline: 3 } } },
+      ]);
       const genuine = await followup('receipt-call');
       assert.deepEqual(parts(parseFrames(await genuine.text())), [
         { functionCall: { name: 'lookup', id: 'real', args: { q: 'check' } } },
@@ -450,6 +482,26 @@ test('a printed call is not replayed as an action or executed from text', () => 
   const { payload } = mapGeminiToOpenAI(body, 'fixture');
   assert.deepEqual(payload.messages.map(item => item.content), [call, 'Example:\n' + call, 'Continue.']);
   assert.ok(payload.messages.every(item => !item.tool_calls));
+});
+
+test('a system prompt and printed relay history preserve the native tool image position', () => {
+  const xml = '<tool_call>{"name":"example","arguments":{}}</tool_call>';
+  const sample = mapGeminiToOpenAI({ contents: [{ role: 'model', parts: [{ text: xml }] }] }, 'fixture');
+  assert.equal(sample.payload.messages[0].content, xml);
+  const label = '[Tool Result name="update_steps" call_id=""]: invalid arguments';
+  const example = ['~~~text', label, '~~~'].join('\n');
+  const image = { inlineData: { mimeType: 'image/png', data: 'AAAA' } };
+  const { payload, toolMediaIndexes } = mapGeminiToOpenAI({
+    systemInstruction: { parts: [{ text: 'System' }] },
+    contents: [
+      { role: 'user', parts: [{ text: label }] },
+      { role: 'model', parts: [{ text: example + '\n' + label }, { functionCall: { id: 'one', name: 'lookup' } }] },
+      { role: 'user', parts: [{ functionResponse: { id: 'one', name: 'lookup', response: label, parts: [image] } }] },
+    ],
+  }, 'fixture');
+  assert.deepEqual(payload.messages.slice(1, 4).map(m => m.content), [label, example, label]);
+  assert.deepEqual(toolMediaIndexes, [4]);
+  assert.equal(payload.messages[4].content[0].type, 'image_url');
 });
 
 test('a direct translation preserves tool result payloads and image positions', () => {

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 from contextlib import aclosing
+from datetime import datetime, timezone
 
 from . import responses_request as _responses_request_module
 from . import request_context as _request_context_module
@@ -751,6 +752,11 @@ def _reject_empty_chat_stop(
     if request_data.get("n") not in (None, 1) or _streaming_module._request_is_anthropic_messages_stream(request_data):
         return
     choices = _bridge_choices(chunks[-1])
+    # The AGY bridge forwards an explicit output limit as MAX_TOKENS.
+    if any(c.get("finish_reason") == "length" for c in choices) and (
+        _streaming_module._antigravity_module.is_bridge_tool_request(request_data)
+    ):
+        return
     if not any(c.get("finish_reason") in ("stop", "length") for c in choices):
         return
     for chunk in chunks:
@@ -821,10 +827,13 @@ async def _yield_native_stream_after_terminal(
         and stream_options.get("include_usage") is True
     )
     source = _streaming_module._stream_with_idle_timeout(response, request_data)
+    attempt = None
+    terminal_replayed = False
     try:
         async for chunk in source:
             if saw_terminal:
                 if _streaming_module._stream_chunk_dump(chunk).get("usage") is not None:
+                    summary = chunk
                     yield chunk
                     return
                 continue
@@ -869,6 +878,18 @@ async def _yield_native_stream_after_terminal(
                 selected_box=selected_deployment_box,
             )
             _routing_module._record_deployment_success_for_cooldown(success_request)
+            # This reader stops at the validated terminal (or trailing usage),
+            # before LiteLLM reads EOF and runs its normal success callback.
+            # Pin the actual winner before yielding control to the client.
+            marker = _routing_module._selected_deployment_marker_from_box(selected_deployment_box)
+            row_id = (
+                _routing_module._pending_request_log_id_from_marker(marker)
+                or _routing_module._trace_request_id(success_request)
+            )
+            attempt = _state_module._in_flight_attempt(
+                row_id, deployment_id=_routing_module._deployment_id_from_request(success_request),
+            )
+            summary = chunk
             _trace_module._request_route_trace(
                 "native_stream_replayed_after_terminal",
                 request_data,
@@ -881,6 +902,7 @@ async def _yield_native_stream_after_terminal(
             )
             for buffered_chunk in buffered_chunks:
                 yield buffered_chunk
+            terminal_replayed = True
             if not await_usage or _streaming_module._stream_chunk_dump(chunk).get("usage") is not None:
                 return
     except Exception:
@@ -889,6 +911,26 @@ async def _yield_native_stream_after_terminal(
         raise
     finally:
         await source.aclose()
+        if terminal_replayed and attempt is not None:
+            entry = _state_module._take_pending_attempt(row_id, attempt)
+            if entry is not None:
+                # Use the same accounting as a callback, keeping the dispatch
+                # identity even when the stream still carries its parent's ID.
+                record = entry["record"]
+                success = _routing_module._request_log_record(
+                    "success", {**success_request, _routing_module._REQUEST_LOG_ID_KEY: row_id},
+                    summary, end_time=datetime.now(timezone.utc),
+                )
+                for key in ("ts", "time_to_first_token_ms", "time_to_first_token_source",
+                            "first_stream_output_at", "usage", "response_cost", "client_surface"):
+                    if key in success:
+                        record[key] = success[key]
+                record.pop("heartbeat", None)
+                record["status"] = "success"
+                record["duration_ms"] = _state_module._attempt_duration_ms(entry)
+                record["attempt_outcome"] = _routing_module._successful_attempt_outcome(record)
+                _state_module._remember_terminal_attempt(record, "success")
+                _state_module._append_recent_request(record)
 
     if saw_terminal:
         return

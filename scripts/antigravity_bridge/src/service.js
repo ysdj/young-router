@@ -117,6 +117,23 @@ function candidate(parts, finish) {
   };
 }
 
+function normalizeArgumentKeys(value, schema) {
+  if (Array.isArray(value)) return value.map(item => normalizeArgumentKeys(item, schema?.items));
+  if (!value || typeof value !== 'object') return value;
+  const properties = schema?.properties;
+  if (!properties || typeof properties !== 'object') return value;
+  // Only resolve an unambiguous required key. Optional flags such as Overwrite
+  // must not become active as a side effect of correcting a spelling error.
+  const declared = Object.keys(properties);
+  const mapped = Object.entries(value).map(([key, item]) => {
+    if (Object.hasOwn(properties, key)) return [key, item];
+    const matches = declared.filter(name => name.toLowerCase() === key.toLowerCase());
+    return [matches.length === 1 && schema.required?.includes(matches[0]) ? matches[0] : key, item];
+  });
+  if (new Set(mapped.map(([key]) => key)).size !== mapped.length) return value;
+  return Object.fromEntries(mapped.map(([key, item]) => [key, normalizeArgumentKeys(item, properties[key])]));
+}
+
 function parseUpstreamError(value) {
   const error = value?.error ?? value;
   if (!error || typeof error !== 'object') return { code: 502, message: 'Upstream stream failed' };
@@ -238,12 +255,13 @@ function streamGeneration(req, res, requestBody, options) {
     for (const call of [...toolCalls.values()].sort((left, right) => left.index - right.index)) {
       const args = call.arguments ? parseJson(call.arguments) : {};
       const declaration = translated.payload.tools?.find(tool => tool.function.name === call.name)?.function;
-      if (!declaration || !args || typeof args !== 'object' || Array.isArray(args)
-          || declaration.parameters.required?.some(key => !Object.hasOwn(args, key))) {
+      if (!declaration || !args || typeof args !== 'object' || Array.isArray(args)) {
         closeWithError(502, 'The upstream returned an undeclared tool or invalid tool arguments');
         return;
       }
-      parts.push({ functionCall: { name: call.name, id: call.id, args } });
+      parts.push({ functionCall: {
+        name: call.name, id: call.id, args: normalizeArgumentKeys(args, declaration.parameters),
+      } });
     }
     endStream(candidate(parts, 'STOP'));
   };

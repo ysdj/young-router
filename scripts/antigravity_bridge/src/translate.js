@@ -14,6 +14,8 @@ const TOOL_GUIDANCE = [
   'even if the user does not name an output file. Use tools for file work and',
   'wait for a real tool response before reporting success. Never simulate a tool result.',
   'Send calls through the tool interface. A Markdown tool_call block cannot invoke a tool.',
+  'Use the exact case-sensitive argument names and all required fields from each current declaration.',
+  'If a tool reports invalid arguments, correct the rejected call using its schema; do not repeat successful calls.',
   'Explicit chat-only requests or read-only plans should stay in chat.',
 ].join(' ');
 
@@ -55,7 +57,6 @@ function cleanAssistantText(text, toolsEnabled) {
   }
   // The receipt's body and the answer based on it may span the rest of the
   // message, even without an [Assistant] delimiter. Keep only prior prose.
-  if (!text.includes('[Tool result for ')) return text;
   let fence = '';
   let offset = 0;
   for (const line of text.split('\n')) {
@@ -64,7 +65,10 @@ function cleanAssistantText(text, toolsEnabled) {
       const [, run, info] = marker;
       if (!fence && (run[0] !== '`' || !info.includes('`'))) fence = run;
       else if (run[0] === fence[0] && run.length >= fence.length && !info.trim()) fence = '';
-    } else if (!fence && /^ {0,3}\[Tool result for [A-Za-z0-9_.:-]{1,128}\]:/.test(line)) {
+    } else if (!fence && (
+      /^ {0,3}(?:\[Tool result for [A-Za-z0-9_.:-]{1,128}\]:|\[Tool Result name="[\w.:-]+" call_id="[\w.:-]*"\]:)/.test(line)
+      || (toolsEnabled && /^ {0,3}<(?:gp_)?tool_call>[ \t]*\{\s*"(?:id|name|arguments)"\s*:/.test(line))
+    )) {
       return text.slice(0, offset).trimEnd();
     }
     offset += line.length + 1;
@@ -119,6 +123,11 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
   const tools = convertTools(body?.tools);
   const choice = toolChoice(body?.toolConfig);
   const messages = [];
+  // Tool-media positions must point into the final Chat message list.
+  const system = systemText(body?.systemInstruction?.parts);
+  if (system) {
+    messages.push({ role: 'system', content: tools ? `${system}\n\n${TOOL_GUIDANCE}` : system });
+  }
   const toolMediaIndexes = [];
   let firstCallFallback = 0;
 
@@ -186,14 +195,6 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
     } else if (openAIContentValue.length) {
       messages.push({ role: 'user', content: openAIContentValue });
     }
-  }
-
-  const system = systemText(body?.systemInstruction?.parts);
-  if (system) {
-    messages.unshift({
-      role: 'system',
-      content: tools ? `${system}\n\n${TOOL_GUIDANCE}` : system,
-    });
   }
 
   const payload = {

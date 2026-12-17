@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import tempfile
+from pathlib import Path
 from unittest import mock
 
 from hook_test_utils import HookTestCase, load_hook_module
+from young_router import runtime_store
 
 
 class AntigravityPreCallHookTests(HookTestCase):
@@ -31,6 +35,8 @@ class AntigravityPreCallHookTests(HookTestCase):
         self.assertEqual(rewritten["reasoning_effort"], "high")
 
     async def test_a_plain_model_is_not_rewritten(self) -> None:
+        self.set_env("YOUNG_ROUTER_IMAGE_GENERATION_GUIDANCE_ENABLED", "0")
+        self.set_env("YOUNG_ROUTER_VIDEO_GENERATION_GUIDANCE_ENABLED", "0")
         namespace, _ = load_hook_module()
         hook = namespace.YoungRouterHook()
         with mock.patch.object(
@@ -69,6 +75,124 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
     @staticmethod
     def chunk(delta, reason=None):
         return {"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+
+    async def test_open_plan_rejects_a_chat_only_stop_after_parallel_reads(self) -> None:
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        data = self.request()
+        data["tools"].append({"type": "function", "function": {"name": "update_steps"}})
+        data["tools"].append({"type": "function", "function": {"name": "lookup"}})
+        user, read, output = data["messages"]
+
+        def plan(status, result='{"output":"OK"}'):
+            steps = [
+                {"status": "done", "title": "Research"},
+                {"status": "in_progress", "title": "Write"},
+                {"status": "pending", "title": "Verify"},
+            ] if status == "in_progress" else [{"status": status, "title": "Save"}]
+            return [
+                {"role": "assistant", "tool_calls": [{"type": "function", "id": status, "function": {
+                    "name": "update_steps", "arguments": json.dumps({"steps": steps}),
+                }}]},
+                {"role": "tool", "tool_call_id": status, "content": result},
+            ]
+
+        calls, ack = plan("in_progress")
+        calls["tool_calls"].extend(read["tool_calls"])
+        messages = [user, calls, ack, output]
+        data["messages"] = messages
+        prepared = await hook.async_pre_call_hook({}, None, data, None)
+        self.assertEqual(prepared["tool_choice"], "required")
+        self.assertEqual(prepared["messages"][-len(messages):], messages)
+        validate = hooks._streaming_module._validate_antigravity_completion
+        stop = [self.chunk({"content": "# Unsaved draft"}, "stop")]
+        with self.assertRaisesRegex(RuntimeError, "required a tool call"):
+            validate(stop, prepared)
+        resume = hooks._antigravity_module.continue_open_plan
+        for tail in (plan("done"), plan("failed"), plan("skipped"), plan("pending", "error"),
+                     [{"role": "user", "content": "Only explain the changes"}, read, output]):
+            self.assertIsNone(resume({**data, "messages": messages + tail}))
+        for override in ({"headers": {}}, {"tool_choice": "none"}, {"tools": data["tools"][:1]}):
+            self.assertIsNone(resume({**data, **override}))
+        media = {**data, "headers": {**data["headers"], "x-young-router-antigravity-tool-media": "4"},
+                 "messages": [*messages, {"role": "user", "content": [{"type": "image_url"}]}]}
+        self.assertEqual(resume(media)["tool_choice"], "required")
+        system_media = {
+            **media,
+            "headers": {**media["headers"], "x-young-router-antigravity-tool-media": "5"},
+            "messages": [{"role": "system", "content": "Bridge system prompt."}, *media["messages"]],
+        }
+        self.assertEqual(resume(system_media)["tool_choice"], "required")
+
+    async def test_buffered_answer_only_closes_an_outstanding_delivered_attempt(self) -> None:
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        answer = [self.chunk({"content": "done"}), self.chunk({}, "stop")]
+
+        async def sample():
+            for part in answer:
+                yield part
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recent-requests.jsonl"
+            self.set_log_env(path)
+            for case in ("direct", "stopped", "callback"):
+                data = {**self.request(), "request_id": case, "model_info": {"id": "primary"}}
+                hook._record_recent_request_started(data)
+                stream = hooks._streaming_module._yield_native_stream_after_terminal(sample(), data)
+                self.assertEqual(answer[0], await anext(stream))
+                if case == "stopped":
+                    await stream.aclose()
+                    self.assertTrue(hooks._settle_recent_request(case, "client_disconnect"))
+                else:
+                    if case == "callback":
+                        hooks._append_recent_request({"request_id": case, "status": "success"})
+                    self.assertEqual(answer[1:], [part async for part in stream])
+                    if case == "direct":
+                        await hook.async_log_stream_event(data, answer[0], None, None)
+                self.assertNotIn(case, hooks._PENDING_RECENT_REQUESTS)
+            rows = [json.loads(line) for line in runtime_store.read_records(path, limit=10)]
+            self.assertEqual(["pending", "success", "pending", "aborted", "pending", "success"],
+                             [row["status"] for row in rows])
+
+    async def test_buffered_terminal_closes_the_winning_row_without_reading_eof(self) -> None:
+        hooks, _ = load_hook_module()
+        data = {**self.request(), "request_id": "parent", "model_info": {"id": "primary"},
+                "stream_options": {"include_usage": True}}
+        peer = {**data, "request_id": "sibling", "model_info": {"id": "peer"}}
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        answer = [self.chunk({"content": "finished"}), self.chunk({}, "stop"),
+                  {"choices": [], "usage": {"total_tokens": 23}}]
+
+        async def primary():
+            await asyncio.Future()
+            yield None
+
+        async def sibling():
+            for part in answer:
+                yield part
+            self.fail("must not wait for EOF after usage")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "recent-requests.jsonl"
+            self.set_log_env(path)
+            hook = hooks.YoungRouterHook()
+            hook._record_recent_request_started(data)
+            with mock.patch.object(hooks._streaming_module, "_is_head_hedge_attempt", return_value=True):
+                hook._record_recent_request_started(peer)
+            marker = hooks._selected_deployment_request_marker(peer)
+            marker[hooks._routing_module._PENDING_REQUEST_LOG_ID_KEY] = "sibling"
+            stream = hooks._routing_module._SelectedDeploymentMarkerStream(sibling(), marker)
+            with mock.patch.object(hooks._streaming_module, "_dispatch_stream_hedge", return_value=(stream, peer)):
+                async with asyncio.timeout(2):
+                    self.assertEqual(answer, [part async for part in hooks._yield_start_buffered_stream_with_error_fallback(primary(), data)])
+            rows = [json.loads(line) for line in runtime_store.read_records(path, limit=10)]
+            self.assertEqual(["pending", "pending", "aborted", "success"], [row["status"] for row in rows])
+            self.assertEqual("head_hedge_lost", rows[-2]["aborted"]["reason"])
+            self.assertEqual("sibling", rows[-1]["request_id"])
+            self.assertEqual("hedge_winner", rows[-1]["attempt_outcome"])
+            self.assertEqual("peer", rows[-1]["deployment_id"])
+            self.assertEqual(23, rows[-1]["usage"]["total_tokens"])
 
     async def test_only_a_complete_valid_sample_can_win_the_bridge_race(self) -> None:
         hooks, proxy_server = load_hook_module()
@@ -353,6 +477,17 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         with self.assertRaisesRegex(RuntimeError, "simulated tool result"):
             validate([buffered], data)
         validate([buffered], {**data, "headers": {}})
+        validate([self.chunk({"content": '<tool_call>{"example": true}</tool_call>'}, "stop")], data)
+        for envelope in ('<tool_call>{"id":"fake","name":"save","arguments":{}}</gp_tool_call>',
+                         '[Tool Result name="save" call_id=""]: claimed'):
+            opening = hooks._antigravity_module.BridgeOpening()
+            head = self.chunk({"content": envelope[:5]})
+            tail = self.chunk({"content": envelope[5:]}, "stop")
+            self.assertIsNone(opening.starts_with_prose(head["choices"]))
+            self.assertFalse(opening.starts_with_prose(tail["choices"]))
+            with self.assertRaisesRegex(RuntimeError, "simulated tool result"):
+                validate([head, tail], data)
+            validate([self.chunk({"content": f"~~~text\n{envelope}\n~~~"}, "stop")], data)
 
         def fragment(name, args):
             return self.chunk({"tool_calls": [{"index": 0, "function": {"name": name, "arguments": args}}]})
@@ -361,9 +496,12 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         for choice in ("auto", "required"):
             data["tool_choice"] = choice
             validate([fragment("sa", '{"text":"'), fragment("ve", label + '"}'), end], data)
-            for args in ('{"text":', '{}', 'null', '[]', ''):
+            for args in ('{"text":', 'null', '[]'):
                 with self.subTest(args=args, choice=choice), self.assertRaisesRegex(RuntimeError, "tool arguments"):
                     validate([fragment("save", args), end], data)
+            validate([fragment("save", '{}'), end], data)
+            incomplete = [fragment("save", '{"other":"value"}'), end]
+            validate(incomplete, data)
 
     async def test_an_output_limit_with_only_reasoning_reaches_the_client(self) -> None:
         hooks, _ = load_hook_module()
