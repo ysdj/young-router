@@ -3515,6 +3515,10 @@ class CoreStore:
         for name in requested:
             if name not in self._domains:
                 raise DomainNotFound(name)
+        # The shell polls this plan after reload. Recovery need not advance
+        # the revision or emit another snapshot. Probe outside the state lock.
+        if self._service.get("state") in {"starting", "unhealthy"}:
+            self._service_row_is_live()
         self._refresh_external_disk_state(requested)
         risks: dict[str, list[str]] = {}
         if "claude" in requested:

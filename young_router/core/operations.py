@@ -2178,7 +2178,9 @@ class CoreServiceController:
             deadline = time.monotonic() + _RELOAD_READY_WAIT_SECONDS
             while time.monotonic() < deadline:
                 if self._health():
-                    break
+                    # Keep the fresh post-roll probe while projecting ownership
+                    # and port; a second request races the next worker swap.
+                    return self.status(force=True)
                 if not self._process_alive(pid):
                     break
                 time.sleep(0.1)

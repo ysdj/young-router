@@ -267,6 +267,24 @@ class BrowserEditCostTests(_CorePageFixture):
         route = next(row for row in document["model_list"] if row["model_name"] == "public-0-2")
         self.assertEqual("openai/responses", route["model_info"]["upstream_url_surface"])
 
+    def test_general_recovers_after_protocol_reload_without_another_edit(self) -> None:
+        self._start_core(_provider_document())
+        marker = self.config_path.with_name("reloading")
+        recovered = marker.with_name("recovered")
+
+        def status(operation):
+            if operation == "reload":
+                marker.touch()
+            return {"state": "unhealthy"} if marker.exists() else {"state": "running", "port": 4401}
+
+        self.core._service_handlers.update(status=status, reload=status)
+        endpoint = self.server.endpoint
+        completed = run_browser_driver(
+            DRIVER, f"http://{endpoint.address}:{endpoint.port}/ui/", "--json",
+            "--protocol-selection", "success", "--service-recovery", str(marker), str(recovered), timeout=45,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+
     def test_protocol_picker_keeps_the_chosen_value_after_apply(self) -> None:
         self._start_core(_provider_document())
         endpoint = self.server.endpoint

@@ -131,6 +131,27 @@ class CommitPlanTests(unittest.TestCase):
         self.assertEqual(self.core.revision, plan["revision"])
         self.assertEqual(self.core.snapshot()["revision"], plan["revision"])
 
+    def test_the_plan_refreshes_a_stale_unhealthy_service_row(self) -> None:
+        self.core._service["state"] = "unhealthy"
+        calls: list[str] = []
+
+        def status(operation: str) -> dict[str, str]:
+            calls.append(operation)
+            return {"state": "running"}
+
+        self.core._service_handlers["status"] = status
+        plan = self.core.commit_plan(["providers_models"])
+        self.assertEqual(["status"], calls)
+        self.assertEqual("running", plan["service"]["state"])
+
+    def test_a_healthy_service_plan_does_not_add_a_status_round_trip(self) -> None:
+        calls: list[str] = []
+        self.core._service["state"] = "running"
+        self.core._service_handlers["status"] = lambda operation: calls.append(operation) or {"state": "running"}
+        plan = self.core.commit_plan(["providers_models"])
+        self.assertEqual("running", plan["service"]["state"])
+        self.assertEqual([], calls)
+
     def test_provider_toggle_is_published_after_an_unrelated_read(self) -> None:
         self.core.register_domain(MemoryDomain("codex", {}))
         events = []

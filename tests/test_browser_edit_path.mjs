@@ -43,6 +43,7 @@ const groupSelection = process.argv.includes("--group-selection");
 const traceSelectionIndex = process.argv.indexOf("--trace-selection");
 const protocolSelectionIndex = process.argv.indexOf("--protocol-selection");
 const protocolSelection = protocolSelectionIndex >= 0 ? process.argv[protocolSelectionIndex + 1] : undefined;
+const serviceRecoveryIndex = process.argv.indexOf("--service-recovery");
 // Optional link shaping, so a local run states the same defect a published page
 // shows: `--latency 250 --downstream 125000` is the round trip and the bandwidth
 // measured between a home connection and a gateway in another country.
@@ -302,8 +303,8 @@ async function clickAt(cdp, x, y) {
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
 }
 
-async function waitForValue(cdp, expression) {
-  for (let attempt = 0; attempt < 125; attempt += 1) {
+async function waitForValue(cdp, expression, attempts = 125) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
     const value = await evaluate(cdp, expression);
     if (value) return value;
     await sleep(40);
@@ -600,6 +601,13 @@ async function checkProtocolSelection(cdp, failApply) {
     await waitForValue(cdp, 'document.body.innerText.includes("Saved")');
   }
   return { whileDispatchPending, whileApplyPending, final: await evaluate(cdp, `document.querySelector(${JSON.stringify(picker)})?.value`) };
+}
+
+async function checkServiceRecovery(cdp) {
+  await clickControl(cdp, '[aria-label="General"]');
+  await waitForValue(cdp, 'document.body.innerText.includes("Unhealthy") && document.body.innerText.includes("Restart service")', 250);
+  renameSync(process.argv[serviceRecoveryIndex + 1], process.argv[serviceRecoveryIndex + 2]);
+  await waitForValue(cdp, 'document.body.innerText.includes("Running (port 4401)") && !document.body.innerText.includes("Restart service")', 250);
 }
 
 /**
@@ -951,6 +959,7 @@ async function main() {
     if (protocolSelection) {
       cdp = await openTarget(port, pageUrl);
       result.measured = await checkProtocolSelection(cdp, protocolSelection === "failure" ? "apply" : protocolSelection === "dispatch-failure" ? "dispatch" : false);
+      if (serviceRecoveryIndex >= 0) await checkServiceRecovery(cdp);
       result.ok = true;
       return;
     }

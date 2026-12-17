@@ -46,6 +46,24 @@ class CoreServiceControllerEdgeTests(unittest.TestCase):
 
         self.assertEqual([None], seen)
 
+    def test_reload_projects_the_successful_probe_without_repeating_it(self) -> None:
+        controller = CoreServiceController("/tmp/unused-runtime")
+        opener = mock.MagicMock()
+        opener.open.return_value.__enter__.return_value.status = 200
+
+        with mock.patch.object(controller, "_pid", return_value=4811), mock.patch.object(
+            controller, "_effective_port", return_value=12390
+        ), mock.patch.object(controller, "_rolling_restart", return_value=True), mock.patch.object(
+            controller, "stage_runtime_config", return_value={"requires_restart": False}
+        ), mock.patch("urllib.request.build_opener", return_value=opener), mock.patch.object(
+            controller, "reset_transient_routing_state"
+        ):
+            result = controller.reload()
+
+        self.assertEqual("running", result["state"])
+        self.assertEqual(12390, result["port"])
+        opener.open.assert_called_once()
+
     def test_stopped_status_reuses_the_resolved_configured_port(self) -> None:
         controller = CoreServiceController("/tmp/unused-runtime")
         with mock.patch.object(controller, "_pid", return_value=None), mock.patch.object(
