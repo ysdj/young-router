@@ -5974,6 +5974,32 @@ class HookRouteRecoveryTests(HookTestCase):
             hooks._trace_exception(exc)["reason"], "upstream-body-read-failed"
         )
 
+    def test_a_response_body_decoding_failure_parks_the_route(self) -> None:
+        """A bad encoded body is an upstream read failure eligible for failover.
+
+        HTTPX reports this as ``DecodingError`` with the user-visible message
+        ``error decoding response body``.  It is raised after headers arrive,
+        so treating it as a request error ends the Codex turn without trying a
+        sibling deployment.
+        """
+
+        hooks, _proxy_server = load_hook_module()
+
+        import httpx
+
+        exc = httpx.DecodingError("error decoding response body")
+        exc.failed_deployment_id = "c52c205f"
+        exc.failed_deployment_order = 0
+
+        self.assertTrue(hooks._is_upstream_body_read_failure(exc))
+        self.assertEqual(
+            hooks._recovery_policy_for_exception(exc),
+            hooks._RECOVERY_POLICY_COOLDOWN,
+        )
+        self.assertEqual(
+            hooks._trace_exception(exc)["reason"], "upstream-body-read-failed"
+        )
+
     def test_an_unrelated_earlier_error_does_not_make_a_stop_look_truncated(self) -> None:
         """``__context__`` is whatever was in flight, never this failure's cause.
 

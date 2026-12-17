@@ -1542,6 +1542,10 @@ _UPSTREAM_TRUNCATED_STREAM_MARKERS = (
 # cuts every long answer would hold the client's stream open forever.  It is a
 # transport fault of that route, which is what a cooldown parks.
 _UPSTREAM_BODY_READ_FAILURE_CLASS_NAMES = {
+    # httpx raises this while decoding a response's content-encoding.  It
+    # means the upstream response arrived but its body could not be decoded,
+    # which follows the same route-failure path as a failed body read.
+    "decodingerror",
     "readerror",
     "remoteprotocolerror",
     "incompletereaderror",
