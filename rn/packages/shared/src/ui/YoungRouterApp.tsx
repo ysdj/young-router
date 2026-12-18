@@ -129,6 +129,7 @@ type ProviderWorkspaceDraftProjection = {
   setModelUpstreamDraft: (providerID: string, modelID: string, value: string) => void;
   setModelOrderDraft: (providerID: string, modelID: string, value: string) => void;
   setProviderKeyNameDraft: (providerID: string, keyID: string, value: string) => void;
+  chooseFetchKey: (id: string) => void;
 };
 type ServiceOperation = "start" | "stop" | "restart" | "reload" | "health";
 // Every domain an Apply can write, asked of Core's plan read.
@@ -7622,11 +7623,19 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
   const [modelNameDrafts, setModelNameDrafts] = useState<Record<string, string>>({});
   const [modelUpstreamDrafts, setModelUpstreamDrafts] = useState<Record<string, string>>({});
   const [modelOrderDrafts, setModelOrderDrafts] = useState<Record<string, string>>({});
+  const [providerKeyNameDrafts, setProviderKeyNameDrafts] = useState<Record<string, string>>({});
   const setProviderNameDraft = useCallback((providerID: string, value: string): void => {
     setProviderNameDrafts((current) => current[providerID] === value ? current : { ...current, [providerID]: value });
   }, []);
   const setProviderBaseUrlDraft = useCallback((providerID: string, value: string): void => {
     setProviderBaseUrlDrafts((current) => current[providerID] === value ? current : { ...current, [providerID]: value });
+  }, []);
+  const providerKeyDisplayName = useCallback((providerID: string, keyID: string, fallback: string): string => {
+    return providerKeyNameDrafts[providerModelDraftKey(providerID, keyID)] ?? fallback;
+  }, [providerKeyNameDrafts]);
+  const setProviderKeyNameDraft = useCallback((providerID: string, keyID: string, value: string): void => {
+    const key = providerModelDraftKey(providerID, keyID);
+    setProviderKeyNameDrafts((current) => current[key] === value ? current : { ...current, [key]: value });
   }, []);
   const setModelNameDraft = useCallback((providerID: string, modelID: string, value: string): void => {
     const key = providerModelDraftKey(providerID, modelID);
@@ -7889,9 +7898,9 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
   const fetchKeyOptions = useMemo(
     () => fetchKeyChoices.map((choice) => ({
       value: choice.id,
-      label: providerKeyChoiceLabel({ ...choice, name: choice.name }, translate),
+      label: providerKeyChoiceLabel({ ...choice, name: providerKeyDisplayName(providerId, choice.id, choice.name) }, translate),
     })),
-    [fetchKeyChoices, translate],
+    [fetchKeyChoices, providerId, providerKeyDisplayName, translate],
   );
   // A provider with no usable credential has nothing to fetch and no roster to
   // show.  A keyless relay station still has an account, but an account is not
@@ -7957,12 +7966,12 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
     trackFetchIdentity(fetchIdentity);
     if (overrideKey === undefined) setFetchKeyOverride(undefined);
   }, [fetchIdentity, overrideKey, trackFetchIdentity]);
-  const chooseFetchKey = (id: string): void => {
+  const chooseFetchKey = useCallback((id: string): void => {
     const choice = fetchKeyChoices.find((entry) => entry.id === id);
     if (!choice) return;
     trackFetchIdentity(`${providerId}\x1f${choice.credentialKey ?? choice.id}`);
     setFetchKeyOverride({ providerId, modelId: selectedModel, id });
-  };
+  }, [fetchKeyChoices, providerId, selectedModel, trackFetchIdentity]);
   const workspaceService = provider ? providerService(provider) : undefined;
   const workspaceCatalogProviderID = serviceCatalogProviderID(workspaceService, provider);
   // The 倍率 column reads the catalog through `peekServiceRate`, which is a
@@ -8458,24 +8467,14 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
   };
   const addModel = (): void => {
     if (!provider) return;
-    // A new model starts **enabled**: the user asked for rows to be live
-    // without a second press, and the placeholder name (carried as its own
-    // upstream route) keeps the document valid while the user fills it in —
-    // pressing ＋ never raises a validation failure.  The pane marks the row
-    // (`modelNeedsAttention`) and its inspector states what is left, so a
-    // placeholder name is never mistaken for a finished route.
+    // A model can be drafted before its key is ready.
     const base = translate("providers.newModel");
     const name = uniquePlaceholderName(models.map((item) => stringValue(item.model_name ?? item.name)), base);
     // The row inherits the key the user is working in — the selected model's
-    // key, else the key the pane's own key picker points at, else the
-    // provider's first key — so ＋ files it in a real key group instead of one
-    // the app invents.  The picker is how a key that owns no model yet is
-    // addressed, so ＋ beside a key the user just chose in it must land on that
-    // key rather than on whichever key happens to be first.  A provider with no
-    // key yet gets the keyless draft row, and its inspector asks for the key.
-    const inheritedKey = modelProviderKeyState(model, provider)
-      ?? providerKeyStates(provider).find((key) => key.id === selectedFetchKey)
-      ?? providerKeyStates(provider)[0];
+    const keys = providerKeyStates(provider);
+    const inheritedKey = keys.find((key) => key.id === selectedFetchKey)
+      ?? modelProviderKeyState(model, provider)
+      ?? keys[0];
     // An account is a credential too, and an account-backed row's ＋ lands on
     // the account the row's own routes answer with — the one the list is
     // showing, else the first it owns — so the new row is filed in a group the
@@ -8484,10 +8483,11 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
       ? ""
       : modelCredential(model, provider, providerCredentials(provider, translate))?.accountRef
         ?? stringValue(asRecords(provider.accounts)[0]?.ref);
+    const enabled = inheritedKey ? inheritedKey.configured || inheritedKey.source.kind === "relay" : providerHoldsNoKey || Boolean(inheritedAccount);
     runMutationOnce(`model.add:${providerId}`, async () => {
       const selection = { providerId, name };
       setPendingModelSelection(selection);
-      if (!await dispatch("model.add", { provider_id: providerId, model: { name, upstream_model: name, enabled: true, order: 0, ...(inheritedKey ? { api_key_name: inheritedKey.name, provider_key_id: inheritedKey.id } : {}), ...(inheritedAccount ? { account_ref: inheritedAccount } : {}) } })) {
+      if (!await dispatch("model.add", { provider_id: providerId, model: { name, upstream_model: name, enabled, order: 0, ...(inheritedKey ? { api_key_name: inheritedKey.name, provider_key_id: inheritedKey.id } : {}), ...(inheritedAccount ? { account_ref: inheritedAccount } : {}) } })) {
         setPendingModelSelection((current) => current === selection ? undefined : current);
       }
     });
@@ -8570,6 +8570,8 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
       const model = modelByKey.get(key);
       return model !== undefined && String(modelEffectiveOrder(model)) !== value;
     }));
+    const keyNames = new Map(providers.flatMap((entry) => providerKeyStates(entry).map((key) => [providerModelDraftKey(editorIdentifier(entry), key.id), key.name] as const)));
+    setProviderKeyNameDrafts((current) => pruneStringDrafts(current, (key, value) => keyNames.has(key) && keyNames.get(key) !== value.trim()));
   }, [modelNameDrafts, modelOrderDrafts, modelUpstreamDrafts, providerBaseUrlDrafts, providerNameDrafts, providers, translate]);
   const routes = useMemo(() => providers.flatMap((entry, providerIndex) => asRecords(entry.models).map(modelRecord).flatMap((entryModel, modelIndex) => {
     const publicModel = modelDisplayName(editorIdentifier(entry), entryModel).trim();
@@ -9018,14 +9020,15 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
     providerBaseURL,
     modelUpstreamDisplay,
     modelOrderText,
-    providerKeyDisplayName: (providerID, keyID, fallback) => fallback,
+    providerKeyDisplayName,
     setProviderNameDraft,
     setProviderBaseUrlDraft,
     setModelNameDraft,
     setModelUpstreamDraft,
     setModelOrderDraft,
-    setProviderKeyNameDraft: () => undefined,
-  }), [modelDisplayName, modelOrderText, modelUpstreamDisplay, providerBaseURL, providerDisplayName, providers, setModelNameDraft, setModelOrderDraft, setModelUpstreamDraft, setProviderBaseUrlDraft, setProviderNameDraft]);
+    setProviderKeyNameDraft,
+    chooseFetchKey,
+  }), [chooseFetchKey, modelDisplayName, modelOrderText, modelUpstreamDisplay, providerBaseURL, providerDisplayName, providerKeyDisplayName, providers, setModelNameDraft, setModelOrderDraft, setModelUpstreamDraft, setProviderBaseUrlDraft, setProviderKeyNameDraft, setProviderNameDraft]);
   // A document Core could not parse draws no rows at all, and an empty table
   // is not the same fact as an empty installation: the pane used to show
   // 添加第一个供应商 over a broken config.yaml, so a person whose document one
@@ -9082,7 +9085,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
           <View style={[styles.providerMiddlePane, compactWeb && styles.providerMiddlePaneCompact]} onLayout={({ nativeEvent }) => setModelTableWidth(nativeEvent.layout.width)}>
             <TablePane style={[styles.modelListPane]} title={translate("providers.models")} actions={<>{provider ? <IconButton label="+" title={translate("providers.newModel")} disabled={busy} onPress={addModel} /> : null}{model ? <IconButton label="⧉" title={translate("common.copy")} disabled={busy} onPress={duplicateModel} /> : null}{model ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteModel} /> : null}</>}>
               <View style={styles.nativeModelTable}><NativeTable columns={modelTableColumns(modelTableWidth, translate)} rows={modelRows} secondaryRowKeys={offModelKeys} alertRowKeys={alertModelKeys} selectedKey={selectedModelRowKey} compact firstColumnHorizontalPadding={0} preserveColumnWidths onSelectionChange={selectModelRow} style={styles.modelTable} /></View>
-              {provider && providerHasModelCredential ? <View style={styles.tableBottomRow}>{fetchKeyChoices.length > 0 ? <NativePicker labels={fetchKeyOptions.length > 0 ? fetchKeyOptions.map((option) => option.label) : [translate("common.default")]} selectedValue={fetchKeyOptions.find((option) => option.value === selectedFetchKey)?.label ?? translate("common.default")} disabled={busy} accessibilityLabel={translate("providers.providerKey")} onChange={({ nativeEvent }) => { const option = fetchKeyOptions[nativeEvent.index]; if (option) chooseFetchKey(option.value); }} style={styles.fetchKeyPicker} /> : null}<ActionButton title={translate("providers.fetch")} busy={fetchModelsBusy} disabled={(busy && !fetchModelsBusy) || (fetchKeyChoices.length > 0 && !selectedFetchKey)} onPress={() => { void fetchModels(); }} /></View> : null}
+              {provider && providerHasModelCredential ? <View style={styles.tableBottomRow}>{fetchKeyChoices.length > 0 ? <NativePicker labels={fetchKeyOptions.length > 0 ? fetchKeyOptions.map((option) => option.label) : [translate("common.default")]} selectedValue={fetchKeyOptions.find((option) => option.value === selectedFetchKey)?.label ?? translate("common.default")} disabled={busy} accessibilityLabel={translate("providers.providerKey")} onChange={({ nativeEvent }) => { const option = fetchKeyOptions[nativeEvent.index]; if (option) chooseFetchKey(option.value); }} style={styles.fetchKeyPicker} /> : null}<ActionButton title={translate("providers.fetch")} busy={fetchModelsBusy} disabled={(busy && !fetchModelsBusy) || (fetchChoice?.kind === "independent" && !fetchChoice.state?.configured) || (fetchKeyChoices.length > 0 && !selectedFetchKey)} onPress={() => { void fetchModels(); }} /></View> : null}
             </TablePane>
           </View>
         </View>
@@ -9201,9 +9204,10 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
     for (const key of customKeys) {
       // Custom keys indent under their group header the same way relay keys
       // indent under their account row.
+      const keyName = drafts?.providerKeyDisplayName(providerId, key.id, key.name) ?? key.name;
       rows.push({ key: `custom:${key.id}`, cells: (credentials ?? []).length > 0 && variant !== "inline"
-        ? [key.name, translate("providers.authenticationKey")]
-        : [showHeaders ? `\t${key.name}` : key.name] });
+        ? [keyName, translate("providers.authenticationKey")]
+        : [showHeaders ? `\t${keyName}` : keyName] });
     }
     // Relay keys nest under their account the way routes nest under a
     // public model: spanning account rows, indented key rows beneath.
@@ -9234,7 +9238,7 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
       }
     }
     return rows;
-  }, [credentials, customKeys, loginCredentials, orphanSlots, providedNameDrafts, providedRows, stationAccounts, translate, variant]);
+  }, [credentials, customKeys, drafts, providerId, loginCredentials, orphanSlots, providedNameDrafts, providedRows, stationAccounts, translate, variant]);
   const rowKeys = useMemo(() => tableRows.filter((row) => !row.spanning).map((row) => row.key), [tableRows]);
   const addedKey = pendingCustomKeyName === undefined ? undefined : customKeys.find((key) => key.name === pendingCustomKeyName);
   const selectedKey = useRowSelection(rowKeys, keySelection, setSelectedKey, {
@@ -9242,10 +9246,13 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
     target: addedKey ? `custom:${addedKey.id}` : undefined,
   }) ?? "";
   React.useLayoutEffect(() => {
-    if (addedKey) setPendingCustomKeyName(undefined);
-  }, [addedKey]);
+    if (!addedKey) return;
+    drafts?.chooseFetchKey(addedKey.id);
+    setPendingCustomKeyName(undefined);
+  }, [addedKey, drafts]);
   const selectedCredential = loginCredentials.find((credential) => `account:${credential.ref}` === selectedKey);
   const selectedCustom = customKeys.find((key) => `custom:${key.id}` === selectedKey);
+  const secretTarget = selectedCustom ? `${providerId}\u001fid\u001f${selectedCustom.id}` : undefined;
   const selectedProvided = providedRows.find((row) => `provided:${row.key}` === selectedKey);
   const selectedOrphan = orphanSlots.find((slot) => `orphan:${slot.id}` === selectedKey);
   const selectedGroup = selectedProvided || selectedOrphan ? "provided" : "custom";
@@ -9386,6 +9393,7 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
         if (!rowKeys.includes(key)) return;
         setPendingCustomKeyName(undefined);
         setSelectedKey(key);
+        if (key.startsWith("custom:")) drafts?.chooseFetchKey(key.slice("custom:".length));
       }}
       style={variant === "inline" ? styles.keysTableInline : styles.keysTable}
     />;
@@ -9423,19 +9431,21 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
           // wait never greys it.  A rename stages through the dispatch queue.
           disabled={formBusy}
           onDraftChange={(value) => drafts?.setProviderKeyNameDraft(providerId, selectedCustom.id, value)}
-          onCommit={(name) => {
+          validate={(value) => !value.trim() ? translate("providers.keyNameRequired") : customKeys.some((key) => key.id !== selectedCustom.id && key.name === value.trim()) ? translate("providers.keyNameDuplicate") : undefined}
+          onCommit={(value) => {
+            const name = value.trim();
             if (!name || name === selectedCustom.name) return;
             return dispatch("provider.key_patch", { provider_id: providerId, old_name: selectedCustom.name, name });
           }}
         />)}
         {keysEditorField("key-value", translate("providers.keyValue"), <View style={styles.keysEditorValueRow}>
-          <View style={styles.keysEditorValueField}><NativeSecretField labelVisible={false} plainText autoCommit label={translate("providers.keyValue")} hint={booleanValue(selectedCustom.configured) ? translate("providers.apiKeySavedHint") : translate("providers.apiKeyInput")} busy={formBusy} domain="providers_models" field="api_key" target={`${providerId}\u001f${selectedCustom.name}`} onSecretState={onSecretState} /></View>
+          <View style={styles.keysEditorValueField}><NativeSecretField labelVisible={false} plainText autoCommit label={translate("providers.keyValue")} hint={booleanValue(selectedCustom.configured) ? translate("providers.apiKeySavedHint") : translate("providers.apiKeyInput")} busy={formBusy} domain="providers_models" field="api_key" target={secretTarget} onSecretState={onSecretState} /></View>
           <NativeButton title="" symbol="copy" compact disabled={controlsBusy || !booleanValue(selectedCustom.configured)} accessibilityLabel={translate("relay.apiKeyCopy")} onPress={() => {
             void (async () => {
               try {
                 // A copy that worked says nothing: only a failure is worth a
                 // word, and even that leaves every button where it was.
-                const copied = await native.copySecret({ domain: "providers_models", field: "api_key", target: `${providerId}\u001f${selectedCustom.name}` });
+                const copied = await native.copySecret({ domain: "providers_models", field: "api_key", target: secretTarget! });
                 if (!copied) onStatus?.(translate("relay.operationFailed"));
               } catch {
                 onStatus?.(translate("relay.operationFailed"));
@@ -9443,6 +9453,7 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
             })();
           }} style={styles.panelActionButton} />
         </View>)}
+        {!selectedCustom.configured ? <Text style={styles.keysHint}>{translate("providers.apiKeyPendingHint")}</Text> : null}
       </> : selectedProvided ? <>
         {/* Relay keys match the custom key editor: name + value only. */}
         {keysEditorField("key-name", translate("providers.keyName"), <>
@@ -10063,7 +10074,7 @@ function ModelInspector({ providers, providerLabels, provider, providerId, model
         <Text numberOfLines={1} style={styles.providerAuthStatusValue}>{routeRate}</Text>
       </View> : null}
       <PickerField label={translate("providers.provider")} labelWidth={MODEL_INSPECTOR_LABEL_WIDTH} allowShrink value={providerLabel} values={providerLabels} disabled={busy || providers.length <= 1} onSelect={(label) => { const next = providers[providerLabels.indexOf(label)]; if (next) onProviderChange(editorIdentifier(next)); }} />
-      {isDraftModel(model, translate) ? <Text style={styles.fieldHint}>{translate(selectedProviderKey || routeCredential ? "providers.draftModelHint" : "providers.draftModelKeylessHint")}</Text> : null}
+      {selectedProviderKey && !selectedProviderKey.configured && !usesRelayKey ? <Text style={styles.fieldHint}>{translate("providers.modelPendingKey")}</Text> : isDraftModel(model, translate) && !booleanValue(model.model_enabled, true) ? <Text style={styles.fieldHint}>{translate("providers.modelPending")}</Text> : isDraftModel(model, translate) ? <Text style={styles.fieldHint}>{translate(selectedProviderKey || routeCredential ? "providers.draftModelHint" : "providers.draftModelKeylessHint")}</Text> : null}
       {/* An account-backed route states the one credential it answers with,
           and every credential the row holds is offered — an account by its
           account, a key by its name — so a model is filed under the account or

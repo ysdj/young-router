@@ -572,11 +572,6 @@ class ProvidersModelsDomain:
         # linked route, and the pane must point at it instead of only stating
         # that the change is not in effect.
         self._binding_issues: list[dict[str, str]] = []
-        # An empty slot that was already present when the user adds a model is
-        # unrelated to that model's write. Keep the action context long enough
-        # for the debounced Apply validator to distinguish that case from a
-        # newly added key, which still needs the secure editor.
-        self._model_edit_existing_key_ids: set[str] = set()
         # The last validation answer and the draft digest it was computed for.
         # A domain read validates the same draft several times per commit (the
         # store's pre-Apply pass and the adapter's own), and each pass serializes
@@ -1698,6 +1693,7 @@ class ProvidersModelsDomain:
         """
 
         has_last_operation = hasattr(self, "_last_operation")
+        provider_bindings, model_bindings = self._editor_id_bindings()
         return {
             "raw": copy.deepcopy(self._raw),
             "draft": copy.deepcopy(self._draft),
@@ -1706,11 +1702,9 @@ class ProvidersModelsDomain:
             "binding_issues": copy.deepcopy(self._binding_issues),
             "disk_revision": copy.deepcopy(self._disk_revision),
             "exists": self._exists,
-            "provider_editor_ids": copy.deepcopy(self._provider_editor_ids),
-            "model_editor_ids": copy.deepcopy(self._model_editor_ids),
             "provider_editor_keys": copy.deepcopy(self._provider_editor_keys),
             "model_editor_keys": copy.deepcopy(self._model_editor_keys),
-            "model_edit_existing_key_ids": copy.deepcopy(self._model_edit_existing_key_ids),
+            "editor_id_bindings": (provider_bindings, model_bindings),
             "revision": self.revision,
             "has_last_operation": has_last_operation,
             "last_operation": copy.deepcopy(getattr(self, "_last_operation", None)),
@@ -1728,11 +1722,10 @@ class ProvidersModelsDomain:
         self._binding_issues = copy.deepcopy(checkpoint["binding_issues"])
         self._disk_revision = copy.deepcopy(checkpoint["disk_revision"])
         self._exists = bool(checkpoint["exists"])
-        self._provider_editor_ids = copy.deepcopy(checkpoint["provider_editor_ids"])
-        self._model_editor_ids = copy.deepcopy(checkpoint["model_editor_ids"])
-        self._provider_editor_keys = copy.deepcopy(checkpoint.get("provider_editor_keys", {}))
-        self._model_editor_keys = copy.deepcopy(checkpoint.get("model_editor_keys", {}))
-        self._model_edit_existing_key_ids = copy.deepcopy(checkpoint.get("model_edit_existing_key_ids", set()))
+        self._provider_editor_keys = checkpoint["provider_editor_keys"].copy()
+        self._model_editor_keys = checkpoint["model_editor_keys"].copy()
+        provider_bindings, model_bindings = checkpoint["editor_id_bindings"]
+        self._restore_editor_id_bindings(provider_bindings, model_bindings)
         self.revision = int(checkpoint["revision"])
         if checkpoint.get("has_last_operation"):
             self._last_operation = copy.deepcopy(checkpoint.get("last_operation"))
@@ -7726,8 +7719,14 @@ class ProvidersModelsDomain:
         providers[provider_index] = provider
 
     def _secret_target(self, target: str) -> tuple[int, str | None]:
-        if target.count(self._API_KEY_TARGET_SEPARATOR) > 1:
-            raise DomainError("The requested secret field is unavailable")
+        # Two separators distinguish a stable slot ID from any legal key name.
+        if target.count(self._API_KEY_TARGET_SEPARATOR) == 2:
+            provider_id, marker, slot_id = target.split(self._API_KEY_TARGET_SEPARATOR)
+            if marker != "id" or not provider_id or not slot_id:
+                raise DomainError("The requested secret field is unavailable")
+            index = self._provider_index({"provider_id": provider_id})
+            keys = self._provider_api_keys(self._draft["providers"][index])
+            return index, keys[self._provider_key_index(keys, slot_id)]["name"]
         if self._API_KEY_TARGET_SEPARATOR not in target:
             return self._provider_index({"provider_id": target}), None
         provider_id, key_name = target.split(self._API_KEY_TARGET_SEPARATOR, 1)
@@ -7744,8 +7743,6 @@ class ProvidersModelsDomain:
         typo cannot silently file a credential under a name nothing adopts.
         """
 
-        if target.count(self._API_KEY_TARGET_SEPARATOR) > 1:
-            raise DomainError("The requested secret field is unavailable")
         provider_id, separator, key_name = target.partition(self._API_KEY_TARGET_SEPARATOR)
         if not provider_id.startswith(self._WIZARD_KEY_TARGET_PREFIX):
             return None
@@ -8485,6 +8482,12 @@ class ProvidersModelsDomain:
             self._set_provider_auth(provider, auth)
             current_name = str(provider.get("name", "")).strip()
             if current_name != previous_name:
+                provider_id = self._editor_id(providers[index])
+                if previous_name:
+                    self._provider_editor_keys.pop(previous_name, None)
+                if current_name:
+                    self._provider_editor_keys[current_name] = provider_id
+                self._provider_editor_ids[id(provider)] = provider_id
                 if previous_name in self._probe_overlay:
                     self._probe_overlay[current_name] = self._probe_overlay.pop(previous_name)
             if "api_base" in changes:
@@ -10954,11 +10957,6 @@ class ProvidersModelsDomain:
             if providers[provider_index] is not original:
                 raise DomainError("The provider changed while reading its published rates")
         provider = self._copy_provider_for_edit(providers[provider_index])
-        existing_key_ids = {
-            str(item.get("id", "")).strip()
-            for item in self._provider_api_keys(provider)
-            if str(item.get("id", "")).strip()
-        }
         models = provider.get("models")
         if not isinstance(models, list):
             models = []
@@ -11055,7 +11053,6 @@ class ProvidersModelsDomain:
             providers[provider_index] = provider
             return
         if action in {"model_add", "add_model", "model_add_many", "add_models"}:
-            self._model_edit_existing_key_ids = existing_key_ids
             values: list[object]
             if action in {"model_add_many", "add_models"}:
                 supplied = data.get("models")
@@ -11684,7 +11681,6 @@ class ProvidersModelsDomain:
             self._render_snapshot = None
             self._restore_editor_id_bindings(provider_bindings, model_bindings)
             self._probe_overlay.clear()
-            self._model_edit_existing_key_ids.clear()
             # A discarded draft takes the wizard keys staged for it: nothing
             # is reserved for a provider that will never be created.
             self._pending_provider_keys.clear()
@@ -11974,40 +11970,17 @@ class ProvidersModelsDomain:
                     return {"valid": False, "errors": ["Provider API keys are invalid"]}
                 models = provider.get("models", [])
                 required_key_ids: set[str] = set()
-                # Which keys a route names *itself*.  ``_key_for_model`` answers
-                # with the provider's first key for a route that names none, and
-                # that default must not be read as a route depending on a slot the
-                # user has only just created: it made a brand-new key "referenced",
-                # which exempted its still-empty value from the check below, and
-                # the document writer — which drops a valueless slot — then deleted
-                # the row on the next read.  That is the whole "＋ flashes and
-                # reverts" symptom.
-                named_key_ids: set[str] = set()
+                # Unbound routes do not start requiring a credential merely
+                # because the user pressed + to start editing their first key.
                 if isinstance(models, list):
                     for model in models:
-                        if not isinstance(model, Mapping):
+                        if not isinstance(model, Mapping) or not _model_is_live(provider, model):
                             continue
-                        states_a_key = bool(
-                            str(model.get("provider_key_id", "")).strip()
-                            or str(model.get("api_key_name", "")).strip()
-                        )
+                        if not (model.get("provider_key_id") or model.get("api_key_name")):
+                            continue
                         key = _key_for_model(keys, model)
-                        if key is None:
-                            continue
-                        key_id = str(key.get("id", "")).strip()
-                        if not key_id:
-                            continue
-                        if states_a_key:
-                            named_key_ids.add(key_id)
-                        if _model_is_live(provider, model):
-                            required_key_ids.add(key_id)
-                # One coded issue per nameless-value key instead of a single
-                # anonymous error: the pane can only point at the provider row
-                # it has to open when the location travels with the issue. A
-                # key used only by a disabled route is a saved choice; it does
-                # not need a credential until that route is enabled. Keep the
-                # existing requirement for a newly added independent slot so
-                # the secure key editor can finish before its slot is written.
+                        if key is not None:
+                            required_key_ids.add(key["id"])
                 for index, key in enumerate(keys):
                     key_id = str(key.get("id", "")).strip()
                     # Always skip relay keys - they get their values dynamically from the
@@ -12017,9 +11990,7 @@ class ProvidersModelsDomain:
                         and key["source"].get("kind") == "relay"
                     ):
                         continue
-                    if key_id in named_key_ids and key_id not in required_key_ids:
-                        continue
-                    if key_id in self._model_edit_existing_key_ids and key_id not in required_key_ids:
+                    if key_id not in required_key_ids:
                         continue
                     name = key.get("name")
                     if not isinstance(name, str) or not name.strip():
@@ -12295,7 +12266,6 @@ class ProvidersModelsDomain:
                 raise DomainError("Provider/model configuration changed on disk; reload and try again") from None
             raise _safe_problem(exc, "Provider/model configuration could not be saved") from None
         self._reload_document()
-        self._model_edit_existing_key_ids.clear()
         # The answer is deliberately ``applied`` alone.  ``CoreStore.apply``
         # projects every domain once, for the window's own read, after this
         # commit -- so returning this domain's projection here built it a second
@@ -12364,7 +12334,6 @@ class ProvidersModelsDomain:
         self._exists = bool(loaded["exists"])
         self._restore_editor_id_bindings(provider_bindings, model_bindings)
         self._probe_overlay.clear()
-        self._model_edit_existing_key_ids.clear()
         # A reload replaces the draft the relay-binding marks described, so they
         # go with it: they name the key or route a refused write pointed at, and
         # the document this reload just read has no such write behind it.

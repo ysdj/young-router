@@ -292,11 +292,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # inherits the key the user is working in, so it lands in a real key
         # group instead of one the app invents — and the pane marks it until
         # the placeholder is replaced (`modelNeedsAttention`).
-        self.assert_ui_has('const inheritedKey = modelProviderKeyState(model, provider)')
-        self.assert_ui_has('?? providerKeyStates(provider).find((key) => key.id === selectedFetchKey)')
+        self.assert_ui_has('const inheritedKey = keys.find((key) => key.id === selectedFetchKey)')
+        self.assert_ui_has('?? modelProviderKeyState(model, provider)')
         self.assert_ui_has('...(inheritedKey ? { api_key_name: inheritedKey.name, provider_key_id: inheritedKey.id } : {})')
         self.assert_ui_has('model: {')
-        self.assert_ui_has('enabled: true, order: 0,')
+        self.assert_ui_has('enabled, order: 0,')
         self.assert_ui_has('const name = uniquePlaceholderName(models.map((item) => stringValue(item.model_name ?? item.name)), base);')
         # A keyless draft is filed under the heading that states exactly that
         # and nothing else.  It used to be listed above every heading, which
@@ -2629,7 +2629,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('const name = uniquePlaceholderName(models.map((item) => stringValue(item.model_name ?? item.name)), base);')
         # ＋ creates the row enabled, so the user does not have to enable what
         # they just made; the placeholder name is what the pane marks.
-        self.assert_ui_has('model: { name, upstream_model: name, enabled: true, order: 0, ...(inheritedKey ?')
+        self.assert_ui_has('model: { name, upstream_model: name, enabled, order: 0, ...(inheritedKey ?')
         self.assertRegex(self.ui, r'models: picked\.map\(\(upstreamModel\) => \(\{[^;]+enabled: true,\s*order: 0,')
         self.assert_ui_has('value={String(displayedOrder)}')
         self.assert_ui_has('label={translate("providers.order")}')
@@ -6341,7 +6341,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             'if (choices.length > 0) return choices;',
             'const slot = providerKeyStates(provider).find((key) => key.managed && managedServiceForSlot(key.managed, providerAuthKind(provider)));',
             'return slot ? [{ id: slot.id, name: slot.name, kind: "independent" as const, state: slot }] : [];',
-            'label: providerKeyChoiceLabel({ ...choice, name: choice.name }, translate),',
+            'label: providerKeyChoiceLabel({ ...choice, name: providerKeyDisplayName(providerId, choice.id, choice.name) }, translate),',
             'const option = fetchKeyOptions[nativeEvent.index]; if (option) chooseFetchKey(option.value);',
             'const providerKeyOptions = [...keyStates.map((key) => ({',
             'value={selectedProviderKey?.id ?? ""} values={[{ value: "", label: translate("providers.undefinedKey") }, ...providerKeyOptions]} disabled={busy} onSelect={selectProviderKey}',
@@ -10372,7 +10372,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('dispatch("provider.add", { provider: { name, models: [], enabled: true } })', workspace)
         self.assertIn('dispatch("model.add", { provider_id: providerId, model:', workspace)
         self.assertIn('runMutationOnce(`model.duplicate:${providerId}:${editorIdentifier(model)}`, () => dispatch("model.duplicate", {', workspace)
-        self.assertIn('model: { name, upstream_model: name, enabled: true, order: 0,', workspace)
+        self.assertIn('model: { name, upstream_model: name, enabled, order: 0,', workspace)
         self.assertNotIn('enabled: false, order: 0', workspace)
         self.assertIn("if (isDraftModel(model, translate)) return true;", self.ui)
         self.assertIn("modelNeedsAttention(item, translate)", self.ui)
@@ -10441,7 +10441,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('keysEditorValueField: { flex: 1, minWidth: 0 }')
         self.assert_ui_has('<View style={styles.keysEditorValueRow}>')
         self.assert_ui_has('disabled={controlsBusy || !booleanValue(selectedCustom.configured)}')
-        self.assert_ui_has('const copied = await native.copySecret({ domain: "providers_models", field: "api_key", target: `${providerId}\\u001f${selectedCustom.name}` });')
+        self.assert_ui_has('const copied = await native.copySecret({ domain: "providers_models", field: "api_key", target: secretTarget! });')
+        self.assert_ui_has('target={secretTarget}')
+        self.assert_ui_has('translate("providers.apiKeyPendingHint")')
         self.assert_ui_has('keysHint: { color: systemColors.secondaryLabel, fontSize: UI_TIP_FONT_SIZE, lineHeight: 15, flexShrink: 1 }')
         self.assert_ui_has('<ProviderKeysPanel')
         self.assertNotIn('providerKeyGrid:', self.ui)

@@ -884,9 +884,9 @@ def _validate_current_schema(data: dict[str, Any], path: pathlib.Path) -> None:
                     raise ValueError(
                         f"{path.name} contains duplicate provider key ID {slot_id}"
                     )
-                if key_name in seen_slot_names or key_name not in api_key_names:
+                if key_name in seen_slot_names:
                     raise ValueError(
-                        f"{path.name} provider {provider_name} relay key slot #{slot_index} does not match one API key"
+                        f"{path.name} provider {provider_name} has duplicate API key slot name {key_name}"
                     )
                 seen_provider_key_ids.add(slot_id)
                 seen_slot_names.add(key_name)

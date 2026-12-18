@@ -444,7 +444,9 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             self.assertEqual(["default"], provider["api_key_names"])
             self.assertFalse(provider["api_key_configured"])
             self.assertNotIn("value", json.dumps(snapshot))
-            self.assertFalse(domain.validate()["valid"])
+            self.assertTrue(domain.validate()["valid"])
+            domain.apply()
+            self.assertEqual(["default"], domain.snapshot()["providers"][0]["api_key_names"])
 
             named = domain.dispatch(
                 "provider.add",
@@ -991,7 +993,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             )
             self.assertEqual(["default", "secondary"], pending["providers"][0]["api_key_names"])
             self.assertFalse(domain.secret_present("api_key", "primary\x1fsecondary"))
-            self.assertFalse(domain.validate()["valid"])
+            self.assertTrue(domain.validate()["valid"])
             self.assertNotIn("value", json.dumps(pending))
 
             domain.stage_secret("api_key", "primary\x1fsecondary", "replace-me-secondary-secret")

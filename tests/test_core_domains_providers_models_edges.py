@@ -34,6 +34,70 @@ class KiloOnlyRuntime:
         }
 
 
+class ProviderEditorTests(unittest.TestCase):
+    def test_provider_and_key_edits_keep_their_ids_across_apply_and_rename(self) -> None:
+        directory, domain = _domain()
+        with directory:
+            provider_id = domain.dispatch(
+                "provider.add",
+                {"provider": {"name": "before", "api_base": "https://example.test/v1", "models": [], "enabled": True}},
+            )["providers"][0]["editor_id"]
+            domain.apply()
+
+            domain.dispatch("provider.patch", {"provider_id": provider_id, "changes": {"name": "after"}})
+            self.assertEqual(provider_id, domain.snapshot()["providers"][0]["editor_id"])
+            domain.apply()
+            self.assertEqual(provider_id, domain.snapshot()["providers"][0]["editor_id"])
+
+            domain.dispatch("provider.key_add", {"provider_id": provider_id, "name": "key-1"})
+            self.assertTrue(domain.validate()["valid"])
+            domain.apply()
+            provider = domain.snapshot()["providers"][0]
+            key_id = provider["key_states"][0]["id"]
+            self.assertEqual(provider_id, provider["editor_id"])
+
+            target = f"{provider_id}\x1fid\x1f{key_id}"
+            model_id = domain.dispatch(
+                "model.add",
+                {
+                    "provider_id": provider_id,
+                    "model": {
+                        "name": "chat",
+                        "upstream_model": "chat",
+                        "provider_key_id": key_id,
+                        "api_key_name": "key-1",
+                        "enabled": True,
+                    },
+                },
+            )["providers"][0]["models"][-1]["editor_id"]
+            validation = domain.validate()
+            self.assertFalse(validation["valid"])
+            self.assertEqual("api_key_value_required", validation["issues"][0]["code"])
+            domain.stage_secret("api_key", target, "test-key-material")
+            self.assertTrue(domain.secret_present("api_key", target))
+            self.assertEqual("test-key-material", domain.trusted_secret_value("api_key", target))
+            self.assertTrue(domain.validate()["valid"])
+            domain.dispatch("provider.key_patch", {"provider_id": provider_id, "old_name": "key-1", "name": "renamed-key"})
+            self.assertEqual("renamed-key", domain.snapshot()["providers"][0]["models"][0]["api_key_name"])
+            domain.apply()
+            self.assertEqual(model_id, domain.snapshot()["providers"][0]["models"][0]["editor_id"])
+            self.assertEqual(provider_id, domain.snapshot()["providers"][0]["editor_id"])
+
+    def test_transaction_restore_rebinds_editor_ids_to_the_restored_draft(self) -> None:
+        directory, domain = _domain()
+        with directory:
+            provider_id = domain.dispatch(
+                "provider.add",
+                {"provider": {"name": "before", "api_base": "https://example.test/v1", "models": [], "enabled": True}},
+            )["providers"][0]["editor_id"]
+            checkpoint = domain.transaction_checkpoint()
+            domain.dispatch("provider.patch", {"provider_id": provider_id, "changes": {"name": "temporary"}})
+            domain.restore_transaction(checkpoint)
+            restored_id = domain.snapshot()["providers"][0]["editor_id"]
+            self.assertEqual(provider_id, restored_id)
+            domain.dispatch("provider.key_add", {"provider_id": restored_id, "name": "first"})
+
+
 class ProviderLogoutAllTests(unittest.TestCase):
     def test_signing_every_account_out_detaches_their_routes(self) -> None:
         directory, domain = _domain()

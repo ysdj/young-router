@@ -403,17 +403,23 @@ def _api_key_by_id(keys: list[dict[str, Any]], provider_key_id: str) -> dict[str
     return None
 
 
-def _provider_key_metadata(keys: list[dict[str, Any]]) -> dict[str, Any]:
+def _provider_key_metadata(provider: dict[str, Any]) -> dict[str, Any]:
+    slots: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    for index, raw_item in enumerate(_as_list(provider.get("api_keys")), start=1):
+        item = _as_dict(raw_item)
+        name = _string_value(item.get("name")).strip() or f"key-{index}"
+        if name in seen_names:
+            raise ValueError(f"Duplicate API key label in provider {provider.get('name', '')}: {name}")
+        seen_names.add(name)
+        slots.append({
+            "id": _provider_key_id(item.get("id")) or _stable_provider_key_id(provider.get("name"), name),
+            "api_key_name": name,
+            "source": _relay_source(item.get("source")),
+        })
     return {
         "version": MENU_RELAY_KEYS_VERSION,
-        "slots": [
-            {
-                "id": item["id"],
-                "api_key_name": item["name"],
-                "source": item["source"],
-            }
-            for item in keys
-        ],
+        "slots": slots,
     }
 
 
@@ -457,7 +463,7 @@ def _dump_providers_section(providers: list[dict[str, Any]]) -> str:
                 if entry.get("enabled") is False:
                     lines.append("        enabled: false")
         extra = dict(_as_dict(provider.get("extra")))
-        extra[MENU_RELAY_KEYS_KEY] = _provider_key_metadata(keys)
+        extra[MENU_RELAY_KEYS_KEY] = _provider_key_metadata(provider)
         raw_source = extra.get(MENU_PROVIDER_SOURCE_KEY)
         provider_type = _string_value(provider.get("provider_type")).strip()
         station_id = _string_value(provider.get("relay_station_id")).strip()

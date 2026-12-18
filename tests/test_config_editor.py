@@ -31,6 +31,28 @@ class ConfigEditorProviderKeyTests(unittest.TestCase):
         path.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
         return path
 
+    def test_an_empty_provider_key_slot_survives_a_config_round_trip(self) -> None:
+        path = self.write_config(
+            """
+            providers:
+              example:
+                api_base: "https://example.test/v1"
+            model_list: []
+            """
+        )
+        provider = config_load.load_config(path)["providers"][0]
+        provider["api_keys"] = [
+            {"id": "provider-slot-pending", "name": "first-key", "value": "", "source": {"kind": "independent"}}
+        ]
+
+        config_api.save_config([provider], path)
+        reloaded = config_load.load_config(path)["providers"][0]
+
+        self.assertEqual("provider-slot-pending", reloaded["api_keys"][0]["id"])
+        self.assertEqual("first-key", reloaded["api_keys"][0]["name"])
+        self.assertEqual("", reloaded["api_keys"][0]["value"])
+        self.assertNotIn("api_keys:", path.read_text(encoding="utf-8"))
+
     def test_cli_load_does_not_import_save_or_litellm_modules(self) -> None:
         path = self.write_config(
             """

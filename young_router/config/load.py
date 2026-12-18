@@ -183,6 +183,18 @@ def _provider_api_keys_from_raw(provider_name: str, provider: dict[str, Any]) ->
             }
         )
         seen_names.add(key_name)
+    for key_name, slot in slots_by_name.items():
+        if key_name in seen_names:
+            continue
+        keys.append(
+            {
+                "id": _provider_key_id(slot.get("id"))
+                or _stable_provider_key_id(provider_name, key_name),
+                "name": key_name,
+                "value": "",
+                "source": _relay_source(slot.get("source")),
+            }
+        )
     return keys
 
 

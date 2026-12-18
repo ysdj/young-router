@@ -964,7 +964,7 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
                 [issue["code"] for issue in validation["issues"]],
             )
 
-    def test_validation_keeps_an_unreferenced_new_key_pending(self) -> None:
+    def test_an_unreferenced_new_key_can_be_added_before_its_value_is_entered(self) -> None:
         directory, domain = self._domain()
         with directory:
             added = domain.dispatch(
@@ -983,12 +983,11 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
                 {"provider_id": provider_id, "name": "pending"},
             )
 
-            # A just-created key has no persisted value yet. Keep rejecting
-            # this draft so the secure key editor can fill it before Apply;
-            # only disabled routes are exempt from the value check.
-            validation = domain.validate()
-            self.assertFalse(validation["valid"])
-            self.assertEqual("api_key_value_required", validation["issues"][0]["code"])
+            # Adding a slot is a valid first step. It is rejected only after
+            # an enabled route starts depending on a key with no value.
+            self.assertTrue(domain.validate()["valid"])
+            domain.apply()
+            self.assertEqual(["pending"], domain.snapshot()["providers"][0]["api_key_names"])
 
     def test_validation_issue_paths_survive_the_shared_sanitizer(self) -> None:
         # A rejected Apply shows the location from this path; the shared
@@ -1110,19 +1109,8 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
             )
             self.assertEqual([], provider()["models"])
 
-    def test_a_new_key_is_staged_until_it_has_a_value(self) -> None:
-        """＋ must not be undone by the Apply that follows it.
-
-        A route that names no key resolves to the provider's first slot, so a
-        slot the user had just created was counted as *referenced* by the
-        model list — and the validation path exempts a referenced key from the
-        value check.  The empty slot then reached the document writer, which
-        drops a valueless key, so the row appeared and vanished on the next
-        read: the ＋ "flashed and reverted".  Validation now answers for a slot
-        no route names, which is the state ＋ leaves behind, and the pane gets
-        the ordinary "every key needs a value" issue instead of a disappearing
-        row.
-        """
+    def test_an_empty_key_slot_is_kept_until_a_live_route_uses_it(self) -> None:
+        """An empty slot survives Apply without becoming a login credential."""
 
         directory, domain = self._domain()
         with directory:
@@ -1141,16 +1129,18 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
 
             domain.dispatch("provider.key_add", {"provider_id": provider_id, "name": "key-1"})
             validation = domain.validate()
-            self.assertFalse(validation["valid"])
-            self.assertEqual("api_key_value_required", validation["issues"][0]["code"])
-
-            # A refused Apply keeps the staged row: it is the user's next edit.
-            with self.assertRaises(DomainError):
-                domain.apply()
+            self.assertTrue(validation["valid"])
+            domain.apply()
             names = domain.snapshot()["providers"][0]["api_key_names"]
             self.assertEqual(["key-1"], names)
 
-            # Once the value is staged, the same draft applies and persists.
+            # Once a live route uses it, a value becomes mandatory.
+            key_id = domain.snapshot()["providers"][0]["key_states"][0]["id"]
+            domain.dispatch(
+                "model.add",
+                {"provider_id": provider_id, "model": {"name": "test-route", "upstream_model": "test-route", "api_key_name": "key-1", "provider_key_id": key_id, "enabled": True}},
+            )
+            self.assertEqual("api_key_value_required", domain.validate()["issues"][0]["code"])
             domain.stage_secret(
                 "api_key", f"{provider_id}\u001fkey-1", "sk-replace-placeholder"
             )
@@ -1160,14 +1150,7 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
             self.assertEqual(["key-1"], reloaded["api_key_names"])
 
     def test_a_key_a_route_names_but_does_not_use_keeps_its_saved_choice(self) -> None:
-        """A key the pane keeps for a disabled route needs no value yet.
-
-        The exemption this pins is about a route that *names* the key: the user
-        parked it deliberately, and demanding a credential for a route nothing
-        serves would block every Apply over a choice they already made.  It must
-        not extend to a key no route names at all, which is what the test above
-        covers.
-        """
+        """A disabled route can keep its choice before the key is filled in."""
 
         directory, domain = self._domain()
         with directory:
