@@ -4192,7 +4192,9 @@ async def _dispatch_stream_hedge(
 
     Returns ``(response, payload)`` when a sibling answered with a head,
     ``_SIBLING_DIED`` when one was dispatched and then failed before a head,
-    and ``None`` when nothing was dispatched at all.
+    and ``None`` when nothing was dispatched at all. Each sibling's dispatch
+    is bounded independently from the primary so a silent alternate cannot
+    hold the next candidate until the heavy-replay budget expires.
 
     This is the hedge the first-frame wait uses: a route that has sent nothing
     looks exactly like a route that is thinking, so the answer is to *also* ask
@@ -4258,6 +4260,11 @@ async def _dispatch_stream_hedge(
     ) or {}
     updated_hedge_metadata = hedge_metadata.copy()
     updated_hedge_metadata[_HEAD_HEDGE_METADATA_KEY] = True
+    attempt_budget = _routing_module._stream_start_timeout_seconds_for_request(payload)
+    updated_hedge_metadata["route_recovery_attempt_timeout_seconds"] = min(
+        _HEAD_HEDGE_DISPATCH_TIMEOUT_SECONDS,
+        attempt_budget if attempt_budget > 0 else _HEAD_HEDGE_DISPATCH_TIMEOUT_SECONDS,
+    )
     updated_hedge_metadata["excluded_deployment_ids"] = sorted(excluded)
     payload["litellm_metadata"] = updated_hedge_metadata
     # The sibling picks its own origin and credentials. Copying a shaped
@@ -4703,6 +4710,12 @@ _SIBLING_DIED = object()
 # own route count: two failed siblings do not prove its remaining routes dead.
 _HEAD_HEDGE_MAX_SIBLINGS = 3
 _HEAD_HEDGE_MAX_HEAD_SIBLINGS = 2
+# A head hedge is an alternate route, not permission for a second route to hold
+# the turn for the full heavy-replay budget. Keep its dispatch independently
+# bounded so a silent candidate releases the sibling slot while the original
+# route keeps its own request budget (live Codex 2026-12-18: a 9.6 MB replay's
+# first hedge waited 194 s before the next route could start).
+_HEAD_HEDGE_DISPATCH_TIMEOUT_SECONDS = 60.0
 
 
 def _head_hedge_sibling_limit(request_kwargs: Optional[dict], *, stage: str = "first_frame") -> int:

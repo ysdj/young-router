@@ -3462,6 +3462,60 @@ class HookHeadHedgeTests(HookTestCase):
         self.assertEqual(release.call_args.kwargs, {"deployment_only": True})
         self.assertEqual(release.call_args.args[0]["model_info"]["id"], "order1-b")
 
+    async def test_a_slow_head_hedge_times_out_and_advances_to_the_next_sibling(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        calls = []
+        cancelled = asyncio.Event()
+        stream, _payload = self._hedge_response("order1-b")
+
+        class FakeRouter:
+            async def aresponses(self, **payload):
+                calls.append(payload)
+                if len(calls) == 1:
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        cancelled.set()
+                return stream
+
+        original_router = proxy_server.llm_router
+        proxy_server.llm_router = FakeRouter()
+        self.addCleanup(setattr, proxy_server, "llm_router", original_router)
+
+        async def silent_primary():
+            await asyncio.Future()
+
+        request = self._request()
+        request["request_id"] = "slow-head-hedge-advances"
+        with (
+            mock.patch.object(streaming, "_HEAD_HEDGE_DISPATCH_TIMEOUT_SECONDS", 0.03),
+            mock.patch.object(
+                streaming._routing_module,
+                "_request_group_deployment_count",
+                return_value=3,
+            ),
+        ):
+            winner = await asyncio.wait_for(
+                streaming._await_upstream_dispatch_with_head_hedge(
+                    silent_primary(), request
+                ),
+                1,
+            )
+
+        self.assertIs(stream, winner)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(2, len(calls))
+        self.assertEqual(
+            0.03,
+            calls[0]["litellm_metadata"]["route_recovery_attempt_timeout_seconds"],
+        )
+        self.assertEqual(
+            0.03,
+            calls[1]["litellm_metadata"]["route_recovery_attempt_timeout_seconds"],
+        )
+
     async def test_a_failed_head_hedge_leaves_the_primary_running(self) -> None:
         hooks, _ = load_hook_module()
         streaming = sys.modules["young_router.proxy.streaming"]
