@@ -9,6 +9,7 @@ from functools import wraps
 from pathlib import Path
 
 from .. import api_base as _api_base_module
+from .. import generic_tasks as _generic_tasks_module
 from ..core.model_contexts import published_reasoning_levels
 from . import anthropic_non_stream as _anthropic_non_stream_module
 from . import anthropic_sse as _anthropic_sse_module
@@ -2904,6 +2905,17 @@ def _install_rust_dispatch_patch() -> None:
     @wraps(original_invoke)
     def invoke(self: Any, op: str) -> Any:
         endpoint = original_invoke(self, op)
+        # Video calls use dotted host names and have no chat dispatch scope.
+        if op in {"videos.avideo_generation", "videos.avideo_status", "videos.avideo_content"}:
+            @wraps(endpoint)
+            async def video_endpoint(**kwargs: Any) -> Any:
+                if _generic_tasks_module.tasks_url(kwargs.get("api_base")):
+                    from .task_media import dispatch
+
+                    return await dispatch(op.removeprefix("videos."), **kwargs)
+                return await endpoint(**kwargs)
+
+            return video_endpoint
         scope = attempt_scope.get()
         if scope is None or scope[0] != op:
             return endpoint
@@ -2912,6 +2924,10 @@ def _install_rust_dispatch_patch() -> None:
         async def bounded_endpoint(**kwargs: Any) -> Any:
             request = {**scope[1], **kwargs, "call_type": op}
             if op in images_ops:
+                if op in {"aimage_generation", "aimage_edit"} and _generic_tasks_module.tasks_url(kwargs.get("api_base")):
+                    from .task_media import dispatch as dispatch_media
+
+                    return await dispatch_media(op, **kwargs)
                 # An Images request keeps exactly the body its handler built:
                 # that handler serialises every field it is given.  The route
                 # may answer it over its own conversation wire instead, which

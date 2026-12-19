@@ -111,6 +111,10 @@ To publish a stable macOS release, run `scripts/package-release.sh` and attach b
 
 ## Configuration
 
+**Card-based media tasks.** Enter the service's `/mnmx` API base or `/susu/` website and use **Fetch models**. Young Router reads the public API tables without sending the key. A reachability check uses a read-only task lookup; it does not verify generation or balance. For other mounts implementing the same `X-Card-Key`, multipart `task_name` and `/file-url` protocol, supply the complete `/api/v1/tasks` URL and enter task names manually. Ordinary `/v1` services retain their own protocol.
+
+Use `/v1/images/generations` for text to image or `/v1/images/edits` with one image for `threeview`. Images wait for completion. For video, POST `/v1/videos`, poll `/v1/videos/{id}` every three seconds or longer, then fetch `/v1/videos/{id}/content`. Use the returned ID unchanged. Video size selects a tier and aspect ratio, not exact pixels.
+
 Editable config: `~/.young-router/config.yaml` (sanitized example: [`config.example.yaml`](./config.example.yaml)). Every edit is validated as it is written and the service reloads itself when a saved change requires it; only the provider wizard, the raw file editor, and **Group Manager** stage their edits until their own Save/Close. Runtime knobs (timeouts, cool-downs, port, vision / computer settings) live in **Runtime**; the per-deployment fields a route carries (`upstream_protocol_mode`, `upstream_url_surface`, `supports_responses_image_generation_tool`) are shown on the example file's route and are set from the model detail pane.
 
 <details>
@@ -235,6 +239,10 @@ Windows（Developer PowerShell，需要 Windows App SDK 与 VS C++ 桌面工作�
 </details>
 
 ## 配置
+
+**卡密异步媒体任务。** 在供应商向导填入服务的 `/mnmx` 基址或 `/susu/` 官网地址，点击「获取模型」。路由读取官网公开 API 表格，读取时不发送密钥。连通性检查只查询任务接口，不验证生成权限或余额。其他使用同一套 `X-Card-Key`、multipart `task_name` 和 `/file-url` 的服务可以填完整的 `/api/v1/tasks` 地址，手动录入任务名。普通 `/v1` 地址按原协议处理。
+
+文生图调用 `/v1/images/generations`；`threeview` 用 `/v1/images/edits` 上传一张图片。图片请求等待生成完成。视频示例：向 `/v1/videos` 提交 `{"model":"minimax_h3_v2","prompt":"池塘上的红纸船","seconds":"4","resolution":"480p","aspect_ratio":"4:3"}`。保留返回的完整 ID，每隔至少 3 秒查询 `/v1/videos/{id}`，完成后读取 `/v1/videos/{id}/content`。视频尺寸用于选择档位和比例，实际像素由上游决定。
 
 可编辑配置：`~/.young-router/config.yaml`（脱敏示例：[`config.example.yaml`](./config.example.yaml)）。所有修改都会先校验再写入，需要重启的改动由服务自行重载；只有供应商向导、原始文件编辑器与分组管理会把修改暂存到各自的保存 / 关闭动作。超时、冷却、端口、识图 / 电脑操作等运行时项都在**运行时**中调整；每条路由自带的字段（`upstream_protocol_mode`、`upstream_url_surface`、`supports_responses_image_generation_tool`）可以在示例文件的那条路由上看到，日常在模型详情页里设置。
 

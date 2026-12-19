@@ -62,6 +62,13 @@ from ...public_names import display_upstream_model, import_name_case, imported_p
 from ...values import explicit_bool
 from ...values import int_or_none as _int_or_none
 from ...api_base import api_base_for_surface, infer_api_surface, isolated_http_opener, normalize_configured_api_base, service_root
+from ...generic_tasks import (
+    DOCUMENTED_TASK_MODES,
+    documentation_url,
+    documented_task_models,
+    is_missing_task,
+    tasks_url,
+)
 from ..entity_ops import EntityOp, index_entities
 from .. import account_credits
 from ..codex_persistent import (
@@ -2193,7 +2200,20 @@ class ProvidersModelsDomain:
         headers = browser_request_headers()
         if account_headers:
             headers.update(account_headers)
-        if credential:
+        if tasks := tasks_url(normalize_configured_api_base(api_base)):
+            if not credential:
+                return {
+                    **summary, "available": False, "attempts": 0,
+                    "detail": "The provider task endpoint requires an API key",
+                    "models": [], "model_count": 0,
+                }
+            if documentation := documentation_url(tasks):
+                endpoint = documentation
+            else:
+                endpoint = tasks + "/__young_router_protocol_probe__"
+                headers["X-Card-Key"] = credential
+            summary["protocols"] = [self._IMAGE_PROBE_SURFACE, self._VIDEO_PROBE_SURFACE]
+        elif credential:
             if infer_api_surface(api_base) == "anthropic":
                 # Anthropic-compatible roots authenticate with the Messages
                 # wire's own header.  MiniMax's documented list endpoint under
@@ -2212,6 +2232,8 @@ class ProvidersModelsDomain:
         # the read deadline. The pane and proxy share this registry cache.
         if video_models := result.pop("video_models", None):
             self._context_registry().remember_video_generator(video_models)
+        if image_models := result.pop("image_models", None):
+            self._context_registry().remember_image_generator(image_models)
         return result
 
     def _read_provider_models(self, endpoint: str, headers: Mapping[str, str], summary: dict[str, Any]) -> dict[str, Any]:
@@ -2255,7 +2277,13 @@ class ProvidersModelsDomain:
                 if status is None:
                     status = response.getcode()
                 body = response.read(self._MAX_MODEL_LIST_BYTES + 1)
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as exc:
+            if "X-Card-Key" in headers and is_missing_task(exc.code, exc.read(4096)):
+                return {
+                    **summary, "available": True, "attempts": attempts,
+                    "detail": "Card task API recognized; enter task names manually",
+                    "models": [], "model_count": 0,
+                }
             return {
                 **summary,
                 "available": False,
@@ -2282,6 +2310,25 @@ class ProvidersModelsDomain:
                 "detail": "The provider model endpoint returned an invalid response",
                 "models": [],
                 "model_count": 0,
+            }
+        task_api = tasks_url(endpoint)
+        if task_api and documentation_url(task_api):
+            modes = documented_task_models(body, task_api)
+            if not modes:
+                return {
+                    **summary, "available": False, "attempts": attempts,
+                    "detail": "The public task API reference did not contain a recognized model table",
+                    "models": [], "model_count": 0,
+                }
+            return {
+                **summary,
+                "available": True,
+                "attempts": attempts,
+                "detail": "Public asynchronous task models discovered",
+                "models": list(modes),
+                "model_count": len(modes),
+                "video_models": [name for name, mode in modes.items() if mode == "video_generation"],
+                "image_models": [name for name, mode in modes.items() if mode == "image_generation"],
             }
         try:
             catalog = self._model_catalog(json.loads(body.decode("utf-8")))
@@ -2693,6 +2740,45 @@ class ProvidersModelsDomain:
         the probe — request shape, status vocabulary, original request — is the
         same, so one implementation still answers for every route.
         """
+
+        task_root = tasks_url(api_base)
+        if task_root:
+            endpoint = task_root + "/ping-connectivity-check"
+            original_request = {
+                "method": "GET",
+                "url": endpoint,
+                "headers": {"X-Card-Key": "[configured API key]"},
+                "body": None,
+            }
+            result = {
+                "surface": surface,
+                "available": False,
+                "status": "invalid_config" if not credential else "http_error",
+                "original_request": original_request,
+            }
+            if not credential:
+                return result
+            request = urllib.request.Request(
+                endpoint,
+                headers={**browser_request_headers(), "X-Card-Key": credential},
+                method="GET",
+            )
+            try:
+                with isolated_http_opener().open(request, timeout=timeout) as response:
+                    status = getattr(response, "status", None) or response.getcode()
+                    body = response.read(4096)
+            except urllib.error.HTTPError as exc:
+                status, body = exc.code, exc.read(4096)
+            except Exception as exc:
+                return {**result, "status": cls._probe_failure_status(exc)}
+            recognized = is_missing_task(status, body)
+            return {
+                **result,
+                "available": recognized,
+                "status": "ok" if recognized else cls._probe_status_for_http_error(
+                    urllib.error.HTTPError(endpoint, status, "task probe", None, None)
+                ),
+            }
 
         root = service_root(api_base)
         account_backed = bool(account_id) and surface == "openai/responses"
@@ -4803,6 +4889,13 @@ class ProvidersModelsDomain:
         wire_name = cls._wire_model_name(model)
         if not wire_name:
             return False
+        task_base = str(model.get("api_base") or "")
+        if (
+            tasks_url(task_base)
+            and DOCUMENTED_TASK_MODES.get(wire_name.removeprefix("openai/"))
+            == "video_generation"
+        ):
+            return True
         try:
             from ...core.model_contexts import (
                 _name_states_video_generation,
@@ -4861,6 +4954,13 @@ class ProvidersModelsDomain:
         wire_name = cls._wire_model_name(model)
         if not wire_name:
             return False
+        task_base = str(model.get("api_base") or "")
+        if (
+            tasks_url(task_base)
+            and DOCUMENTED_TASK_MODES.get(wire_name.removeprefix("openai/"))
+            == "image_generation"
+        ):
+            return True
         try:
             from ...core.model_contexts import litellm_mode
 
@@ -4949,8 +5049,9 @@ class ProvidersModelsDomain:
             _key_name, credential = self._model_credential(provider, model)
             api_base = api_base or self._plain_credential_api_base(provider)
         model_name = self._wire_model_name(model)
+        task_api = tasks_url(api_base)
         serves_images = self._serves_images(model)
-        serves_video = (not serves_images) and self._serves_video(model)
+        serves_video = not serves_images and (bool(task_api) or self._serves_video(model))
         surfaces = self._probe_surfaces(
             api_base,
             model,
@@ -5081,6 +5182,7 @@ class ProvidersModelsDomain:
         if (
             matrix_requested
             and planned_images_only
+            and not task_api
             and self._IMAGE_PROBE_SURFACE in surface_results
             and surface_results[self._IMAGE_PROBE_SURFACE].get("available") is not True
             and str(surface_results[self._IMAGE_PROBE_SURFACE].get("status", ""))
