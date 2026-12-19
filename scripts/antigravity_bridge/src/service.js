@@ -242,7 +242,7 @@ function streamGeneration(req, res, requestBody, options) {
       return;
     }
     if (!toolCalls.size && text !== rawText) {
-      closeWithError(502, 'The upstream returned a simulated tool result or Markdown tool_call without a structured call');
+      closeWithError(502, 'The upstream returned a simulated tool result or printed tool_call without a structured call');
       return;
     }
     if (!toolCalls.size && (!text.trim() || finishValue === 'tool_calls')) {

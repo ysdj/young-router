@@ -16,6 +16,11 @@ const TOOL_GUIDANCE = [
   'Send calls through the tool interface. A Markdown tool_call block cannot invoke a tool.',
   'Use the exact case-sensitive argument names and all required fields from each current declaration.',
   'If a tool reports invalid arguments, correct the rejected call using its schema; do not repeat successful calls.',
+  'Use actual native tool results as the evidence for file access. If read_file or run_command succeeded,',
+  'do not claim that the local files, workspace, or environment are inaccessible.',
+  'A successful read proves read access to that path; it does not prove write access.',
+  'For a requested file change, call the declared write_file or edit_file tool and follow its real result.',
+  'Do not claim a sandbox, permission, or filesystem error unless a native tool actually returned that error.',
   'Explicit chat-only requests or read-only plans should stay in chat.',
 ].join(' ');
 
@@ -59,7 +64,8 @@ function cleanAssistantText(text, toolsEnabled) {
   // message, even without an [Assistant] delimiter. Keep only prior prose.
   let fence = '';
   let offset = 0;
-  for (const line of text.split('\n')) {
+  const lines = text.split('\n');
+  for (const [index, line] of lines.entries()) {
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ''));
     if (marker) {
       const [, run, info] = marker;
@@ -68,6 +74,7 @@ function cleanAssistantText(text, toolsEnabled) {
     } else if (!fence && (
       /^ {0,3}(?:\[Tool result for [A-Za-z0-9_.:-]{1,128}\]:|\[Tool Result name="[\w.:-]+" call_id="[\w.:-]*"\]:)/.test(line)
       || (toolsEnabled && /^ {0,3}<(?:gp_)?tool_call>[ \t]*\{\s*"(?:id|name|arguments)"\s*:/.test(line))
+      || (toolsEnabled && /^ {0,3}<act>[ \t]*(?:\r?\n[ \t]*)?\{\s*"(?:arguments|name)"\s*:/.test(line + '\n' + (lines[index + 1] ?? '')))
     )) {
       return text.slice(0, offset).trimEnd();
     }
@@ -125,8 +132,11 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
   const messages = [];
   // Tool-media positions must point into the final Chat message list.
   const system = systemText(body?.systemInstruction?.parts);
-  if (system) {
-    messages.push({ role: 'system', content: tools ? `${system}\n\n${TOOL_GUIDANCE}` : system });
+  if (system || tools) {
+    messages.push({
+      role: 'system',
+      content: [system, tools ? TOOL_GUIDANCE : ''].filter(Boolean).join('\n\n'),
+    });
   }
   const toolMediaIndexes = [];
   let firstCallFallback = 0;

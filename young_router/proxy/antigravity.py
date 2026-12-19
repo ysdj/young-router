@@ -149,7 +149,7 @@ class BridgeOpening:
     def starts_with_prose(self, choices: list[dict]) -> bool | None:
         from .responses_transcript import _TOOL_PREFIX
 
-        markers = ("```tool_call", "~~~tool_call", "<tool_call>", "<gp_tool_call>",
+        markers = ("```tool_call", "~~~tool_call", "<tool_call>", "<gp_tool_call>", "<act>",
                    "[Tool Result name=", _TOOL_PREFIX)
         for choice in choices:
             delta = choice.get("delta") or choice.get("message") or {}
@@ -175,17 +175,22 @@ _TEXT_RELAY = re.compile(
     r'^(?:\[Tool Result name="[\w.:-]+" call_id="[\w.:-]*"\]:'
     r'|<(?:gp_)?tool_call>[ \t]*\{\s*"(?:id|name|arguments)"\s*:)'
 )
+_TEXT_ACT = re.compile(r'^<act>[ \t]*(?:\r?\n[ \t]*)?\{\s*"(?:arguments|name)"\s*:')
 
 
 def _has_relay_transcript(text: str) -> bool:
     from .responses_transcript import _fence_after
 
     fence = ""
-    for line in text.split("\n"):
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
         probe = line.lstrip(" ")
         if len(line) - len(probe) > 3:
             continue
-        if not fence and _TEXT_RELAY.match(probe):
+        if not fence and (
+            _TEXT_RELAY.match(probe)
+            or _TEXT_ACT.match(probe + "\n" + (lines[index + 1] if index + 1 < len(lines) else ""))
+        ):
             return True
         fence = _fence_after(fence, probe)
     return False

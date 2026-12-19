@@ -276,9 +276,18 @@ test('generation maps text, reasoning, tools, images and the session identity', 
       }
       return res.end('data: [DONE]\n\n');
     }
-    if (scenario === 'mixed-relay') {
-      chunk({ content: 'Checking.\n<tool_' });
-      chunk({ content: 'call>{"id":"fake","name":"lookup","arguments":{}}</gp_tool_call>\n' });
+    if (['printed-act', 'mixed-act', 'mixed-relay'].includes(scenario)) {
+      if (scenario === 'mixed-relay') {
+        chunk({ content: 'Checking.\n<tool_' });
+        chunk({ content: 'call>{"id":"fake","name":"lookup","arguments":{}}</gp_tool_call>\n' });
+      } else {
+        chunk({ content: scenario === 'mixed-act' ? 'Checking.\n<ac' : '<ac' });
+        chunk({ content: 't>\n{"arguments":{"CommandLine":"echo 你好\\n" bad quote"}}\n</act>\n' });
+      }
+      if (scenario === 'printed-act') {
+        chunk({}, 'stop');
+        return res.end('data: [DONE]\n\n');
+      }
       chunk({ content: '[Tool Result name="lookup" call_id=""]: invalid arguments' });
       chunk({ tool_calls: [{ index: 0, id: 'real', function: { name: 'lookup', arguments: '{"q":"check"}' } }] });
       chunk({}, 'tool_calls');
@@ -344,6 +353,17 @@ test('generation maps text, reasoning, tools, images and the session identity', 
         { name: 'lookup', id: 'call_1', args: { q: 'a' } },
       ]);
 
+      const toolOnly = await post({ model: id, request: {
+        contents: [{ role: 'user', parts: [{ text: 'tools-without-system' }] }],
+        tools: [{ functionDeclarations: [{ name: 'lookup' }] }],
+      } });
+      assert.equal(toolOnly.status, 200);
+      await toolOnly.text();
+      assert.deepEqual(calls.at(-1).messages.map(message => message.role), ['system', 'user']);
+      assert.match(calls.at(-1).messages[0].content, /actual native tool results as the evidence for file access/);
+      assert.match(calls.at(-1).messages[0].content, /A successful read proves read access to that path/);
+      assert.match(calls.at(-1).messages[0].content, /follow its real result/);
+
       const followup = scenario => post({ model: id, request: {
         contents: [
           { role: 'model', parts: [{ functionCall: { id: 'read', name: 'lookup', args: { q: 'read' } } }] },
@@ -351,17 +371,19 @@ test('generation maps text, reasoning, tools, images and the session identity', 
         ],
         tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'object', required: ['q'] } }] }],
       } });
-      for (const scenario of ['receipt-only', 'incomplete-args']) {
+      for (const scenario of ['receipt-only', 'printed-act', 'incomplete-args']) {
         const rejected = await followup(scenario);
         assert.equal(rejected.status, 502, scenario);
         const error = await rejected.text();
-        assert.match(error, scenario === 'receipt-only' ? /simulated tool result/ : /invalid tool arguments/);
-        assert.doesNotMatch(error, /draft.md|functionCall|STOP/);
+        assert.match(error, scenario === 'incomplete-args' ? /invalid tool arguments/ : /simulated tool result/);
+        assert.doesNotMatch(error, /draft.md|CommandLine|functionCall|STOP/);
       }
-      const mixed = await followup('mixed-relay');
-      assert.deepEqual(parts(parseFrames(await mixed.text())), [
-        { text: 'Checking.' }, { functionCall: { name: 'lookup', id: 'real', args: { q: 'check' } } },
-      ]);
+      for (const scenario of ['mixed-relay', 'mixed-act']) {
+        const mixed = await followup(scenario);
+        assert.deepEqual(parts(parseFrames(await mixed.text())), [
+          { text: 'Checking.' }, { functionCall: { name: 'lookup', id: 'real', args: { q: 'check' } } },
+        ]);
+      }
       const missingArgs = await followup('missing-args');
       assert.deepEqual(parts(parseFrames(await missingArgs.text())), [
         { functionCall: { name: 'lookup', id: 'bad', args: {} } },
@@ -386,7 +408,7 @@ test('generation maps text, reasoning, tools, images and the session identity', 
       } });
       assert.equal(printed.status, 502);
       const rejectedText = await printed.text();
-      assert.match(rejectedText, /Markdown tool_call/);
+      assert.match(rejectedText, /printed tool_call/);
       assert.doesNotMatch(rejectedText, /functionCall|sample|STOP/);
 
       const image = { inlineData: { mimeType: 'image/png', data: 'AAAA' } };
@@ -536,7 +558,10 @@ test('a printed call is not replayed as an action or executed from text', () => 
   assert.equal(mapGeminiToOpenAI(body, 'fixture').payload.messages[2].content, call);
   body.tools = [{ functionDeclarations: [{ name: 'lookup' }] }];
   const { payload } = mapGeminiToOpenAI(body, 'fixture');
-  assert.deepEqual(payload.messages.map(item => item.content), [call, 'Example:\n' + call, 'Continue.']);
+  assert.deepEqual(payload.messages.filter(item => item.role !== 'system').map(item => item.content), [
+    call, 'Example:\n' + call, 'Continue.',
+  ]);
+  assert.match(payload.messages[0].content, /actual native tool results as the evidence for file access/);
   assert.ok(payload.messages.every(item => !item.tool_calls));
 });
 
@@ -545,13 +570,15 @@ test('a system prompt and printed relay history preserve the native tool image p
   const sample = mapGeminiToOpenAI({ contents: [{ role: 'model', parts: [{ text: xml }] }] }, 'fixture');
   assert.equal(sample.payload.messages[0].content, xml);
   const label = '[Tool Result name="update_steps" call_id=""]: invalid arguments';
-  const example = ['~~~text', label, '~~~'].join('\n');
+  const action = '<act>\n{"arguments":{"CommandLine":"echo 你好\\n"}}\n</act>';
+  const example = ['~~~text', label, action, '~~~'].join('\n');
   const image = { inlineData: { mimeType: 'image/png', data: 'AAAA' } };
   const { payload, toolMediaIndexes } = mapGeminiToOpenAI({
     systemInstruction: { parts: [{ text: 'System' }] },
+    tools: [{ functionDeclarations: [{ name: 'lookup' }] }],
     contents: [
       { role: 'user', parts: [{ text: label }] },
-      { role: 'model', parts: [{ text: example + '\n' + label }, { functionCall: { id: 'one', name: 'lookup' } }] },
+      { role: 'model', parts: [{ text: example + '\n' + action + '\n' + label }, { functionCall: { id: 'one', name: 'lookup' } }] },
       { role: 'user', parts: [{ functionResponse: { id: 'one', name: 'lookup', response: label, parts: [image] } }] },
     ],
   }, 'fixture');
