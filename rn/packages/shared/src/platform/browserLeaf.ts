@@ -147,6 +147,11 @@ const SERVICE_OPERATIONS: ReadonlySet<string> = new Set(["start", "stop", "resta
  */
 const PROBE_TIMEOUT_MS = 900_000;
 const WEBDAV_OPERATIONS = new Set(["push", "pull", "sync", "webdav_push", "webdav_pull", "webdav_sync"]);
+const PROVIDER_MODEL_READS = new Set([
+  "providers_fetch_models", "provider_fetch_models", "fetch_models",
+  "provider_fetch_relay_resource_models", "workbuddy_models", "our_free_model_models",
+]);
+const RELAY_RESOURCE_READS = new Set(["resources_refresh", "relay_resources_refresh", "account_resources_refresh"]);
 const USAGE_READS = new Set(["logs.refresh_online_usage", "logs.refresh", "logs.reload", "logs.load_more", "logs.previous_page", "logs.first_page", "logs.last_page", "logs.goto_page", "logs.set_page_rows", "logs.set_time_range"]);
 // Core's long poll waits at most 25 seconds. Bound the connection as well:
 // a proxy replacement can leave a socket open after Core has stopped reading it.
@@ -161,15 +166,18 @@ const EVENT_CALL_TIMEOUT_MS = 30_000;
  */
 export function deadlineFor(request: string): number {
   try {
-    const parsed = JSON.parse(request) as { method?: unknown; params?: { action?: { type?: unknown; domain?: unknown; payload?: { tab?: unknown } } } };
+    const parsed = JSON.parse(request) as { method?: unknown; params?: { action?: { type?: unknown; action?: unknown; domain?: unknown; payload?: { tab?: unknown } } } };
     if (parsed?.method === "probe") return PROBE_TIMEOUT_MS;
-    const type = parsed?.params?.action?.type;
+    const action = parsed.params?.action;
+    const type = action?.type ?? action?.action;
     if (parsed?.method === "dispatch" && typeof type === "string") {
-      const operation = type.replace(/[.-]/g, "_").toLowerCase();
+      const operation = type.trim().replace(/[./-]/g, "_").toLowerCase();
       const name = operation.startsWith("service_") ? operation.slice("service_".length) : operation;
-      const domain = parsed.params?.action?.domain;
+      const domain = action?.domain;
       if (domain === undefined && SERVICE_OPERATIONS.has(name)) return SERVICE_OPERATION_TIMEOUT_MS;
       if (domain === "webdav" && WEBDAV_OPERATIONS.has(operation)) return SERVICE_OPERATION_TIMEOUT_MS;
+      if (domain === "providers_models" && PROVIDER_MODEL_READS.has(operation)) return SERVICE_OPERATION_TIMEOUT_MS;
+      if (domain === "relay_accounts" && RELAY_RESOURCE_READS.has(operation)) return SERVICE_OPERATION_TIMEOUT_MS;
       if (domain === "logs" && parsed.params?.action?.payload?.tab === "online-usage" && USAGE_READS.has(type)) return SERVICE_OPERATION_TIMEOUT_MS;
       // The shared client starts a probe as a job: `dispatch` of type `probe`
       // answers with an id at once, and the *start* is the only part this

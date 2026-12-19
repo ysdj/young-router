@@ -2603,7 +2603,9 @@ std::optional<GroupManagerResult> WinUI3NativeLeaf::ShowGroupManager(
       // Core reports only whether a credential exists; the value row shows the
       // real key, which the sheet reads through Core's native capability.
       reveal_value(row);
-      rebuild_models(row.models);
+      // 模型列表 belongs to the group its answer was read for: a key the draft
+      // moved to another group has no list for that group yet.
+      rebuild_models(row.group_id == row.original_group_id ? row.models : std::vector<std::wstring>{});
       copy_button.IsEnabled(can_copy(row));
     }
     *syncing = false;

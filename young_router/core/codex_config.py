@@ -671,11 +671,11 @@ def local_conversational_model_listing(
     sending a full coding-agent tool set to a route that answers
     ``{"size":"1024x1024"...}`` instead.
 
-    The answer is ordered by public name, case-insensitively, and that is the
-    only order in it: every picker this app writes -- the managed Codex catalog
-    and both Claude lists -- is built from these names, so a route sits in the
-    same place in all of them and no client re-sorts its copy.  ``/v1/models``
-    itself is untouched and keeps the order its ``model_list`` declares.
+    The answer is ordered by public name, case-insensitively.  Both Claude
+    lists read this order; the managed Codex catalog re-orders the same names
+    through ``catalog_names_from_editor`` (GPT-family first, then A-Z) before
+    publishing its picker.  ``/v1/models`` itself is untouched and keeps the
+    order its ``model_list`` declares.
     """
 
     data = _local_model_listing(api_key, config_path)
@@ -710,8 +710,9 @@ def configured_exposed_models(config: object) -> list[str]:
 
     The filters are the same ones: an enabled route, one row per public name,
     image and video generators out (a generator is reached through the client's
-    own media tool, never by naming it as the model), ordered by name so every
-    picker puts a route in the same place.
+    own media tool, never by naming it as the model), ordered by name.  The
+    Codex catalog then applies its GPT-family-first order through
+    ``catalog_names_from_editor``.
     """
 
     providers = _get_mapping(config.get("providers")) if isinstance(config, dict) else {}

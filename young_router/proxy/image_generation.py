@@ -18,7 +18,6 @@ from ..core.runtime_settings_schema import (
 )
 
 from .base import (
-    _CODEX_COMPACTION_CAPABILITY_PROBE_METADATA_KEY,
     _IMAGE_GENERATION_TOOL_CAPABILITY_UNSUPPORTED_ATTR,
     _IMAGE_GENERATION_TOOL_FALLBACK_ATTEMPTS_METADATA_KEY,
 )
@@ -47,166 +46,18 @@ def _image_generation_models() -> list[str]:
     ]
 
 
-def _image_generation_guidance_enabled() -> bool:
+def _image_generation_tool_enabled() -> bool:
     value = os.environ.get(IMAGE_GENERATION_GUIDANCE_ENABLED_KEY, "").strip().lower()
     if not value:
         return IMAGE_GENERATION_GUIDANCE_ENABLED_DEFAULT == "1"
     return value not in {"0", "false", "off", "no", "disabled"}
 
 
-def _image_generation_guidance_text() -> str | None:
-    """Describe the Images API when this router has an image-generation route."""
-
-    if not _image_generation_guidance_enabled() or not _image_generation_models():
-        return None
-    return (
-        "Image generation is available through the OpenAI-compatible "
-        "Images API when the caller's API key can access an image model. To create "
-        "a new image, call POST on the same gateway at /v1/images/generations "
-        "(or append /images/generations to a configured base URL that already "
-        "ends in /v1). Send the same Bearer API key and a JSON body such as "
-        '{"model":"<image model id from this key\'s GET /v1/models response>",'
-        '"prompt":"<image description>"}. '
-        "To edit an existing image, call POST on the same gateway at "
-        "/v1/images/edits (or append /images/edits to a configured base URL that "
-        "already ends in /v1) with the same Bearer API key and multipart/form-data "
-        "fields: model=<image model id>, image=@<path to the existing image file>, "
-        "and prompt=<requested change>. The image field must be a file upload, not "
-        "JSON or base64. Use /v1/images/edits for changes to an existing image so "
-        "the original subject and composition can be preserved; do not use "
-        "/v1/images/generations for edits because it creates a new image from "
-        "scratch. If only a URL or b64_json is available, save it as a local image "
-        "file first. If the selected model rejects image edits, report that error "
-        "instead of silently regenerating the image. Use an image-generation model "
-        "id visible to that key. Read the returned image from data[].b64_json or "
-        "data[].url. "
-        "Only say an image was generated or edited after the API call returns image data. If "
-        "this client cannot make HTTP/API calls, give the caller these request details "
-        "instead of claiming to have generated the image."
-    )
-
-
 def _image_generation_tool_unavailable_message() -> str:
-    """Explain the portable Images API fallback after every tool route refuses."""
-
     message = "All configured deployments for this model rejected the image_generation tool."
-    guidance = _image_generation_guidance_text()
-    return f"{message} {guidance}" if guidance else message
-
-
-def _image_generation_guidance_present(value: Any) -> bool:
-    if isinstance(value, str):
-        return "Image generation is available" in value
-    if isinstance(value, list):
-        return any(_image_generation_guidance_present(item) for item in value)
-    if isinstance(value, dict):
-        return any(
-            _image_generation_guidance_present(item)
-            for key, item in value.items()
-            if key in {"content", "text"}
-        )
-    return False
-
-
-def _image_generation_with_guidance(
-    request_data: Optional[dict],
-    call_type: Any = None,
-) -> Optional[dict]:
-    """Add the YR Images API instructions to a chat or assistant request."""
-
-    if not isinstance(request_data, dict):
-        return None
-    if _request_context_module._request_metadata_flag(
-        request_data, _CODEX_COMPACTION_CAPABILITY_PROBE_METADATA_KEY
-    ):
-        return None
-    request_call_type = str(
-        request_data.get("call_type") or call_type or ""
-    ).strip().lower().rsplit(".", 1)[-1]
-    if request_call_type.lstrip("_") in {
-        "image_generation",
-        "aimage_generation",
-        "image_edit",
-        "aimage_edit",
-        "image_variation",
-        "aimage_variation",
-    }:
-        return None
-    guidance = _image_generation_guidance_text()
-    if guidance is None:
-        return None
-
-    proxy_request_values = [request_data.get("proxy_server_request")]
-    for key in ("litellm_params", "litellm_metadata", "metadata"):
-        container = request_data.get(key)
-        if isinstance(container, dict):
-            proxy_request_values.append(container.get("proxy_server_request"))
-    for proxy_request in proxy_request_values:
-        path = (
-            proxy_request.get("path") or proxy_request.get("url")
-            if isinstance(proxy_request, dict)
-            else getattr(proxy_request, "path", None) or getattr(proxy_request, "url", None)
-        )
-        if isinstance(path, str) and any(
-            route in path.lower()
-            for route in (
-                "/v1/images/generations",
-                "/v1/images/edits",
-                "/v1/images/variations",
-            )
-        ):
-            return None
-
-    if request_call_type in {"responses", "aresponses"}:
-        instructions = request_data.get("instructions")
-        if _image_generation_guidance_present(instructions):
-            return None
-        if instructions is not None and not isinstance(instructions, str):
-            return None
-        updated = request_data.copy()
-        if isinstance(instructions, str):
-            updated["instructions"] = (
-                f"{instructions.rstrip()}\n\n{guidance}"
-                if instructions.strip()
-                else guidance
-            )
-        else:
-            updated["instructions"] = guidance
-        return updated
-
-    if request_call_type in {"messages", "amessages", "anthropic", "anthropic_messages"}:
-        system = request_data.get("system")
-        if _image_generation_guidance_present(system):
-            return None
-        if system is not None and not isinstance(system, (str, list)):
-            return None
-        updated = request_data.copy()
-        if isinstance(system, list):
-            updated["system"] = [*system, {"type": "text", "text": guidance}]
-        else:
-            updated["system"] = (
-                f"{system.rstrip()}\n\n{guidance}"
-                if isinstance(system, str) and system.strip()
-                else guidance
-            )
-        return updated
-
-    messages = request_data.get("messages")
-    if not isinstance(messages, list):
-        return None
-    if any(
-        isinstance(message, dict)
-        and message.get("role") in {"system", "developer"}
-        and _image_generation_guidance_present(message.get("content"))
-        for message in messages
-    ):
-        return None
-    updated = request_data.copy()
-    updated["messages"] = [
-        {"role": "system", "content": guidance},
-        *messages,
-    ]
-    return updated
+    if _image_generation_tool_enabled() and _image_generation_models():
+        return message + " Use /v1/images/generations for new images or /v1/images/edits for edits."
+    return message
 
 
 def _request_image_generation_tool_fallback_attempts(request_kwargs: Optional[dict]) -> int:

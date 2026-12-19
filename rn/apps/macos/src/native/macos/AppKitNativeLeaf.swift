@@ -3948,6 +3948,13 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         return value.isEmpty ? fallback : value
     }
 
+    /// 模型列表 belongs to the group its answer was read for: a key the draft
+    /// moved to another group has no list for that group yet, so showing the
+    /// old group's models would state a fact the station has not answered.
+    private func modelNames(for row: KeyRow) -> [String] {
+        row.groupID == row.originalGroupID ? row.modelNames : []
+    }
+
     /// The name-only group label a list row falls back to (the picker title in
     /// `groupLabel(_:)` above is the same group with its rate appended).
     private func groupLabel(for groupID: String) -> String {
@@ -4577,7 +4584,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         enabledCheckbox?.state = row.enabled ? .on : .off
         multiplierField?.stringValue = row.multiplier.isEmpty ? empty : row.multiplier
         revealSelectedKey(row)
-        modelsList?.setModels(row.modelNames)
+        modelsList?.setModels(modelNames(for: row))
         copyButton?.isEnabled = canCopy(row)
         nameField?.stringValue = row.name
         syncingSelection = true

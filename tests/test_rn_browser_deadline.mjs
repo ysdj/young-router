@@ -1,14 +1,9 @@
 #!/usr/bin/env node
 /**
- * The page gives a proxy lifecycle call the same budget the native hosts do.
- *
- * Starting the proxy waits for three worker processes and then for the
- * controller's own health window -- minutes on a cold machine.  The page gave
- * every call twenty seconds, so 启动服务 reported "Core did not answer" while
- * Core was still starting, and the retry that followed met a start already in
- * flight.  The macOS and Windows hosts grant these calls fifteen minutes for
- * exactly this reason; this pins the page to the same number, and pins every
- * other call to the twenty-second budget it had.
+ * The model-list button can resolve a relay resource and then read the
+ * provider's `/v1/models`, so it must not inherit the 30 s control budget.
+ * Starting the proxy and reading a model catalog are both remote operations;
+ * neither failure means that the local Core process is gone.
  */
 import assert from "node:assert/strict";
 import { createIpcClient } from "../rn/packages/shared/src/ipc.ts";
@@ -18,8 +13,8 @@ import { createBrowserIpcBridge, deadlineFor } from "../rn/packages/shared/src/p
 const TWENTY_SECONDS = 20_000;
 const FIFTEEN_MINUTES = 900_000;
 
-function dispatch(type, payload = {}) {
-  const domain = type.startsWith("logs.") ? "logs" : undefined;
+function dispatch(type, payload = {}, domainOverride) {
+  const domain = domainOverride ?? (type.startsWith("logs.") ? "logs" : undefined);
   return JSON.stringify({
     protocol_version: 1,
     request_id: "web-test",
@@ -37,6 +32,44 @@ for (const operation of ["start", "stop", "restart", "reload"]) {
 // of streaming output on top of the surface probes -- and the twenty-second
 // edit budget aborted a measurement that was running normally.
 assert.equal(deadlineFor(JSON.stringify({ method: "probe", params: { provider_id: "p", model_id: "m" } })), FIFTEEN_MINUTES);
+
+// A model-list read may first resolve a relay resource at the station and then
+// ask that credential's `/v1/models`. It gets the same fifteen-minute budget as
+// the native hosts, instead of being reported as a dead Core after 30 s.
+for (const operation of [
+  "providers.fetch_models",
+  "provider.fetch_models",
+  "workbuddy_models",
+  "our_free_model_models",
+  "fetch_models",
+  "provider.fetch_relay_resource_models",
+]) {
+  assert.equal(deadlineFor(JSON.stringify({
+    protocol_version: 1,
+    request_id: "web-test",
+    method: "dispatch",
+    params: { action: { domain: "providers_models", type: operation, payload: {} } },
+  })), FIFTEEN_MINUTES, operation);
+}
+assert.equal(deadlineFor(JSON.stringify({
+  protocol_version: 1,
+  request_id: "web-test",
+  method: "dispatch",
+  params: { action: { domain: "providers_models", action: "workbuddy_models", payload: {} } },
+})), FIFTEEN_MINUTES, "legacy action-only dispatch");
+
+// The wizard can populate a provided key's model roster by refreshing the
+// relay account's remote resources; that listing uses the same long budget.
+for (const operation of [
+  "resources.refresh",
+  "relay_resources_refresh",
+  "account_resources_refresh",
+  " resources/refresh ",
+]) {
+  assert.equal(deadlineFor(dispatch(operation, { force: true }, "relay_accounts")), FIFTEEN_MINUTES, operation);
+}
+assert.equal(deadlineFor(dispatch("provider.patch", {}, "providers_models")), TWENTY_SECONDS, "provider writes keep the short budget");
+assert.equal(deadlineFor(dispatch("api_key.create", {}, "relay_accounts")), TWENTY_SECONDS, "relay writes keep the short budget");
 
 // A usage read reaches the relay and gets the same fifteen-minute budget as
 // the native hosts, including paging and time-range operations. Everything

@@ -5187,6 +5187,88 @@ class CoreStore:
             root = Path(tempfile.gettempdir()) / "young-router-relay-browser"
         return root
 
+    @staticmethod
+    def _ready_auto_grouped_relay_accounts(snapshot: object) -> dict[str, dict[str, Any]]:
+        """Accounts whose key list was just read authoritatively and auto-grouped.
+
+        A provider slot is cleaned only from a ready answer: a failed or skipped
+        station read cannot say a key disappeared.  Auto-grouped accounts are
+        the ones whose layout the station owns, so a key missing from the list
+        (a retired group taking its key with it) must take its provider slot and
+        routes with it rather than be hidden.
+        """
+
+        accounts = snapshot.get("accounts") if isinstance(snapshot, Mapping) else None
+        if not isinstance(accounts, Sequence) or isinstance(accounts, (str, bytes, bytearray)):
+            return {}
+        ready: dict[str, dict[str, Any]] = {}
+        for account in accounts:
+            if not isinstance(account, Mapping):
+                continue
+            if account.get("auto_grouping") is not True:
+                continue
+            if account.get("resource_status") != "ready":
+                continue
+            if account.get("resource_error") in {"unavailable", "login_expired"}:
+                continue
+            account_id = str(account.get("id", "")).strip()
+            if not account_id:
+                continue
+            resources = account.get("resources")
+            resource_ids = [
+                str(resource.get("id", "")).strip()
+                for resource in resources
+                if isinstance(resource, Mapping) and str(resource.get("id", "")).strip()
+            ] if isinstance(resources, Sequence) and not isinstance(resources, (str, bytes, bytearray)) else []
+            ready[account_id] = {
+                "station_id": str(account.get("station_id", "")).strip(),
+                "resource_ids": resource_ids,
+            }
+        return ready
+
+    def _drop_missing_auto_grouped_relay_resources(self) -> tuple[bool, bool]:
+        """Remove provider slots that name resources a ready auto-grouped account no longer lists.
+
+        Returns whether anything was dropped and whether the provider draft was
+        clean before this cleanup, which is what allows the caller to apply the
+        cleaning automatically without folding a user's own pending provider
+        edits into a background write.
+        """
+
+        relay = self._domains.get("relay_accounts")
+        providers = self._domains.get("providers_models")
+        dropper = getattr(providers, "drop_missing_relay_resources", None)
+        if relay is None or providers is None or not callable(dropper):
+            return False, False
+        with self._domain_scope("relay_accounts", "providers_models"):
+            ready = self._ready_auto_grouped_relay_accounts(relay.snapshot())
+            if not ready:
+                return False, False
+            before = self._adapter_draft_state("providers_models")
+            was_clean = before == self._baselines.get("providers_models")
+            result = dropper(ready)
+            removed_keys = int(result.get("removed_keys", 0)) if isinstance(result, Mapping) else 0
+            if removed_keys <= 0:
+                return False, False
+            after = self._adapter_draft_state("providers_models")
+            dirty = after != self._baselines.get("providers_models")
+            self._advance_revision()
+            self._mark_domain(
+                "providers_models",
+                dirty=dirty,
+                edited=dirty,
+                base_revision=(
+                    self._drafts.get("providers_models", {}).get("base_revision", self._revision)
+                    if dirty
+                    else self._revision
+                ),
+            )
+            self._last_actions["providers_models"] = {
+                "operation_summary": _safe_public(result),
+            }
+            self._persist_metadata()
+            return True, was_clean
+
     def refresh_relay_resources(
         self,
         account_id: object,
@@ -5202,6 +5284,8 @@ class CoreStore:
         """
 
         should_emit = False
+        cleanup_changed = False
+        cleanup_should_apply = False
         with self._domain_scope("relay_accounts"):
             self._check_revision(revision)
             relay = self._domains.get("relay_accounts")
@@ -5249,6 +5333,23 @@ class CoreStore:
             }
             if for_grouping and isinstance(result, Mapping) and result.get("resource_error"):
                 response["resource_error"] = result["resource_error"]
+        if (
+            resource_status == "ready"
+            and isinstance(result, Mapping)
+            and result.get("auto_grouping") is True
+        ):
+            cleanup_changed, cleanup_should_apply = self._drop_missing_auto_grouped_relay_resources()
+            if cleanup_changed:
+                response["revision"] = self._revision
+                should_emit = True
+                if cleanup_should_apply:
+                    try:
+                        self.apply("providers_models", revision=self._revision)
+                    except Exception:
+                        # The cleaning stays staged; the pane's own Apply/status
+                        # reports the refusal with the rest of the draft.
+                        pass
+                    response["revision"] = self._revision
         if should_emit:
             self._request_emit()
         return response
@@ -5334,7 +5435,10 @@ class CoreStore:
                     "domain": "relay_accounts", "type": "api_key.auto_group_align",
                     "payload": {"account_id": account_id},
                 })
-                if not self._drafts["relay_accounts"]["dirty"]:
+                if (
+                    not self._drafts["relay_accounts"]["dirty"]
+                    and not self._drafts.get("providers_models", {}).get("dirty")
+                ):
                     return TaskResult("succeeded")
                 relay.mark_group_poll_operations()
             return self._apply_automatic_groups(account_id, staged["revision"])
@@ -8965,6 +9069,11 @@ class CoreStore:
                         self._relay_domain_ids(relay_domain, "accounts"),
                         self._relay_stations_with_accounts(relay_domain),
                     )
+                    missing_dropper = getattr(providers, "drop_missing_relay_resources", None)
+                    if callable(missing_dropper):
+                        missing_dropper(
+                            self._ready_auto_grouped_relay_accounts(relay_domain.snapshot())
+                        )
                 materialize = getattr(providers, "materialize_relay_bindings", None)
                 dependency_summary = getattr(providers, "dependency_summary", None)
                 if not callable(materialize) or not callable(dependency_summary):

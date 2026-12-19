@@ -462,6 +462,29 @@ class ReactNativeUiParityTests(unittest.TestCase):
         relay_manager = (ROOT / "rn/packages/shared/src/ui/RelayAccountManager.tsx").read_text(encoding="utf-8")
         self.assertIn("  applyStagedQuietly: () => Promise<void>;", relay_manager)
 
+    def test_group_manager_clears_the_model_list_of_a_moved_key(self) -> None:
+        """模型列表 belongs to the group its answer was read for.
+
+        A key the draft moves to another group has no catalog for the group it
+        now names; painting the old group's models beside the new group (in
+        any of the three surfaces) states a fact the station never answered.
+        """
+
+        sheet = (ROOT / "rn/packages/shared/src/ui/RelayGroupSheet.tsx").read_text(encoding="utf-8")
+        self.assertIn(
+            "selected && selected.groupID === selected.originalGroupID && selected.models.length > 0",
+            sheet,
+        )
+        mac_leaf = (ROOT / "rn/apps/macos/src/native/macos/AppKitNativeLeaf.swift").read_text(encoding="utf-8")
+        self.assertIn("private func modelNames(for row: KeyRow) -> [String] {", mac_leaf)
+        self.assertIn("row.groupID == row.originalGroupID ? row.modelNames : []", mac_leaf)
+        self.assertIn("modelsList?.setModels(modelNames(for: row))", mac_leaf)
+        windows_leaf = (ROOT / "rn/apps/windows/src/native/windows/WinUI3NativeLeaf.cpp").read_text(encoding="utf-8")
+        self.assertIn(
+            "rebuild_models(row.group_id == row.original_group_id ? row.models : std::vector<std::wstring>{});",
+            windows_leaf,
+        )
+
     def test_group_manager_dims_only_the_rows_its_draft_changes(self) -> None:
         """自动分组's preview is the layout the checked switch states.
 
@@ -993,14 +1016,31 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('private static func serviceLifecycleOperation(in data: Data) -> String? {', macos_bridge)
         self.assertIn('guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],\n              let params = object["params"] as? [String: Any],\n              let action = params["action"] as? [String: Any],\n              action["domain"] == nil else { return nil }', macos_bridge)
         self.assertIn('return ["service.start", "service.stop", "service.restart", "service.reclaim_port", "service.reload"].contains(type) ? type : nil', macos_bridge)
+        # A model-list read can query a provider's `/v1/models` or refresh a
+        # relay station's resource roster; neither is a bounded local edit.
+        self.assertIn('if method == "dispatch", modelListingReadOperation(in: request) != nil { return 900 }', macos_bridge)
+        self.assertIn('private static func modelListingReadOperation(in data: Data) -> String? {', macos_bridge)
+        self.assertIn('"provider_fetch_relay_resource_models", "workbuddy_models", "our_free_model_models",', macos_bridge)
+        self.assertIn('if domain == "relay_accounts" {', macos_bridge)
+        self.assertIn('["resources_refresh", "relay_resources_refresh", "account_resources_refresh"]', macos_bridge)
         self.assertIn("timeoutInterval: Self.responseTimeoutInterval(for: metadata.method, request: data)", macos_bridge)
         self.assertIn('const int receive_timeout_ms = slow_remote_operation ? 900000 : 30000;', windows_bridge)
         self.assertIn('bool IsServiceLifecycleOperation(winrt::Windows::Data::Json::JsonObject const& request) {', windows_bridge)
         self.assertIn('bool IsOnlineUsageReadOperation(winrt::Windows::Data::Json::JsonObject const& request) {', windows_bridge)
+        self.assertIn('bool IsModelListingReadOperation(winrt::Windows::Data::Json::JsonObject const& request) {', windows_bridge)
+        self.assertIn('type == "workbuddy_models" || type == "our_free_model_models";', windows_bridge)
+        self.assertIn('type == "resources_refresh" || type == "relay_resources_refresh" ||', windows_bridge)
         self.assertIn('method == "probe" || IsWebdavRemoteOperation(parsed_request) ||', windows_bridge)
         self.assertIn('IsServiceLifecycleOperation(parsed_request) ||', windows_bridge)
+        self.assertIn('IsModelListingReadOperation(parsed_request) ||', windows_bridge)
         self.assertIn('IsOnlineUsageReadOperation(parsed_request);', windows_bridge)
+        self.assertIn("std::replace(type.begin(), type.end(), '/', '_');", windows_bridge)
+        self.assertIn('type.find_first_not_of(', windows_bridge)
         self.assertIn('Request(endpoint, L"", L"POST", request_json, session, receive_timeout_ms);', windows_bridge)
+        browser_bridge = (ROOT / "rn/packages/shared/src/platform/browserLeaf.ts").read_text(encoding="utf-8")
+        self.assertIn('replacingOccurrences(of: "/", with: "_")', macos_bridge)
+        self.assertIn('if (domain === "providers_models" && PROVIDER_MODEL_READS.has(operation)) return SERVICE_OPERATION_TIMEOUT_MS;', browser_bridge)
+        self.assertIn('if (domain === "relay_accounts" && RELAY_RESOURCE_READS.has(operation)) return SERVICE_OPERATION_TIMEOUT_MS;', browser_bridge)
 
     def test_model_detail_deep_test_names_the_degradation_probe_before_it_runs(self) -> None:
         # The button reports what the deep test will actually run: a Responses
@@ -9182,7 +9222,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("func setModels(_ names: [String]) {", mac_leaf)
         self.assertIn("let modelsTitle = NSTextField(labelWithString: label(\"modelsLabel\"))", mac_leaf)
         self.assertIn("let modelsList = NativeModelsListView(font: detailFont, emptyText: label(\"emptyLabel\"))", mac_leaf)
-        self.assertIn("modelsList?.setModels(row.modelNames)", mac_leaf)
+        self.assertIn("modelsList?.setModels(modelNames(for: row))", mac_leaf)
         # The longest list a key carries is the floor the window grows to show,
         # not the grid's height: the list fills whatever the column has left.
         self.assertIn("let modelsHeight = modelsList.heightAnchor.constraint(greaterThanOrEqualToConstant: CGFloat(NativeGroupManagerController.modelGridRows(rows)) * 17)", mac_leaf)
@@ -9240,7 +9280,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("controls::ScrollViewer::SetVerticalScrollBarVisibility(models_scroll, controls::ScrollBarVisibility::Visible);", windows_leaf)
         self.assertIn("models_scroll.Height(models_height);", windows_leaf)
         self.assertIn("auto rebuild_models = ", windows_leaf)
-        self.assertIn("rebuild_models(row.models);", windows_leaf)
+        self.assertIn("rebuild_models(row.group_id == row.original_group_id ? row.models : std::vector<std::wstring>{});", windows_leaf)
         self.assertIn("std::vector<std::wstring> models;", windows_leaf)
         self.assertIn('labels.value_label = read("valueLabel");', windows_module)
         self.assertIn('labels.copy_label = read("copyLabel");', windows_module)

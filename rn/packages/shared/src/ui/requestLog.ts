@@ -10,6 +10,7 @@ const STATUS_KEYS: Record<string, TranslationKey> = {
   failed: "logs.failed",
   error: "logs.failed",
   stuck: "logs.stuck",
+  queued: "logs.queued",
   aborted: "logs.aborted",
 };
 

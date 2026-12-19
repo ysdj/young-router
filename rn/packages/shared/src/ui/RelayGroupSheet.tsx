@@ -409,7 +409,9 @@ export function RelayGroupSheet({ translate, copyKey }: {
           </View>
         </View>
         <Text style={styles.fieldLabel}>{labels.modelsLabel}</Text>
-        <ScrollView style={styles.models}>{selected && selected.models.length > 0
+        {/* 模型列表 belongs to the group its answer was read for: a key the
+            draft moved to another group has no list for that group yet. */}
+        <ScrollView style={styles.models}>{selected && selected.groupID === selected.originalGroupID && selected.models.length > 0
           ? selected.models.slice(0, MODEL_LINES).map((model) => <Text key={model} numberOfLines={1} style={styles.modelName}>{model}</Text>)
           : <Text style={styles.modelName}>{labels.emptyLabel}</Text>}</ScrollView>
       </View>

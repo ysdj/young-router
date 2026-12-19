@@ -1215,6 +1215,7 @@ import Foundation
     private static func responseTimeoutInterval(for method: String, request: Data) -> TimeInterval {
         if method == "probe" { return 900 }
         if method == "dispatch", webdavRemoteOperation(in: request) != nil { return 900 }
+        if method == "dispatch", modelListingReadOperation(in: request) != nil { return 900 }
         if method == "dispatch", serviceLifecycleOperation(in: request) != nil { return 900 }
         if method == "dispatch", onlineUsageReadOperation(in: request) != nil { return 900 }
         return 30
@@ -1254,6 +1255,33 @@ import Foundation
             "logs.last_page", "logs.goto_page", "logs.set_page_rows",
             "logs.set_time_range",
         ].contains(type) ? type : nil
+    }
+
+    /// A model-list read can query a provider's `/v1/models` or refresh a
+    /// relay station's resource roster.  Either can outlive the ordinary
+    /// 30 s Core request budget while waiting on the remote service.
+    private static func modelListingReadOperation(in data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let params = object["params"] as? [String: Any],
+              let action = params["action"] as? [String: Any] else { return nil }
+        let domain = (action["domain"] as? String)?.lowercased()
+        let rawType = ((action["type"] as? String) ?? (action["action"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let type = rawType
+            .replacingOccurrences(of: ".", with: "_")
+            .replacingOccurrences(of: "-", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+            .lowercased()
+        if domain == "providers_models" {
+            return [
+                "providers_fetch_models", "provider_fetch_models", "fetch_models",
+                "provider_fetch_relay_resource_models", "workbuddy_models", "our_free_model_models",
+            ].contains(type) ? type : nil
+        }
+        if domain == "relay_accounts" {
+            return ["resources_refresh", "relay_resources_refresh", "account_resources_refresh"].contains(type) ? type : nil
+        }
+        return nil
     }
 
     /// The WebDAV operation inside a dispatch request, when it has one: these

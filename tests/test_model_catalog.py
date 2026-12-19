@@ -305,6 +305,44 @@ class ModelCatalogTests(unittest.TestCase):
             catalog_names_from_editor(payload),
         )
 
+    def test_catalog_names_put_gpt_models_first_then_sort_the_rest_alphabetically(self) -> None:
+        payload = {
+            "models": [
+                {"model": name}
+                for name in (
+                    "zeta-model",
+                    "claude-opus-5-5",
+                    "gpt-6.3-astra(pro)",
+                    "alpha-model",
+                    "gpt-6.3-astra",
+                    "openai/gpt-5.7",
+                    "Beta-model",
+                )
+            ],
+            "exposed_models": [
+                "zeta-model",
+                "claude-opus-5-5",
+                "gpt-6.3-astra(pro)",
+                "alpha-model",
+                "gpt-6.3-astra",
+                "openai/gpt-5.7",
+                "Beta-model",
+            ],
+        }
+
+        self.assertEqual(
+            [
+                "gpt-6.3-astra",
+                "gpt-6.3-astra(pro)",
+                "openai/gpt-5.7",
+                "alpha-model",
+                "Beta-model",
+                "claude-opus-5-5",
+                "zeta-model",
+            ],
+            catalog_names_from_editor(payload),
+        )
+
     def test_the_catalog_numbers_priorities_in_the_order_it_is_given(self) -> None:
         """Codex sorts its picker by ``priority`` and discards the array order.
 

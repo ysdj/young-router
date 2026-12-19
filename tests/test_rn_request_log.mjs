@@ -24,6 +24,8 @@ assert.deepEqual(row("success", { ...primary, attempt_outcome: "direct_delivery"
 assert.deepEqual(row("success", { ...parallel, attempt_outcome: "hedge_winner" }), ["成功", "并行线路"]);
 assert.deepEqual(row("succeeded", { ...backup, attempt_outcome: "fallback_winner" }), ["成功", "备用线路"]);
 assert.deepEqual(row("pending", { ...primary, parallel_attempt_active: true }), ["等待响应", "原线路", "两条线路并行中"]);
+assert.deepEqual(row("queued", {}), ["上游排队中"]);
+assert.deepEqual(row("queued", {}, en), ["Queued upstream"]);
 assert.deepEqual(row("stream", { ...parallel, parallel_attempt_active: true }), ["接收中", "并行线路", "两条线路并行中"]);
 assert.deepEqual(row("success", { ...primary, parallel_attempt_active: true }, en), ["Success", "Original route"]);
 for (const [fields, role] of [[primary, "原线路"], [parallel, "并行线路"]]) {

@@ -5560,6 +5560,34 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual([["model-a", "model-b"]], [resource["models"] for resource in forced])
             self.assertEqual(2, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
 
+    def test_a_catalog_without_its_groups_confirmation_is_read_again(self) -> None:
+        """A catalog stamped under another group cannot stand for this group.
+
+        Old rows carry no group marker at all, and a race could record a
+        listing the station answered for the key's previous group.  Either way
+        the models are not an answer for the group the row now names; the next
+        refresh asks the key again instead of painting the stale list.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, fixture, account_id = self._sub2api_aged_catalog_domain(directory, ["model-a"])
+            domain.refresh_resources(account_id)
+            storage = Path(directory) / ".litellm-runtime" / "relay-accounts.json"
+            document = json.loads(storage.read_text(encoding="utf-8"))
+            resource = document["accounts"][0]["resources"][0]
+            resource["models"] = ["stale-from-old-group"]
+            resource["models_group_id"] = "69"
+            resource["models_observed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            storage.write_text(json.dumps(document), encoding="utf-8")
+            fixture.served = ["model-b"]
+            reopened = RelayAccountsDomain(directory, http_client=fixture)
+
+            refreshed = reopened.refresh_resources(account_id)["resources"][0]
+
+            self.assertEqual(["model-b"], refreshed["models"])
+            self.assertEqual("70", refreshed["models_group_id"])
+            self.assertEqual(2, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
     def test_a_listing_restamps_the_row_without_moving_a_revision(self) -> None:
         """Recording the same roster is a confirmation, not an edit.
 

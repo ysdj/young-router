@@ -10,7 +10,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const runtime = process.env.ANTIGRAVITY_BRIDGE_TEST_ROOT
   ?? fileURLToPath(new URL('../young_router/adapters/antigravity-proxy/', import.meta.url));
@@ -18,6 +18,9 @@ const load = createRequire(path.join(runtime, 'package.json'));
 const { startStandaloneService } = load('./dist/standaloneService.js');
 const { buildLocalCatalog, catalogModelSlug, resolveConfiguredSubagentModel } = load('./dist/catalog.js');
 const { mapGeminiToOpenAI } = load('./dist/translate.js');
+const { main: desktopServiceMain } = await import(
+  pathToFileURL(path.join(runtime, 'scripts', 'desktop-service.mjs')).href,
+);
 
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -66,6 +69,59 @@ async function withService(rows, run) {
     await fs.rm(dir, { recursive: true, force: true });
   }
 }
+
+test('a reused stale PID does not block the bridge from starting', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yr-agy-stale-state-'));
+  const port = await reservedPort();
+  const stateDir = path.join(dir, '.ide-proxy');
+  const token = randomBytes(32).toString('hex');
+  const instance = randomUUID();
+  try {
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(
+      path.join(stateDir, 'state.json'),
+      JSON.stringify({ version: 1, pid: process.pid, port, token, instance }),
+      { mode: 0o600 },
+    );
+    await fs.writeFile(path.join(stateDir, 'run.lock'), String(process.pid), { mode: 0o600 });
+    const started = await desktopServiceMain([
+      'start', '--port', String(port), '--data-dir', dir,
+    ]);
+    assert.equal(started.status, 'running');
+    assert.equal(started.port, port);
+    const health = await fetch(`http://127.0.0.1:${port}/_addon/health`);
+    assert.equal(health.status, 401);
+    const stopped = await desktopServiceMain([
+      'stop', '--port', String(port), '--data-dir', dir,
+    ]);
+    assert.deepEqual(stopped, { status: 'stopped' });
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a live listener still blocks replacement after a PID is reused', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yr-agy-live-port-'));
+  const server = http.createServer((_req, res) => res.writeHead(404).end());
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const stateDir = path.join(dir, '.ide-proxy');
+  try {
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.writeFile(
+      path.join(stateDir, 'state.json'),
+      JSON.stringify({ version: 1, pid: process.pid, port, token: randomBytes(32).toString('hex'), instance: randomUUID() }),
+      { mode: 0o600 },
+    );
+    await assert.rejects(
+      () => desktopServiceMain(['start', '--port', String(port), '--data-dir', dir]),
+      /recorded service process is alive but not healthy/,
+    );
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('the catalog serves managed rows, effort groups, experiments and Google vendor entries', async t => {
   const rows = [];

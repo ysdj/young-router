@@ -33,6 +33,11 @@ from ...browser_identity import browser_request_headers
 from ...public_names import imported_public_name
 from ...webdav.core import SyncError as WebDAVError, WebDAVClient, WebDAVLoginLeaseBusy, WebDAVLoginLeaseError
 from ..persistence import AtomicJSONStore, PersistenceError, read_bytes
+from ._shared import (
+    RemoteReadCapacityExceeded,
+    RemoteReadDeadlineExceeded,
+    run_bounded_remote_read,
+)
 from ..runtime_settings_schema import relay_balance_observation_epoch
 from ..scheduled_tasks import RELAY_NEGATIVE_BALANCE, RELAY_SIGNED_IN_BALANCE, TaskResult, task_exception_detail
 from ..security import safe_exception_message
@@ -146,6 +151,9 @@ READ_ATTEMPT_SECONDS = (2.0, 3.0, 4.0)
 # that stalls on one loses only that summary, never the key list the refresh is
 # for.
 OPTIONAL_READ_TIMEOUT_SECONDS = 2.0
+# Resource-key material is part of one Get Models action. Bound its wall time
+# too; the per-socket attempt schedule below cannot stop a slow-drip response.
+MODEL_LIST_KEY_READ_WALL_TIMEOUT_SECONDS = 15.0
 OPTIONAL_READ_PATHS = frozenset(
     {
         "/api/user/self",
@@ -824,6 +832,11 @@ def _safe_resource(raw: Mapping[str, Any]) -> dict[str, Any]:
         # When a read last answered for this key's models; an observation, like
         # the account's own 余额/登录 stamps, not content a person set.
         "models_observed_at": _updated_at(raw.get("models_observed_at")),
+        # The group the key belonged to when that answer was read.  A key's
+        # catalog belongs to its group: moving the key makes the old list a
+        # fact about a group it no longer serves, so it is neither reused nor
+        # painted under the new group.
+        "models_group_id": _group_id(raw.get("models_group_id")),
         "group_id": group_id,
         "group_name": group_name,
     }
@@ -964,6 +977,24 @@ def _private_account(raw: Mapping[str, Any]) -> dict[str, Any]:
         }
         if isinstance(raw.get("station_resource_names"), Mapping)
         else {},
+        # The group the station's own last answer reported per key, kept apart
+        # from ``resources`` for the same reason as the names: a staged group
+        # pick paints the row before the station accepts it, and a catalog the
+        # key's ``/v1/models`` answers meanwhile belongs to the station's own
+        # group, not the staged one.
+        "station_resource_groups": {
+            str(key): str(value).strip()
+            for key, value in (raw.get("station_resource_groups") or {}).items()
+            if isinstance(key, str)
+            and key.strip()
+            and isinstance(value, (str, int))
+            and not isinstance(value, bool)
+            and str(value).strip()
+            and len(str(value).strip().encode("utf-8")) <= MAX_GROUP_ID
+            and not any(char in str(value).strip() for char in "\x00\r\n")
+        }
+        if isinstance(raw.get("station_resource_groups"), Mapping)
+        else {},
         "groups": _safe_groups(raw.get("groups", [])),
     }
 
@@ -1057,6 +1088,11 @@ def _stored_account(account: Mapping[str, Any]) -> dict[str, Any]:
     # the password and the session do: they are the only way to answer for a
     # station that is not signed in.
     stored["resource_keys"] = copy.deepcopy(account.get("resource_keys", {}))
+    # The group the station last reported per key survives a restart with the
+    # staged journal: a group move staged before the restart is still painted on
+    # the row, and a listing read afterwards must be matched against the group
+    # the station actually reported rather than the staged one.
+    stored["station_resource_groups"] = copy.deepcopy(account.get("station_resource_groups", {}))
     # The station's own account id belongs to the session it was captured with,
     # so it is durable session material exactly like the cookie: a Core restart
     # that dropped it would send dashboard reads that no New API fork answers.
@@ -1439,15 +1475,41 @@ def _catalog_confirmed_recently(observed: object) -> bool:
     return age is not None and age < KEY_CATALOG_REUSE_SECONDS
 
 
+def _catalog_belongs_to_group(resource: Mapping[str, Any]) -> bool:
+    """Whether a stored catalog was answered for the group the row names now."""
+
+    try:
+        return _group_id(resource.get("group_id")) == _group_id(
+            resource.get("models_group_id")
+        )
+    except RelayAccountsError:
+        return False
+
+
+def _catalog_confirmed_for_group(resource: Mapping[str, Any]) -> bool:
+    """Whether the row holds a fresh answer for the group it currently names."""
+
+    return _catalog_belongs_to_group(resource) and _catalog_confirmed_recently(
+        resource.get("models_observed_at")
+    )
+
+
 def _key_catalog_error(resources: Sequence[Mapping[str, Any]]) -> str:
     enabled = [row for row in resources if row["enabled"]]
-    if enabled and all(not row["models"] and _catalog_confirmed_recently(row["models_observed_at"]) for row in enabled):
+    if enabled and all(
+        not row["models"] and _catalog_confirmed_for_group(row) for row in enabled
+    ):
         return "no_models"
     return "none"
 
 
 def _stored_catalogs(resources: object) -> dict[tuple[str, str], tuple[list[str], str]]:
-    """Each key's last gateway answer, including an answered empty list."""
+    """Each key's last gateway answer, including an answered empty list.
+
+    The answer belongs to the group it was observed in.  Rows written before
+    the marker existed cannot prove that, so they are not reused; the next read
+    asks the key again and repairs the row.
+    """
 
     catalogs: dict[tuple[str, str], tuple[list[str], str]] = {}
     if not isinstance(resources, Sequence) or isinstance(resources, (str, bytes, bytearray)):
@@ -1456,7 +1518,11 @@ def _stored_catalogs(resources: object) -> dict[tuple[str, str], tuple[list[str]
         if not isinstance(resource, Mapping):
             continue
         observed = _updated_at(resource.get("models_observed_at"))
-        if observed and resource.get("enabled") is not False:
+        if (
+            observed
+            and resource.get("enabled") is not False
+            and _catalog_belongs_to_group(resource)
+        ):
             identity = (_resource_id(resource.get("id")), _group_id(resource.get("group_id")))
             catalogs[identity] = (_model_names(resource.get("models", [])), observed)
     return catalogs
@@ -3238,6 +3304,7 @@ class RelayAccountsDomain:
             ):
                 candidate["models"] = []
                 candidate["models_observed_at"] = ""
+                candidate["models_group_id"] = ""
             if "name" in changes:
                 candidate["name"] = changes["name"]
                 candidate["api_name"] = changes["name"]
@@ -4473,7 +4540,7 @@ class RelayAccountsDomain:
         targets = [
             row for row in account["resources"]
             if row["id"] in resource_ids and row["enabled"]
-            and not _catalog_confirmed_recently(row["models_observed_at"])
+            and not _catalog_confirmed_for_group(row)
         ]
         if not targets:
             return
@@ -4500,6 +4567,13 @@ class RelayAccountsDomain:
             if resource_id in catalogs:
                 row["models"] = catalogs[resource_id]
                 row["models_observed_at"] = _utc_now_iso()
+                row["models_group_id"] = str(row.get("group_id", ""))
+            elif not _catalog_belongs_to_group(row):
+                # A moved key's old list belongs to the group it left; keep
+                # the row empty until the new group's own answer arrives.
+                row["models"] = []
+                row["models_observed_at"] = ""
+                row["models_group_id"] = ""
         if account["resource_status"] == "ready":
             account["resource_error"] = _key_catalog_error(account["resources"])
 
@@ -6030,6 +6104,25 @@ class RelayAccountsDomain:
                 return name.strip()
         return _resource_name(resource.get("name"), "API")
 
+    def _station_key_group(self, account: Mapping[str, Any], resource: Mapping[str, Any]) -> str:
+        """The group the station's own last answer reported for this key.
+
+        ``resources`` also carries the group a staged pick paints onto the row;
+        a listing the key answers before that write lands belongs to the
+        station's group, not the draft.  Keeping the station's reading apart is
+        what lets a catalog answer say which group it was read for.
+        """
+
+        recorded = account.get("station_resource_groups")
+        if isinstance(recorded, Mapping):
+            group_id = recorded.get(str(resource.get("id", "")))
+            if isinstance(group_id, str):
+                try:
+                    return _group_id(group_id)
+                except RelayAccountsError:
+                    pass
+        return _group_id(resource.get("group_id"))
+
     @staticmethod
     def _resource_label(item: Mapping[str, Any], index: int, *, prefix: str) -> tuple[str, str]:
         raw_id = item.get("id", item.get("key_id", item.get("name", index + 1)))
@@ -6154,6 +6247,7 @@ class RelayAccountsDomain:
                     "enabled": enabled,
                     "models": list(models),
                     "models_observed_at": observed,
+                    "models_group_id": group_id if observed else "",
                     "group_id": group_id,
                     "group_name": group_id,
                     "_token_id": token_id,
@@ -6244,6 +6338,7 @@ class RelayAccountsDomain:
                     # was, so the next one asks the key again instead of
                     # buying this memory another window.
                     "models_observed_at": observed,
+                    "models_group_id": group_id if observed else "",
                     "group_id": group_id,
                     "group_name": group_name,
                     "_key": key.strip(),
@@ -6923,6 +7018,13 @@ class RelayAccountsDomain:
             if isinstance(resource, Mapping)
             and str(resource.get("id", ""))
             and str(resource.get("name", ""))
+        }
+        account["station_resource_groups"] = {
+            str(resource.get("id", "")): str(resource.get("group_id", ""))
+            for resource in resources
+            if isinstance(resource, Mapping)
+            and str(resource.get("id", ""))
+            and str(resource.get("group_id", ""))
         }
         # A key read the station answered is the session being accepted: the
         # account is signed in even when the separate balance/profile read
@@ -8070,7 +8172,12 @@ class RelayAccountsDomain:
         def read(request: Callable[[], object]) -> object:
             try:
                 with self._io_gate():
-                    return request()
+                    return run_bounded_remote_read(
+                        request,
+                        timeout=MODEL_LIST_KEY_READ_WALL_TIMEOUT_SECONDS,
+                    )
+            except (RemoteReadCapacityExceeded, RemoteReadDeadlineExceeded):
+                raise RelayTransportError() from None
             finally:
                 # A rejection from an old session must not renew a replacement.
                 check_current()
@@ -8191,6 +8298,9 @@ class RelayAccountsDomain:
             # the station.  A rename that lands renames the slot with it.
             "name": self._station_key_name(account, resource),
             "api_key_name": self._station_key_name(account, resource),
+            # The group the station last reported for this key, so a catalog
+            # listing records which group's answer it is.
+            "group_id": self._station_key_group(account, resource),
             "models": _model_names(resource.get("models", [])),
             "source_models": _model_names(resource.get("models", [])),
         }
@@ -8274,6 +8384,12 @@ class RelayAccountsDomain:
             station_id = _station_id(source.get("station_id"))
         except RelayAccountsError:
             return False
+        source_group: str | None = None
+        if "group_id" in source:
+            try:
+                source_group = _group_id(source.get("group_id"))
+            except RelayAccountsError:
+                return False
         names = _model_names(models)
         with self._io_gate():
             try:
@@ -8296,10 +8412,19 @@ class RelayAccountsDomain:
             )
             if position is None:
                 return False
+            row_group = _group_id(rows[position].get("group_id"))
+            # A listing is the station's answer for the group the key has
+            # there.  Writing it onto a row that a staged group move has
+            # already repainted would pin the old group's catalog under the
+            # new group id, with a fresh stamp that stops the Apply from
+            # reading the new group at all.
+            if source_group is not None and source_group != row_group:
+                return False
             changed = _model_names(rows[position].get("models", [])) != names
             updated = copy.deepcopy(dict(rows[position]))
             updated["models"] = names
             updated["models_observed_at"] = _utc_now_iso()
+            updated["models_group_id"] = row_group
             rows[position] = updated
             if account["resource_status"] == "ready":
                 account["resource_error"] = _key_catalog_error(rows)
@@ -8822,7 +8947,7 @@ class RelayAccountsDomain:
                 else self._gateway_catalog(account, material.get("api_key", ""))
             )
             material["catalog_authoritative"] = reads_allowed and catalogs and (
-                catalog is not None or _catalog_confirmed_recently(resource.get("models_observed_at"))
+                catalog is not None or _catalog_confirmed_for_group(resource)
             )
             if catalog is not None:
                 material["models"] = list(catalog)

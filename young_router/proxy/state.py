@@ -241,6 +241,62 @@ def _attempt_duration_ms(entry: Mapping[str, Any]) -> int:
     return round((time.monotonic() - entry["started_at"]) * 1000)
 
 
+def _replace_pending_request_record(
+    request_id: Any,
+    record: Mapping[str, Any],
+) -> bool:
+    """Keep an async attempt's in-flight row while refreshing its fields.
+
+    The upstream create call has already answered, but the media task is still
+    running; retaining the pending registry entry lets the operation publish
+    its real terminal status when the task finishes instead of claiming
+    success at submission time.
+    """
+
+    if not isinstance(request_id, str) or not request_id.strip():
+        return False
+    request_id = request_id.strip()
+    with _PENDING_RECENT_REQUESTS_LOCK:
+        entry = _PENDING_RECENT_REQUESTS.get(request_id)
+        if entry is None:
+            return False
+        entry["record"] = {
+            **dict(record),
+            "request_id": request_id,
+            "status": "pending",
+        }
+        entry["touched_at"] = time.monotonic()
+        return True
+
+
+def _settle_async_request(
+    request_id: Any,
+    *,
+    status: str,
+    error: Mapping[str, Any] | None = None,
+) -> bool:
+    """Write the terminal row of an async operation kept pending since start."""
+
+    if not isinstance(request_id, str) or not request_id.strip():
+        return False
+    entry = _take_pending_attempt(request_id.strip(), None)
+    if entry is None:
+        return False
+    record = dict(entry.get("record") or {})
+    record["status"] = status
+    record["ts"] = _utc_now_iso()
+    record["duration_ms"] = _attempt_duration_ms(entry)
+    record.pop("error", None)
+    record.pop("attempt_outcome", None)
+    if isinstance(error, Mapping):
+        record["error"] = dict(error)
+        record["attempt_outcome"] = "failed"
+    elif status == "success":
+        record["attempt_outcome"] = "direct_delivery"
+    _append_recent_request(record)
+    return True
+
+
 def _failed_recent_request_record(
     entry: Mapping[str, Any],
     error: Mapping[str, Any],

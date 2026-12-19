@@ -1085,6 +1085,7 @@ RELAY_OBSERVATION_FIELDS = frozenset(
         "resources",
         "session",
         "session_limit_at",
+        "station_resource_groups",
         "station_resource_names",
         "user_id",
     }

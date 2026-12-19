@@ -106,18 +106,40 @@ async function health(state) {
     && value.pid === state.pid && value.port === state.port;
 }
 
+function portReachable(port) {
+  return new Promise(resolve => {
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: '/_addon/health',
+      method: 'GET',
+      timeout: 1000,
+    }, response => {
+      response.resume();
+      resolve(true);
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve(false));
+    req.end();
+  });
+}
+
 function description(state) {
   return { status: 'running', endpoint: `http://127.0.0.1:${state.port}`, port: state.port, pid: state.pid };
 }
 
-function acquire(filename) {
+function acquire(filename, { staleAfterMs = 0 } = {}) {
   fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
   try {
     fs.writeFileSync(filename, String(process.pid), { flag: 'wx', mode: 0o600 });
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     const pid = Number(fs.readFileSync(filename, 'utf8'));
-    if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) throw new Error('Another service operation is in progress');
+    const age = Date.now() - fs.statSync(filename).mtimeMs;
+    if (Number.isInteger(pid) && pid > 0 && processAlive(pid)
+      && (!staleAfterMs || age < staleAfterMs)) {
+      throw new Error('Another service operation is in progress');
+    }
     fs.rmSync(filename, { force: true });
     fs.writeFileSync(filename, String(process.pid), { flag: 'wx', mode: 0o600 });
   }
@@ -186,14 +208,23 @@ async function run(options, release) {
 }
 
 async function start(options) {
-  const releaseStart = acquire(files(options).startLock);
+  // Starting is bounded by the runner's readiness loop. An old start lock
+  // therefore cannot block recovery after its process or the app crashed.
+  const releaseStart = acquire(files(options).startLock, { staleAfterMs: 120000 });
   try {
     const current = readState(options);
     if (await health(current)) {
       if (current.port !== options.port) throw new Error(`Owned service already uses port ${current.port}; stop it first`);
       return description(current);
     }
-    if (current && processAlive(current.pid)) throw new Error('A recorded service process is alive but not healthy; stop it before starting');
+    // A PID in the state file can be reused by an unrelated process after the
+    // bridge exits. The loopback port is the ownership check: if it is free,
+    // discard the stale state without signalling the reused PID. If anything
+    // still answers on the recorded port, keep the safety refusal so a live
+    // service (or another listener) is never replaced implicitly.
+    if (current && await portReachable(current.port)) {
+      throw new Error('A recorded service process is alive but not healthy; stop it before starting');
+    }
     if (current) fs.rmSync(files(options).state, { force: true });
 
     const location = files(options);
@@ -231,7 +262,9 @@ async function stop(options) {
   const current = readState(options);
   if (!current) return { status: 'stopped' };
   if (!(await health(current))) {
-    if (processAlive(current.pid)) throw new Error('The recorded service is alive but not responding; no process was forcibly terminated');
+    if (await portReachable(current.port)) {
+      throw new Error('The recorded service is alive but not responding; no process was forcibly terminated');
+    }
     fs.rmSync(files(options).state, { force: true });
     return { status: 'stopped' };
   }
@@ -252,7 +285,16 @@ async function main(args) {
   }
   if (options.command === 'stop') return stop(options);
   if (options.command === 'start') return start(options);
-  const release = acquire(files(options).runLock);
+  const location = files(options);
+  if (fs.existsSync(location.runLock)) {
+    const current = readState(options);
+    const lockPid = Number(fs.readFileSync(location.runLock, 'utf8'));
+    const owned = Number.isInteger(lockPid) && current?.pid === lockPid && await health(current);
+    if (!owned && !(await portReachable(current?.port ?? options.port))) {
+      fs.rmSync(location.runLock, { force: true });
+    }
+  }
+  const release = acquire(location.runLock);
   return run(options, release);
 }
 

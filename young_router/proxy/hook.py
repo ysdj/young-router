@@ -5,7 +5,7 @@ from . import anthropic_non_stream as _anthropic_non_stream_module
 from . import audio_input as _audio_input_module
 from . import antigravity as _antigravity_module
 from . import image_generation as _image_generation_module
-from . import video_generation as _video_generation_module
+from . import generation_tools
 from . import image_context as _image_context_module
 from . import image_inputs as _image_inputs_module
 from . import images_wire_bridge as _images_wire_bridge_module
@@ -124,18 +124,9 @@ class YoungRouterHook(CustomLogger):
         if plan is not None:
             data = plan
             rewritten = data
-        image_generation_guidance = (
-            _image_generation_module._image_generation_with_guidance(data, call_type)
-        )
-        if image_generation_guidance is not None:
-            data = image_generation_guidance
-            rewritten = data
-        video_generation_guidance = (
-            _video_generation_module._video_generation_with_guidance(data, call_type)
-        )
-        if video_generation_guidance is not None:
-            data = video_generation_guidance
-            rewritten = data
+        media = await generation_tools.expose(data, call_type, user_api_key_dict)
+        if media is not None:
+            data = rewritten = media
         # This hook runs once per client turn, before any deployment is chosen,
         # so it is where the turn gets the identifier its hops share.  A model's
         # concurrency cap is counted per turn: the hop that advances to a peer
@@ -233,6 +224,11 @@ class YoungRouterHook(CustomLogger):
             # its terminal callbacks are suppressed below, so a row for it
             # would never be closed.
             return
+        if generation_tools._is_inner_status_call(kwargs):
+            # A video status poll belongs to the generation tool call that is
+            # waiting for the task; the parent turn is the only user-visible
+            # Wan request.
+            return
         record = _routing_module._request_log_record("pending", kwargs)
         # The row states when *this attempt* started, not when the turn did.
         # Hops of one turn share a request id, and a retry that copied the
@@ -277,6 +273,24 @@ class YoungRouterHook(CustomLogger):
             # The Images bridge's own conversation call: the attempt that owns
             # it writes the one row, and the picture it returns is that row's
             # answer.
+            return
+        if generation_tools._is_inner_status_call(kwargs):
+            _routing_module._release_request_concurrency_slots(
+                kwargs, deployment_only=True
+            )
+            return
+        if generation_tools._is_async_generation_call(kwargs):
+            # The async video create call only submitted a task; keep its row
+            # pending and let create_and_wait publish the task's real outcome.
+            _routing_module._release_request_concurrency_slots(
+                kwargs, deployment_only=True
+            )
+            record = _routing_module._request_log_record(
+                "pending", kwargs, response_obj, start_time, end_time
+            )
+            _state_module._replace_pending_request_record(
+                _routing_module._trace_request_id(kwargs), record
+            )
             return
         # Every turn ends here, whichever shape carried it -- a streaming body
         # that finished, a non-streaming answer, a Responses call LiteLLM serves
@@ -440,6 +454,11 @@ class YoungRouterHook(CustomLogger):
         if _images_wire_bridge_module._is_inner_bridge_call(kwargs):
             # The bridge's own conversation call failed, which is the attempt's
             # failure too -- but the attempt reports it once, in its own words.
+            return
+        if generation_tools._is_inner_status_call(kwargs):
+            _routing_module._release_request_concurrency_slots(
+                kwargs, deployment_only=True
+            )
             return
         # A bridged deployment call that failed is the client's failure too:
         # its success is suppressed (the assembled answer logs once), but its
@@ -894,6 +913,18 @@ class YoungRouterHook(CustomLogger):
         # withdraw the ticket or every later request can remain behind it.
         _routing_module._release_request_concurrency_slots(request_data)
 
+    async def async_post_call_success_hook(
+        self,
+        user_api_key_dict: Any,
+        data: dict,
+        response: Any,
+    ) -> Any:
+        routes = generation_tools.owned.get()
+        if not routes or data.get('stream'):
+            return response
+        generation_tools.owned.set({})
+        return await generation_tools.execute(response, user_api_key_dict, routes, data)
+
     async def async_post_call_response_headers_hook(
         self,
         data: dict,
@@ -1009,6 +1040,10 @@ class YoungRouterHook(CustomLogger):
                 for headers in _responses_request_module._incoming_request_headers(request_data)
             ):
                 delivery = _codex_message_phase_module.keep_activity_open(delivery)
+        routes = generation_tools.owned.get()
+        if routes:
+            generation_tools.owned.set({})
+            delivery = generation_tools.stream(delivery, request_data, user_api_key_dict, routes)
         try:
             async for chunk in _streaming_module._yield_downstream_keepalive_stream(
                 delivery, request_data,

@@ -308,6 +308,41 @@ bool IsWebdavRemoteOperation(winrt::Windows::Data::Json::JsonObject const& reque
   }
 }
 
+// A model-list read can query a provider's `/v1/models` or refresh a relay
+// station's resource roster. Either can outlive the ordinary 30 s Core request
+// budget while waiting on the remote service.
+bool IsModelListingReadOperation(winrt::Windows::Data::Json::JsonObject const& request) {
+  try {
+    if (WideToUtf8(request.GetNamedString(L"method", L"").c_str()) != "dispatch") return false;
+    auto action = request.GetNamedObject(L"params").GetNamedObject(L"action");
+    const std::string domain = WideToUtf8(action.GetNamedString(L"domain", L"").c_str());
+    std::string type = WideToUtf8(action.GetNamedString(L"type", L"").c_str());
+    if (type.empty()) type = WideToUtf8(action.GetNamedString(L"action", L"").c_str());
+    const auto first = type.find_first_not_of(" \\t\\r\\n");
+    type = first == std::string::npos
+        ? std::string{}
+        : type.substr(first, type.find_last_not_of(" \\t\\r\\n") - first + 1);
+    std::transform(type.begin(), type.end(), type.begin(), [](unsigned char character) {
+      return static_cast<char>(std::tolower(character));
+    });
+    std::replace(type.begin(), type.end(), '.', '_');
+    std::replace(type.begin(), type.end(), '-', '_');
+    std::replace(type.begin(), type.end(), '/', '_');
+    if (domain == "providers_models") {
+      return type == "providers_fetch_models" || type == "provider_fetch_models" ||
+             type == "fetch_models" || type == "provider_fetch_relay_resource_models" ||
+             type == "workbuddy_models" || type == "our_free_model_models";
+    }
+    if (domain == "relay_accounts") {
+      return type == "resources_refresh" || type == "relay_resources_refresh" ||
+             type == "account_resources_refresh";
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
 // A usage read is a network read against a third-party relay: a busy station
 // answers one page in anywhere from one second to over a minute, so the 30 s
 // default abandoned the read and the pane then reported a relay it had just
@@ -452,6 +487,7 @@ std::string CoreIPCBridge::Send(std::string const& request_json) {
   // had just chosen as if nothing were selected.
   const bool slow_remote_operation = method == "probe" || IsWebdavRemoteOperation(parsed_request) ||
                                      IsServiceLifecycleOperation(parsed_request) ||
+                                     IsModelListingReadOperation(parsed_request) ||
                                      IsOnlineUsageReadOperation(parsed_request);
   const int receive_timeout_ms = slow_remote_operation ? 900000 : 30000;
   for (int attempt = 0; attempt < 2; ++attempt) {

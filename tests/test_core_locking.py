@@ -466,6 +466,50 @@ class ProbeJobTests(unittest.TestCase):
                 self.assertEqual([], core.snapshot()["domains"]["providers_models"]["providers"][0]["models"])
 
 
+    def test_a_slow_model_listing_times_out_without_freezing_core_reads(self) -> None:
+        """Get Models answers an unavailable result instead of holding Core for minutes."""
+
+        finished = threading.Event()
+
+        class SlowOpener:
+            def open(self, _request: object, timeout: float):
+                assert timeout > 0
+                time.sleep(0.4)
+                finished.set()
+                raise AssertionError("a timed-out listing must not be parsed as a late answer")
+
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(1) as pool:
+            path = Path(directory) / "config.yaml"
+            path.write_text(yaml.safe_dump({
+                "providers": {"fixture": {"api_base": "https://example.test/v1", "api_keys": [{"name": "default", "value": "sk-replace-test"}]}},
+                "model_list": [],
+            }), encoding="utf-8")
+            providers = ProvidersModelsDomain(path)
+            core = _store(providers)
+            self.addCleanup(core.stop_jobs)
+            adopted = core.snapshot()
+            with mock.patch.object(ProvidersModelsDomain, "_MODEL_LIST_WALL_TIMEOUT_SECONDS", 0.08), \
+                    mock.patch("young_router.core.domains.providers_models.isolated_http_opener", return_value=SlowOpener()):
+                listing = pool.submit(core.dispatch, {
+                    "domain": "providers_models", "type": "providers.fetch_models", "payload": {"provider_id": "fixture"},
+                })
+                try:
+                    started = time.monotonic()
+                    snapshot = core.snapshot()
+                    elapsed = time.monotonic() - started
+                    self.assertLess(elapsed, 0.08, f"snapshot waited {elapsed:.3f}s on a slow model listing")
+                    self.assertEqual(adopted["revision"], snapshot["revision"])
+                    response = listing.result(timeout=1)
+                    self.assertFalse(listing.done() is False)
+                finally:
+                    self.assertTrue(finished.wait(1), "the bounded worker did not drain")
+        summary = response["action_summary"]
+        self.assertFalse(summary["available"])
+        self.assertTrue(summary["timed_out"])
+        self.assertEqual(1, summary["attempts"])
+        self.assertEqual([], summary["models"])
+
+
 class ServiceRowProbeTests(unittest.TestCase):
     def test_a_status_probe_is_not_on_the_dispatch_path(self) -> None:
         """A commit answers without running the proxy's health probe.

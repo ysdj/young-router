@@ -1946,6 +1946,45 @@ class RemovedRelayAccountTakesItsKeysTests(unittest.TestCase):
                 )
             )
 
+    def test_a_key_absent_from_a_ready_account_takes_its_slot_and_routes(self) -> None:
+        """A key the station no longer lists is removed, not left hidden.
+
+        The auto-grouped account's ready key list names only the resources it
+        still serves.  A slot sourced from one of its dropped resources cannot
+        resolve again; its route must leave the document with it.  An account
+        the caller did not name is untouched, so an unreadable station cannot
+        erase its keys.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain = ProvidersModelsDomain(Path(directory) / "config.yaml")
+            self._provider(domain)
+            provider = domain._draft["providers"][0]
+            routes_before = len(provider["models"])
+
+            dropped = domain.drop_missing_relay_resources(
+                {
+                    "account-a": {
+                        "station_id": "station-a",
+                        "resource_ids": ["resource-still-there"],
+                    }
+                }
+            )
+
+            self.assertEqual(1, dropped["removed_keys"])
+            self.assertGreaterEqual(dropped["removed_models"], 1)
+            provider = domain._draft["providers"][0]
+            remaining_keys = domain._provider_api_keys(provider)
+            self.assertEqual(
+                ["account-b"],
+                [
+                    key["source"]["account_id"]
+                    for key in remaining_keys
+                    if key["source"].get("kind") == "relay"
+                ],
+            )
+            self.assertLess(len(provider["models"]), routes_before)
+
     def test_a_station_binding_with_nothing_behind_it_is_cleared(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             domain = ProvidersModelsDomain(Path(directory) / "config.yaml")

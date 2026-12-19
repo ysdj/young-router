@@ -156,10 +156,12 @@ def catalog_names_from_editor(payload: object) -> list[str]:
     currently unavailable drops out of the catalog, and an unavailable Menu
     still yields an empty catalog.
 
-    The order is the exposure's own, which is already alphabetical by public
-    name: ``codex_config.local_exposed_models`` owns that one order for every
-    picker this app writes, so this filters and never re-ranks.  The active and
-    review models hold no special place -- a picker is one alphabetical list.
+    The Codex catalog order puts GPT-family names first (a public name
+    containing ``gpt``, case-insensitively), then the rest in case-insensitive
+    alphabetical order.  ``catalog_payload`` numbers ``priority`` from this
+    list because Codex's models-manager discards the array order and sorts the
+    picker by ``priority``.  The active and review models hold no special
+    place.
     """
 
     if not isinstance(payload, Mapping):
@@ -190,7 +192,15 @@ def catalog_names_from_editor(payload: object) -> list[str]:
         if name and name in configured and name not in seen:
             seen.add(name)
             names.append(name)
+    names.sort(key=_catalog_name_sort_key)
     return names
+
+
+def _catalog_name_sort_key(name: str) -> tuple[int, str]:
+    """Codex catalog order: GPT-family first, then case-insensitive A-Z."""
+
+    folded = name.casefold()
+    return (0 if "gpt" in folded else 1, folded)
 
 
 def _fallback_catalog_model(name: str, priority: int) -> dict[str, Any]:
@@ -835,9 +845,9 @@ def catalog_payload(
     native_profiles = _native_profiles_by_name(resolved_native)
     # Codex's models-manager discards this array's order and sorts the picker by
     # ``priority`` ascending, so the number is the row's position in the list a
-    # person reads.  ``names`` arrives in the one order every generated picker
-    # uses -- ``catalog_names_from_editor`` answers it -- so the catalog
-    # reproduces that order rather than inventing a second one.
+    # person reads.  ``names`` arrives in the Codex catalog order --
+    # ``catalog_names_from_editor`` answers it (GPT-family first, then A-Z) --
+    # so the catalog reproduces that order rather than inventing a second one.
     return {
         "models": [
             _without_duplicated_instructions(

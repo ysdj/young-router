@@ -166,12 +166,40 @@ class RelayApiKeyDomainTests(unittest.TestCase):
                 "api_key.set_group",
                 {"account_id": account_id, "resource_id": "sub2api-key-7", "group_id": "8"},
             )
+            staged = next(
+                resource for resource in reopened.snapshot()["accounts"][0]["resources"]
+                if resource["id"] == "sub2api-key-7"
+            )
+            # A staged group move drops the old group's list at once: the row
+            # names group 8 and cannot carry group 7's answer under it.
+            self.assertEqual("8", staged["group_id"])
+            self.assertEqual([], staged["models"])
+            self.assertEqual("", staged["models_group_id"])
+            # A listing that lands after the move was staged is still the
+            # station answering for group 7.  Recording it on the group-8 row
+            # would stamp the old list fresh and stop Apply from reading the
+            # new group.
+            old_source = reopened.binding_source(
+                {
+                    "station_id": reopened.snapshot()["accounts"][0]["station_id"],
+                    "account_id": account_id,
+                    "resource_id": "sub2api-key-7",
+                }
+            )
+            self.assertEqual("7", old_source["group_id"])
+            self.assertFalse(reopened.record_key_catalog(old_source, ["model-7"]))
+            still_staged = next(
+                resource for resource in reopened.snapshot()["accounts"][0]["resources"]
+                if resource["id"] == "sub2api-key-7"
+            )
+            self.assertEqual([], still_staged["models"])
             reopened.apply()
             moved = next(
                 resource for resource in reopened.snapshot()["accounts"][0]["resources"]
                 if resource["id"] == "sub2api-key-7"
             )
             self.assertEqual(["model-8"], moved["models"])
+            self.assertEqual("8", moved["models_group_id"])
             self.assertTrue(moved["models_observed_at"])
 
             reopened.dispatch(

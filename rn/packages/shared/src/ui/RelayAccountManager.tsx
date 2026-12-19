@@ -182,10 +182,6 @@ function resourceGroupUnavailable(resource: RelayResource, groups: RelayGroup[])
   return resource.enabled && resourceGroup(resource, groups) === undefined && Boolean(resource.groupID);
 }
 
-function resourceAutoGroupingUnavailable(resource: RelayResource, groups: RelayGroup[]): boolean {
-  return resource.enabled && resourceGroup(resource, groups) === undefined;
-}
-
 export function accountsFromSnapshot(snapshot?: CoreSnapshot): RelayAccount[] {
   const domain = record(snapshot?.domains.relay_accounts);
   const state = Object.keys(record(domain.state)).length > 0 ? record(domain.state) : domain;
@@ -1715,10 +1711,12 @@ export function providedKeyLabel(account: RelayAccount, name: string, translate:
 }
 
 export function providedKeyRows(accounts: RelayAccount[], translate: Translate): ProvidedKeyRow[] {
-  return accounts.flatMap((account) => (account.autoGrouping
-    ? account.resources.filter((resource) => !resourceAutoGroupingUnavailable(resource, account.groups))
-    : account.resources
-  ).map((resource) => ({
+  // A key whose group the station dropped stays on the list (disabled) until
+  // Core's automatic grouping retires it: hiding the row while its model
+  // routes kept calling the station's old credential is what made the gone
+  // group look cleared.  The stage that removes the key is the one statement
+  // that it is gone.
+  return accounts.flatMap((account) => account.resources.map((resource) => ({
     key: `${account.id}:${resource.id}`,
     account,
     resource,

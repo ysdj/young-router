@@ -77,6 +77,8 @@ from ..security import (
 )
 from ._shared import (
     DomainError,
+    RemoteReadCapacityExceeded,
+    RemoteReadDeadlineExceeded,
     _action_name,
     _copy_mapping,
     _default_provider_config_path,
@@ -87,6 +89,7 @@ from ._shared import (
     _runtime_root_for_config,
     _safe_problem,
     _selected_identifier,
+    run_bounded_remote_read,
     runtime_setting_text,
     runtime_settings_path_for,
 )
@@ -386,6 +389,10 @@ class ProvidersModelsDomain:
     name = "providers_models"
     _MODEL_LIST_PROTOCOL = "openai-models-v1"
     _MODEL_LIST_TIMEOUT_SECONDS = 5.0
+    # urllib's timeout is an idle-socket timeout, not an end-to-end deadline.
+    # Bound the whole read separately so a slow-drip upstream cannot keep the
+    # Get Models IPC request open for minutes.
+    _MODEL_LIST_WALL_TIMEOUT_SECONDS = 15.0
     _MAX_MODEL_LIST_BYTES = 2 * 1024 * 1024
     _MAX_MODEL_CANDIDATES = 256
     # "Unreachable" must mean the same thing the router means by it: the probe
@@ -2197,6 +2204,32 @@ class ProvidersModelsDomain:
             return self._read_provider_models(endpoint, headers, summary)
 
     def _read_provider_models(self, endpoint: str, headers: Mapping[str, str], summary: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return run_bounded_remote_read(
+                lambda: self._read_provider_models_once(endpoint, headers, summary),
+                timeout=self._MODEL_LIST_WALL_TIMEOUT_SECONDS,
+            )
+        except RemoteReadDeadlineExceeded:
+            return {
+                **summary,
+                "available": False,
+                "attempts": 1,
+                "timed_out": True,
+                "detail": "The provider model endpoint exceeded the 15-second listing deadline",
+                "models": [],
+                "model_count": 0,
+            }
+        except RemoteReadCapacityExceeded:
+            return {
+                **summary,
+                "available": False,
+                "attempts": 0,
+                "detail": "The provider model endpoint is busy with other catalog reads",
+                "models": [],
+                "model_count": 0,
+            }
+
+    def _read_provider_models_once(self, endpoint: str, headers: Mapping[str, str], summary: dict[str, Any]) -> dict[str, Any]:
         request = urllib.request.Request(endpoint, headers=headers, method="GET")
         # A user-triggered listing is one upstream read.  Returning a transport
         # failure directly keeps one press from silently issuing more GETs.
@@ -2399,12 +2432,36 @@ class ProvidersModelsDomain:
             headers["chatgpt-account-id"] = account_id
         endpoint = f"{self._CHATGPT_MODELS_ENDPOINT}?client_version={self._chatgpt_client_version()}"
         request = urllib.request.Request(endpoint, headers=headers, method="GET")
-        try:
+        def read_account_catalog() -> tuple[int | None, bytes]:
             with isolated_http_opener().open(request, timeout=self._MODEL_LIST_TIMEOUT_SECONDS) as response:
                 status = getattr(response, "status", None)
                 if status is None:
                     status = response.getcode()
                 body = response.read(self._MAX_MODEL_LIST_BYTES + 1)
+            return status, body
+
+        try:
+            status, body = run_bounded_remote_read(
+                read_account_catalog,
+                timeout=self._MODEL_LIST_WALL_TIMEOUT_SECONDS,
+            )
+        except RemoteReadDeadlineExceeded:
+            return {
+                **summary,
+                "available": False,
+                "timed_out": True,
+                "detail": "The account model endpoint exceeded the 15-second listing deadline",
+                "models": [],
+                "model_count": 0,
+            }
+        except RemoteReadCapacityExceeded:
+            return {
+                **summary,
+                "available": False,
+                "detail": "The account model endpoint is busy with other catalog reads",
+                "models": [],
+                "model_count": 0,
+            }
         except urllib.error.HTTPError as exc:
             return {
                 **summary,
@@ -10804,6 +10861,91 @@ class ProvidersModelsDomain:
         if removed:
             document["model_list"] = kept
         return removed
+
+    def drop_missing_relay_resources(
+        self,
+        accounts: object = None,
+    ) -> dict[str, Any]:
+        """Delete provider slots whose station key the account no longer lists.
+
+        ``accounts`` maps a relay account id to its station id and the resource
+        ids a successful read just reported.  Only those accounts are consulted:
+        a station that could not be read is not evidence that any of its keys
+        disappeared.  A slot whose source resource is absent from a listed
+        account is a credential the station no longer offers, so its routes and
+        the slot itself leave the document with the ``delete_models`` policy
+        instead of lingering as a hidden key whose model keeps calling a dead
+        credential.
+        """
+
+        if not isinstance(accounts, Mapping) or not accounts:
+            return {
+                "operation": "relay_missing_resources_dropped",
+                "removed_keys": 0,
+                "removed_models": 0,
+                "issues": [],
+            }
+        resources: list[dict[str, str]] = []
+        seen: set[tuple[str, str, str]] = set()
+        for raw_provider in self._draft.get("providers", []):
+            if not isinstance(raw_provider, Mapping):
+                continue
+            try:
+                keys = self._provider_api_keys(raw_provider)
+            except DomainError:
+                continue
+            for key in keys:
+                source = key.get("source")
+                if not isinstance(source, Mapping) or source.get("kind") != "relay":
+                    continue
+                account_id = str(source.get("account_id", "")).strip()
+                info = accounts.get(account_id)
+                if not isinstance(info, Mapping):
+                    continue
+                station_id = str(source.get("station_id", "")).strip()
+                expected_station = str(info.get("station_id", "")).strip()
+                if expected_station and station_id and station_id != expected_station:
+                    continue
+                resource_id = str(source.get("resource_id", "")).strip()
+                if not resource_id:
+                    continue
+                known = {
+                    str(item)
+                    for item in info.get("resource_ids", [])
+                    if str(item)
+                } if isinstance(info.get("resource_ids"), Sequence) and not isinstance(info.get("resource_ids"), (str, bytes, bytearray)) else set()
+                if resource_id in known:
+                    continue
+                identity = (station_id, account_id, resource_id)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                resources.append(
+                    {
+                        "station_id": station_id,
+                        "account_id": account_id,
+                        "resource_id": resource_id,
+                    }
+                )
+        if not resources:
+            return {
+                "operation": "relay_missing_resources_dropped",
+                "removed_keys": 0,
+                "removed_models": 0,
+                "issues": [],
+            }
+        result = self._apply_relay_dependency_policy(resources, "delete")
+        summary = {
+            "operation": "relay_missing_resources_dropped",
+            "removed_keys": int(result.get("provider_key_count", 0)),
+            "removed_models": int(result.get("deleted_models", 0)),
+            "issues": list(result.get("issues", [])),
+        }
+        if not summary["issues"]:
+            self._last_operation = {
+                key: value for key, value in summary.items() if key != "issues"
+            }
+        return summary
 
     def drop_unreachable_relay_sources(
         self,

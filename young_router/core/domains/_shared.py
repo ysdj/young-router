@@ -5,12 +5,62 @@ from __future__ import annotations
 import copy
 import os
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from queue import Empty, Queue
+import threading
 from typing import Any
 
 from ... import config_paths
 from ..persistence import PersistenceError, read_bytes
 from ..security import safe_exception_message
+
+
+class RemoteReadDeadlineExceeded(TimeoutError):
+    """A remote read outlived its wall-clock allowance."""
+
+
+class RemoteReadCapacityExceeded(TimeoutError):
+    """All bounded remote-read workers are still serving earlier calls."""
+
+
+_REMOTE_READ_WORKERS = threading.BoundedSemaphore(8)
+
+
+def run_bounded_remote_read(operation: Callable[[], Any], *, timeout: float) -> Any:
+    """Run one safe-to-abandon remote read without pinning its caller forever.
+
+    urllib's socket timeout limits silence between reads, not total wall time;
+    an upstream that keeps a response alive with occasional bytes can otherwise
+    hold an IPC request for minutes. A daemon worker lets the Core answer at the
+    stated deadline. Timed-out workers stay counted until they really exit, so
+    repeated stalled calls cannot create an unbounded thread/socket backlog.
+    The operation must be read-only and must not mutate domain state.
+    """
+
+    if not _REMOTE_READ_WORKERS.acquire(blocking=False):
+        raise RemoteReadCapacityExceeded("Remote read capacity is exhausted")
+    answer: Queue[tuple[bool, Any]] = Queue(maxsize=1)
+
+    def work() -> None:
+        try:
+            answer.put((True, operation()))
+        except BaseException as exc:
+            answer.put((False, exc))
+        finally:
+            _REMOTE_READ_WORKERS.release()
+
+    try:
+        threading.Thread(target=work, name="core-remote-read", daemon=True).start()
+    except Exception:
+        _REMOTE_READ_WORKERS.release()
+        raise
+    try:
+        succeeded, value = answer.get(timeout=max(0.0, timeout))
+    except Empty:
+        raise RemoteReadDeadlineExceeded("Remote read exceeded its wall-clock deadline") from None
+    if succeeded:
+        return value
+    raise value
 
 
 class DomainError(ValueError):

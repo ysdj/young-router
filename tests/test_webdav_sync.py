@@ -2196,6 +2196,7 @@ class WebDAVSyncBundleTests(unittest.TestCase):
             ("resource_error", "login_expired"),
             ("resources", [{"id": "k-renamed", "name": "renamed", "enabled": False}]),
             ("groups", [{"id": "22", "name": "other", "multiplier": 1.0}]),
+            ("station_resource_groups", {"k1": "22"}),
             ("station_resource_names", {"k1": "station-name"}),
             ("session", {"cookie": "session=other", "access_token": "", "refresh_token": ""}),
             ("user_id", "42"),

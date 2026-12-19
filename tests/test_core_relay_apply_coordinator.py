@@ -2777,6 +2777,44 @@ class LinkedEditResolvesFromTheKeyItAlreadyHolds(unittest.TestCase):
             self.assertNotIn("newapi-7", written)
             self.assertNotIn("public-chat", written)
 
+    def test_a_group_removed_with_its_key_clears_its_slot_and_routes_automatically(self) -> None:
+        """A key the station dropped with its group neither hides nor lingers.
+
+        The station removed the group and its key, so the next authoritative
+        key list no longer carries that resource.  Reading it must remove the
+        provider slot and every route bound to it, write the document, and not
+        wait for a manual edit — otherwise the key row simply disappeared from
+        the pane while its model kept calling the station with the old
+        credential.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            http = RelayCoordinatorHTTP()
+            relay = RelayAccountsDomain(root, http_client=http)
+            providers = ProvidersModelsDomain(root / "config.yaml")
+            core = CoreStore(domains=[relay, providers])
+            self._linked_provider_core(core, relay)
+            self._add_linked_model(core, providers, "public-chat", "model-a")
+            core.apply("providers_models", revision=core.revision)
+            account_id = relay.snapshot()["accounts"][0]["id"]
+            relay.set_auto_grouping(account_id, True)
+            core.apply("relay_accounts", revision=core.revision)
+            self.assertTrue(providers.snapshot()["providers"][0]["models"])
+
+            # The station deleted the group and its key together.
+            http.group_name = "Somewhere else"
+            http.deleted = True
+            core.refresh_relay_resources(account_id, revision=core.revision)
+
+            rows = core.snapshot()["domains"]["providers_models"]["providers"]
+            self.assertEqual(1, len(rows))
+            self.assertEqual([], rows[0]["key_states"])
+            self.assertEqual([], rows[0]["models"])
+            written = (root / "config.yaml").read_text(encoding="utf-8")
+            self.assertNotIn("newapi-7", written)
+            self.assertNotIn("public-chat", written)
+
     def test_an_apply_releases_the_linked_rows_of_a_journaled_delete(self) -> None:
         """The journal, not the call that wrote it, decides what a delete releases.
 

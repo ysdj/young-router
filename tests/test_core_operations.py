@@ -1275,23 +1275,23 @@ class CoreOperationsTests(unittest.TestCase):
             self.assertEqual("1", restored_default._runtime_env()[IMAGE_GENERATION_GUIDANCE_ENABLED_KEY])
             self.assertNotIn(IMAGE_GENERATION_GUIDANCE_ENABLED_KEY, (root / "runtime-settings.env").read_text(encoding="utf-8"))
 
-    def test_video_generation_guidance_setting_is_exported_to_proxy(self) -> None:
-        from young_router.core.runtime_settings_schema import VIDEO_GENERATION_GUIDANCE_ENABLED_KEY
+    def test_video_generation_tool_setting_is_exported_to_proxy(self) -> None:
+        from young_router.core.runtime_settings_schema import VIDEO_GENERATION_TOOL_ENABLED_KEY
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             domain = RuntimeSettingsDomain(root / "runtime-settings.env")
-            domain.dispatch("set_setting", {"key": VIDEO_GENERATION_GUIDANCE_ENABLED_KEY, "value": "0"})
+            domain.dispatch("set_setting", {"key": VIDEO_GENERATION_TOOL_ENABLED_KEY, "value": "0"})
             domain.apply()
 
-            disabled = CoreServiceController(root, environment={VIDEO_GENERATION_GUIDANCE_ENABLED_KEY: "1"})
-            self.assertEqual("0", disabled._runtime_env()[VIDEO_GENERATION_GUIDANCE_ENABLED_KEY])
+            disabled = CoreServiceController(root, environment={VIDEO_GENERATION_TOOL_ENABLED_KEY: "1"})
+            self.assertEqual("0", disabled._runtime_env()[VIDEO_GENERATION_TOOL_ENABLED_KEY])
 
-            domain.dispatch("set_setting", {"key": VIDEO_GENERATION_GUIDANCE_ENABLED_KEY, "value": "1"})
+            domain.dispatch("set_setting", {"key": VIDEO_GENERATION_TOOL_ENABLED_KEY, "value": "1"})
             domain.apply()
-            restored_default = CoreServiceController(root, environment={VIDEO_GENERATION_GUIDANCE_ENABLED_KEY: "0"})
-            self.assertEqual("1", restored_default._runtime_env()[VIDEO_GENERATION_GUIDANCE_ENABLED_KEY])
-            self.assertNotIn(VIDEO_GENERATION_GUIDANCE_ENABLED_KEY, (root / "runtime-settings.env").read_text(encoding="utf-8"))
+            restored_default = CoreServiceController(root, environment={VIDEO_GENERATION_TOOL_ENABLED_KEY: "0"})
+            self.assertEqual("1", restored_default._runtime_env()[VIDEO_GENERATION_TOOL_ENABLED_KEY])
+            self.assertNotIn(VIDEO_GENERATION_TOOL_ENABLED_KEY, (root / "runtime-settings.env").read_text(encoding="utf-8"))
 
     def test_agent_model_list_hide_generation_setting_is_exported_to_proxy(self) -> None:
         from young_router.core.runtime_settings_schema import AGENT_MODEL_LIST_HIDE_GENERATION_KEY

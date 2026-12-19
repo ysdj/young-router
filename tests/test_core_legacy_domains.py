@@ -1492,6 +1492,49 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    def test_fetch_models_has_a_wall_clock_deadline_for_slow_drip_endpoints(self) -> None:
+        finished = threading.Event()
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self, _limit: int) -> bytes:
+                return b'{"object":"list","data":[{"id":"too-late"}]}'
+
+        class SlowOpener:
+            def open(self, _request: object, *, timeout: float):
+                # urllib's socket timeout is per idle read. A response can
+                # continue past it; this simulates a transport that never
+                # completes before the total listing deadline.
+                time.sleep(0.15)
+                finished.set()
+                return Response()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(textwrap.dedent(PROVIDER_CONFIG).lstrip(), encoding="utf-8")
+            domain = ProvidersModelsDomain(path)
+            started = time.monotonic()
+            with mock.patch.object(ProvidersModelsDomain, "_MODEL_LIST_WALL_TIMEOUT_SECONDS", 0.02), \
+                    mock.patch("young_router.core.domains.providers_models.isolated_http_opener", return_value=SlowOpener()):
+                summary = domain.dispatch(
+                    "providers.fetch_models", {"provider_id": "primary"}
+                )["operation_summary"]
+            elapsed = time.monotonic() - started
+
+        self.assertLess(elapsed, 0.12, f"listing held the caller for {elapsed:.3f}s")
+        self.assertFalse(summary["available"])
+        self.assertTrue(summary["timed_out"])
+        self.assertEqual(1, summary["attempts"])
+        self.assertEqual([], summary["models"])
+        self.assertTrue(finished.wait(1), "the bounded worker did not drain after its deadline")
+
     def test_fetch_models_accepts_a_model_catalog_larger_than_512_kib(self) -> None:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
