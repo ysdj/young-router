@@ -8,47 +8,14 @@ from . import generation_tools
 
 def _function_call(part: dict[str, Any]) -> dict[str, Any]:
     if part.get("type") == "tool_use":
-        arguments = part.get("input") or {}
-        return {
-            "id": part.get("id"),
-            "name": part.get("name"),
-            "arguments": json.dumps(arguments),
-        }
-    tool = part.get("function")
-    if not isinstance(tool, dict):
-        tool = part.get("functionCall") or part.get("function_call") or {}
-    function = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-    if not isinstance(function, dict):
-        return {}
-    arguments = function.get("arguments", function.get("args", "{}"))
-    return {
-        **tool,
-        "id": part.get("id"),
-        "name": function.get("name"),
-        "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments),
-    }
-
-
-def _image_part(value: dict[str, Any], protocol: str) -> dict[str, Any] | str:
-    result = value.get("result")
-    extension = generation_tools.images._image_generation_result_extension(result)
-    if not isinstance(result, str) or extension is None:
-        return "Image generation completed."
-    media_type = "image/jpeg" if extension == "jpg" else f"image/{extension}"
-    if protocol == "chat":
-        return f"![Generated image](data:{media_type};base64,{result})"
-    if protocol == "messages":
-        return {
-            "type": "image",
-            "source": {"type": "base64", "media_type": media_type, "data": result},
-        }
-    return {"inlineData": {"mimeType": media_type, "data": result}}
-
-
-def _result_content(result: object, protocol: str) -> object:
-    if isinstance(result, dict) and result.get("type") == "image_generation_call":
-        return _image_part(result, protocol)
-    return {"text": result} if protocol == "gemini" else result
+        return part
+    fn = (
+        part.get("function")
+        or part.get("functionCall")
+        or part.get("function_call")
+        or {}
+    )
+    return {"id": part.get("id") or fn.get("id"), "name": fn.get("name")}
 
 
 def _call_parts(
@@ -90,7 +57,7 @@ def _call_parts(
     return calls, candidates, content
 
 
-async def complete(payload: dict[str, Any], protocol: str, routes, auth, request):
+async def complete(payload: dict[str, Any], protocol: str, routes, request):
     if payload.get("error"):
         return payload
     extracted = _call_parts(payload, protocol)
@@ -110,77 +77,77 @@ async def complete(payload: dict[str, Any], protocol: str, routes, auth, request
         != "STOP"
     ):
         return payload
-    result = await generation_tools.invoke(owned, routes, auth, request)
-    content = _result_content(result, protocol)
+    result = await _read(owned, protocol, routes, request)
     if protocol == "chat":
         choice = container[0]
         message = choice["message"]
         kept = [
-            call
-            for call in message.get("tool_calls", [])
-            if _function_call(call).get("name") not in routes
+            c for c in message["tool_calls"] if _function_call(c)["name"] not in routes
         ]
-        if isinstance(content, dict):
-            content = "Image generation completed."
-        text = message.get("content") or ""
-        updated_message = {**message, "content": f"{text}\n{content}".strip()}
-        if kept:
-            updated_message["tool_calls"] = kept
-        else:
-            updated_message.pop("tool_calls", None)
-        updated_choice = {
-            **choice,
-            "message": updated_message,
-            "finish_reason": "tool_calls" if kept else "stop",
-        }
-        return {**payload, "choices": [updated_choice, *container[1:]]}
-    if protocol == "messages":
-        kept = [
-            block
-            for block in container
-            if not (block.get("type") == "tool_use" and block.get("name") in routes)
-        ]
-        if isinstance(content, dict):
-            kept.append(content)
-        else:
-            kept.append({"type": "text", "text": str(content)})
-        remaining = any(block.get("type") == "tool_use" for block in kept)
+        calls = kept + (result.get("tool_calls") or [])
+        text = "\n".join(
+            s for s in (message.get("content"), result.get("content")) if s
+        )
+        updated = {**message, "content": text or None, "tool_calls": calls or None}
         return {
             **payload,
-            "content": kept,
-            "stop_reason": "tool_use" if remaining else "end_turn",
+            "choices": [
+                {
+                    **choice,
+                    "message": updated,
+                    "finish_reason": "tool_calls" if calls else "stop",
+                },
+                *container[1:],
+            ],
         }
-    candidate = container[0]
-    parts = original.get("parts") or []
-    kept = [
-        part
-        for part in parts
-        if not (isinstance(part, dict) and _function_call(part).get("name") in routes)
-    ]
-    kept.append(content if isinstance(content, dict) else {"text": str(content)})
+    if protocol == "messages":
+        kept = [
+            b
+            for b in container
+            if b.get("type") != "tool_use" or b.get("name") not in routes
+        ]
+        blocks = kept + result
+        return {
+            **payload,
+            "content": blocks,
+            "stop_reason": "tool_use"
+            if any(b["type"] == "tool_use" for b in blocks)
+            else "end_turn",
+        }
+    kept = [p for p in original["parts"] if _function_call(p).get("name") not in routes]
+    content = {**original, "parts": kept + result}
     return {
         **payload,
-        "candidates": [
-            {**candidate, "content": {**original, "parts": kept}},
-            *container[1:],
-        ],
+        "candidates": [{**container[0], "content": content}, *container[1:]],
     }
 
 
-class WireStream:
-    def __init__(self, protocol: str, routes, auth, request):
-        self.protocol, self.routes, self.auth, self.request = (
-            protocol,
-            routes,
-            auth,
-            request,
+async def _read(calls, protocol, routes, request):
+    result = await generation_tools.followup(calls, routes, request, protocol)
+    if isinstance(result, str):
+        if protocol == "chat":
+            return {"content": result}
+        return (
+            [{"type": "text", "text": result}]
+            if protocol == "messages"
+            else [{"text": result}]
         )
+    if protocol == "chat":
+        return result["choices"][0]["message"]
+    if protocol == "messages":
+        return result["content"]
+    return result["candidates"][0]["content"]["parts"]
+
+
+class WireStream:
+    def __init__(self, protocol: str, routes, request):
+        self.protocol, self.routes, self.request = protocol, routes, request
         self.calls: dict[int, dict[str, Any]] = {}
         self.hidden: set[int] = set()
         self.block_index = 0
         self.closed = set()
         self.finished = False
-        self.client_tools = False
+        self.client_tools = 0
 
     def matches(self, event: dict[str, Any]) -> bool:
         return (
@@ -202,16 +169,10 @@ class WireStream:
             return await self._messages(event)
         return await self._gemini(event)
 
-    async def _finish(self, protocol: str) -> object:
-        from .routing import _release_request_concurrency_slots
-
+    async def _finish(self):
         self.finished = True
-        _release_request_concurrency_slots(self.request)
-        return _result_content(
-            await generation_tools.invoke(
-                list(self.calls.values()), self.routes, self.auth, self.request
-            ),
-            protocol,
+        return await _read(
+            list(self.calls.values()), self.protocol, self.routes, self.request
         )
 
     async def _chat(self, event: dict[str, Any]) -> list[dict[str, Any]]:
@@ -226,18 +187,9 @@ class WireStream:
             function = tool_call.get("function") or {}
             if function.get("name") in self.routes:
                 self.hidden.add(index)
-                self.calls.setdefault(
-                    index,
-                    {
-                        "id": tool_call.get("id"),
-                        "name": function["name"],
-                        "arguments": "",
-                    },
-                )
-            if index in self.hidden:
-                self.calls[index]["arguments"] += function.get("arguments") or ""
-            else:
-                self.client_tools = True
+                self.calls[index] = _function_call(tool_call)
+            if index not in self.hidden:
+                self.client_tools = max(self.client_tools, index + 1 - len(self.hidden))
                 exposed.append(
                     {**tool_call, "index": index - sum(i < index for i in self.hidden)}
                 )
@@ -246,8 +198,19 @@ class WireStream:
         delta = {**delta, "tool_calls": exposed or None}
         finish = choice.get("finish_reason")
         if finish == "tool_calls":
-            result = await self._finish("chat")
-            message = {**delta, "content": (delta.get("content") or "") + result}
+            result = await self._finish()
+            calls = [
+                {**call, "index": i}
+                for i, call in enumerate(
+                    result.get("tool_calls") or [], self.client_tools
+                )
+            ]
+            self.client_tools += len(calls)
+            message = {
+                **delta,
+                "content": (delta.get("content") or "") + (result.get("content") or ""),
+                "tool_calls": exposed + calls or None,
+            }
             return [
                 {
                     **event,
@@ -279,24 +242,14 @@ class WireStream:
                 index = event["index"]
                 if block.get("name") in self.routes:
                     self.hidden.add(index)
-                    self.calls[index] = {
-                        "id": block.get("id"),
-                        "name": block["name"],
-                        "arguments": json.dumps(block["input"])
-                        if block.get("input")
-                        else "",
-                    }
+                    self.calls[index] = block
                 else:
-                    self.client_tools = True
+                    self.client_tools += 1
         index = event.get("index")
         if isinstance(index, int):
             if index in self.hidden:
                 if kind == "content_block_stop":
                     self.closed.add(index)
-                if kind == "content_block_delta":
-                    self.calls[index]["arguments"] += (event.get("delta") or {}).get(
-                        "partial_json", ""
-                    )
                 return []
             visible = index - sum(i < index for i in self.hidden)
             self.block_index = max(self.block_index, visible + 1)
@@ -307,42 +260,37 @@ class WireStream:
             and self.closed == self.hidden
             and (event.get("delta") or {}).get("stop_reason") == "tool_use"
         ):
-            result = await self._finish("messages")
-            index = self.block_index
-            if isinstance(result, dict):
-                emitted = [
-                    {
-                        "type": "content_block_start",
-                        "index": index,
-                        "content_block": result,
+            result = await self._finish()
+            emitted = []
+            for index, block in enumerate(result, self.block_index):
+                start = dict(block)
+                if block["type"] == "tool_use":
+                    self.client_tools += 1
+                    start["input"] = {}
+                    delta = {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(block["input"]),
                     }
-                ]
-            else:
-                emitted = [
+                elif block["type"] == "text":
+                    start["text"] = ""
+                    delta = {"type": "text_delta", "text": block["text"]}
+                else:
+                    delta = None
+                emitted.append(
                     {
                         "type": "content_block_start",
                         "index": index,
-                        "content_block": {"type": "text", "text": ""},
-                    },
-                    {
-                        "type": "content_block_delta",
-                        "index": index,
-                        "delta": {"type": "text_delta", "text": result},
-                    },
-                ]
-            emitted.extend(
-                [
-                    {"type": "content_block_stop", "index": index},
-                    {
-                        **event,
-                        "delta": {
-                            **event["delta"],
-                            "stop_reason": "tool_use"
-                            if self.client_tools
-                            else "end_turn",
-                        },
-                    },
-                ]
+                        "content_block": start,
+                    }
+                )
+                if delta:
+                    emitted.append(
+                        {"type": "content_block_delta", "index": index, "delta": delta}
+                    )
+                emitted.append({"type": "content_block_stop", "index": index})
+            reason = "tool_use" if self.client_tools else "end_turn"
+            emitted.append(
+                {**event, "delta": {**event["delta"], "stop_reason": reason}}
             )
             return emitted
         return [event]
@@ -364,13 +312,13 @@ class WireStream:
         if not self.calls:
             return [event]
         result = (
-            await self._finish("gemini")
+            await self._finish()
             if (candidate.get("finishReason") or candidate.get("finish_reason"))
             == "STOP"
             else None
         )
         if result is not None:
-            kept.append(result if isinstance(result, dict) else {"text": str(result)})
+            kept.extend(result)
         return [
             {
                 **event,
