@@ -77,9 +77,11 @@ MODEL_CONTEXT_SOURCES = (
     "https://pi.dev/api/models",
     "https://raw.githubusercontent.com/openai/codex/main/codex-rs/models-manager/models.json",
     "https://models.dev/models.json",
+    "https://openrouter.ai/api/v1/videos/models",
 )
 _PI_SOURCE = MODEL_CONTEXT_SOURCES[0]
 _CODEX_SOURCE = MODEL_CONTEXT_SOURCES[1]
+_VIDEO_SOURCE = MODEL_CONTEXT_SOURCES[3]
 SEARCH_TOOL_CAPABILITY_NATIVE = "native"
 SEARCH_TOOL_CAPABILITY_BRIDGE = "bridge"
 SEARCH_TOOL_CAPABILITY_UNSUPPORTED = "unsupported"
@@ -87,6 +89,7 @@ _SOURCE_PRIORITIES = {
     _PI_SOURCE: 40,
     _CODEX_SOURCE: 30,
     MODEL_CONTEXT_SOURCES[2]: 20,
+    _VIDEO_SOURCE: 10,
 }
 _UPSTREAM_MAX_BYTES = 8 * 1024 * 1024
 _PI_REASONING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -267,7 +270,7 @@ def _image_model_metadata_from_payload(value: Mapping[str, Any]) -> dict[str, An
     return _image_metadata_contract(value)
 
 
-def _payload_states_video_generation(value: Mapping[str, Any]) -> bool:
+def payload_states_video_generation(value: Mapping[str, Any]) -> bool:
     """Whether a catalog record says this model generates video.
 
     Video has no separate contract here; the record keeps one boolean so a
@@ -284,11 +287,13 @@ def _payload_states_video_generation(value: Mapping[str, Any]) -> bool:
     architecture = architecture if isinstance(architecture, Mapping) else {}
     modalities = value.get("modalities")
     modalities = modalities if isinstance(modalities, Mapping) else {}
-    outputs = architecture.get("output_modalities", modalities.get("output"))
-    if isinstance(outputs, list) and any(
-        str(item).strip().lower() == "video" for item in outputs
-    ):
-        return True
+    for outputs in (architecture.get("output_modalities"), modalities.get("output"), value.get("output_modalities")):
+        if not isinstance(outputs, list):
+            continue
+        for item in outputs:
+            kind = item.get("type") if isinstance(item, Mapping) else item
+            if str(kind).strip().lower() == "video":
+                return True
     return "video" in str(architecture.get("modality") or "").lower().split("->")[-1]
 
 
@@ -472,7 +477,7 @@ def _record_from_payload(value: object, *, source: str, priority: int) -> dict[s
     if context is None:
         context = maximum
     image_metadata = _image_model_metadata_from_payload(value)
-    video_generation = _payload_states_video_generation(value)
+    video_generation = payload_states_video_generation(value)
     context_known = context is not None
     if context is None and not (image_metadata or video_generation):
         return None
@@ -553,6 +558,8 @@ def _source_records(payload: object, *, source: str, priority: int) -> dict[str,
 
     if source == _PI_SOURCE:
         return _pi_source_records(payload, source=source, priority=priority)
+    if source == _VIDEO_SOURCE and isinstance(payload, Mapping):
+        payload = {"models": payload.get("data")}
     result: dict[str, dict[str, Any]] = {}
     if isinstance(payload, Mapping):
         # models.dev/models.json is a flat ``provider/model`` map.
@@ -686,6 +693,7 @@ _BUNDLED_VIDEO_GENERATION_NAME_RE = re.compile(
     r"|kling(?:[-_.:]|\d|$)"
     r"|grok-imagine-video(?:[-_.:]|\d|$)"
     r"|wan\d+(?:\.\d+)?-video(?:[-_.:]|\d|$)"
+    r"|happywan(?:[-_.:]|$)"
     r"|sora(?:[-_.:]|\d|$)"
     r"|veo\d*(?:[-_.:]|\d|$)"
     r"|hailuo(?:[-_.:]|\d|$)"
@@ -1603,7 +1611,7 @@ class ModelContextRegistry:
         # windows above, for the same reason: no table carries a name that is
         # newer than the release this app bundles.
         self._image_generators: dict[str, bool] = {}
-        # Which model ids a probe measured as served by the Videos wire.  Kept
+        # Video generators declared by provider listings or found by a probe. Kept
         # beside the Images findings for the same reason: no table carries a
         # name newer than the bundled release.
         self._video_generators: dict[str, bool] = {}
@@ -2920,10 +2928,8 @@ class ModelContextRegistry:
     def states_video_generation(self, model_ids: Sequence[str]) -> bool:
         """Whether this registry can say these ids generate video.
 
-        Two statements settle the question: the public catalogs' video modality
-        (kept as ``generates_video`` on the record) and LiteLLM's cost-map
-        ``mode``.  A name neither carries answers ``False``: an unreadable
-        table is not evidence that a route generates video.
+        Use the cost map, bundled names, public records and remembered
+        provider declarations or probe results.
         """
 
         self._sync_cache()
@@ -3001,7 +3007,7 @@ class ModelContextRegistry:
         return False
 
     def remember_video_generator(self, model_ids: Sequence[str], *, generator: bool = True) -> None:
-        """Record that a probe found these ids served (or not) by the Videos wire."""
+        """Record video output declared by a listing or measured by a probe."""
 
         recorded = {
             key: bool(generator)
@@ -3245,6 +3251,7 @@ __all__ = [
     "DEFAULT_MODEL_CONTEXT_REFRESH_HOURS",
     "MODEL_CONTEXT_CACHE_FILE_NAME",
     "MODEL_CONTEXT_SOURCES",
+    "payload_states_video_generation",
     "PREVIOUS_MODEL_CONTEXT_CACHE_FILE_NAMES",
     "ModelContextRegistry",
     "REASONING_LEVELS",

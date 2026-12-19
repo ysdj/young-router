@@ -1794,15 +1794,7 @@ model_list:
             self.assertNotIn("replace-materialized-credential", json.dumps(domain.snapshot()))
 
 
-    def test_one_followed_route_locks_the_whole_groups_hand_ordering(self) -> None:
-        """A group holding a multiplier route cannot be permuted at all.
-
-        The followed route's order is the station's multiplier, not a typed
-        number, so permuting the group's values would either drop that route
-        from the order or invent a number for it.  The pane reads the same
-        snapshot the routes table does, so it reads the lock before it offers
-        ↑/↓ on the group's plain route.
-        """
+    def test_single_move_preserves_following_until_explicit_speed_sort(self) -> None:
 
         with tempfile.TemporaryDirectory() as directory:
             domain = ProvidersModelsDomain(Path(directory) / "config.yaml")
@@ -1858,6 +1850,31 @@ model_list:
                             **({"renumber": True} if renumber else {}),
                         },
                     )
+            group = {"public_model": "public-chat", "route_ids": [plain_id, followed_id]}
+            moved = domain.dispatch("routes.reorder_group", {**group, "moved_id": plain_id})
+            followed, plain = moved["providers"][0]["models"]
+            self.assertEqual("relay_multiplier", followed["order_mode"])
+            self.assertIsNone(followed["effective_order"])  # No station response yet.
+            self.assertLess(plain["order"], 0)
+            first = domain.dispatch("routes.reorder_group", {
+                **group, "route_ids": [followed_id, plain_id], "moved_id": followed_id,
+            })["providers"][0]["models"][0]
+            self.assertEqual("manual", first["order_mode"])
+            self.assertLess(first["order"], plain["order"])
+            domain.dispatch("model.patch", {
+                "provider_id": provider_id, "model_id": followed_id, "changes": {"order_mode": "relay_multiplier"},
+            })
+            ranked = domain.dispatch("routes.reorder_group", {**group, "renumber": True, "detach_multipliers": True})
+            self.assertEqual([("manual", 1), ("manual", 0)], [
+                (row["order_mode"], row["order"]) for row in ranked["providers"][0]["models"]
+            ])
+
+    def test_insert_uses_midpoint_and_splits_ties_on_the_manual_side(self) -> None:
+        move = ProvidersModelsDomain._route_move_orders
+        self.assertEqual({1: 0.15}, move([0.1, 4, 0.2], [True, True, True], 1))
+        updates = move([1, 3, 1, 2], [True, False, False, True], 1)
+        self.assertEqual({1, 2}, set(updates))
+        self.assertTrue(1 < updates[1] < updates[2] < 2)
 
 
 if __name__ == "__main__":

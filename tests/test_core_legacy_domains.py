@@ -1165,6 +1165,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                         "object": "list",
                         "data": [
                             {"id": "model-b", "supported_tools": ["web_search"]},
+                            {"id": "new-cog", "type": "video"},
                             {
                                 "id": "model-image",
                                 "type": "image",
@@ -1194,6 +1195,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         try:
             port = server.server_address[1]
             config = PROVIDER_CONFIG.replace("https://example.test/v1", f"http://127.0.0.1:{port}/v1")
+            config = config.replace("openai/default-chat", "openai/new-cog")
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "config.yaml"
                 path.write_text(textwrap.dedent(config).lstrip(), encoding="utf-8")
@@ -1202,10 +1204,13 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 fetched = domain.dispatch("providers.fetch_models", {"provider_id": "primary"})[
                     "operation_summary"
                 ]
+                reloaded = ProvidersModelsDomain(path).snapshot()["providers"][0]["models"][0]
+                self.assertTrue(reloaded["serves_video"])
+                self.assertEqual(["openai/videos"], reloaded["probe_surfaces"])
                 probed = domain.probe({"provider_id": "primary"})
 
             self.assertTrue(fetched["available"])
-            self.assertEqual(["model-b", "model-image", "model-a"], fetched["models"])
+            self.assertEqual(["model-b", "new-cog", "model-image", "model-a"], fetched["models"])
             self.assertEqual(["openai-models-v1"], fetched["protocols"])
             self.assertEqual(
                 {"supports_web_search": True},
@@ -1227,7 +1232,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 fetched["model_capabilities"]["model-image"]["image_model_metadata"],
             )
             self.assertNotIn("replace-me-secret", json.dumps(fetched))
-            self.assertEqual(["model-b", "model-image", "model-a"], probed["models"])
+            self.assertEqual(fetched["models"], probed["models"])
             self.assertEqual(
                 [("/v1/models", "Bearer replace-me-secret"), ("/v1/models", "Bearer replace-me-secret")],
                 requests,

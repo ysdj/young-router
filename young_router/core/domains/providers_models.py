@@ -6,6 +6,7 @@ import copy
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
 import http.client
 import json
@@ -2069,7 +2070,9 @@ class ProvidersModelsDomain:
     def _model_catalog(
         cls,
         payload: object,
-    ) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, int]] | None:
+    ) -> tuple[list[str], dict[str, dict[str, Any]], dict[str, int], list[str]] | None:
+        from ..model_contexts import payload_states_video_generation
+
         if not isinstance(payload, Mapping) or payload.get("error") or payload.get("success") is False:
             return None
         data = payload.get("data")
@@ -2078,6 +2081,7 @@ class ProvidersModelsDomain:
         candidates: list[str] = []
         capabilities: dict[str, dict[str, Any]] = {}
         windows: dict[str, int] = {}
+        video_models: list[str] = []
         seen: set[str] = set()
         for item in data:
             value = item.get("id") if isinstance(item, Mapping) else item
@@ -2089,6 +2093,8 @@ class ProvidersModelsDomain:
             window = cls._model_listing_window(item) if isinstance(item, Mapping) else None
             if window is not None:
                 windows.setdefault(candidate, window)
+            if isinstance(item, Mapping) and payload_states_video_generation(item):
+                video_models.append(candidate)
             metadata = (
                 {
                     **cls._model_web_search_capabilities(item),
@@ -2121,7 +2127,7 @@ class ProvidersModelsDomain:
                 break
         if data and not candidates:
             return None
-        return candidates, capabilities, windows
+        return candidates, capabilities, windows, video_models
 
     @staticmethod
     def _model_codex_persistent_capabilities(item: Mapping[str, Any]) -> dict[str, Any]:
@@ -2201,7 +2207,12 @@ class ProvidersModelsDomain:
         # The request owns the endpoint and credential selected before lending
         # the lane. Edits during the read cannot redirect this credential.
         with self._io_gate():
-            return self._read_provider_models(endpoint, headers, summary)
+            result = self._read_provider_models(endpoint, headers, summary)
+        # Only publish a completed listing, never a worker's late reply after
+        # the read deadline. The pane and proxy share this registry cache.
+        if video_models := result.pop("video_models", None):
+            self._context_registry().remember_video_generator(video_models)
+        return result
 
     def _read_provider_models(self, endpoint: str, headers: Mapping[str, str], summary: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -2285,7 +2296,7 @@ class ProvidersModelsDomain:
                 "models": [],
                 "model_count": 0,
             }
-        candidates, model_capabilities, model_windows = catalog
+        candidates, model_capabilities, model_windows, video_models = catalog
         public_image_metadata = self._public_image_metadata(candidates)
         for candidate in candidates:
             public_metadata = public_image_metadata.get(candidate)
@@ -2303,6 +2314,8 @@ class ProvidersModelsDomain:
         }
         if model_capabilities:
             result["model_capabilities"] = model_capabilities
+        if video_models:
+            result["video_models"] = video_models
         # A listing that states each model's window is a second place an
         # upstream publishes one, and it arrives with the same answer that
         # names the models.  Remembering it here lets the route report the
@@ -11465,24 +11478,58 @@ class ProvidersModelsDomain:
             raise DomainError("The requested model action is unavailable")
         providers[provider_index] = provider
 
+    @staticmethod
+    def _route_move_orders(orders: list[int | float], follows: list[bool], index: int) -> dict[int, int | float]:
+        """Insert between fixed neighbours. Split ties on the cheaper side only."""
+        size = len(orders)
+        others = orders[:index] + orders[index + 1:]
+        if any(a > b for a, b in zip(others, others[1:])):
+            raise DomainError("The route order changed; refresh and try again")
+        candidates = []
+        for direction in (-1, 1):
+            start = end = index
+            while True:
+                count = end - start + 1
+                low = Decimal(str(orders[start - 1])) if start else None
+                high = Decimal(str(orders[end + 1])) if end + 1 < size else None
+                if low is None:
+                    high = high if high is not None else Decimal(count)
+                    low = Decimal(0) if high > 0 else high - count - 1
+                if high is None:
+                    high = low + count + 1
+                values = [float(low + (high - low) * i / (count + 1)) for i in range(1, count + 1)]
+                bounds = [float(low), *values, float(high)]
+                if all(a < b for a, b in zip(bounds, bounds[1:])):
+                    if count == 1:
+                        return {index: values[0]}
+                    candidates.append((sum(follows[start:end + 1]), count, start, values))
+                    break
+                if direction < 0 and start:
+                    start -= 1
+                elif direction > 0 and end + 1 < size:
+                    end += 1
+                else:
+                    break
+        if not candidates:
+            raise DomainError("The route order is invalid")
+        _, _, first, values = min(candidates)
+        return dict(enumerate(values, first))
+
     def _reorder_route_group(self, data: Mapping[str, Any]) -> None:
         """Rewrite one public-model route group's orders across providers."""
 
         public_model = str(data.get("public_model", "")).strip()
         route_ids = data.get("route_ids")
-        # A move either keeps the numbers the user typed (they travel with the
-        # routes) or replaces the group with 0..n-1.  The pane asks before it
-        # rewrites a group that carries decimals, because the typed values are
-        # rate multipliers on a station-backed group and integers are simply the
-        # first, second, third route (the first being 0).
-        renumber = bool(data.get("renumber"))
+        moved = data.get("moved_id")
+        renumber = data.get("renumber") is True
+        detach = data.get("detach_multipliers") is True
         if not public_model or not isinstance(route_ids, list) or not route_ids:
             raise DomainError("The route order is invalid")
         requested = [str(value).strip() for value in route_ids]
         if any(not value for value in requested) or len(set(requested)) != len(requested):
             raise DomainError("The route order is invalid")
         matched: dict[str, tuple[int, int]] = {}
-        orders: list[int | float] = []
+        members: dict[tuple[int, int], Mapping[str, Any]] = {}
         for provider_index, provider in enumerate(self._draft["providers"]):
             if not isinstance(provider, Mapping):
                 continue
@@ -11510,41 +11557,34 @@ class ProvidersModelsDomain:
                 # case serves another group.
                 if not identities or public_name_key(model_name) != public_name_key(public_model):
                     continue
-                if str(model.get("order_mode", "manual")).strip() == "relay_multiplier":
-                    raise DomainError(
-                        "Routes that follow a relay multiplier cannot be manually reordered"
-                    )
+                members[provider_index, model_index] = model
                 for route_id in identities:
                     matched[route_id] = (provider_index, model_index)
-                orders.append(
-                    self._order_value(
-                        model.get("manual_order", model.get("order", 0)),
-                        label="Manual route order",
-                    )
-                )
         # The request must name this group's routes exactly once each: a row the
         # pane added, removed, or renamed since its snapshot is a stale order.
         if (
-            len(requested) != len(orders)
+            len(requested) != len(members)
             or any(route_id not in matched for route_id in requested)
-            or len({matched[route_id] for route_id in requested}) != len(orders)
+            or len({matched[route_id] for route_id in requested}) != len(members)
         ):
             raise DomainError("The route order changed; refresh and try again")
+        rows = [members[matched[key]] for key in requested]
+        follows = [row.get("order_mode") == "relay_multiplier" for row in rows]
+        if moved is not None:
+            if moved not in requested or renumber or detach:
+                raise DomainError("The route order is invalid")
+            orders = [self._order_value(row.get("effective_order") if row.get("effective_order") is not None else row.get("order", 0)) for row in rows]
+            updates = self._route_move_orders(orders, follows, requested.index(moved))
+        elif any(follows) and not (renumber and detach):
+            raise DomainError("Routes that follow a relay multiplier cannot be manually reordered")
+        elif renumber:
+            updates = {i: IMPORTED_MODEL_ORDER + i for i in range(len(rows))}
+        else:
+            updates = dict(enumerate(sorted(self._order_value(row.get("manual_order", row.get("order", 0))) for row in rows)))
         changed_providers: dict[int, dict[str, Any]] = {}
-        # The order values travel with the routes: a reorder permutes the
-        # numbers the user typed (decimals included) instead of renumbering
-        # the group, so a move never rewrites a value it did not touch.  That is
-        # the default; ``renumber`` is the user's answer to the pane's question
-        # and replaces the whole group with consecutive slots starting at the
-        # app's automatic order, so the first route of a renumbered group sits
-        # in the same slot as a freshly created one.
-        existing_orders = (
-            list(range(IMPORTED_MODEL_ORDER, IMPORTED_MODEL_ORDER + len(requested)))
-            if renumber
-            else sorted(orders)
-        )
-        for order, route_id in zip(existing_orders, requested):
-            provider_index, model_index = matched[route_id]
+        for index, value in updates.items():
+            order = self._order_value(value)
+            provider_index, model_index = matched[requested[index]]
             provider = changed_providers.get(provider_index)
             if provider is None:
                 provider = self._copy_provider_for_edit(self._draft["providers"][provider_index])
@@ -11553,6 +11593,7 @@ class ProvidersModelsDomain:
             if not isinstance(models, list):
                 raise DomainError("The selected model is unavailable")
             model = self._copy_model_for_edit(models[model_index])
+            model["order_mode"] = "manual"
             model["order"] = order
             model["manual_order"] = order
             model["effective_order"] = order

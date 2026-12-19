@@ -7996,7 +7996,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
     // channels answer different rosters, so the provider id is a dependency.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceService]);
-  async function probeModel(targetProviderId: string, targetModelId: string, inputs: string, options?: { confirmRecommendation?: boolean; kind?: ProbeKind }): Promise<void> {
+  async function probeModel(targetProviderId: string, targetModelId: string, inputs: string, options?: { confirmRecommendation?: boolean; kind?: ProbeKind; batch?: boolean }): Promise<IpcResults["probe"] | undefined> {
     const key = modelProbeKey(targetProviderId, targetModelId);
     // Choosing another check while one runs supersedes it instead of being
     // ignored: a press that did nothing because an earlier read was still
@@ -8035,6 +8035,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
     if (asRecord(result).status === "cancelled") return;
     setProbeResults((current) => ({ ...current, [key]: { inputs, result } }));
     setDroppedProbeResults((current) => withoutRecordEntry(current, key));
+    if (options?.batch) return result;
     try {
       const nextSurface = stringValue(result.recommended_surface);
       if (result.ok && isProbeSurface(nextSurface)) {
@@ -8644,52 +8645,15 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
   // The group a move rewrites is the one the pane draws: its own name, so
   // the action names the group the table and the settings pane name.
   const activePublicGroupName = activePublicGroup?.name ?? activeRoute?.publicModel ?? "";
-  // One route that follows a relay multiplier locks the whole group: its order
-  // is the station's own number, so Core refuses to permute the group's typed
-  // values at all (moving a plain route in such a group is the same rewrite).
-  // The buttons state that here instead of offering a press Core will refuse.
-  const activeRouteGroupUsesMultiplier = activeRouteGroup.some((entry) => modelOrderMode(entry.model) === "relay_multiplier");
-  const routeMoveTitleKey = activeRouteGroupUsesMultiplier ? "providers.reorderMultiplierLocked" : undefined;
-  const canMoveRouteUp = !activeRouteGroupUsesMultiplier && activeRouteIndex > 0;
-  const canMoveRouteDown = !activeRouteGroupUsesMultiplier && activeRouteIndex >= 0 && activeRouteIndex < activeRouteGroup.length - 1;
-  // The group's own numbers, in list order: a route that follows a relay
-  // multiplier has no typed number of its own, so it never reaches here.
-  const routeOrderValues = activeRouteGroup.map((entry) => modelOrderValue(editorIdentifier(entry.provider), entry.model));
+  const canMoveRouteUp = activeRouteIndex > 0;
+  const canMoveRouteDown = activeRouteIndex >= 0 && activeRouteIndex < activeRouteGroup.length - 1;
   const moveRoute = (direction: "up" | "down"): void => {
-    if (!activeRoute || activeRouteIndex < 0 || activeRouteGroupUsesMultiplier) return;
-    const targetIndex = direction === "up" ? activeRouteIndex - 1 : activeRouteIndex + 1;
-    if (targetIndex < 0 || targetIndex >= activeRouteGroup.length) return;
-    // The values travel with the routes, so two routes the group already lists
-    // with the same number cannot trade one: Core would assign the same values
-    // back and the press would look like it did nothing.  The strip says why
-    // instead of letting a live button answer with silence.
-    if (routeOrderValues[activeRouteIndex] === routeOrderValues[targetIndex]) {
-      onStatus(translate("providers.reorderSameOrder", { order: String(routeOrderValues[activeRouteIndex]) }));
-      return;
-    }
-    const reordered = [...activeRouteGroup];
-    [reordered[activeRouteIndex], reordered[targetIndex]] = [reordered[targetIndex], reordered[activeRouteIndex]];
-    const reorder = (renumber: boolean): Promise<unknown> => dispatch("routes.reorder_group", { public_model: activePublicGroupName, route_ids: reordered.map((entry) => entry.deploymentID), ...(renumber ? { renumber: true } : {}) });
-    // A move keeps the numbers the group already carries — they travel with the
-    // routes — so a group holding decimals is asked once whether it should
-    // become 1..n instead of being renumbered behind the user's back.  Integers
-    // are already the plain order, so they move without a question.  The
-    // dismissing answer cancels the move: a group whose numbers are a rate
-    // (0.1, 0.12, …) has no plain order to fall back on, and 取消 is read as
-    // "leave everything as it is" rather than "renumber me differently".
-    const decimals = routeOrderValues.filter((value) => !Number.isInteger(value));
-    if (decimals.length === 0) {
-      void reorder(false);
-      return;
-    }
-    void native.showConfirmation({
-      title: translate("providers.reorderIntegerTitle"),
-      message: translate("providers.reorderIntegerMessage", { orders: decimals.join(translate("providers.orderListSeparator")) }),
-      confirmLabel: translate("providers.reorderIntegerConfirm"),
-      cancelLabel: translate("providers.reorderCancelMove"),
-    }).then((renumber) => {
-      if (renumber) void reorder(true);
-    });
+    if (!activeRoute) return;
+    void moveGroupRoute(dispatch, activeRouteGroup, activeRouteIndex, activeRouteIndex + (direction === "up" ? -1 : 1));
+  };
+  const routeProbeArgs = (entry: RouteGroupEntry): [string, string, string] => {
+    const id = editorIdentifier(entry.provider);
+    return [id, entry.deploymentID, probeInputFingerprint(providerBaseURL(entry.provider), modelUpstreamDisplay(id, entry.model), entry.model)];
   };
   // ＋ adds a route to the group the user is looking at: a draft on the
   // selected route's provider (else the first one) carrying the group's public
@@ -9053,7 +9017,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
         <ActionButton title={translate("providers.addWizard")} titleWidth="tight" disabled={busy} onPress={onOpenWizard} />
       </View>
       {viewMode === "routes" ? <View style={styles.routeWorkspace}>
-        <TablePane wide style={styles.routeTablePane} title={translate("providers.routes")} actions={<><IconButton label="+" title={translate("providers.newRoute")} disabled={busy || providers.length === 0} onPress={addRoute} />{activeRoute || activePublicGroup ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteRoute} /> : null}<IconButton label="↑" title={routeMoveTitleKey ? translate(routeMoveTitleKey) : translate("common.moveUp")} disabled={busy || !canMoveRouteUp} onPress={() => moveRoute("up")} /><IconButton label="↓" title={routeMoveTitleKey ? translate(routeMoveTitleKey) : translate("common.moveDown")} disabled={busy || !canMoveRouteDown} onPress={() => moveRoute("down")} /></>}>
+        <TablePane wide style={styles.routeTablePane} title={translate("providers.routes")} actions={<><IconButton label="+" title={translate("providers.newRoute")} disabled={busy || providers.length === 0} onPress={addRoute} />{activeRoute || activePublicGroup ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteRoute} /> : null}<IconButton label="↑" title={translate("common.moveUp")} disabled={busy || !canMoveRouteUp} onPress={() => moveRoute("up")} /><IconButton label="↓" title={translate("common.moveDown")} disabled={busy || !canMoveRouteDown} onPress={() => moveRoute("down")} /></>}>
           {/* Measured on a wrapper of the table rather than on the pane: React
               Native for Web observes an `onLayout` node once, when it mounts,
               and the routes pane reuses the node the provider pane drew — the
@@ -9091,7 +9055,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
         </View>
       </View>}
     </View>}
-    {showProviderInspector ? <View style={[styles.providerInspector, compactWeb && styles.providerInspectorCompact]}>{compactWeb && !compactProviderInline ? <CompactDetailBar title={compactDetailTitle} onBack={() => setCompactDetail(false)} translate={translate} /> : null}{viewMode === "routes" ? (activePublicGroup ? <PublicModelInspector key={`public:${activePublicGroup.name}`} group={activePublicGroup} modelContexts={modelContexts} backLabel={publicModelReturn?.label} onBackToModel={returnToPublicModelOrigin} busy={busy} translate={translate} dispatch={dispatch} onRename={renamePublicModel} /> : activeRoute ? (providerSourceModel === editorIdentifier(activeRoute.model) ? <ProviderEditor key={`provider:${editorIdentifier(activeRoute.provider)}`} provider={activeRoute.provider} relayStations={relayStations} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onNameDraftChange={(value) => setProviderNameDraft(editorIdentifier(activeRoute.provider), value)} sourceModel={activeRoute.model} onReturnToModel={() => { setProviderSourceModel(undefined); setSelectedModel(editorIdentifier(activeRoute.model)); }} station={stationForProvider(activeRoute.provider)} stationAccounts={stationAccountsFor(activeRoute.provider)} relay={relay} onStatus={onStatus} language={snapshot?.language ?? "system"} bindingIssues={bindingIssues} snapshotForCleanups={snapshot} /> : <ModelInspector key={`model:${editorIdentifier(activeRoute.provider)}:${editorIdentifier(activeRoute.model)}`} providers={providers} providerLabels={providers.map(providerDisplayName)} provider={activeRoute.provider} providerId={editorIdentifier(activeRoute.provider)} model={activeRoute.model} relaySources={relaySources} relayAccountPrefixByID={relayAccountPrefixByID} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchSnapshot={dispatchWithOutcome} modelContexts={modelContexts} bindingIssue={bindingIssueFor(activeRoute.model)} globalConcurrencyLimit={globalConcurrencyLimit} {...modelProbeProps(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), probeInputFingerprint(providerBaseURL(activeRoute.provider), modelUpstreamDisplay(editorIdentifier(activeRoute.provider), activeRoute.model), activeRoute.model))} onNameDraftChange={(value) => setModelNameDraft(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), value)} onProviderClick={() => setProviderSourceModel(editorIdentifier(activeRoute.model))} onOpenPublicModel={() => { // The pane is keyed by the name the routes table groups under, which is
+    {showProviderInspector ? <View style={[styles.providerInspector, compactWeb && styles.providerInspectorCompact]}>{compactWeb && !compactProviderInline ? <CompactDetailBar title={compactDetailTitle} onBack={() => setCompactDetail(false)} translate={translate} /> : null}{viewMode === "routes" ? (activePublicGroup ? <PublicModelInspector key={`public:${activePublicGroup.name}`} group={activePublicGroup} modelContexts={modelContexts} backLabel={publicModelReturn?.label} onBackToModel={returnToPublicModelOrigin} busy={busy} translate={translate} dispatch={dispatch} native={native} onStatus={onStatus} labels={(entry) => [providerDisplayName(entry.provider), modelProviderKeyLabel(entry.model, entry.provider, translate, undefined, relaySources, providerCredentials(entry.provider, translate)), modelUpstreamDisplay(editorIdentifier(entry.provider), entry.model)]} readProbe={(entry) => modelProbeProps(...routeProbeArgs(entry))} measure={(entry) => probeModel(...routeProbeArgs(entry), { kind: "speed", batch: true })} onRename={renamePublicModel} /> : activeRoute ? (providerSourceModel === editorIdentifier(activeRoute.model) ? <ProviderEditor key={`provider:${editorIdentifier(activeRoute.provider)}`} provider={activeRoute.provider} relayStations={relayStations} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onNameDraftChange={(value) => setProviderNameDraft(editorIdentifier(activeRoute.provider), value)} sourceModel={activeRoute.model} onReturnToModel={() => { setProviderSourceModel(undefined); setSelectedModel(editorIdentifier(activeRoute.model)); }} station={stationForProvider(activeRoute.provider)} stationAccounts={stationAccountsFor(activeRoute.provider)} relay={relay} onStatus={onStatus} language={snapshot?.language ?? "system"} bindingIssues={bindingIssues} snapshotForCleanups={snapshot} /> : <ModelInspector key={`model:${editorIdentifier(activeRoute.provider)}:${editorIdentifier(activeRoute.model)}`} providers={providers} providerLabels={providers.map(providerDisplayName)} provider={activeRoute.provider} providerId={editorIdentifier(activeRoute.provider)} model={activeRoute.model} relaySources={relaySources} relayAccountPrefixByID={relayAccountPrefixByID} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchSnapshot={dispatchWithOutcome} modelContexts={modelContexts} bindingIssue={bindingIssueFor(activeRoute.model)} globalConcurrencyLimit={globalConcurrencyLimit} {...modelProbeProps(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), probeInputFingerprint(providerBaseURL(activeRoute.provider), modelUpstreamDisplay(editorIdentifier(activeRoute.provider), activeRoute.model), activeRoute.model))} onNameDraftChange={(value) => setModelNameDraft(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), value)} onProviderClick={() => setProviderSourceModel(editorIdentifier(activeRoute.model))} onOpenPublicModel={() => { // The pane is keyed by the name the routes table groups under, which is
                   // the display name the drafts already project, so 设置 opens that
                   // group's settings even while the name field holds a draft.
                   const publicModel = activeRoute.publicModel.trim(); if (!publicModel) return; selectRouteTableRow(routePublicModelRowKey(publicModel)); setPublicModelReturn({ routeKey: activeRoute.key, label: modelUpstreamDisplay(editorIdentifier(activeRoute.provider), activeRoute.model) || publicModel }); }} onProviderChange={(destinationId) => moveModel(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), destinationId, activeRoute.key)} />) : <EmptyState message={translate("providers.selectToEdit")} />) : provider && model ? <ModelInspector key={`model:${providerId}:${editorIdentifier(model)}`} providers={providers} providerLabels={providers.map(providerDisplayName)} provider={provider} providerId={providerId} model={model} relaySources={relaySources} relayAccountPrefixByID={relayAccountPrefixByID} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchSnapshot={dispatchWithOutcome} modelContexts={modelContexts} bindingIssue={bindingIssueFor(model)} globalConcurrencyLimit={globalConcurrencyLimit} {...modelProbeProps(providerId, editorIdentifier(model), probeInputFingerprint(providerBaseURL(provider), modelUpstreamDisplay(providerId, model), model))} onNameDraftChange={(value) => setModelNameDraft(providerId, editorIdentifier(model), value)} onProviderClick={() => { clearPendingSelection(); setProviderSourceModel(editorIdentifier(model)); setSelectedModel(undefined); }} onOpenPublicModel={() => { const publicModel = modelDisplayName(providerId, model).trim(); if (!publicModel) return; const originRouteKey = `${providerId}:${stringValue(model.editor_id, stringValue(model.deployment_id, identifier(model))).trim()}`; setViewMode("routes"); selectRouteTableRow(routePublicModelRowKey(publicModel)); setPublicModelReturn({ routeKey: originRouteKey, label: modelUpstreamDisplay(providerId, model) || publicModel }); }} onProviderChange={(destinationId) => moveModel(providerId, editorIdentifier(model), destinationId)} /> : provider ? <ProviderEditor key={`provider:${providerId}`} provider={provider} relayStations={relayStations} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onNameDraftChange={(value) => setProviderNameDraft(providerId, value)} sourceModel={models.find((item) => editorIdentifier(item) === providerSourceModel)} onReturnToModel={() => { if (providerSourceModel) setSelectedModel(providerSourceModel); setProviderSourceModel(undefined); }} station={selectedStation} stationAccounts={selectedStationAccounts} relay={relay} onStatus={onStatus} language={snapshot?.language ?? "system"} bindingIssues={bindingIssues} snapshotForCleanups={snapshot} /> : <EmptyState message={translate("providers.selectToEdit")} />}</View>
@@ -9675,7 +9639,26 @@ type RouteGroupEntry = {
   model: UnknownRecord;
 };
 
-function PublicModelInspector({ group, modelContexts, backLabel, busy, translate, dispatch, onBackToModel, onRename }: { group: { name: string; entries: RouteGroupEntry[] }; modelContexts: UnknownRecord; backLabel?: string; busy: boolean; translate: Translate; dispatch: Dispatch; onBackToModel?: () => void; onRename: (from: string, to: string) => Promise<boolean> }): React.JSX.Element {
+function moveGroupRoute(dispatch: Dispatch, entries: RouteGroupEntry[], from: number, to: number) {
+  if (from === to || !entries[from] || !entries[to]) return;
+  const ids = entries.map((entry) => entry.deploymentID);
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  return dispatch("routes.reorder_group", { public_model: entries[from].publicModel, route_ids: ids, moved_id: moved });
+}
+
+function routeSpeed(speed: UnknownRecord): number | undefined {
+  const rate = speed.output_token_count_per_second;
+  return speed.status === "ok" && typeof rate === "number" && Number.isFinite(rate) && rate >= 0 ? rate : undefined;
+}
+
+const ROUTE_SPEED_HEIGHT = 42;
+
+function PublicModelInspector({ group, modelContexts, backLabel, busy, translate, dispatch, labels, measure, readProbe, onStatus, native, onBackToModel, onRename }: { group: { name: string; entries: RouteGroupEntry[] }; modelContexts: UnknownRecord; backLabel?: string; busy: boolean; translate: Translate; dispatch: Dispatch;
+  labels: (entry: RouteGroupEntry) => [string, string, string];
+  measure: (entry: RouteGroupEntry) => Promise<IpcResults["probe"] | undefined>;
+  readProbe: (entry: RouteGroupEntry) => { probing: boolean; probeResult?: IpcResults["probe"] | null };
+  onStatus: (text: string) => void; native: NativeLeafAdapter; onBackToModel?: () => void; onRename: (from: string, to: string) => Promise<boolean> }): React.JSX.Element {
   const providers = useMemo(() => group.entries.map((entry) => entry.provider), [group.entries]);
   // The table beside the field is keyed by the name the document serves, not by
   // the draft the field shows while a rename is being typed: looking a draft up
@@ -9685,6 +9668,51 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
   const savedPublicName = useMemo(() => group.entries
     .map((entry) => stringValue(entry.model.model_name).trim())
     .find((name) => Boolean(name)) ?? group.name, [group.entries, group.name]);
+  const running = useRef(false);
+  const [done, setDone] = useState<number | null>(null);
+  const [drag, setDrag] = useState<{ from: number; to: number }>();
+  const origin = useRef(0);
+  const target = useRef(0);
+  const { entries } = group;
+  const unavailable = busy || done !== null || entries.some((entry) => readProbe(entry).probing);
+  useEffect(() => () => { running.current = false; }, []);
+  const runBatch = async (sort: boolean) => {
+    if (running.current || unavailable) return;
+    running.current = true;
+    setDone(0);
+    try {
+      const rates = new Map<string, number>();
+      let cursor = 0;
+      const worker = async () => {
+        while (running.current && cursor < entries.length) {
+          const entry = entries[cursor++];
+          const answer = await measure(entry);
+          if (!running.current) return;
+          const rate = routeSpeed(asRecord(answer?.speed_test));
+          if (rate !== undefined) rates.set(entry.key, rate);
+          setDone((count) => (count ?? 0) + 1);
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(3, entries.length) }, worker));
+      if (!running.current) return;
+      if (!rates.size) return onStatus(translate("providers.speedNoResults"));
+      if (!sort) return;
+      const ranked = [...entries].sort((a, b) => (rates.get(b.key) ?? -1) - (rates.get(a.key) ?? -1));
+      const confirmed = await native.showConfirmation({
+        title: translate("providers.speedSortTitle", { model: group.name }),
+        message: translate("providers.speedSortMessage", { count: entries.length, failed: entries.length - rates.size }),
+        confirmLabel: translate("providers.speedSortConfirm"), cancelLabel: translate("providers.reorderCancelMove"),
+      });
+      if (confirmed && running.current) await dispatch("routes.reorder_group", {
+        public_model: group.name, route_ids: ranked.map((entry) => entry.deploymentID), renumber: true, detach_multipliers: true,
+      });
+    } catch (error) {
+      onStatus(errorMessage(error, translate));
+    } finally {
+      running.current = false;
+      setDone(null);
+    }
+  };
   // The group's own value is the smallest one its routes declare, so the field
   // shows what every route can honour and a commit writes it to all of them.
   const customContext = publicModelCustomLimit(providers, savedPublicName, "max_input_tokens");
@@ -9702,7 +9730,7 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
   // ~241 pt where the field's control column has ~175, and it truncated
   // mid-number.
   const contextHint = translate("providers.publicModelDefaultHint", { value: publicModelTokensText(customContext ?? fallbackContext, translate) });
-  return <View style={styles.inspectorContent}>
+  return <View style={[styles.inspectorContent, styles.providerEditorContent]}>
     {/* The provider editor's own header shape: the title takes the row and the
         return link sits on the trailing edge, never in front of the title.  A
         route count beside the title is not part of it — the table beside the
@@ -9725,6 +9753,54 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
       }} />
       <TextField label={translate("providers.contextWindow")} labelWidth={MODEL_INSPECTOR_LABEL_WIDTH} value={customContext !== undefined ? String(customContext) : ""} placeholder={contextHint} keyboardType="numeric" disabled={busy} onCommit={(next) => dispatch("public.model_patch", { public_model: group.name, changes: { max_input_tokens: next.trim() } })} accessory={<ContextWindowHelp recommended={recommendedContext} translate={translate} />} />
     </View>
+    <View style={styles.inspectorDivider} />
+    <View style={styles.tableTitleRow}>
+      <Text numberOfLines={1} style={styles.providerEditorHeading}>{done === null ? translate("providers.routes") + " · " + entries.length : translate("providers.speedBatchProgress", { current: done, total: entries.length })}</Text>
+      <View style={styles.tableActions}>
+        <NativeButton title={translate("providers.speedBatchTest")} disabled={unavailable} onPress={() => void runBatch(false)} />
+        <NativeButton title={translate("providers.speedSort")} disabled={unavailable || entries.length < 2} onPress={() => void runBatch(true)} />
+      </View>
+    </View>
+    <PersistentScrollView style={styles.speedList}>
+      {entries.map((entry, index) => {
+        const [provider, credential, upstream] = labels(entry);
+        const { probing, probeResult } = readProbe(entry);
+        const probe = probeResult === undefined ? asRecord(entry.model.probe) : asRecord(probeResult);
+        const speed = asRecord(probe.speed_test);
+        const rate = routeSpeed(speed);
+        const failed = rate === undefined && (Boolean(speed.status) || probe.ok === false);
+        const following = modelOrderMode(entry.model) === "relay_multiplier";
+        const order = String(modelEffectiveOrder(entry.model));
+        const detail = [upstream !== group.name ? upstream : "", credential].filter(Boolean).join(" · ");
+        const time = typeof speed.first_token_seconds === "number" ? translate("providers.speedLine", { ttft: Math.round(speed.first_token_seconds * 1000) }) : "";
+        const status = probing ? "…" : rate !== undefined ? translate("providers.speedTestTokensPerSecond", { rate: rate.toFixed(1) }) : failed ? translate("providers.speedUnavailable") : "—";
+        const dropping = drag?.to === index && drag.from !== index;
+        return <View key={entry.key} style={[styles.speedRow, drag?.from === index && styles.speedPicked,
+          dropping && (drag.from > index ? styles.speedAbove : styles.speedBelow)]}>
+          <View accessibilityLabel={translate("providers.dragRoute", { name: provider })} style={styles.speedGrip}
+            onStartShouldSetResponder={() => !unavailable && entries.length > 1}
+            onResponderTerminationRequest={() => false}
+            onResponderStart={({ nativeEvent }) => { origin.current = nativeEvent.pageY; target.current = index; setDrag({ from: index, to: index }); }}
+            onResponderMove={({ nativeEvent }) => {
+              const to = Math.max(0, Math.min(entries.length - 1, index + Math.round((nativeEvent.pageY - origin.current) / ROUTE_SPEED_HEIGHT)));
+              if (target.current !== to) { target.current = to; setDrag({ from: index, to }); }
+            }}
+            onResponderTerminate={() => setDrag(undefined)}
+            onResponderRelease={() => { setDrag(undefined); if (!unavailable) void moveGroupRoute(dispatch, entries, index, target.current); }}>
+            <Text style={styles.speedHandle}>⠿</Text>
+          </View>
+          <View style={styles.speedIdentity}>
+            <Text numberOfLines={1} style={styles.speedLabel}>{provider}</Text>
+            <Text numberOfLines={1} ellipsizeMode="middle" style={styles.speedMeta}>{detail}</Text>
+          </View>
+          <View style={styles.speedNumbers}>
+            <Text numberOfLines={1} style={[styles.speedLabel, failed && styles.speedFailed]}>{status}</Text>
+            <Text numberOfLines={1} style={styles.speedMeta}>{following ? "×" : "#"}{order}{time ? " · " + time : ""}</Text>
+          </View>
+        </View>;
+      })}
+    </PersistentScrollView>
+    <Text style={styles.speedMeta}>{translate("providers.dragHint")}</Text>
   </View>;
 }
 
@@ -18782,6 +18858,18 @@ const assistantFileSurfaceStyles = StyleSheet.create({
 });
 
 const styles = StyleSheet.create({
+  speedList: { flex: 1, minHeight: 0, borderWidth: 1, borderColor: systemColors.separator, borderRadius: 6 },
+  speedRow: { height: ROUTE_SPEED_HEIGHT, flexDirection: "row", alignItems: "center", borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: systemColors.separator, paddingRight: 10 },
+  speedPicked: { backgroundColor: systemColors.unemphasizedSelectedContent },
+  speedAbove: { borderTopWidth: 2, borderTopColor: systemColors.blue },
+  speedBelow: { borderBottomWidth: 2, borderBottomColor: systemColors.blue },
+  speedGrip: { width: 26, alignSelf: "stretch", alignItems: "center", justifyContent: "center" },
+  speedHandle: { fontSize: 16, color: systemColors.secondaryLabel },
+  speedIdentity: { flex: 1, minWidth: 0, marginRight: 6 },
+  speedNumbers: { maxWidth: "46%", alignItems: "flex-end" },
+  speedLabel: { color: systemColors.label, fontSize: UI_FONT_SIZE, fontVariant: ["tabular-nums"] },
+  speedMeta: { color: systemColors.secondaryLabel, fontSize: UI_TIP_FONT_SIZE },
+  speedFailed: { color: systemColors.red },
   routeTraceWorkspace: { flex: 1, minWidth: 0, minHeight: 0, flexDirection: "row", gap: 6 },
   scheduledTaskHeader: { gap: 10, paddingHorizontal: SETTINGS_PANE_INSET, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: systemColors.separator, backgroundColor: systemColors.window },
   scheduledTaskTitle: { color: systemColors.label, fontSize: SOURCE_LIST_FONT_SIZE, fontWeight: "600" },

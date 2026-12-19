@@ -14,12 +14,36 @@ from young_router.core.model_contexts import (
 
 
 class ModelContextRefreshCacheTests(unittest.TestCase):
+    def test_public_video_directory_resolves_unlisted_names_after_reload(self) -> None:
+        def fetch(source: str) -> object:
+            if source.endswith("/videos/models"):
+                return {"data": [
+                    {"id": "vendor/new-cog", "output_modalities": [{"type": "video"}]},
+                    {"id": "vendor/reader", "input_modalities": ["video"], "output_modalities": ["text"]},
+                ]}
+            return {}
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "contexts.json"
+            registry = ModelContextRegistry(cache_path=cache, refresh_enabled=True, fetcher=fetch)
+            self.assertTrue(registry.refresh_if_due(force=True))
+            reader = ModelContextRegistry(cache_path=cache, refresh_enabled=False)
+            self.assertTrue(reader.states_video_generation(["openai/new-cog"]))
+            self.assertFalse(reader.states_video_generation(["openai/reader"]))
+
+    def test_happywan_is_known_offline_without_matching_unrelated_names(self) -> None:
+        registry = ModelContextRegistry(refresh_enabled=False)
+        for name in ("happywan", "openai/happywan-fixed", "alibaba/HappyWan-Prime"):
+            self.assertTrue(registry.states_video_generation([name]), name)
+        self.assertFalse(registry.states_video_generation(["happywanderer", "chat-about-happywan"]))
+
     def test_a_locked_refresh_loads_the_cache_it_merges_into(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "contexts.json"
             record = {
                 "context_window": 400_000, "max_context_window": 400_000,
                 "effective_context_window_percent": 95,
+                "supports_vision": False,
                 "source": MODEL_CONTEXT_SOURCES[0], "priority": 20,
             }
             cache.write_text(

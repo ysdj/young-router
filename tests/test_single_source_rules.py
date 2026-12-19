@@ -66,6 +66,8 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
     # Each entry is a rule, not a string: it fails on the second copy of the
     # derivation no matter what the copy happens to spell.
     PRODUCERS = (
+        Producer("route insertion orders", PROVIDERS_DOMAIN, r"def _route_move_orders\("),
+        Producer("rankable route throughput", UI_DIR / "YoungRouterApp.tsx", r"function routeSpeed\("),
         Producer(
             "the public route pool for a rewritten stream",
             ROOT / "young_router/proxy/streaming.py",

@@ -2979,14 +2979,12 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('setRouteSelection(rowKey);', select_public)
 
         inspector = self.ui.split("function PublicModelInspector(", 1)[1].split("function ModelInspector(", 1)[0]
-        # One surface owns the rename and the context window; the route order
-        # list lives in the routes table, not here.
         self.assertIn('return onRename(group.name, renamed);', inspector)
         self.assert_ui_has('dispatch("public.model_patch", { public_model: from, changes: { name: to } })')
         self.assertIn('translate("providers.contextWindow")', inspector)
-        self.assertNotIn("routes.reorder_group", inspector)
-        self.assertNotIn("publicModelRouteRow", inspector)
-        self.assertNotIn("styles.publicModelRoutes", inspector)
+        self.assertIn('void runBatch(false)', inspector)
+        self.assertIn('void runBatch(true)', inspector)
+        self.assertIn('onResponderRelease=', inspector)
         # The window is declared for the *group*, so this pane is where it is
         # written: one commit lands the number on every route of the public
         # model, and the field keeps the registry default as its placeholder
@@ -10257,7 +10255,6 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('staged.deletes.push(keyID);', self.relay)
         for locale in (self.zh, self.en):
             self.assertIn('"providers.relayNameTaken"', locale)
-            self.assertIn('"providers.reorderSameOrder"', locale)
         # The one dialog's scrim is a dismiss target, not a click swallower:
         # 新建 API 密钥 closes on an outside press, the way the app's own
         # help tip does.
@@ -11247,36 +11244,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("def _is_unbound_entry(model_info: dict[str, Any]) -> bool:", loader)
         self.assertIn("if _is_unbound_entry(model_info):", loader)
 
-    def test_route_actions_ask_before_renumbering_and_offer_add_and_delete(self) -> None:
-        """The routes pane's own buttons: ＋/− beside ↑/↓, and a decimal question.
-
-        A move keeps the numbers the group carries (they travel with the routes),
-        so a group holding decimals is asked once whether it should become 1..n —
-        the pane never renumbers a rate-ordered group behind the user's back.  The
-        pane also offers the same ＋/− shape the providers pane uses.
-        """
-
-        self.assertIn("const routeOrderValues = activeRouteGroup.map((entry) => modelOrderValue(editorIdentifier(entry.provider), entry.model));", self.ui)
-        # One multiplier route in the group locks the whole group's hand
-        # ordering, exactly as Core refuses the rewrite: the pane reads the
-        # group, not only the selected row, before it offers ↑/↓.
-        self.assertIn("const activeRouteGroupUsesMultiplier = activeRouteGroup.some((entry) => modelOrderMode(entry.model) === \"relay_multiplier\");", self.ui)
-        self.assertIn('const routeMoveTitleKey = activeRouteGroupUsesMultiplier ? "providers.reorderMultiplierLocked" : undefined;', self.ui)
-        self.assertIn("const canMoveRouteUp = !activeRouteGroupUsesMultiplier && activeRouteIndex > 0;", self.ui)
-        self.assertIn("if (!activeRoute || activeRouteIndex < 0 || activeRouteGroupUsesMultiplier) return;", self.ui)
-        # A neighbour with the same number cannot trade it, so the press states
-        # that instead of dispatching a permutation that changes nothing.
-        self.assertIn('if (routeOrderValues[activeRouteIndex] === routeOrderValues[targetIndex]) {', self.ui)
-        self.assertIn('onStatus(translate("providers.reorderSameOrder", { order: String(routeOrderValues[activeRouteIndex]) }));', self.ui)
-        self.assertIn("const decimals = routeOrderValues.filter((value) => !Number.isInteger(value));", self.ui)
-        self.assertIn('translate("providers.reorderIntegerMessage", { orders: decimals.join(translate("providers.orderListSeparator")) })', self.ui)
-        # 取消移动 dismisses the move itself: only 改为整数 renumbers and moves,
-        # so a decimal group keeps its order when the question is declined.
-        self.assertIn('cancelLabel: translate("providers.reorderCancelMove"),', self.ui)
-        self.assertIn("if (renumber) void reorder(true);", self.ui)
-        self.assertIn("...(renumber ? { renumber: true } : {})", self.ui)
-        # No question when every value is already an integer.
-        self.assertIn("if (decimals.length === 0) {", self.ui)
+    def test_route_actions_share_single_moves_and_confirm_bulk_order(self) -> None:
+        self.assertIn("moveGroupRoute(dispatch, activeRouteGroup", self.ui)
+        self.assertIn("moveGroupRoute(dispatch, entries", self.ui)
+        self.assertIn("if (confirmed && running.current)", self.ui)
 
         self.assertIn('<IconButton label="+" title={translate("providers.newRoute")} disabled={busy || providers.length === 0} onPress={addRoute} />', self.ui)
         self.assertIn('<IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteRoute} />', self.ui)
@@ -11305,13 +11276,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
                 '"providers.newRoute"',
                 '"providers.deleteRoute"',
                 '"providers.deleteRouteMessage"',
-                '"providers.reorderIntegerTitle"',
-                '"providers.reorderIntegerMessage"',
-                '"providers.reorderIntegerConfirm"',
+                '"providers.speedSortTitle"',
+                '"providers.speedSortMessage"',
+                '"providers.speedSortConfirm"',
                 '"providers.reorderCancelMove"',
-                '"providers.orderListSeparator"',
-                '"providers.reorderMultiplierLocked"',
-                '"providers.reorderSameOrder"',
             ):
                 self.assertIn(key, locale)
 
