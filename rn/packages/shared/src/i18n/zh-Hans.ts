@@ -877,7 +877,7 @@ export const zhHans: Record<TranslationKey, string> = {
   "providers.speedSort": "按速度排序",
   "providers.speedBatchProgress": "{current}/{total}",
   "providers.speedSortTitle": "按速度重排“{model}”？",
-  "providers.speedSortMessage": "共 {count} 条路由，按输出速度从快到慢排列，未测出速度的 {failed} 条排在最后。确认后将取消本组所有路由的跟随倍率，顺序改为 0、1、2…。",
+  "providers.speedSortMessage": "建议首选 {first}。\n\n根据首输出延迟和输出速度，估算 {lengths} token 三种回复的耗时，几何平均耗时越短越靠前。共 {count} 条，数据不全的 {failed} 条排在最后。\n\n确认后将取消本组所有路由的跟随倍率，顺序改为 0、1、2…。",
   "providers.speedSortConfirm": "应用排序",
   "providers.speedNoResults": "未测出有效速度，已保留原顺序。",
   "providers.dragRoute": "拖动调整 {name} 的顺序",

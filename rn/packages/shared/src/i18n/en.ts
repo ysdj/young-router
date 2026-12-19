@@ -868,7 +868,7 @@ export const en: Record<TranslationKey, string> = {
   "providers.speedSort": "Sort by speed",
   "providers.speedBatchProgress": "{current}/{total}",
   "providers.speedSortTitle": "Sort “{model}” by speed?",
-  "providers.speedSortMessage": "Rank all {count} routes by output speed, fastest first. Unmeasured routes ({failed}) go last. All routes in this group will stop following multipliers and use manual orders starting at 0.",
+  "providers.speedSortMessage": "Recommended first route: {first}.\n\nFirst output delay and throughput estimate reply times for {lengths} tokens. Lower geometric mean times rank first. Of {count} routes, those with incomplete data ({failed}) go last.\n\nAll routes in this group will stop following multipliers and use manual orders starting at 0.",
   "providers.speedSortConfirm": "Apply order",
   "providers.speedNoResults": "No speeds measured. Order unchanged.",
   "providers.dragRoute": "Drag to reorder {name}",

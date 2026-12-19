@@ -9,6 +9,7 @@ import { NativeButton, NativeBusySpinner, NativeCheckbox, NativePersistentScroll
 import { CodeEditorWebView, editorMenuLabels, readOnlyCodeEditorHtml, type CodeEditorLanguage } from "./code-editor/CodeEditorWebView";
 import { modelGroupRowKey, modelIDFromRowKey, modelRowKey } from "./modelRowKeys";
 import { orderedModelGroupIDs } from "./modelGroupOrder";
+import { rankRoutes, REPLY_TOKENS, routeSpeed } from "./routeSpeed";
 import { useRowSelection } from "./rowSelection";
 import {
   PARALLEL_REASON_KEYS, formatLogTokenSpeed, requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState,
@@ -9647,11 +9648,6 @@ function moveGroupRoute(dispatch: Dispatch, entries: RouteGroupEntry[], from: nu
   return dispatch("routes.reorder_group", { public_model: entries[from].publicModel, route_ids: ids, moved_id: moved });
 }
 
-function routeSpeed(speed: UnknownRecord): number | undefined {
-  const rate = speed.output_token_count_per_second;
-  return speed.status === "ok" && typeof rate === "number" && Number.isFinite(rate) && rate >= 0 ? rate : undefined;
-}
-
 const ROUTE_SPEED_HEIGHT = 42;
 
 function PublicModelInspector({ group, modelContexts, backLabel, busy, translate, dispatch, labels, measure, readProbe, onStatus, native, onBackToModel, onRename }: { group: { name: string; entries: RouteGroupEntry[] }; modelContexts: UnknownRecord; backLabel?: string; busy: boolean; translate: Translate; dispatch: Dispatch;
@@ -9681,26 +9677,30 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
     running.current = true;
     setDone(0);
     try {
-      const rates = new Map<string, number>();
+      const durations = new Map<string, number>();
       let cursor = 0;
       const worker = async () => {
         while (running.current && cursor < entries.length) {
           const entry = entries[cursor++];
           const answer = await measure(entry);
           if (!running.current) return;
-          const rate = routeSpeed(asRecord(answer?.speed_test));
-          if (rate !== undefined) rates.set(entry.key, rate);
+          const reading = routeSpeed(asRecord(answer?.speed_test));
+          if (reading) durations.set(entry.key, reading.seconds);
           setDone((count) => (count ?? 0) + 1);
         }
       };
       await Promise.all(Array.from({ length: Math.min(3, entries.length) }, worker));
       if (!running.current) return;
-      if (!rates.size) return onStatus(translate("providers.speedNoResults"));
+      if (!durations.size) return onStatus(translate("providers.speedNoResults"));
       if (!sort) return;
-      const ranked = [...entries].sort((a, b) => (rates.get(b.key) ?? -1) - (rates.get(a.key) ?? -1));
+      const ranked = rankRoutes(entries, durations);
+      const [provider, credential] = labels(ranked[0]);
       const confirmed = await native.showConfirmation({
         title: translate("providers.speedSortTitle", { model: group.name }),
-        message: translate("providers.speedSortMessage", { count: entries.length, failed: entries.length - rates.size }),
+        message: translate("providers.speedSortMessage", {
+          first: [provider, credential].filter(Boolean).join(" · "), lengths: REPLY_TOKENS.join(" / "),
+          count: entries.length, failed: entries.length - durations.size,
+        }),
         confirmLabel: translate("providers.speedSortConfirm"), cancelLabel: translate("providers.reorderCancelMove"),
       });
       if (confirmed && running.current) await dispatch("routes.reorder_group", {
@@ -9767,7 +9767,8 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
         const { probing, probeResult } = readProbe(entry);
         const probe = probeResult === undefined ? asRecord(entry.model.probe) : asRecord(probeResult);
         const speed = asRecord(probe.speed_test);
-        const rate = routeSpeed(speed);
+        const reading = routeSpeed(speed);
+        const rate = reading?.rate;
         const failed = rate === undefined && (Boolean(speed.status) || probe.ok === false);
         const following = modelOrderMode(entry.model) === "relay_multiplier";
         const order = String(modelEffectiveOrder(entry.model));
