@@ -6,7 +6,7 @@ import { NativeButton, NativeCheckbox, NativePicker, NativeTextField, nativeCont
 import { pushPresentation, trapWithin } from "../platform/presentationStack";
 import { usePendingAction } from "./pendingAction";
 import { useRowSelection } from "./rowSelection";
-import { setGroupManagerOpen } from "./providerWizardGate";
+import { isProviderWizardOpen, setGroupManagerOpen } from "./providerWizardGate";
 import { normalizeRelayOrigin, relayLoginLandedAccount, stationOriginKey, stationSurfaceAddress, stationSurfacePath, type StationSurfaces } from "./relayOrigin";
 import { multiplierSpelling } from "./rateSpelling";
 import { providedKeyName, resourceGroupName } from "./providedKeyName";
@@ -87,6 +87,7 @@ export type RelayAccount = {
   linkedModelCount: number;
   pendingOperationCount: number;
   resources: RelayResource[];
+  requestRetryAfterSeconds?: number;
   groups: RelayGroup[];
 };
 /** A station is the durable grouping identity for relay accounts. */
@@ -213,6 +214,7 @@ export function accountsFromSnapshot(snapshot?: CoreSnapshot): RelayAccount[] {
       resourceError: item.resource_error === "login_expired" || item.resource_error === "no_api_keys" || item.resource_error === "no_models" || item.resource_error === "unavailable" ? item.resource_error : "none",
       linkedModelCount: count(item.linked_model_count),
       pendingOperationCount: count(item.pending_operation_count),
+      requestRetryAfterSeconds: count(item.request_retry_after_seconds),
       groups: (Array.isArray(item.groups) ? item.groups : []).flatMap((group) => {
         const entry = record(group);
         const id = text(entry.id);
@@ -871,6 +873,7 @@ export function StationAccountsPanel({
   };
   const refreshAccountResources = async (target: ResourceRefreshTarget, options: { silent?: boolean; force?: boolean } = {}): Promise<"ready" | "unavailable"> => {
     const { silent = false, force = false } = options;
+    if (silent && isProviderWizardOpen()) return "unavailable";
     if (loadingRef.current[target.id]?.resources) {
       return accountsRef.current.find((item) => item.id === target.id)?.resourceStatus === "ready" ? "ready" : "unavailable";
     }
@@ -878,25 +881,8 @@ export function StationAccountsPanel({
     if (!silent) onStatus?.(undefined);
     try {
       const status = await refreshResources(target.id, { force });
-      // A checked 自动分组 is the user's standing instruction to keep one key per
-      // group, and this read is the station saying whether it still does.  The
-      // pane already draws that key list as the aligned layout, so a key whose
-      // group the station dropped disappears from it at once — and the layout
-      // has to become true at the same moment, or the routes bound to that key
-      // stay in the model table while the key itself is nowhere to be seen.  The
-      // same pair runs on the workspace's interval and when 分组管理 opens; this
-      // is the read the pane just paid for, so the layout follows it instead of
-      // waiting up to half an hour for the next tick.
-      const autoGrouping = target.autoGrouping ?? accountsRef.current.find((item) => item.id === target.id)?.autoGrouping;
-      const align = autoGrouping ? apiKeyActions?.alignAutoGrouping : undefined;
-      if (status === "ready" && align) {
-        try {
-          await align(target.id);
-          if (force) await applyStagedQuietly();
-        } catch {
-          if (!silent) publish(translate("relay.autoGroupingFailed"));
-        }
-      }
+      // Core queues automatic grouping from this read. A pane never stages a
+      // second layout or waits for remote key creation before showing it.
       try {
         await refreshAccounts();
       } catch {
@@ -962,13 +948,10 @@ export function StationAccountsPanel({
           // The username label is cosmetic.
         }
       }
-      // The station round trip after a sign-in is paid for once: the key list
-      // this pane shows must be the one the fresh session can read, so it
-      // forces a read instead of reusing a pre-login result.  The lane stays up
-      // across it: the row is still the sign-in that just landed until the
-      // facts beside it are the signed-in account's own, so a caller never sees
-      // 已登录 next to a key list from before the login.
-      await refreshAccountResources({ id: account.id }, { silent: true, force: true });
+      await refreshAccounts();
+      // The login is already committed. Let the account row settle while the
+      // metadata page refreshes, without waiting on every key's catalog.
+      void refreshAccountResources({ id: account.id }, { silent: true });
       return true;
     } catch {
       return false;
@@ -996,7 +979,7 @@ export function StationAccountsPanel({
     .map((account) => `${account.id}:${account.loginStatus}:${account.loginObservedSecondsAgo !== null}:${account.passwordSaved}:${account.loginFailure ?? ""}:${account.loginFailureAt ?? ""}`)
     .join("\u001f");
   useEffect(() => {
-    if (busy || pendingAction === "add") return;
+    if (busy || pendingAction === "add" || isProviderWizardOpen()) return;
     for (const account of accountsRef.current) {
       const observed = account.loginObservedSecondsAgo;
       const recoveryNeeded = account.passwordSaved && observed !== null
@@ -1068,9 +1051,7 @@ export function StationAccountsPanel({
       // owns discovery and grouping for the new session.
       checkedAccounts.current.set(landed.id, false);
       setPendingAccountSelection(landed.id);
-      if (await refreshAccountResources(landed, { force: true }) !== "ready") {
-        publish(translate("relay.loginResourcesUnavailable"));
-      }
+      void refreshAccountResources(landed);
     } catch {
       publish(translate("relay.operationFailed"));
     } finally {
@@ -1230,41 +1211,11 @@ export function StationAccountsPanel({
   //
   // Every opening refreshes account facts. Core reuses recent key catalogs
   // and reads unknown or expired ones, including accounts without grouping.
-  const alignAutoGroupingAction = apiKeyActions?.alignAutoGrouping;
-  // 分组管理's own list is the account's real keys: 自动分组 checked is a
-  // *preview* in the window, and unchecking it puts that preview away. So the
-  // window never stages an aligned draft of its own — the one place the layout
-  // is applied is Core's own alignment, which the switch is saved into (and
-  // which the workspace also re-runs on its own interval).  What the window
-  // does own is the *reading*: it asks the station for the account's current
-  // keys, and it asks Core to align to them, so the rows it draws are the ones
-  // the station serves and the layout matches the checked switch beside them.
+  // Opening the group manager reads current facts. Core schedules the automatic
+  // layout from that read, so opening a window never starts a second writer.
   const loadGroupManagerAccount = async (current: RelayAccount): Promise<RelayAccount> => {
-    // A checked switch is Core's standing instruction to keep one key per
-    // group, so opening the window is the moment to make that true — a station
-    // rename leaves the keys filed under a group that no longer exists, which
-    // is exactly the state a user opens this window to notice.  Aligning here
-    // is the same call the workspace's own interval makes, so a window opened
-    // between two ticks does not wait up to half an hour to show the layout it
-    // already claims to be keeping.
-    const align = current.autoGrouping ? alignAutoGroupingAction : undefined;
     try {
       if (await refreshResources(current.id) !== "ready") return current;
-      // The refresh reported what the station serves; alignment then stages the
-      // one-key-per-group layout against those keys.  A checked switch is a
-      // standing instruction, so the layout it stages is applied here: leaving
-      // it as a draft under the open sheet made the window show keys that were
-      // never written, and closing the sheet dropped them because the sheet's
-      // own 保存并关闭 had no local edit to send.
-      if (align) {
-        try {
-          await align(current.id);
-          await applyStagedQuietly();
-        } catch {
-          publish(translate("relay.autoGroupingFailed"));
-        }
-      }
-      // A partial Apply still has real keys and catalogs to show.
       const snapshot = await refreshAccounts();
       return (snapshot ? accountsFromSnapshot(snapshot) : []).find((entry) => entry.id === current.id) ?? current;
     } catch {
@@ -1330,6 +1281,12 @@ export function StationAccountsPanel({
     // only place the glyph reads as words.
     copyLabel: translate("relay.apiKeyCopy"),
     failedLabel: translate("relay.operationFailed"),
+    keyLoadingLabel: translate("relay.keysLoading"),
+    keyUnavailableLabel: translate("relay.keyUnavailable"),
+    rateLimitedLabel: translate("relay.requestRateLimited"),
+    verificationRequiredLabel: translate("relay.verificationRequired"),
+    modelsLoadingLabel: translate("relay.modelsLoading"),
+    modelsUnavailableLabel: translate("relay.modelsUnavailable"),
     modelsLabel: translate("relay.apiKeyModelList"),
     emptyLabel: translate("common.none"),
     enabledLabel: translate("common.enable"),
@@ -1669,6 +1626,11 @@ export function StationAccountsPanel({
         {selectedLoginState === "signed_in" ? <NativeButton title={translate("relay.refreshResources")} symbol="refresh" compact busy={pendingAction === "refresh"} disabled={controlsBusy && pendingAction !== "refresh"} onPress={() => { void refreshSelected(); }} /> : null}
         {selectedLoginState === "signed_in" ? <NativeButton title={translate("relay.groupManager")} titleWidth="tight" compact accessibilityLabel={native.showGroupManager ? translate("relay.groupManager") : translate("relay.groupManagerUnavailable")} disabled={controlsBusy || !native.showGroupManager} onPress={() => { void openGroupManager(); }} /> : null}
       </View>
+      {selected.autoGrouping && (selected.requestRetryAfterSeconds ?? 0) > 0 ? <Text style={styles.cleanupText} accessibilityLiveRegion="polite">
+        {translate("relay.requestRateLimited")}
+      </Text> : selected.autoGrouping && selected.pendingOperationCount > 0 ? <Text style={styles.cleanupText} accessibilityLiveRegion="polite">
+        {translate("relay.autoGroupingPending", { count: selected.pendingOperationCount })}
+      </Text> : null}
       {canSignIn && selected.loginFailure ? <Text style={styles.cleanupText} accessibilityLiveRegion="polite">
         {translate(LOGIN_FAILURE_MESSAGES[selected.loginFailure])}
       </Text> : selectedLoginState === "signed_out" && !selected.passwordSaved ? <Text style={styles.cleanupText}>

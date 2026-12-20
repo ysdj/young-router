@@ -492,7 +492,7 @@ class ProvidersModelsDomain:
         }
     )
     # The deep test runs the staged modelprint probe table against the route.
-    # Upstream's probe set sends ~21 small requests per run and spends no more
+    # The probe set sends at most 17 small requests per run and spends no more
     # than a few thousand tokens, so this ceiling is only a backstop for an
     # endpoint that stretches every round trip; it stays well above the
     # availability probe's budget so a slow scan never reads as silence.
@@ -512,16 +512,15 @@ class ProvidersModelsDomain:
     # should not pay for a fingerprint, and a pane that offers one button for
     # all three makes the cheap question cost as much as the expensive one.
     _PROBE_KINDS = ("reachability", "identity", "precision", "speed", "context", "full")
-    #: The kinds that each run on top of the one before it.  Asking for
-    #: ``identity`` includes reachability because a fingerprint of an endpoint
-    #: that never answered says nothing.
+    #: Each measurement sends only its own requests.  Reachability is the
+    #: separate question about the protocol matrix.
     _PROBE_KIND_LAYERS = {
         "reachability": ("reachability",),
-        "identity": ("reachability", "identity"),
-        "precision": ("reachability", "precision"),
-        "speed": ("reachability", "speed"),
+        "identity": ("identity",),
+        "precision": ("precision",),
+        "speed": ("speed",),
         "context": ("context",),
-        "full": ("reachability", "identity", "precision", "speed"),
+        "full": ("identity", "precision", "speed"),
     }
     _API_KEY_TARGET_SEPARATOR = "\x1f"
     # The provider wizard stages the key it is about to give a provider it has
@@ -4110,10 +4109,9 @@ class ProvidersModelsDomain:
 
         The plan answers two questions before anything is sent: which wire the
         probe will speak, and whether there is anything to compare the answer
-        against.  A fingerprint comparison needs a reference - a staged
-        baseline for this model or one the route recorded itself - and a route
-        that has neither says so here instead of promising a verdict and then
-        reporting a skip.
+        against.  The staged candidates can identify a known substitute even
+        for a new advertised name.  When none fits, the scan reports that its
+        evidence cannot identify the model.
         """
 
         wire_name = self._wire_model_name(model)
@@ -4272,9 +4270,8 @@ class ProvidersModelsDomain:
         api_base: str,
         credential: str,
         model_name: str,
-        surface_status: str,
         reference: Mapping[str, Any] | None = None,
-        layers: Sequence[str] = ("reachability", "identity"),
+        layers: Sequence[str] = ("identity",),
     ) -> dict[str, Any]:
         """Run the staged probe table once against this route and report it.
 
@@ -4290,7 +4287,6 @@ class ProvidersModelsDomain:
         target = planned_target if isinstance(planned_target, str) and planned_target else None
         planned_protocol = plan.get("protocol")
         protocol = planned_protocol if isinstance(planned_protocol, str) else ""
-        required_surface = str(plan.get("surface", ""))
         # The engine that will answer is the plan's, not a global default: a
         # Claude route is measured by the behavioural battery, and a pane that
         # printed "claude-bench" beside a modelprint finding (or the reverse)
@@ -4327,33 +4323,6 @@ class ProvidersModelsDomain:
         # table cannot name (or a build where the tables were never staged) can
         # still be checked for quantization.
         if not plan.get("includes_degradation") and "precision" not in layers:
-            return result
-        # A Claude route is measured by the battery, and the battery makes its
-        # own first request: a group that gates on the client answers the
-        # availability probe with a refusal, and that refusal is precisely what
-        # the battery knows how to get past.  Only a transport failure -- no
-        # answer at all -- keeps the battery from running; an HTTP answer of any
-        # kind is a route that was reached.
-        transport_only = bench_applies and surface_status not in {
-            "refused",
-            "timeout",
-            "network_error",
-        }
-        if surface_status != "ok" and not transport_only:
-            # The route failed the surface its own protocol speaks, so the
-            # longer scan has nothing to measure. A route that answered nowhere
-            # is never a finding about what answers behind its name: the
-            # failure keeps its own name - rejected, silent, or a definitive
-            # rejection.
-            result["status"] = (
-                "unreachable" if surface_status in {"refused", "timeout", "network_error"} else "error"
-            )
-            result["cause"] = surface_status
-            result["detail"] = (
-                f"The {required_surface} surface did not answer the availability probe ({surface_status})"
-                if required_surface
-                else f"No surface answered the availability probe ({surface_status})"
-            )
             return result
         # The identity layer needs the staged tables; the precision layer does
         # not — it compares this endpoint against a baseline of its own, so it
@@ -4405,7 +4374,8 @@ class ProvidersModelsDomain:
                 ),
                 "captured_at": captured.get("captured_at"),
             }
-            return result
+            if "identity" not in layers:
+                return result
         if "precision" in layers and isinstance(precision_reference, Mapping) and precision_reference.get("fingerprint"):
             try:
                 precision = fingerprint_adapter.verify(
@@ -4445,7 +4415,7 @@ class ProvidersModelsDomain:
             )
         try:
             decision = modelprint_adapter.run(
-                api_base=root,
+                api_base=api_base,
                 api_key=credential,
                 model=model_name,
                 protocol=protocol,
@@ -4500,7 +4470,7 @@ class ProvidersModelsDomain:
                 "share": item.get("share"),
                 "hits": item.get("hits"),
                 "total": item.get("total"),
-                "tokenizer_hits": item.get("tokenizer_hits"),
+                "tokenizer_match_count": item.get("tokenizer_hits"),
             }
             for item in candidates
             if isinstance(item, Mapping)
@@ -4526,6 +4496,8 @@ class ProvidersModelsDomain:
             if summary
             else f"The probe table measured {measured_count} rows"
         )
+        if isinstance(decision.get("calls"), int):
+            result["detail"] += f" ({decision['calls']} requests)"
         return result
 
     def _claude_bench_finding(
@@ -5067,13 +5039,8 @@ class ProvidersModelsDomain:
         # something the user did not ask for, and the row beside it would say
         # nothing.
         #
-        # The two questions are answered by the same request when it does run:
-        # the measurement streams a real turn on the one protocol the route
-        # recommends, so a surface that emitted tokens answered.  Asking that
-        # protocol twice under one press would make the pane pay twice for one
-        # reading, so the speed run replaces that surface's availability probe
-        # instead of joining it.  The other surfaces keep their own probes:
-        # their answers are what a protocol recommendation compares.
+        # Its generation request also reports whether this wire answered.
+        # No protocol matrix is needed for a speed reading.
         speed_requested = "speed" in layers
         speed_protocol = (
             self._speed_test_protocol(model)
@@ -5083,13 +5050,6 @@ class ProvidersModelsDomain:
             else ""
         )
         speed_test: dict[str, Any] | None = None
-        if speed_protocol:
-            # The recommendation's own surface is measured, so its availability
-            # answer is this run's verdict and the matrix below must not ask it
-            # again.  ``_probe_surfaces`` states what the route may be asked
-            # about; removing one leaves the rest to answer for themselves.
-            surfaces = [surface for surface in surfaces if surface != speed_protocol]
-
         def run_surfaces(
             targets: Sequence[str], *, image_via_chat: bool = False
         ) -> dict[str, dict[str, Any]]:
@@ -5135,17 +5095,8 @@ class ProvidersModelsDomain:
                 "kind": kind,
             }
         if speed_requested:
-            # The measurement speaks the recommendation's own surface, and its
-            # answer joins the matrix in the same shape the availability probe
-            # would have used: a route that emitted tokens is a route that
-            # answered there.  It runs after the other surfaces so a press that
-            # finds nothing anywhere still reports that at the same time; the
-            # window it spends is the press's own, and it is bounded.
-            #
-            # A route with no chat wire to measure still gets a reading, and the
-            # reading states why it has none.  Leaving it out entirely would
-            # answer a press that asked for a rate with the availability matrix
-            # and no word about the thing that was asked for.
+            # The generation records its own wire response and speed.  A route
+            # with no generation wire receives the measurement's own failure.
             speed_test = self._speed_test_run(
                 protocol=speed_protocol,
                 api_base=api_base,
@@ -5162,7 +5113,6 @@ class ProvidersModelsDomain:
                         speed_test.get("original_request", {})
                     ),
                 }
-                surfaces = [speed_protocol, *surfaces]
         # The modality is not always readable before the first request: LiteLLM's
         # cost map is fixed to the copy bundled with this install, and a provider
         # that ships a model ahead of it (``gpt-image-2.6-flare`` is absent from
@@ -5343,10 +5293,10 @@ class ProvidersModelsDomain:
         )
         recommended = (
             None
-            if image_only_route or recommendation_blocked
+            if not matrix_requested or image_only_route or recommendation_blocked
             else (available_surfaces[0] if available_surfaces else None)
         )
-        unavailable_surfaces = [surface for surface in priority if surface not in available_surfaces]
+        unavailable_surfaces = [surface for surface in statuses if surface not in available_surfaces]
         # A transport failure is not a verdict about the route. Relay edges drop
         # or stall diagnostic connections while the same route serves ordinary
         # traffic, so the pane must say "could not reach" instead of claiming the
@@ -5378,26 +5328,6 @@ class ProvidersModelsDomain:
         }
         checked_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         deep_probe = self._deep_probe_plan(model, surfaces)
-        # Only the surface the planned scan speaks gates it: a route that never
-        # answered there has nothing for the quick suite to measure, and the
-        # other surfaces' statuses say nothing about that protocol.
-        required_surface = str(deep_probe.get("surface", ""))
-        if required_surface:
-            # One protocol, one surface: the scan is gated on the surface it
-            # speaks, and the other surfaces' statuses say nothing about it.
-            surface_status = str(surface_results.get(required_surface, {}).get("status", "unavailable"))
-        elif available_surfaces:
-            # A protocol with no surface in this app's probe matrix (Gemini) has
-            # no precondition, and the staged program reports what the address
-            # answers. Something did answer, so the scan is worth running.
-            surface_status = "ok"
-        else:
-            # Nothing answered anywhere, so there is no endpoint to measure and
-            # no evidence about what answers behind the name.
-            surface_status = "unreachable" if unreachable_surfaces else "error"
-        # The fingerprint layers run only when this press asked for them: a
-        # reachability check that also measured a fingerprint would cost a user
-        # 23 requests to learn that a route answers.
         if self._probe_superseded(stop_check):
             return {
                 **self._cancelled_probe(),
@@ -5407,12 +5337,6 @@ class ProvidersModelsDomain:
                 "model_id": model_id,
                 "kind": kind,
             }
-        # The 上下文 press walks the ladder after the availability matrix, on
-        # the same chat/Messages surface the matrix just asked: a route whose
-        # ladder wire did not answer keeps that cause instead of paying for a
-        # scan that could not run.  The reading is stored beside the surfaces it
-        # was measured with so a reopened window reads the number the last press
-        # took rather than a blank.
         context_probe: dict[str, Any] | None = None
         if "context" in layers:
             context_probe = self._context_probe_run(
@@ -5429,7 +5353,6 @@ class ProvidersModelsDomain:
                 api_base=api_base,
                 credential=credential,
                 model_name=model_name,
-                surface_status=surface_status,
                 reference=self._reference_fingerprint(model),
                 layers=layers,
             )
@@ -5445,6 +5368,9 @@ class ProvidersModelsDomain:
             (bool(available_surfaces) if image_only_route else recommended is not None)
             if matrix_requested
             else context_measured
+            or degradation.get("status") in {"matched", "mismatch", "degraded", "unknown"}
+            or (degradation.get("precision") or {}).get("status") in {"measured", "captured"}
+            or (speed_test or {}).get("status") == "ok"
         )
         probe_overlay = {
             # An image route has no protocol to recommend and is still serving:
@@ -5522,7 +5448,11 @@ class ProvidersModelsDomain:
                 if context_probe is not None
                 else {}
             ),
-            "detail": (
+            "detail": str(degradation.get("detail") or "Fingerprint probe completed")
+            if "identity" in layers or "precision" in layers
+            else str((speed_test or {}).get("detail") or "Speed probe completed")
+            if speed_requested
+            else (
                 "Context probe completed"
                 if context_measured
                 else "The context probe did not produce a reading"

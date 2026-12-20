@@ -1193,7 +1193,7 @@ winrt::fire_and_forget ProbeLogin(
         state->options.origin, verified->username,
         verified->cookie.empty() ? std::nullopt : std::optional<std::string>(verified->cookie),
         verified->access_token, verified->refresh_token,
-        remember_password ? password : std::nullopt,
+        password,
         verified->user_id.empty() ? std::nullopt : std::optional<std::string>(verified->user_id),
         state->options.station_id, state->options.station_name,
         state->options.station_type, state->options.station_origin,

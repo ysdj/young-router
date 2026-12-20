@@ -156,6 +156,8 @@ class RelayStationDomainTests(unittest.TestCase):
                     "station_name": "tken",
                 },
             )["accounts"][0]
+            self.assertEqual("https://www.tken.fun", account["origin"])
+            self.assertEqual("https://www.tken.fun", domain.snapshot()["stations"][0]["origin"])
             domain.accept_login_result(
                 account["id"],
                 username="person@example.test",

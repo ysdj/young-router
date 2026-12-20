@@ -4003,7 +4003,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
   // moving revision through every retry and reports the save it just made as
   // 更改未生效.  A second caller joins the write already in flight.
   const applyInFlight = useRef<Promise<ApplyOutcome> | undefined>(undefined);
-  const applyOutcome = (options?: { silent?: boolean; quiet?: boolean; message?: string; domain?: "relay_accounts"; holdStatus?: boolean }): Promise<ApplyOutcome> => {
+  const applyOutcome = (options?: { silent?: boolean; quiet?: boolean; message?: string; domain?: "relay_accounts" | "providers_models"; holdStatus?: boolean }): Promise<ApplyOutcome> => {
     // The data-management pane owns no single domain: an import stages several
     // package sections at once, so its Apply writes every dirty one.
     if ((!settingsRoute && !domain && route !== "data-management") || domain === "logs") return Promise.resolve(undefined);
@@ -4210,7 +4210,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     }
   };
   // A child surface reports its own save, including a refusal to apply.
-  const applyStagedQuietly = async (requestedDomain?: "relay_accounts"): Promise<void> => {
+  const applyStagedQuietly = async (requestedDomain?: "relay_accounts" | "providers_models"): Promise<void> => {
     // The write in flight may have read its plan before this child staged.
     await applyInFlight.current;
     const result = await applyOutcome({ quiet: true, domain: requestedDomain });
@@ -4783,7 +4783,7 @@ function RouteSurface({ route, shell = false, initialClient, windowRoute, snapsh
     const pending = (async (): Promise<"ready" | "unavailable"> => {
       const staged = await enqueueDispatch(
         "resources.refresh",
-        forced ? { account_id: accountId, force: true } : { account_id: accountId },
+        forced ? { account_id: accountId, force: true } : { account_id: accountId, metadata_only: Platform.OS === "macos" },
         "relay_accounts",
       );
       // The refresh reports its own projection as the action summary; the
@@ -5041,7 +5041,7 @@ function nextServiceProviderName(providers: UnknownRecord[], kind: ServiceProvid
   return `${base} ${suffix}`;
 }
 
-function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayStations, busy, translate, dispatchWithOutcome, stageWithOutcome, onSecretState, onClose, onKeyToken, relay, addOfficialAccount, applyStagedQuietly }: { snapshot?: CoreSnapshot; native: NativeLeafAdapter; providers: UnknownRecord[]; relaySources: RelaySourceOption[]; relayStations: RelayStationOption[]; busy: boolean; translate: Translate; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean, reportFailure?: (message: string) => void) => Promise<CoreSnapshot | undefined>; stageWithOutcome: StageWithOutcome; onSecretState: (state: SecretState) => void; onClose: () => void; onKeyToken: (token: string) => void; relay: RelayWorkspaceBridge; addOfficialAccount: (kind: ServiceProviderKind, name?: string) => Promise<string>; applyStagedQuietly: () => Promise<void> }): React.JSX.Element {
+function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayStations, busy, translate, dispatchWithOutcome, stageWithOutcome, onSecretState, onClose, onKeyToken, relay, addOfficialAccount, applyStagedQuietly }: { snapshot?: CoreSnapshot; native: NativeLeafAdapter; providers: UnknownRecord[]; relaySources: RelaySourceOption[]; relayStations: RelayStationOption[]; busy: boolean; translate: Translate; dispatchWithOutcome: (type: string, payload?: UnknownRecord, domain?: ConfigDomain, keepControlsEnabled?: boolean, reportFailure?: (message: string) => void) => Promise<CoreSnapshot | undefined>; stageWithOutcome: StageWithOutcome; onSecretState: (state: SecretState) => void; onClose: () => void; onKeyToken: (token: string) => void; relay: RelayWorkspaceBridge; addOfficialAccount: (kind: ServiceProviderKind, name?: string) => Promise<string>; applyStagedQuietly: (domain?: "providers_models") => Promise<void> }): React.JSX.Element {
   type WizardStep = "provider" | "keys" | "model";
   type WizardType = "api" | "openai" | "workbuddy" | "workbuddyGlobal" | "ourFreeModel" | "ourFreeModelKilo";
   const [step, setStep] = useState<WizardStep>("provider");
@@ -5071,6 +5071,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // can cancel it, and a dismissed window used to leave the sign-in page
   // running with nothing left to accept its answer.
   const loginInFlight = useRef(false);
+  const autoSavedAccount = useRef("");
   // The station bridge is a new object on every render of the pane behind this
   // window, so the effects below read it through a ref and never key on its
   // identity.  They did: every repaint behind this window re-ran them, and the
@@ -5091,10 +5092,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // account must not leave its key list empty behind a 刷新 button while the
   // first account's keys are still on screen.
   const autoRefreshedAccountIDs = useRef(new Set<string>());
-  // The post-login choice may have turned 自动分组 on.  Staging its one-key-per-
-  // group layout is another station-sized wait, and it happens after the sign-in
-  // panel is gone — the key area states it instead of drawing an empty list.
-  const [autoGroupingBusy, setAutoGroupingBusy] = useState(false);
   const loginFailure = useRef<string | undefined>(undefined);
   const [, forceLoginFeedbackRender] = useState(0);
   const setupLoginRequest = useRef(0);
@@ -5518,23 +5515,16 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // here" is a page walked through for no reason; the rail reflects the two
   // steps that exist.
   const needsKeyStep = !isServiceCatalogType;
-  // 自动分组 plus a saved password is the whole of what a station's key step
-  // would ask for.  The sign-in that just landed created one key per group
-  // (that is what the switch means), so asking the user to pick one of them and
-  // then to pick models route-by-route is a step with nothing left to decide:
-  // measured on ai.api-server.cc (2026-12-10), the fresh sign-in had ten keys,
-  // twenty-four groups and no model picked, so 密钥 was a wall of radios before
-  // an empty 模型 step.  Such an account finishes on the account itself — 完成
-  // binds the station and creates the provider — and its keys and models stay
-  // reachable from the provider pane.
+  // Saving the account and linking its station needs no key selection.
+  // Automatic grouping is Core's background work, including rate-limit waits.
   const stationSelfGrouped = keyPath === "login" && !isOfficialLoginType
     && selectedStationAccount?.autoGrouping === true
     && selectedStationAccount?.passwordSaved === true;
   const keyStepSkipped = needsKeyStep && stationSelfGrouped;
   const stepItems: Array<{ id: WizardStep; title: string }> = [
     { id: "provider", title: translate("providers.wizard.stepProvider") },
-    ...(needsKeyStep ? [{ id: "keys" as WizardStep, title: translate("providers.wizard.stepKeys") }] : []),
-    { id: "model", title: translate("providers.wizard.stepModel") },
+    ...(needsKeyStep ? [{ id: "keys" as WizardStep, title: translate(keyStepSkipped ? "providers.wizard.accountConfirmation" : "providers.wizard.stepKeys") }] : []),
+    ...(!keyStepSkipped ? [{ id: "model" as WizardStep, title: translate("providers.wizard.stepModel") }] : []),
   ];
 
   const loadWorkBuddyAccount = async (refresh = false): Promise<UnknownRecord | undefined> => {
@@ -5680,8 +5670,8 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // scrollbar over the form.
   useEffect(() => {
     if (Platform.OS === "windows") return;
-    void native.window.setContentSize?.("provider-wizard", 620, step === "model" ? 600 : 460);
-  }, [loginPhase, native.window, step]);
+    void native.window.setContentSize?.("provider-wizard", 620, step === "model" ? 600 : step === "keys" && keyStepSkipped ? 300 : 460);
+  }, [keyStepSkipped, loginPhase, native.window, step]);
 
   useEffect(() => {
     if (!selectedProvider || processing || keySelection === PROVIDER_WIZARD_NEW_KEY || keyOptions.some((choice) => choice.value === keySelection)) return;
@@ -6534,6 +6524,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // pending id then failed against a row that was never created, and a
       // sign-in that had just succeeded reported 操作失败.
       const next = await relay.refreshAccounts();
+      if (request !== setupLoginRequest.current) return;
       const accounts = accountsFromSnapshot(next ?? undefined);
       const landed = relayLoginLandedAccount(accounts, pendingID, candidate, result.username);
       const landedID = landed?.id ?? pendingID;
@@ -6551,12 +6542,21 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // already succeeded.
       setSignedInAccountID(landedID);
       setLoginPhase("idle");
+      // The verified account is sufficient to save and bind the provider.
+      // Core owns automatic grouping and its paced continuation after this
+      // window closes. Do not make this step wait for every key and catalog.
+      if (landed?.autoGrouping && landed.passwordSaved) {
+        setLoginFailure(undefined);
+        return;
+      }
       const status = await relay.refreshResources(landedID, { force: true });
+      if (request !== setupLoginRequest.current) return;
       // The read's status says whether the station answered, while the account
       // says *what* it answered: zero keys is a successful sign-in with an
       // empty station, not a failed resource read.  Reading the account back is
       // what lets those two cases say different things.
       const refreshedSnapshot = await relay.refreshAccounts().catch(() => undefined);
+      if (request !== setupLoginRequest.current) return;
       const refreshed = refreshedSnapshot ? accountsFromSnapshot(refreshedSnapshot).find((item) => item.id === landedID) : undefined;
       const resourceError = refreshed?.resourceError ?? "none";
       if (resourceError === "login_expired") setLoginFailure(translate("relay.loginSessionExpired"));
@@ -6564,20 +6564,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       // A verified sign-in states nothing here: the steps below are the answer
       // to it, and the footer is the place failures are reported.
       else setLoginFailure(undefined);
-      // Complete grouping and its key catalogs before presenting selectable
-      // keys. A staged key has no credential or model list yet.
-      if (status === "ready" && refreshed?.autoGrouping) {
-        setAutoGroupingBusy(true);
-        try {
-          await relay.apiKeyActions?.alignAutoGrouping?.(landedID);
-          await relay.applyStagedQuietly("relay_accounts");
-        } catch {
-          setLoginFailure(translate("relay.autoGroupingFailed"));
-        } finally {
-          await relay.refreshAccounts().catch(() => undefined);
-          setAutoGroupingBusy(false);
-        }
-      }
       // The account is stored; binding the provider to its station is 完成's
       // own step (`commitWizardProvider`), which creates that provider.  A bind
       // here would need a provider this wizard has not made yet.
@@ -6618,17 +6604,6 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     try {
       const status = await relay.refreshResources(account.id, { force: true });
       setLoginFailure(status === "ready" ? undefined : translate("relay.resourcesUnavailable"));
-      if (status === "ready" && account.autoGrouping) {
-        setAutoGroupingBusy(true);
-        try {
-          await relay.apiKeyActions.alignAutoGrouping?.(account.id);
-          await relay.applyStagedQuietly("relay_accounts");
-        } catch {
-          setLoginFailure(translate("relay.autoGroupingFailed"));
-        } finally {
-          setAutoGroupingBusy(false);
-        }
-      }
       await relay.refreshAccounts();
     } catch {
       setLoginFailure(translate("relay.resourcesUnavailable"));
@@ -6642,8 +6617,9 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     // guard is per account: a failed read is stated by the account itself and
     // is not retried on every render; 刷新 stays the manual retry.
     if (step !== "keys" || keyPath !== "login" || isOfficialLoginType) return;
+    if (keyStepSkipped) return;
     if (!selectedStationAccount || selectedStationAccount.resourceStatus !== "idle") return;
-    if (loginBusy || resourcesBusy || autoGroupingBusy) return;
+    if (loginBusy || resourcesBusy) return;
     if (autoRefreshedAccountIDs.current.has(selectedStationAccount.id)) return;
     autoRefreshedAccountIDs.current.add(selectedStationAccount.id);
     setResourcesBusy(true);
@@ -6654,7 +6630,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
     // The selected account and its status are the trigger; the bridge is read
     // through the ref, and a new object per render is not a reason to run.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoGroupingBusy, isOfficialLoginType, keyPath, loginBusy, resourcesBusy, selectedStationAccount, step]);
+  }, [isOfficialLoginType, keyPath, keyStepSkipped, loginBusy, resourcesBusy, selectedStationAccount, step]);
   const cancelRelaySignIn = (): void => {
     if (loginPhase !== "sign-in") return;
     setupLoginRequest.current += 1;
@@ -7126,11 +7102,9 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
    * if the station cannot be associated with the provider, nothing is saved.
    */
   const finishProviderOnly = async (): Promise<void> => {
-    // This action creates the provider.  An existing provider already has its
-    // row and its station association, so "save provider only" would save
-    // nothing and then close as if it had; the button is not offered there and
-    // this guard keeps every other path to it honest too.
-    if (!finishingProvider) return;
+    // A grouped account also finishes an existing provider. The primary
+    // button uses this path, so refusing existing rows made 完成 do nothing.
+    if (!finishingProvider && !keyStepSkipped) return;
     if (processing || advanceInFlight.current || stepRef.current !== step) return;
     if (step !== "keys" || keyPath !== "login") return;
     if (!wizardRelayStationID) {
@@ -7144,7 +7118,7 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       const targetProviderID = providerID || await commitWizardProvider();
       if (!targetProviderID) return;
       if (!await bindWizardStation(targetProviderID)) return;
-      await applyStagedQuietly();
+      await applyStagedQuietly("providers_models");
       focusProviderAfterWizard(targetProviderID);
       onClose();
     } catch (reason) {
@@ -7157,6 +7131,23 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
       setProcessing(false);
     }
   };
+  useEffect(() => {
+    if (step !== "keys" || !keyStepSkipped || !selectedStationAccountID || !wizardRelayStationID
+      || processing || autoSavedAccount.current === selectedStationAccountID) return;
+    // A published signed-in account with saved preferences is the completed
+    // login result. A resource refresh must not hold this local save open.
+    const save = setTimeout(() => {
+      autoSavedAccount.current = selectedStationAccountID;
+      setupLoginRequest.current += 1;
+      loginInFlight.current = false;
+      setLoginBusy(false);
+      setResourcesBusy(false);
+      setLoginPhase("idle");
+      setLoginFailure(undefined);
+      void finishProviderOnly();
+    }, 0);
+    return () => clearTimeout(save);
+  }, [keyStepSkipped, selectedStationAccountID, wizardRelayStationID, step, processing]);
   const goBack = (): void => {
     setValidation("");
     setLoginFailure(undefined);
@@ -7180,10 +7171,31 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
   // The origin the sign-in window is showing, so the waiting panel names the
   // site the person is looking at in the other window.
   const relayLoginStation = normalizeRelayOrigin(activeProviderBaseURL) || activeProviderBaseURL.trim();
-  const wizardBusy = busy || processing || loginBusy || resourcesBusy || autoGroupingBusy;
+  const wizardBusy = busy || processing || loginBusy || resourcesBusy;
+  const stationAccountControls = selectedStationAccount ? <View style={styles.providerWizardAccountRow}>
+    <View style={styles.providerWizardAccountList}>
+      {selectableAccounts.length > 1 ? <NativePicker
+        labels={accountPickerLabels}
+        selectedValue={selectedAccountPickerLabel}
+        disabled={wizardBusy}
+        accessibilityLabel={translate("providers.authAccount")}
+        onChange={({ nativeEvent }) => {
+          const account = selectableAccounts[nativeEvent.index];
+          if (!account) return;
+          setSelectedAccountID(account.id);
+          setProvidedKeySelection("");
+        }}
+        style={styles.providerWizardPicker}
+      /> : <Text numberOfLines={1} style={styles.providerWizardAccountLine}>{stationAccountName(selectedStationAccount)}</Text>}
+    </View>
+    <View style={styles.providerWizardAccountActions}>
+      {!keyStepSkipped ? <NativeButton title={translate("relay.refreshResources")} compact busy={resourcesBusy} disabled={(wizardBusy && !resourcesBusy) || !activeProviderBaseURL.trim()} onPress={() => { void refreshStationResources(); }} /> : null}
+      <NativeButton title={translate("relay.loginAnotherAccount")} compact busy={loginBusy} disabled={(wizardBusy && !loginBusy) || !activeProviderBaseURL.trim()} onPress={() => { void beginRelayLogin(true); }} />
+    </View>
+  </View> : null;
   return <View style={styles.providerWizardSurface} accessibilityViewIsModal>
     <View style={styles.providerWizardSetupContent}>
-      <View style={[styles.providerWizardSetupSurface, (step === "model" || (step === "keys" && keyPath === "login")) && styles.providerWizardSetupSurfaceFill]}>
+      <View style={[styles.providerWizardSetupSurface, (step === "model" || (step === "keys" && keyPath === "login" && !keyStepSkipped)) && styles.providerWizardSetupSurfaceFill]}>
         {/* The progress rail already names the wizard, and its active step
             names what this window is configuring: a title restating that plus
             a sentence about the steps the rail itself draws is the redundant
@@ -7221,16 +7233,13 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
           {providerMode === "new" && isOurFreeModelType ? <Text style={styles.providerWizardHint}>{translate("providers.wizard.ourFreeModelHint")}</Text> : null}
           {providerMode === "existing" && selectedProvider ? <Text numberOfLines={1} style={styles.providerWizardHint}>{activeProviderBaseURL || translate("common.notAvailable")}</Text> : null}
         </View> : null}
-        {step === "keys" ? <View style={keyPath === "login" ? styles.providerWizardKeyFormSection : styles.providerWizardFormSection}>
+        {step === "keys" ? <View style={keyPath === "login" && !keyStepSkipped ? styles.providerWizardKeyFormSection : styles.providerWizardFormSection}>
           {/* The hint names what this step is about: the key, not the provider. */}
-          <View style={styles.providerWizardSectionHeader}><Text style={styles.providerWizardPanelTitle}>{translate("providers.wizard.stepKeys")}</Text><Text numberOfLines={1} style={styles.providerWizardHint}>{selectedProviderName}</Text></View>
-          {keyStepSkipped ? <View style={styles.providerWizardKeyEmpty}>
-            {/* The account already keeps its password and runs 自动分组, so its
-                keys are one per group and there is nothing here for the user
-                to pick.  The step says what the layout already did and offers
-                完成, instead of a wall of radios followed by an empty 模型 step. */}
-            <Text accessibilityLiveRegion="polite" style={styles.providerWizardKeyEmptyText}>{translate("providers.wizard.keysAutoGrouped")}</Text>
-            <Text style={styles.providerWizardKeyEmptyText}>{translate("providers.wizard.keysAutoGroupedHint")}</Text>
+          <View style={styles.providerWizardSectionHeader}><Text style={styles.providerWizardPanelTitle}>{translate(keyStepSkipped ? "providers.wizard.accountConfirmation" : "providers.wizard.stepKeys")}</Text>{!keyStepSkipped ? <Text numberOfLines={1} style={styles.providerWizardHint}>{selectedProviderName}</Text> : null}</View>
+          {keyStepSkipped ? <View style={styles.providerWizardFormSection}>
+            <NativeFormRow label={translate("providers.authAccount")}>{stationAccountControls}</NativeFormRow>
+            <Text style={styles.providerWizardHint}>{translate("providers.wizard.keysAutoGrouped")}</Text>
+            <Text style={styles.providerWizardHint}>{translate("providers.wizard.keysAutoGroupedHint")}</Text>
           </View> : isOfficialLoginType && keyPath === "login" ? <>
             <Text style={styles.providerWizardHint}>{translate("providers.wizard.loginKeyHint")}</Text>
             <View style={styles.providerWizardAuthRow}>
@@ -7251,29 +7260,9 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
                     account made the step read as a wall of names, and the key
                     list beneath it as somebody else's keys; a picker states
                     both accounts in the only place the choice is made. */}
-                {selectedStationAccount ? <View style={styles.providerWizardAccountRow}>
-                  <View style={styles.providerWizardAccountList}>
-                    {selectableAccounts.length > 1 ? <NativePicker
-                      labels={accountPickerLabels}
-                      selectedValue={selectedAccountPickerLabel}
-                      disabled={wizardBusy}
-                      accessibilityLabel={translate("providers.authAccount")}
-                      onChange={({ nativeEvent }) => {
-                        const account = selectableAccounts[nativeEvent.index];
-                        if (!account) return;
-                        setSelectedAccountID(account.id);
-                        setProvidedKeySelection("");
-                      }}
-                      style={styles.providerWizardPicker}
-                    /> : <Text numberOfLines={1} style={styles.providerWizardAccountLine}>{translate("providers.authAccount")}: {stationAccountName(selectedStationAccount)}</Text>}
-                  </View>
-                  <View style={styles.providerWizardAccountActions}>
-                    <NativeButton title={translate("relay.refreshResources")} compact busy={resourcesBusy} disabled={(wizardBusy && !resourcesBusy) || !activeProviderBaseURL.trim()} onPress={() => { void refreshStationResources(); }} />
-                    <NativeButton title={translate("relay.loginAnotherAccount")} compact busy={loginBusy} disabled={(wizardBusy && !loginBusy) || !activeProviderBaseURL.trim()} onPress={() => { void beginRelayLogin(true); }} />
-                  </View>
-                </View> : null}
-                {(loginBusy || resourcesBusy || autoGroupingBusy) ? <View style={styles.providerWizardKeyEmpty}>
-                  <NativeBusySpinner label={translate(autoGroupingBusy ? "relay.autoGroupingInProgress" : "relay.keysLoading")} />
+                {stationAccountControls}
+                {(loginBusy || resourcesBusy) ? <View style={styles.providerWizardKeyEmpty}>
+                  <NativeBusySpinner label={translate("relay.keysLoading")} />
                 </View> : providedChoices.length > 0 ? <>
                   <Text style={styles.providerWizardHint}>{translate("providers.wizard.providedKeysHint", { count: providedChoices.length })}</Text>
                   {/* One key goes on to become the provider's, so the choice is
@@ -7494,13 +7483,13 @@ function ProviderSetupWizard({ snapshot, native, providers, relaySources, relayS
           ? <NativeButton title={translate("providers.wizard.finishWithoutModels")} busy={processing} disabled={wizardBusy && !processing} onPress={() => { void finishWithoutModels(); }} />
           : null}
         {step === "keys" && finishingProvider && !isOfficialLoginType && keyPath === "login" && loginPhase !== "sign-in"
-          && (stationForProvider || selectedProvidedChoice || selectedStationAccount)
+          && !keyStepSkipped && (stationForProvider || selectedProvidedChoice || selectedStationAccount)
           ? <NativeButton title={translate("providers.wizard.saveProviderOnly")} busy={processing} disabled={wizardBusy && !processing} onPress={() => { void finishProviderOnly(); }} />
           : null}
-        {loginPhase === "sign-in"
+        {step === "keys" && keyStepSkipped && !validation ? null : loginPhase === "sign-in"
           ? null
           : <NativeButton primary
-              title={step === "model" || (step === "keys" && keyStepSkipped) ? translate("providers.wizard.finish") : translate("providers.wizard.next")}
+              title={keyStepSkipped ? translate("status.saveAndClose") : step === "model" ? translate("providers.wizard.finish") : translate("providers.wizard.next")}
               busy={processing}
               disabled={(wizardBusy && !processing) || (step === "model" && genericModelStep && modelPicksEmpty)}
               onPress={() => { if (step === "keys" && keyStepSkipped) { void finishProviderOnly(); return; } void goNext(); }} />}
@@ -10770,7 +10759,7 @@ function validationIssueMatchesModel(issue: UnknownRecord, provider: UnknownReco
 /** Which question one press of the probe button asks.
  *
  * They are separate because they cost wildly different amounts.  Reachability
- * is one round trip per wire; identity is the fingerprint table's 23 requests;
+ * is one round trip per wire; identity measures the fingerprint table;
  * precision is a 40-request distribution battery; speed is one streaming
  * request that must actually generate; context asks the route's claimed
  * window first and only falls back to smaller rungs when it is refused.  A
@@ -11623,17 +11612,6 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
       if (resourceError === "login_expired") onStatus?.(translate("relay.loginSessionExpired"));
       else if (resourceStatus !== "ready" && resourceError === "unavailable") onStatus?.(translate("relay.loginResourcesUnavailable"));
       else onStatus?.(translate("relay.loginComplete"));
-      let groupingFailed = false;
-      if (resourceStatus === "ready" && refreshed?.autoGrouping) {
-        try {
-          await relay.apiKeyActions?.alignAutoGrouping?.(refreshed.id);
-          await relay.applyStagedQuietly("relay_accounts");
-        } catch {
-          groupingFailed = true;
-        } finally {
-          await relay.refreshAccounts().catch(() => undefined);
-        }
-      }
       // Bind this vendor to the station it just signed in to, the way the
       // wizard binds the vendor it creates: that is what makes the station's
       // keys linkable here, and it is why the pane does not depend on the
@@ -11645,7 +11623,6 @@ function ProviderEditor({ provider, relayStations, ipc, native, busy, translate,
         const bound = await dispatchWithOutcome("provider.select_relay_station", { provider_id: id, station_id: stationID });
         if (!bound) return;
       }
-      if (groupingFailed) onStatus?.(translate("relay.autoGroupingFailed"));
     } catch {
       onStatus?.(translate("relay.operationFailed"));
     } finally {
@@ -17630,8 +17607,8 @@ function ProbeMenuButton({ native, title, busy, disabled, notes, onProbe, transl
    *
    * These sentences used to ride the button as a hover tip, which is where a
    * control no longer states anything: a press whose bill is not obvious - an
-   * image route answering images, a route whose fingerprint scan runs after
-   * availability - says so on the row that spends it, beside the row's own
+   * image route answering images or a fingerprint scan - says so on the
+   * row that spends it, beside the row's own
    * question and before it is chosen.
    */
   notes?: Partial<Record<ProbeKind, string>>;
@@ -18167,7 +18144,10 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   // A context press asked one question; the matrix's count is not its answer
   // and the reading stands alone.  The stored overlay keeps its kind, so a
   // reopened window reads the same line.
-  const contextOnly = stringValue(result?.kind ?? probe.kind) === "context";
+  const kind = stringValue(result?.kind ?? probe.kind);
+  const contextOnly = kind === "context";
+  const identityOnly = kind === "identity";
+  const availabilityRequested = !kind || kind === "reachability";
   const contextReading = probeContextLine(asRecord(result?.context ?? probe.context), translate);
   const contextDetail = probeContextLine(asRecord(result?.context ?? probe.context), translate, true);
   const surfaces: Array<{ surface: string; available?: boolean; status?: string; original_request?: unknown }> = result?.surfaces
@@ -18188,7 +18168,7 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   // a rejected key, not an unusable protocol.
   const surfaceStatuses = new Set(surfaces.map((surface) => stringValue(surface.status)));
   const uniformStatus = surfaceStatuses.size === 1 ? [...surfaceStatuses][0] : "";
-  const availabilityInline = contextOnly
+  const availabilityInline = !availabilityRequested
     ? ""
     : surfaces.length > 0
     ? availableCount === surfaces.length
@@ -18221,7 +18201,7 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
     : booleanValue(probe.unreachable)
       ? translate("providers.probeSummaryUnreachable")
       : translate("providers.probeSummaryUnavailable");
-  const availabilitySentence = contextOnly
+  const availabilitySentence = !availabilityRequested
     ? ""
     : surfaces.length > 0
     ? translate("providers.probeAvailabilityCount", { available: availableCount, total: surfaces.length })
@@ -18230,7 +18210,7 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   const statuses = Object.entries(asRecord(summaryRecord.statuses))
     .map(([surface, status]) => `${probeSurfaceLabel(surface, translate)}: ${stringValue(status, "unavailable")}`)
     .join("; ");
-  const summary = contextOnly ? "" : [availabilityInline, statuses].filter(Boolean).join("; ");
+  const summary = availabilityRequested ? [availabilityInline, statuses].filter(Boolean).join("; ") : "";
   const requests = surfaces.map((surface) => ({
     surface: surface.surface,
     status: surface.status ?? "unavailable",
@@ -18245,41 +18225,35 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
   // The speed reading leads with time to first token, which is the wait a user
   // actually feels; the rate follows it and says how it was counted.
 
-  // A route that answered nowhere was never measured, so its finding is never a
-  // verdict about what answers behind the name: dilution needs a response to
-  // judge (or a run that produced one), and the availability sentence already
-  // names the real failure.
-  // "Measured" means the deep test *ran*: a route whose plan excludes it carries
-  // no finding, and printing 真伪: 不适用 beside a working probe read as one more
-  // thing this route failed.  The plan is Core's answer, so the sentence follows
-  // it rather than the count of surfaces that happened to answer.
+  // The result belongs to the kind this press requested.  A current plan may
+  // have no reference, but the returned skip is still the answer to an
+  // identity press and must remain visible.
   const deepTestIncluded = booleanValue(asRecord(model.deep_probe).includes_degradation);
-  const degradationMeasured = deepTestIncluded
-    && (availableCount > 0 || Boolean(stringValue(degradation.verdict)));
+  const degradationMeasured = (identityOnly || kind === "full" || (!kind && deepTestIncluded))
+    && Object.keys(degradation).length > 0
+    && stringValue(degradation.status) !== "not_run";
   // The row shows a word; the hover hint spells the same finding out.
   const degradationLine = degradationMeasured ? probeDegradationLine(degradation, translate) : "";
   const degradationSentence = degradationMeasured ? probeDegradationLine(degradation, translate, true) : "";
-  // The row reads "3/3 可用 · 未注水": a plain count first, then the one finding
-  // worth knowing. Routes the staged engine cannot fingerprint carry no
-  // degradation wording at all - not "no degradation", nothing.
-  const availabilityCount = contextOnly
+  // An identity press leads with its fingerprint finding.  Protocol counts
+  // remain in the details alongside the requests that measured them.
+  const availabilityCount = !availabilityRequested
     ? ""
     : surfaces.length > 0
     ? translate("providers.probeAvailabilityCount", { available: availableCount, total: surfaces.length })
     : availabilityInline;
-  // The count first, then whichever findings this press actually produced.  A
-  // finding that never ran contributes nothing rather than a placeholder.
+  // Each requested measurement contributes its own finding.
   const compactFinding = [
-    deepTestIncluded ? degradationLine : "",
+    degradationLine,
     preciseLine,
     speedReading.rate,
     contextReading,
   ].filter(Boolean).join("; ")
-    || (contextOnly || (surfaces.length > 0 && availableCount === surfaces.length) ? "" : availabilityInline);
+    || (identityOnly ? translate("providers.degradationUnavailable")
+      : contextOnly || (surfaces.length > 0 && availableCount === surfaces.length) ? "" : availabilityInline);
   const compact = [availabilityCount, compactFinding].filter(Boolean).join("; ");
-  // One line: "结果: 3/3 可用 · 未注水". The row owns the width, the text
-  // ellipsizes instead of wrapping, and the hover hint repeats that line in full
-  // before it spells the same finding out.
+  // The row ellipsizes within the available width and repeats its full text
+  // in the hover hint.
   const compactSentence = contextOnly
     ? compact
     : `${translate("providers.probeResultPrefix")} ${compact}`;
@@ -18297,8 +18271,8 @@ function modelProbePresentation(model: UnknownRecord, result: IpcResults["probe"
     speedReading.sampleLine,
     summary,
     probeDegradationDetails(degradation, translate),
-    result?.detail ?? "",
-    translate("providers.probeOriginalRequest", { request: JSON.stringify(requests, null, 2) }),
+    result?.detail === degradation.detail ? "" : result?.detail ?? "",
+    requests.length && translate("providers.probeOriginalRequest", { request: JSON.stringify(requests, null, 2) }),
   ].filter(Boolean).join("\n\n");
   const full = [tips, raw].filter(Boolean).join("\n\n");
   return {
@@ -18518,7 +18492,9 @@ function probeDegradationLine(degradation: UnknownRecord, translate: Translate, 
     case "mismatch":
       return detailed
         ? translate("providers.degradationMismatchDetail", { label: label || "?", target })
-        : translate("providers.degradationMismatch");
+        : label
+          ? translate("providers.degradationMismatch", { label })
+          : translate("providers.degradationMismatchUnnamed");
     case "degraded":
       // The answers were graded locally against a full model's band; a
       // different model from a fingerprint keeps its own word above.
@@ -18550,16 +18526,21 @@ function probeDegradationLine(degradation: UnknownRecord, translate: Translate, 
 function probeDegradationDetails(degradation: UnknownRecord, translate: Translate): string {
   if (Object.keys(degradation).length === 0) return "";
   const status = stringValue(degradation.status);
-  if (status === "skipped") return "";
+  if (status === "not_run") return "";
   const engine = asRecord(degradation.engine);
   const revision = stringValue(engine.revision).slice(0, 12);
   const engineLine = stringValue(engine.name)
     ? translate("providers.degradationEngine", { engine: stringValue(engine.name), revision: revision || "?" })
     : "";
   const detail = stringValue(degradation.detail);
+  const detectors = Array.isArray(degradation.detectors) ? degradation.detectors : [];
+  const candidates = Array.isArray(degradation.candidates) ? degradation.candidates : [];
   return [
     detail ? translate("providers.probeDegradationMessage", { result: detail }) : "",
     engineLine,
+    detectors.length || candidates.length
+      ? translate("providers.fingerprintEvidence", { evidence: JSON.stringify({ detectors, candidates }, null, 2) })
+      : "",
   ].filter(Boolean).join("\n");
 }
 

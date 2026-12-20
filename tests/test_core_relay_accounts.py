@@ -2975,7 +2975,9 @@ class RelayAccountsDomainTests(unittest.TestCase):
             # 仅记住登录态 on the next sign-in clears the password and keeps the
             # login -- the captured value is spent either way.
             relay.capture_password(account["id"], "another-password")
-            dropped = relay.settle_captured_password(account["id"], keep=False)
+            with mock.patch.object(relay, "cache_login_key_values") as cache_keys:
+                dropped = relay.settle_captured_password(account["id"], keep=False)
+            cache_keys.assert_called_once_with(account["id"], "another-password")
             self.assertFalse(dropped["remember_password"])
             self.assertFalse(dropped["password_saved"])
             self.assertTrue(relay.secret_present("session", account["id"]))
@@ -6251,7 +6253,9 @@ class RelayReadPolicyTests(unittest.TestCase):
         server, thread = self._serve(Handler)
         try:
             origin = f"http://127.0.0.1:{server.server_address[1]}"
-            with mock.patch.object(relay_accounts, "READ_ATTEMPT_SECONDS", (0.2, 0.2)):
+            with mock.patch.object(relay_accounts, "READ_ATTEMPT_SECONDS", (0.2, 0.2)), mock.patch.object(
+                relay_accounts, "RELAY_REQUEST_INTERVAL_SECONDS", (0.01, 0.02)
+            ):
                 started = time.monotonic()
                 with self.assertRaises(RelayTransportError) as caught:
                     RelayHTTPClient().json(origin, "/api/v1/keys?page=1&page_size=100", headers={})
@@ -6294,7 +6298,9 @@ class RelayReadPolicyTests(unittest.TestCase):
         server, thread = self._serve(Handler)
         try:
             origin = f"http://127.0.0.1:{server.server_address[1]}"
-            with mock.patch.object(relay_accounts, "READ_ATTEMPT_SECONDS", (0.2, 2.0)):
+            with mock.patch.object(relay_accounts, "READ_ATTEMPT_SECONDS", (0.2, 2.0)), mock.patch.object(
+                relay_accounts, "RELAY_REQUEST_INTERVAL_SECONDS", (0.01, 0.02)
+            ):
                 started = time.monotonic()
                 payload = RelayHTTPClient().json(origin, "/api/v1/keys?page=1&page_size=100", headers={})
                 elapsed = time.monotonic() - started

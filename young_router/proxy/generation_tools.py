@@ -38,12 +38,12 @@ def guide(name, models):
         "/v1/images/edits with model, prompt and the source image as multipart form data. "
         "Save and verify the returned image (data[].b64_json or data[].url)."
         if name == IMAGE
-        else "POST /v1/videos as application/json with model, prompt and requested seconds. "
-        "Use the requested size or choose a supported size that suits the shot. "
-        "Include reference media when requested. Preserve duration unless the user approves a change. "
-        "For VIDEO_JSON_INVALID, verify JSON encoding once; if already valid, report the format "
-        "rejection and stop. With a task ID, poll GET /v1/videos/{id}; on completion save "
-        "and verify GET /v1/videos/{id}/content."
+        else "POST /v1/videos with model, prompt and requested seconds/duration. "
+        "Keep first-frame images, identity reference images and reference videos distinct; "
+        "use the fields and media format actually supported by the current gateway. "
+        "Kling Omni may use image_list and video_list; check whether the gateway supports them. "
+        "Poll GET /v1/videos/{id} until completed or failed. On success download "
+        "GET /v1/videos/{id}/content and inspect frames against the requested scene and references."
     )
     return f"{'Image' if name == IMAGE else 'Video'} model IDs: {', '.join(models)}. {instructions}"
 

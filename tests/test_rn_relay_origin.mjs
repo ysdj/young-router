@@ -4,7 +4,9 @@ import { normalizeRelayOrigin, relayLoginLandedAccount, stationOriginKey, statio
 
 assert.equal(normalizeRelayOrigin("aaa.com/"), "https://aaa.com");
 assert.equal(normalizeRelayOrigin("https://x.bbb.com/login"), "https://x.bbb.com");
-assert.equal(normalizeRelayOrigin("https://www.tken.fun"), "https://tken.fun");
+assert.equal(normalizeRelayOrigin("https://www.example.test/login"), "https://www.example.test");
+assert.equal(stationOriginKey("www.example.test"), stationOriginKey("example.test"));
+assert.notEqual(stationOriginKey("www.example.test"), stationOriginKey("api.example.test"));
 
 // A committed address keeps the path it was typed with; only the missing
 // scheme is filled in.  An explicit scheme and Core's `os.environ/` reference

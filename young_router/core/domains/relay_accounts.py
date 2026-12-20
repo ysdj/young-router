@@ -8,9 +8,10 @@ snapshots never expose those values.
 from __future__ import annotations
 
 import copy
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from http.cookies import CookieError, SimpleCookie
 import hashlib
@@ -19,8 +20,10 @@ import math
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path
+import random
 import re
 import ssl
+import threading
 import time
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -100,7 +103,7 @@ MAX_PENDING_OPERATIONS = 512
 # that a large first layout arrives over several passes instead of spending the
 # account's whole allowance at once; the creates a pass leaves behind stay
 # staged and the next Apply continues them.
-MAX_CREATES_PER_APPLY = 5
+MAX_CREATES_PER_APPLY = 1
 #: How many times one journaled create may be reconciled before it is written
 #: off.  A lost response leaves a create that may or may not exist on the
 #: station: read the key list, and if the key is not there after this many
@@ -165,14 +168,16 @@ OPTIONAL_READ_PATHS = frozenset(
         "/v1/models",
     }
 )
-# Relay metadata endpoints are independent. Keep the fan-out bounded so a
-# slow account cannot create an unbounded number of sockets or overwhelm the
-# upstream dashboard while still finishing the common refresh in parallel.
+# Only the balance sweep across stations uses a pool.
 RESOURCE_REFRESH_MAX_WORKERS = 8
+# Requests for one station remain strictly serial, with a small random gap that
+# keeps normal sign-in responsive while preventing a burst of key/catalog calls.
+RELAY_REQUEST_INTERVAL_SECONDS = (0.5, 1.0)
+RELAY_RATE_LIMIT_FALLBACK_SECONDS = 60.0
 # An ordinary refresh reuses a key's own answer within this window. 刷新
 # (`force`) asks again, even if the key already answered with an empty list.
 KEY_CATALOG_REUSE_SECONDS = 30 * 60
-DETECTION_RESPONSE_BYTES = 64 * 1024
+DETECTION_RESPONSE_BYTES = MAX_RESPONSE_BYTES
 DETECTION_TIMEOUT_SECONDS = 3.0
 # How long one balance observation answers for.  A pane entry probes the session
 # and then refreshes the key list, and both ask the same profile: the second ask
@@ -218,11 +223,22 @@ class RelayTransportError(RelayAccountsError):
         super().__init__("Relay is unavailable")
 
 
+class RelayRateLimitedError(RelayAccountsError):
+    def __init__(self, retry_after: float) -> None:
+        self.retry_after = retry_after
+        super().__init__("Relay requests are temporarily rate limited")
+
+
 class RelaySessionRejectedError(RelayAccountsError):
     """The station explicitly rejected the session presented to it."""
 
     def __init__(self) -> None:
         super().__init__("Relay login has expired")
+
+
+class RelayVerificationRequiredError(RelayAccountsError):
+    def __init__(self) -> None:
+        super().__init__("Relay requires additional security verification")
 
 
 class RelayOperationRefusedError(RelayAccountsError):
@@ -421,15 +437,8 @@ def _origin(value: object) -> str:
     if parsed.query or parsed.fragment:
         raise RelayAccountsError("Relay origin is invalid")
     hostname = parsed.hostname.rstrip(".").lower()
-    # Relay deployments commonly expose the same control plane at both
-    # www.example and example. Treat that alias as one station so a URL edit
-    # does not invalidate the account's session, password, or cached key
-    # catalog. The station origin is the bare host everywhere it is persisted
-    # and handed to a browser.
-    if hostname.startswith("www.") and len(hostname) > 4:
-        netloc = parsed.netloc[4:]
-    else:
-        netloc = parsed.netloc
+    # Preserve the actual request host. A bare host may only redirect to www,
+    # and authenticated station requests deliberately never follow redirects.
     loopback = hostname == "localhost" or hostname.endswith(".localhost") or hostname in {
         "127.0.0.1",
         "::1",
@@ -444,7 +453,7 @@ def _origin(value: object) -> str:
     while path_parts and path_parts[-1].lower() in {"login", "signin", "sign-in", "dashboard", "v1"}:
         path_parts.pop()
     path = "/" + "/".join(path_parts) if path_parts else ""
-    return urlunsplit((parsed.scheme, netloc, path, "", ""))
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
 def _api_base(value: object) -> str:
@@ -454,6 +463,15 @@ def _api_base(value: object) -> str:
     had_v1 = urlsplit(raw if "://" in raw else f"https://{raw.lstrip('/')}").path.rstrip("/").lower().endswith("/v1")
     origin = _origin(raw)
     return f"{origin}/v1" if had_v1 else origin
+
+
+def _relay_api_base(value: object) -> str:
+    """EVA's documented API host is separate from its browser dashboard."""
+    base = _api_base(value)
+    parsed = urlsplit(base)
+    if parsed.hostname in {"eveapis.com", "www.eveapis.com"}:
+        return urlunsplit((parsed.scheme, "api.eveapis.com", parsed.path, "", ""))
+    return base
 
 
 def normalize_relay_origin(value: object) -> str:
@@ -474,8 +492,6 @@ def _origin_key(value: str) -> tuple[str, str, int | None] | None:
         if (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
             port = None
         hostname = parsed.hostname.rstrip(".").lower()
-        if hostname.startswith("www.") and len(hostname) > 4:
-            hostname = hostname[4:]
         return (scheme, hostname, port)
     except ValueError:
         return None
@@ -606,18 +622,16 @@ def _station_origin_key(value: str) -> str:
 
     normalized = _origin(value)
     parsed = urlsplit(normalized)
-    hostname = (parsed.hostname or "").rstrip(".").lower()
-    try:
-        port = parsed.port
-    except ValueError:
-        raise RelayAccountsError("Relay origin is invalid") from None
-    if (parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80):
-        port = None
+    identity = _origin_key(normalized)
+    if identity is None:
+        raise RelayAccountsError("Relay origin is invalid")
+    scheme, hostname, port = identity
+    hostname = hostname.removeprefix("www.")
     if ":" in hostname and not hostname.startswith("["):
         hostname = f"[{hostname}]"
     netloc = hostname if port is None else f"{hostname}:{port}"
     path = parsed.path.rstrip("/")
-    return urlunsplit((parsed.scheme.lower(), netloc, path, "", ""))
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def _station_display_name(origin: str) -> str:
@@ -1263,6 +1277,7 @@ def _raise_login_refusal(exc: urllib.error.HTTPError) -> None:
 
     code = ""
     message = ""
+    payload = None
     try:
         body = exc.read(MAX_RESPONSE_BYTES + 1)
         payload = json.loads(body.decode("utf-8"))
@@ -1272,6 +1287,7 @@ def _raise_login_refusal(exc: urllib.error.HTTPError) -> None:
             message = raw_message if isinstance(raw_message, str) else ""
     except Exception:
         code = ""
+    _check_rate_limit(exc.code, payload, exc.headers)
     if code == "AUTH_SESSION_LIMIT":
         raise RelaySessionLimitError() from None
     if code in {"AUTH_2FA_REQUIRED", "AUTH_TOTP_REQUIRED"}:
@@ -1352,12 +1368,15 @@ def _rejects_account_header(payload: Mapping[str, Any]) -> bool:
 
 def _reject_relay_response(error: urllib.error.HTTPError) -> None:
     payload = None
-    if error.code in {400, 401, 403, 429}:
+    if error.code in {400, 401, 403, 429, 503}:
         try:
             body = error.read(MAX_RESPONSE_BYTES + 1)
             payload = json.loads(body) if body else {}
         except (ValueError, OSError, HTTPException):
             pass
+    _check_rate_limit(error.code, payload, error.headers)
+    if isinstance(payload, Mapping) and payload.get("code") == "SECURITY_PROOF_REQUIRED":
+        raise RelayVerificationRequiredError() from None
     # A missing identity header is a request problem. A bare 403 can be a WAF
     # or ACL, so only an explicit authentication response can replace a login.
     if isinstance(payload, Mapping):
@@ -1393,16 +1412,27 @@ def _payload_operation_refusal(
     code = payload.get("code")
     named = str(code).strip().upper() if isinstance(code, (str, int)) and not isinstance(code, bool) else ""
     if named in _OPERATION_REFUSAL_CODES:
-        return RelayOperationRefusedError(named, _retry_after_seconds(payload, error))
+        return RelayOperationRefusedError(named, _retry_after_seconds(payload, error.headers))
     message = payload.get("message")
     if error.code == 403 and isinstance(message, str) and "解封" in message:
         # A fork that states the ban in prose only.  The sentence is the one
         # its own console shows; the code beside it is this app's.
-        return RelayOperationRefusedError("API_KEY_CREATE_BANNED", _retry_after_seconds(payload, error))
+        return RelayOperationRefusedError("API_KEY_CREATE_BANNED", _retry_after_seconds(payload, error.headers))
     return None
 
 
-def _retry_after_seconds(payload: Mapping[str, Any], error: urllib.error.HTTPError) -> float:
+def _check_rate_limit(status: int, payload: object, headers: Any) -> None:
+    data = payload if isinstance(payload, Mapping) else {}
+    code = str(data.get("code", "")).upper()
+    message = " ".join(str(data.get(k, "")) for k in ("message", "msg", "error")).lower()
+    if status == 429 or code in {"429", "RATE_LIMITED", "TOO_MANY_REQUESTS", "API_KEY_CREATE_RATE_LIMITED"} or any(
+        marker in message for marker in ("请求过于频繁", "请求太频繁", "too many requests", "rate limit exceeded")
+    ):
+        default = DEFAULT_CREATE_REFUSAL_SECONDS if code == "API_KEY_CREATE_RATE_LIMITED" else RELAY_RATE_LIMIT_FALLBACK_SECONDS
+        raise RelayRateLimitedError(_retry_after_seconds(data, headers) or default) from None
+
+
+def _retry_after_seconds(payload: Mapping[str, Any], headers: Any) -> float:
     """How long the station asked this caller to wait, in seconds.
 
     A 429 states it either as a header or inside its body; an absent or
@@ -1418,25 +1448,23 @@ def _retry_after_seconds(payload: Mapping[str, Any], error: urllib.error.HTTPErr
     details = payload.get("details")
     if isinstance(details, Mapping):
         candidates.extend([details.get("retry_after"), details.get("retryAfter")])
-    try:
-        header = error.headers.get("Retry-After") if error.headers is not None else None
-    except Exception:
-        header = None
+    header = headers.get("Retry-After") if headers else None
     if header is not None:
         candidates.append(header)
+    delay = 0.0
     for candidate in candidates:
-        if isinstance(candidate, bool):
+        if isinstance(candidate, bool) or not isinstance(candidate, (int, float, str)):
             continue
-        if isinstance(candidate, (int, float)) and candidate > 0:
-            return float(candidate)
-        if isinstance(candidate, str) and candidate.strip():
+        try:
+            value = float(candidate)
+        except ValueError:
             try:
-                value = float(candidate.strip())
-            except ValueError:
+                value = parsedate_to_datetime(candidate).timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError):
                 continue
-            if value > 0:
-                return value
-    return 0.0
+        if math.isfinite(value):
+            delay = max(delay, value)
+    return delay
 
 
 def _session_payload_succeeded(payload: object) -> bool:
@@ -1606,6 +1634,44 @@ class RelayHTTPClient:
                 _NoRedirect(), urllib.request.HTTPSHandler(context=context)
             )
         self._opener = opener
+        self._locks: dict[str, threading.Lock] = {}
+        self._next_request: dict[str, float] = {}
+        self._limited_until: dict[str, float] = {}
+        self._save_cooldown: Callable[[str, float], None] = lambda _origin, _until: None
+
+    def restore_request_cooldowns(self, deadlines: Mapping[str, float], save: Callable[[str, float], None]) -> None:
+        self._save_cooldown = save
+        for origin, deadline in deadlines.items():
+            remaining = deadline - time.time()
+            if remaining > 0:
+                station = _station_origin_key(origin)
+                self._limited_until[station] = max(self._limited_until.get(station, 0), time.monotonic() + remaining)
+                self._next_request[station] = self._limited_until[station] + random.uniform(*RELAY_REQUEST_INTERVAL_SECONDS)
+
+    def rate_limit_remaining(self, origin: str) -> float:
+        return max(0.0, self._limited_until.get(_station_origin_key(origin), 0.0) - time.monotonic())
+
+    @contextmanager
+    def _station_request(self, origin: str):
+        # Classify the answer before releasing the lane. Even an already
+        # waiting caller must see the cooldown before opening a socket.
+        station = _station_origin_key(origin)
+        with self._locks.setdefault(station, threading.Lock()):
+            remaining = self.rate_limit_remaining(origin)
+            if remaining:
+                raise RelayRateLimitedError(remaining)
+            delay = self._next_request.get(station, 0.0) - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                yield
+            except RelayRateLimitedError as exc:
+                self._limited_until[station] = time.monotonic() + exc.retry_after
+                self._save_cooldown(station, time.time() + exc.retry_after)
+                raise
+            finally:
+                resume = max(time.monotonic(), self._limited_until.get(station, 0.0))
+                self._next_request[station] = resume + random.uniform(*RELAY_REQUEST_INTERVAL_SECONDS)
 
     def _request_json(
         self,
@@ -1622,15 +1688,11 @@ class RelayHTTPClient:
         bounds = self._request_policy(path, method=method)
         for index, timeout in enumerate(bounds):
             try:
-                return self._request_json_once(
-                    origin,
-                    path,
-                    headers=headers,
-                    method=method,
-                    body=body,
-                    timeout=timeout,
-                    set_cookies=set_cookies,
-                )
+                with self._station_request(origin):
+                    return self._request_json_once(
+                        origin, path, headers=headers, method=method, body=body,
+                        timeout=timeout, set_cookies=set_cookies,
+                    )
             except RelayTransportError:
                 # The station never answered. A read is safe to send again, and
                 # its next attempt gets the next bound; a write is only ever
@@ -1694,6 +1756,7 @@ class RelayHTTPClient:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise RelayAccountsError("Relay returned an invalid response") from None
+        _check_rate_limit(status, payload, getattr(response, "headers", None))
         if _payload_refuses_session(payload):
             raise RelaySessionRejectedError()
         return payload
@@ -1791,7 +1854,7 @@ class RelayHTTPClient:
                     origin, "/api/v1/auth/refresh", headers=headers, method="POST",
                     body={}, set_cookies=set_cookies,
                 )
-            except RelaySessionRejectedError:
+            except (RelaySessionRejectedError, RelayRateLimitedError):
                 # The station answered about *this* session (a spent refresh
                 # token, a jar it no longer holds).  The body form asks the same
                 # station the same question, so it is not sent a second time.
@@ -1847,6 +1910,10 @@ class RelayHTTPClient:
         username: str,
         password: str,
     ) -> dict[str, str]:
+        with self._station_request(origin):
+            return self._password_login(origin, account_type, username, password)
+
+    def _password_login(self, origin: str, account_type: str, username: str, password: str) -> dict[str, str]:
         if account_type == "newapi":
             path = "/api/user/login"
             fields = {"username": username, "password": password}
@@ -1899,6 +1966,7 @@ class RelayHTTPClient:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise RelayAccountsError("Relay returned an invalid response") from None
+        _check_rate_limit(status, payload, response.headers)
         if isinstance(payload, Mapping):
             if payload.get("code") == "AUTH_SESSION_LIMIT":
                 raise RelaySessionLimitError()
@@ -1945,6 +2013,10 @@ class RelayHTTPClient:
         return result
 
     def probe(self, origin: str, path: str) -> tuple[int, Mapping[str, Any] | None]:
+        with self._station_request(origin):
+            return self._probe(origin, path)
+
+    def _probe(self, origin: str, path: str) -> tuple[int, Mapping[str, Any] | None]:
         """Read a small, unauthenticated endpoint for station type detection.
 
         Detection never follows redirects, never sends browser or account
@@ -1966,6 +2038,8 @@ class RelayHTTPClient:
             try:
                 response = self._opener.open(request, timeout=DETECTION_TIMEOUT_SECONDS)  # type: ignore[attr-defined]
             except urllib.error.HTTPError as exc:
+                if exc.code == 429:
+                    _reject_relay_response(exc)
                 # A 401 from a known endpoint is a useful, credential-free
                 # type signal. Its response body remains local to this method.
                 response = exc
@@ -1989,6 +2063,7 @@ class RelayHTTPClient:
                 payload = json.loads(body.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 return status, None
+            _check_rate_limit(status, payload, getattr(response, "headers", None))
             return status, dict(payload) if isinstance(payload, Mapping) else None
         finally:
             closer = getattr(response, "close", None)
@@ -2046,7 +2121,9 @@ class RelayAccountsDomain:
         self._store = AtomicJSONStore(self.storage_path)
         self.journal_path = self.storage_path.with_name("relay-apply-operations.json")
         self._journal_store = AtomicJSONStore(self.journal_path)
+        self._request_cooldowns: dict[str, float] = {}
         self._http = http_client or RelayHTTPClient()
+        self._key_proof_required: set[str] = set()
         self._stations: list[dict[str, str]] = []
         self._accounts: list[dict[str, Any]] = []
         # The active copy stays process-local. An explicitly remembered login
@@ -2166,6 +2243,7 @@ class RelayAccountsDomain:
         return {
             "version": 1,
             "operations": [copy.deepcopy(operation) for operation in self._pending_operations],
+            "request_cooldowns": {origin: deadline for origin, deadline in self._request_cooldowns.items() if deadline > time.time()},
         }
 
     def _read_journal(self) -> list[dict[str, Any]]:
@@ -2175,6 +2253,12 @@ class RelayAccountsDomain:
             raise RelayAccountsError(safe_exception_message(exc)) from None
         if not isinstance(payload, Mapping) or payload.get("version", 1) != 1:
             raise RelayAccountsError("Relay operation storage is invalid")
+        for origin, deadline in payload.get("request_cooldowns", {}).items():
+            if isinstance(origin, str) and type(deadline) in (int, float) and math.isfinite(deadline) and deadline > time.time():
+                key = _station_origin_key(origin)
+                self._request_cooldowns[key] = max(self._request_cooldowns.get(key, 0), deadline)
+        if isinstance(self._http, RelayHTTPClient):
+            self._http.restore_request_cooldowns(self._request_cooldowns, self._save_request_cooldown)
         raw_operations = payload.get("operations", [])
         if not isinstance(raw_operations, list) or len(raw_operations) > MAX_PENDING_OPERATIONS:
             raise RelayAccountsError("Relay operation storage is invalid")
@@ -2209,9 +2293,13 @@ class RelayAccountsDomain:
             self._persist_journal()
         return retained
 
+    def _save_request_cooldown(self, origin: str, deadline: float) -> None:
+        self._request_cooldowns[origin] = max(self._request_cooldowns.get(origin, 0), deadline)
+        self._persist_journal()
+
     def _persist_journal(self) -> None:
         try:
-            if self._pending_operations:
+            if self._pending_operations or any(deadline > time.time() for deadline in self._request_cooldowns.values()):
                 self._journal_store.write(self._journal_payload())
             elif self.journal_path.exists():
                 # AtomicJSONStore has no delete primitive. An empty journal is
@@ -2630,6 +2718,8 @@ class RelayAccountsDomain:
                 linked_model_count += resource["linked_model_count"]
             public["linked_model_count"] = linked_model_count
             public["pending_operation_count"] = len(account_operations)
+            limiter = getattr(self._http, "rate_limit_remaining", None)
+            public["request_retry_after_seconds"] = math.ceil(limiter(account["origin"])) if callable(limiter) else 0
             accounts.append(public)
         stations: list[dict[str, Any]] = []
         for station in self._stations:
@@ -3280,7 +3370,7 @@ class RelayAccountsDomain:
                 {
                     "id": resource_id,
                     "name": changes.get("name"),
-                    "api_base": f"{account['origin'].rstrip('/')}/v1",
+                    "api_base": f"{_relay_api_base(account['origin']).rstrip('/')}/v1",
                     "enabled": changes.get("enabled") is not False,
                     "models": [],
                     "group_id": group_id,
@@ -4272,6 +4362,13 @@ class RelayAccountsDomain:
                     )
                 self._persist_journal()
                 break
+            except RelayRateLimitedError:
+                # This request was refused or never sent because the origin is
+                # cooling down. Retain all remaining work without replaying it.
+                self._update_pending_operation(operation, state="staged", error="")
+                self._persist_journal()
+                issues.append(self._apply_issue("relay_rate_limited", account_id=account_id, resource_id=resource_id))
+                break
             except Exception:
                 # A transport failure is the one case where the answer is
                 # unknown: the request may have reached the station.  That is
@@ -4297,7 +4394,7 @@ class RelayAccountsDomain:
             finally:
                 self._sending_operation = None
             completed += 1
-        if phase == "non_destructive" and refused is None:
+        if phase == "non_destructive" and refused is None and not any(item["code"] == "relay_rate_limited" for item in issues):
             for operation in creates:
                 if not self._operation_is_current(operation, state="remote_applied"):
                     continue
@@ -4405,6 +4502,9 @@ class RelayAccountsDomain:
             except Exception:
                 issues.append(self._apply_issue("refresh_failed", account_id=account_id))
                 continue
+            if public.get("resource_status") != "ready":
+                issues.append(self._apply_issue("refresh_failed", account_id=account_id))
+                continue
             account_result = self._operation_account({
                 "account_id": account_id,
                 "station_id": next(
@@ -4416,7 +4516,6 @@ class RelayAccountsDomain:
                 issues.append(self._apply_issue("account_unavailable", account_id=account_id))
                 continue
             account_index, account = account_result
-            del public
             catalog_ids: set[str] = set()
             for operation in self._pending_operations:
                 if operation.get("account_id") != account_id or operation.get("kind") not in wanted_kinds:
@@ -5538,8 +5637,10 @@ class RelayAccountsDomain:
         """
 
         index = self._index(account_id)
-        account = copy.deepcopy(self._accounts[index])
-        captured = self._captured_passwords.pop(str(account_id), "")
+        captured = self._captured_passwords.get(str(account_id), "")
+        if not keep and captured:
+            self.cache_login_key_values(account_id, captured)
+        account = copy.deepcopy(self._accounts[self._index(account_id)])
         account["remember_password"] = keep is True
         if keep is True:
             if captured:
@@ -5549,6 +5650,7 @@ class RelayAccountsDomain:
         account["last_updated_at"] = _utc_now_iso()
         self._accounts[index] = _private_account(account)
         self._save_verified_login(self._accounts[index], ("remember_password", "password", "last_updated_at"))
+        self._captured_passwords.pop(str(account_id), None)
         self.revision += 1
         return _public_account(self._accounts[index])
 
@@ -5925,11 +6027,16 @@ class RelayAccountsDomain:
             return None
         account_id = self._pending_operations[0]["account_id"]
         if all(
-            row.get("automatic_grouping") is True and row["account_id"] == account_id
+            row["account_id"] == account_id
             for row in self._pending_operations
         ) and account_id in self.maintenance_account_ids(grouping=True):
             return account_id
         return None
+
+    def grouping_retry_after(self, account_id: str) -> int:
+        account = self._accounts[self._index(account_id)]
+        limiter = getattr(self._http, "rate_limit_remaining", None)
+        return math.ceil(max(self.create_refusal_seconds(account_id), limiter(account["origin"]) if callable(limiter) else 0))
 
     @staticmethod
     def _session_profile_path(kind: str) -> str:
@@ -6162,13 +6269,9 @@ class RelayAccountsDomain:
 
         def read(token_id: int) -> tuple[int, str]:
             try:
-                payload = _json_data(
-                    self._http.post(
-                        account["origin"],
-                        f"/api/token/{token_id}/key",
-                        headers=headers,
-                    )
-                )
+                payload = self._newapi_key_payload(account, token_id, headers)
+            except (RelayRateLimitedError, RelayVerificationRequiredError):
+                raise
             except Exception:
                 # A key this read cannot answer stays unknown instead of
                 # becoming a wrong value; the caller reports it as such.
@@ -6179,11 +6282,110 @@ class RelayAccountsDomain:
             value = key.strip()
             return token_id, value if value.startswith("sk-") else f"sk-{value}"
 
-        with ThreadPoolExecutor(max_workers=min(RESOURCE_REFRESH_MAX_WORKERS, len(missing))) as executor:
-            for token_id, value in executor.map(read, missing):
-                if value:
-                    values[token_id] = value
+        for token_id in sorted(missing):
+            token_id, value = read(token_id)
+            if value:
+                values[token_id] = value
+                self._remember_resource_key(account, f"newapi-{token_id}", value)
         return values
+
+    def _newapi_key_payload(
+        self, account: Mapping[str, Any], token_id: int, headers: Mapping[str, str]
+    ) -> object:
+        path = f"/api/token/{token_id}/key"
+        origin = account["origin"]
+        if origin not in self._key_proof_required:
+            try:
+                return _json_data(self._http.post(origin, path, headers=headers))
+            except RelayVerificationRequiredError:
+                self._key_proof_required.add(origin)
+        password = account.get("password", "") if _has_saved_password(account) else self._captured_passwords.get(str(account.get("id", "")), "")
+        if not password or not origin.startswith("https://"):
+            raise RelayVerificationRequiredError()
+        values = self._newapi_verified_key_values(account, [token_id], headers, password)
+        return {"key": values[token_id]}
+
+    def _newapi_verified_key_values(
+        self, account: Mapping[str, Any], token_ids: Sequence[int], headers: Mapping[str, str], password: str,
+        *, cache_each: bool = False,
+    ) -> dict[int, str]:
+        origin = account["origin"]
+        if not password or not origin.startswith("https://"):
+            raise RelayVerificationRequiredError()
+        scope = "api_key.read_secret"
+        methods = _json_data(self._http.json(
+            account["origin"], f"/api/verify/methods?scope={scope}", headers=headers,
+        ))
+        if not isinstance(methods, Mapping) or methods.get("scope") != scope or methods.get("password_encryption_enabled") is not False or not any(
+            isinstance(method, Mapping) and method.get("method") == "password" and method.get("available") is True
+            for method in methods.get("methods", [])
+        ):
+            raise RelayVerificationRequiredError()
+        try:
+            proof = _json_data(self._http.post(
+                origin, "/api/verify", headers=headers,
+                body={"method": "password", "scope": scope, "context": {"token_ids": list(token_ids)}, "password": password},
+            ))
+        except RelayRateLimitedError:
+            raise
+        except RelayAccountsError:
+            raise RelayVerificationRequiredError() from None
+        if (not isinstance(proof, Mapping) or proof.get("scope") != scope or proof.get("method") != "password"
+                or not isinstance(proof.get("proof_token"), str) or not proof["proof_token"]
+                or not isinstance(proof.get("expires_at"), (int, float)) or proof["expires_at"] <= time.time()):
+            raise RelayVerificationRequiredError()
+        values = {}
+        for token_id in token_ids:
+            # This station exposes verified secrets through its batch endpoint.
+            # Read one key per paced request, including during login caching.
+            batch = _json_data(self._http.post(
+                origin, "/api/token/batch/keys",
+                headers={**headers, "X-Security-Proof": proof["proof_token"]},
+                body={"ids": [token_id]},
+            ))
+            keys = batch.get("keys") if isinstance(batch, Mapping) else None
+            if not isinstance(keys, Mapping):
+                raise RelayVerificationRequiredError()
+            value = keys.get(token_id, keys.get(str(token_id)))
+            if not isinstance(value, str) or not value.strip():
+                raise RelayVerificationRequiredError()
+            values[token_id] = value.strip()
+            if cache_each:
+                normalized = value.strip()
+                self._remember_resource_key(account, f"newapi-{token_id}", normalized if normalized.startswith("sk-") else f"sk-{normalized}")
+                self._persist_login_fields(self._accounts[self._index(str(account["id"]))], ("resource_keys",))
+        return values
+
+    def cache_login_key_values(self, account_id: str, password: str) -> None:
+        """Use this login's password before discarding it, keeping only keys."""
+        account = self._accounts[self._index(account_id)]
+        if account["type"] != "newapi" or not password:
+            return
+        refreshed = self.refresh_resources(account_id, keys_only=True)
+        if refreshed.get("resource_status") != "ready":
+            raise RelayAccountsError("The account is signed in but its keys could not be cached")
+        account = self._accounts[self._index(account_id)]
+        targets = [int(row["id"].removeprefix("newapi-")) for row in account["resources"]
+                   if row["id"].startswith("newapi-") and row["enabled"] and not self._stored_resource_key(account, row)]
+        if not targets:
+            return
+        headers = self._headers(account)
+        while targets and account["origin"] not in self._key_proof_required:
+            try:
+                payload = _json_data(self._http.post(account["origin"], f"/api/token/{targets[0]}/key", headers=headers))
+            except RelayVerificationRequiredError:
+                self._key_proof_required.add(account["origin"])
+            else:
+                value = payload.get("key") if isinstance(payload, Mapping) else None
+                if not isinstance(value, str) or not value.strip():
+                    raise RelayAccountsError("The account is signed in but its keys could not be cached")
+                value = value.strip()
+                self._remember_resource_key(account, f"newapi-{targets.pop(0)}", value if value.startswith("sk-") else f"sk-{value}")
+        if targets and account["origin"] in self._key_proof_required:
+            values = self._newapi_verified_key_values(account, targets, headers, password, cache_each=True)
+            for token_id, value in values.items():
+                self._remember_resource_key(account, f"newapi-{token_id}", value if value.startswith("sk-") else f"sk-{value}")
+        self._persist_login_fields(self._accounts[self._index(account_id)], ("resource_keys", "resources"))
 
     def _newapi_resources(
         self,
@@ -6242,7 +6444,7 @@ class RelayAccountsDomain:
                 {
                     "id": resource_id,
                     "name": name,
-                    "api_base": f"{account['origin'].rstrip('/')}/v1",
+                    "api_base": f"{_relay_api_base(account['origin']).rstrip('/')}/v1",
                     "key_hint": self._key_hint(item.get("key")),
                     "enabled": enabled,
                     "models": list(models),
@@ -6329,7 +6531,7 @@ class RelayAccountsDomain:
                 {
                     "id": resource_id,
                     "name": name,
-                    "api_base": f"{account['origin'].rstrip('/')}/v1",
+                    "api_base": f"{_relay_api_base(account['origin']).rstrip('/')}/v1",
                     "key_hint": self._key_hint(key),
                     "enabled": enabled,
                     "models": resource_models,
@@ -6365,24 +6567,13 @@ class RelayAccountsDomain:
 
     def _sub2api_groups(self, account: Mapping[str, Any], headers: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
         headers = dict(headers or self._headers(account))
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            groups_future = executor.submit(
-                self._http.json,
-                account["origin"],
-                "/api/v1/groups/available",
-                headers=headers,
-            )
-            rates_future = executor.submit(
-                self._http.json,
-                account["origin"],
-                "/api/v1/groups/rates",
-                headers=headers,
-            )
-            payload = _json_data(groups_future.result())
-            try:
-                raw_rates = _json_data(rates_future.result())
-            except Exception:
-                raw_rates = {}
+        payload = _json_data(self._http.json(account["origin"], "/api/v1/groups/available", headers=headers))
+        try:
+            raw_rates = _json_data(self._http.json(account["origin"], "/api/v1/groups/rates", headers=headers))
+        except RelayRateLimitedError:
+            raise
+        except RelayAccountsError:
+            raw_rates = {}
         if not isinstance(payload, Sequence) or isinstance(payload, (str, bytes, bytearray)):
             raise RelayAccountsError("Relay API groups are invalid")
         groups = _safe_groups(payload)
@@ -6899,38 +7090,19 @@ class RelayAccountsDomain:
             else:
                 cached = None if force or for_grouping else self._recent_balance(account)
                 balance_read = cached is None and not for_grouping
-                with self._io_gate(), ThreadPoolExecutor(max_workers=3) as executor:
-                    balance_future = (
-                        executor.submit(self._read_account_balance, account, headers) if balance_read else None
-                    )
-                    groups_future = executor.submit(
-                        self._newapi_groups if account["type"] == "newapi" else self._sub2api_groups,
-                        account,
-                        headers,
-                    )
-                    resources_future = executor.submit(
-                        lambda: self._newapi_resources(
-                            account, headers, only_resources=catalog_scope,
-                            refresh_catalogs=force or _for_apply,
-                        )
-                        if account["type"] == "newapi"
-                        else self._sub2api_resources(
-                            account, headers, for_apply=_for_apply, only_resources=catalog_scope,
-                            refresh_catalogs=force,
-                        )
-                    )
+                with self._io_gate():
                     try:
-                        if balance_future is not None:
-                            balance = balance_future.result()
+                        if balance_read:
+                            balance = self._read_account_balance(account, headers)
+                    except RelayRateLimitedError:
+                        raise
                     except Exception:
-                        # Balance is an independent account summary. A station
-                        # that omits its profile endpoint must not hide usable
-                        # API keys, and a documentary read the station drops
-                        # leaves the last known balance in place instead of
-                        # blanking it for every other round trip.
+                        # An optional balance failure cannot empty the key list.
                         pass
                     try:
-                        groups = groups_future.result()
+                        groups = (self._newapi_groups if account["type"] == "newapi" else self._sub2api_groups)(account, headers)
+                    except RelayRateLimitedError:
+                        raise
                     except RelayAccountsError:
                         if for_grouping:
                             # Alignment consumes this round's group catalog.
@@ -6940,7 +7112,11 @@ class RelayAccountsDomain:
                         # Keep the last verified choices when an older relay omits
                         # this optional dashboard endpoint.
                         groups = previous_groups
-                    private_resources = resources_future.result()
+                    private_resources = (
+                        self._newapi_resources(account, headers, keys_only=for_grouping, only_resources=catalog_scope, refresh_catalogs=force or _for_apply)
+                        if account["type"] == "newapi"
+                        else self._sub2api_resources(account, headers, keys_only=for_grouping, for_apply=_for_apply, only_resources=catalog_scope, refresh_catalogs=force)
+                    )
                 resources = _safe_resources(private_resources)
                 if not resources:
                     raise RelayAccountsError("Relay has no API keys")
@@ -7204,7 +7380,7 @@ class RelayAccountsDomain:
             payload = self._key_management_io(account, request, path, **({} if body is None else {"body": body}))
             if operation is not None and not self._operation_is_current(operation):
                 raise _RelayReadSuperseded()
-        except RelayOperationRefusedError:
+        except (RelayOperationRefusedError, RelayRateLimitedError):
             # A refusal is the station's answer that it did *not* perform this
             # write, so the operation is not ambiguous and must not stay marked
             # as possibly-created: it goes back to staged, where the next pass
@@ -7476,7 +7652,7 @@ class RelayAccountsDomain:
                 {
                     "id": temporary_id,
                     "name": key_name,
-                    "api_base": f"{account['origin'].rstrip('/')}/v1",
+                    "api_base": f"{_relay_api_base(account['origin']).rstrip('/')}/v1",
                     "enabled": enabled,
                     "models": [],
                     "group_id": selected_group,
@@ -8166,7 +8342,13 @@ class RelayAccountsDomain:
         original = copy.deepcopy(account)
 
         def check_current() -> None:
-            if not any(row is account for row in self._accounts) or account != original or self._session_secrets.get(account_id, {}) != session:
+            current = next((row for row in self._accounts if row["id"] == account_id), None)
+            identity = ("origin", "station_id", "type", "username", "user_id", "password", "remember_password")
+            if (current is None or any(current.get(key) != original.get(key) for key in identity)
+                    or self._session_secrets.get(account_id, {}) != session):
+                raise _RelayReadSuperseded()
+            if (any(row.get("id") == resource["id"] for row in original.get("resources", []))
+                    and not any(row.get("id") == resource["id"] for row in current.get("resources", []))):
                 raise _RelayReadSuperseded()
 
         def read(request: Callable[[], object]) -> object:
@@ -8236,7 +8418,7 @@ class RelayAccountsDomain:
             token_id = int(token_id_text)
         except ValueError:
             raise RelayAccountsError("The selected relay API resource is unavailable")
-        payload = _json_data(read(lambda: self._http.post(original["origin"], f"/api/token/{token_id}/key", headers=headers)))
+        payload = read(lambda: self._newapi_key_payload(original, token_id, headers))
         key = payload.get("key") if isinstance(payload, Mapping) else None
         if not isinstance(key, str) or not key.strip():
             raise RelayAccountsError("Relay API key is unavailable")
@@ -8357,6 +8539,25 @@ class RelayAccountsDomain:
         _, account = resolved
         return _station_account_headers(account["type"], account["user_id"])
 
+    def selected_key_catalog(self, target: object) -> list[str] | None:
+        account_id, resource_id = self._secret_target(target)
+        account = self._accounts[self._index(account_id)]
+        resource = self._selected_resource(account, resource_id)
+        if not resource["enabled"]:
+            return []
+        if _catalog_confirmed_for_group(resource):
+            return resource["models"]
+        key = self._stored_resource_key(account, resource)
+        if not key:
+            return None
+        source = {"station_id": account["station_id"], "account_id": account_id, "resource_id": resource_id,
+                  "group_id": self._station_key_group(account, resource)}
+        with self._io_gate():
+            models = self._gateway_catalog(account, key)
+        if models is None or not self.record_key_catalog(source, models):
+            return None
+        return models
+
     def record_key_catalog(self, source: object, models: object) -> bool:
         """Record one key's own model answer as the key's catalog.
 
@@ -8454,9 +8655,9 @@ class RelayAccountsDomain:
         stated_base = source.get("api_base")
         api_base = ""
         if isinstance(stated_base, str) and stated_base.strip():
-            api_base = _api_base(stated_base)
+            api_base = _relay_api_base(stated_base)
         elif isinstance(account.get("origin"), str) and str(account.get("origin")).strip():
-            api_base = _api_base(account.get("origin"))
+            api_base = _relay_api_base(account.get("origin"))
         return {
             "id": resource_id,
             "name": name if isinstance(name, str) else "",
@@ -8511,7 +8712,7 @@ class RelayAccountsDomain:
         return {
             "station_id": station["id"],
             "name": station["name"],
-            "api_base": station["origin"],
+            "api_base": _relay_api_base(station["origin"]),
         }
 
     @staticmethod
@@ -8613,26 +8814,29 @@ class RelayAccountsDomain:
             return None
         try:
             payload = self._http.json(
-                account["origin"],
+                _relay_api_base(account["origin"]),
                 "/v1/models",
                 headers={
                     "Authorization": f"Bearer {key}",
                     **_station_account_headers(account.get("type"), account.get("user_id")),
                 },
             )
+        except RelayRateLimitedError:
+            raise
         except RelayAccountsError:
             # A failed key listing says nothing about which models it serves.
             return None
         return _answered_model_names(payload)
 
     def _gateway_catalogs(self, account: Mapping[str, Any], keys: Mapping[Any, str]) -> dict[Any, list[str]]:
-        """Read the selected keys in parallel and keep only actual answers."""
+        """Read one key at a time and stop immediately on a rate limit."""
 
-        if not keys:
-            return {}
-        with ThreadPoolExecutor(max_workers=min(RESOURCE_REFRESH_MAX_WORKERS, len(keys))) as executor:
-            answers = executor.map(lambda key: self._gateway_catalog(account, key), keys.values())
-            return {key_id: catalog for key_id, catalog in zip(keys, answers) if catalog is not None}
+        catalogs = {}
+        for key_id, key in keys.items():
+            catalog = self._gateway_catalog(account, key)
+            if catalog is not None:
+                catalogs[key_id] = catalog
+        return catalogs
 
     def _cached_source_keys(self, raw_sources: Sequence[object]) -> dict[tuple[str, str], str]:
         """Snapshot the key values this Core already holds for these sources.

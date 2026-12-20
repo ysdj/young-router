@@ -36,6 +36,22 @@ import Foundation
         case invalidResponse
     }
 
+    enum SecretReadError: Error {
+        case rateLimited
+        case verificationRequired
+    }
+
+    private func checkSecretReadError(_ data: Data, status: Int) throws {
+        guard status != 200,
+              let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let error = body["error"] as? [String: Any] else { return }
+        switch error["code"] as? String {
+        case "relay_rate_limited": throw SecretReadError.rateLimited
+        case "relay_verification_required": throw SecretReadError.verificationRequired
+        default: return
+        }
+    }
+
     private let lock = NSLock()
     // Serializes the whole "replace Core" path.  It is separate from `lock`
     // because starting a Core waits for a process: holding `lock` there would
@@ -381,12 +397,13 @@ import Foundation
               let body = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
             throw BridgeError.invalidResponse
         }
-        let (data, response, requestGeneration, restarted) = try performCoreRequest(
+        let (data, response, _, restarted) = try performCoreRequest(
             route: "host/secret/capability",
             method: "POST",
             body: body
         )
         if restarted { scheduleSubscriptionRecovery() }
+        try checkSecretReadError(data, status: response.statusCode)
         guard response.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == Set(["protocol_version", "secret_token", "revision", "present"]),
@@ -459,6 +476,7 @@ import Foundation
             body: body
         )
         if restarted { scheduleSubscriptionRecovery() }
+        try checkSecretReadError(data, status: response.statusCode)
         guard response.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == Set(["protocol_version", "secret_read_token", "revision", "present"]),
@@ -488,6 +506,7 @@ import Foundation
             body: body
         )
         if restarted { scheduleSubscriptionRecovery() }
+        try checkSecretReadError(data, status: response.statusCode)
         guard response.statusCode == 200,
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               Set(object.keys) == Set(["protocol_version", "value"]),
@@ -508,6 +527,21 @@ import Foundation
             allowMultiline: domain == "runtime" && field == "setting" &&
                 target == "YOUNG_ROUTER_DSH_VISION_ROUTER_CONFIG_JSON"
         )
+    }
+
+    @nonobjc func readRelayKeyModels(target: String) throws -> [String]? {
+        let requestID = "native-\(UUID().uuidString.lowercased())"
+        let request = try JSONSerialization.data(withJSONObject: [
+            "protocol_version": 1, "request_id": requestID, "method": "dispatch",
+            "params": ["action": ["domain": "relay_accounts", "type": "resource.catalog", "payload": ["target": target]]],
+        ])
+        let (data, response, _, restarted) = try performCoreRequest(route: "", method: "POST", body: request)
+        if restarted { scheduleSubscriptionRecovery() }
+        guard response.statusCode == 200, isValidResponseEnvelope(data, requestID: requestID),
+              let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = envelope["result"] as? [String: Any],
+              let summary = result["action_summary"] as? [String: Any] else { throw BridgeError.invalidResponse }
+        return summary["models"] as? [String]
     }
 
     /// The completion is invoked only by the AppKit Fabric leaf; plaintext is

@@ -54,6 +54,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
+from ..api_base import api_base_for_surface
 from ..browser_identity import browser_request_headers
 
 _DIR_ENV = "YOUNG_ROUTER_MODELPRINT_DIR"
@@ -136,7 +137,6 @@ _DEFAULT_PROBES = (
     "tok-emoji",
     _TEMPLATE_PROBE,
     "err-temperature",
-    "err-maxtokens",
     "err-code-family",
     "finish-vocab",
     _GEOMETRY_PROBE,
@@ -360,9 +360,7 @@ def _version_order(version: Mapping[str, Any]) -> tuple[int, str]:
 def _model_family(model: str) -> str:
     """``deepseek/deepseek-v4-flash`` → ``deepseek``; the vendor a name states."""
 
-    value = model.strip().lower()
-    if "/" in value:
-        return value.split("/", 1)[0]
+    value = normalize_model_name(model)
     for separator in ("-", "_", "."):
         if separator in value:
             return value.split(separator, 1)[0]
@@ -523,9 +521,7 @@ def probe_names(
 ) -> tuple[str, ...]:
     """The rows a run measures, in table order.
 
-    The default set is what a press costs without asking: eleven small calls
-    plus the two that need logprobs.  The expensive rows are opt-in, and the
-    caller states which of them it wants rather than the name of a switch.
+    The default set reuses requests across rows. The context ladder is opt-in.
     """
 
     names = list(_DEFAULT_PROBES)
@@ -543,10 +539,9 @@ def plan(
 ) -> dict[str, Any]:
     """What a run against this route would measure, and why it might not.
 
-    ``includes_degradation`` is false when there is nothing to compare
-    against: no staged baseline for this model *and* no reference endpoint the
-    user supplied.  A row that says "cannot attribute" before it runs is more
-    useful than a button that promises a verdict and then reports a skip.
+    A new model name still needs a scan.  Its answers may identify a known
+    substitute, while answers that match nothing produce an inconclusive
+    finding.  Only an empty comparison table prevents the scan.
     """
 
     normalized = normalize_model_name(model)
@@ -680,10 +675,10 @@ def context_ceiling(
 def _comparable_baselines(model: str) -> list[tuple[str, dict[str, Any]]]:
     """Staged entries that could describe this model, best candidates first.
 
-    An official entry for the same name wins outright; entries of the same
-    vendor come next (the tokens are the vendor's even behind a reseller), and
-    nothing else is offered - comparing an unrelated model's row would produce
-    a confident "different" that means nothing.
+    Exact names and models of the same family come first, followed by other
+    families on the same wire.  Attribution requires matching measured rows,
+    so a different family is a candidate for substitution, never a mismatch
+    merely because its reference values differ.
     """
 
     wanted = normalize_model_name(model)
@@ -691,16 +686,22 @@ def _comparable_baselines(model: str) -> list[tuple[str, dict[str, Any]]]:
     official = official_baseline_names()
     exact: list[tuple[str, dict[str, Any]]] = []
     same_vendor: list[tuple[str, dict[str, Any]]] = []
+    other: list[tuple[str, dict[str, Any]]] = []
     for stem, entry in baselines().items():
         entry_model = str(entry.get("model") or "")
+        if str(entry.get("protocol") or protocol_for(entry_model)) != protocol_for(model):
+            continue
         entry_vendor = _model_family(entry_model)
         if same_model(wanted, entry_model):
             exact.append((stem, entry))
         elif entry_vendor == vendor:
             same_vendor.append((stem, entry))
+        else:
+            other.append((stem, entry))
     exact.sort(key=lambda item: (item[0] not in official, item[0]))
     same_vendor.sort(key=lambda item: (item[0] not in official, item[0]))
-    return exact + same_vendor
+    other.sort(key=lambda item: (item[0] not in official, item[0]))
+    return exact + same_vendor + other
 
 
 # --------------------------------------------------------------------------
@@ -724,8 +725,8 @@ class _Client:
         self.api_base = api_base.rstrip("/")
         # A caller that already resolved the final URL (the context probe does,
         # from the same resolver the request adapter uses) keeps this client
-        # from appending a second path to it.  The fingerprint runs leave it
-        # unset and keep speaking the staged table's root-based address.
+        # from appending a second path to it. Fingerprint runs use the same
+        # resolver directly.
         self.endpoint = endpoint.strip() if isinstance(endpoint, str) else ""
         self.api_key = api_key
         self.protocol = protocol
@@ -737,6 +738,25 @@ class _Client:
         # budget and the deadline (checked before each call) bounds the walk.
         self.request_timeout = max(5.0, float(timeout_seconds))
         self.calls = 0
+        self._baseline_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+        self._temperature_response: dict[str, Any] | None = None
+
+    def baseline_pair(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Share the two template readings across this run's tokenizer rows."""
+
+        if self._baseline_pair is None:
+            payload = {"messages": [{"role": "user", "content": "a"}], "max_tokens": 1}
+            self._baseline_pair = (self.chat(payload), self.chat(payload))
+        return self._baseline_pair
+
+    def temperature_response(self) -> dict[str, Any]:
+        """One validation response supplies both prose and error shape."""
+
+        if self._temperature_response is None:
+            self._temperature_response = self.chat(
+                {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "temperature": 2.0}
+            )
+        return self._temperature_response
 
     # -- one request ------------------------------------------------------
     def chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -761,7 +781,7 @@ class _Client:
                 }
             )
             return self._post(
-                self.endpoint or f"{self.api_base}/v1/messages",
+                self.endpoint or api_base_for_surface(self.api_base, "anthropic"),
                 body,
                 headers=headers,
                 anthropic=True,
@@ -773,7 +793,7 @@ class _Client:
             }
         )
         return self._post(
-            self.endpoint or f"{self.api_base}/chat/completions",
+            self.endpoint or f"{api_base_for_surface(self.api_base, 'openai/chat')}/chat/completions",
             body,
             headers=headers,
             anthropic=False,
@@ -968,15 +988,22 @@ def _tokenizer_probe(client: _Client, text: str) -> dict[str, Any]:
     which is what lets two hosts running the same tokenizer match at all.
     """
 
-    first = client.chat({"messages": [{"role": "user", "content": text}], "max_tokens": 1})
-    second = client.chat({"messages": [{"role": "user", "content": text}], "max_tokens": 1})
-    base = client.chat({"messages": [{"role": "user", "content": "a"}], "max_tokens": 1})
-    for result in (first, second, base):
+    payload = {"messages": [{"role": "user", "content": text}], "max_tokens": 1}
+    first = client.chat(payload)
+    # This is already a real fingerprint prompt. A rejected request cannot
+    # yield a count, and retrying the battery would repeat the same failure.
+    if not first.get("ok"):
+        failure = _describe_failure(first)
+        return {**_row(failure), "run_error": failure}
+    second = client.chat(payload)
+    base, repeated_base = client.baseline_pair()
+    for result in (first, second, base, repeated_base):
         if not result.get("ok"):
             return _row(_describe_failure(result))
-    if _usage_missing(first, second, base):
+    if _usage_missing(first, second, base, repeated_base):
         return _row(_USAGE_NOT_REPORTED)
-    if first["usage"]["prompt_tokens"] != second["usage"]["prompt_tokens"]:
+    if (first["usage"]["prompt_tokens"] != second["usage"]["prompt_tokens"]
+        or base["usage"]["prompt_tokens"] != repeated_base["usage"]["prompt_tokens"]):
         return _row(
             "unstable (multi-host routing)",
             {"first": first["usage"]["prompt_tokens"], "second": second["usage"]["prompt_tokens"]},
@@ -998,8 +1025,7 @@ def _template_offset_probe(client: _Client) -> dict[str, Any]:
     ``prompt_tokens`` both share beyond the text is the template the host adds.
     """
 
-    first = client.chat({"messages": [{"role": "user", "content": "a"}], "max_tokens": 1})
-    second = client.chat({"messages": [{"role": "user", "content": "a"}], "max_tokens": 1})
+    first, second = client.baseline_pair()
     longer = client.chat(
         {"messages": [{"role": "user", "content": "a b c d e f g h"}], "max_tokens": 1}
     )
@@ -1076,37 +1102,16 @@ def _upstream_error_body(result: Mapping[str, Any]) -> str | None:
 def _temperature_probe(client: _Client) -> dict[str, Any]:
     """``temperature: 2.0`` - gateways forward it, a lab with a lower ceiling refuses."""
 
-    result = client.chat(
-        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "temperature": 2.0}
-    )
+    result = client.temperature_response()
     if result.get("ok"):
         return _row("accepts 2.0 (ceiling >= 2)")
     return _row(scrub(result.get("error")), {"error": str(result.get("error"))[:1200]})
 
 
-def _maxtokens_probe(client: _Client) -> dict[str, Any]:
-    """``max_tokens: 10^9`` - the refusal names the lab's real output limit."""
-
-    result = client.chat(
-        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1_000_000_000}
-    )
-    if result.get("ok"):
-        return _row("accepted 10^9 (silently capped)")
-    upstream = _upstream_error_body(result)
-    if upstream is None:
-        match = re.search(r"maximum context length is (\d+)", str(result.get("error") or ""))
-        if match:
-            return _row(f"router-reported limit: {match.group(1)} tokens")
-        return _row("router-validated (no upstream signal)")
-    return _row(scrub(upstream), {"error": str(result.get("error"))[:1200]})
-
-
 def _code_family_probe(client: _Client) -> dict[str, Any]:
     """The shape of an error response: numeric code, string code, typed object."""
 
-    result = client.chat(
-        {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8, "temperature": 2.0}
-    )
+    result = client.temperature_response()
     if result.get("ok"):
         return _row("no upstream error (accepts 2.0)")
     body = _upstream_error_body(result)
@@ -1419,8 +1424,6 @@ def _run_probe(client: _Client, name: str, texts: Mapping[str, str]) -> dict[str
         return _template_offset_probe(client)
     if name == "err-temperature":
         return _temperature_probe(client)
-    if name == "err-maxtokens":
-        return _maxtokens_probe(client)
     if name == "err-code-family":
         return _code_family_probe(client)
     if name == "finish-vocab":
@@ -1560,6 +1563,13 @@ def _attribute(
     # candidate of the same family must also agree on the rows that do.
     if attested and _model_family(best_model) == _model_family(requested):
         attested = _decisive_rows_agree(observed, _recorded_for(best_stem, reference))
+    # Equal evidence for distinct names cannot identify one of them.  Models
+    # can share both a tokenizer and a serving template.
+    ambiguous = any(
+        not same_model(best_model, candidate[1]) and rank(candidate) == rank(candidates[0])
+        for candidate in candidates[1:]
+    )
+    attested = attested and not ambiguous
     reported = [
         {
             "model": model_name,
@@ -1581,15 +1591,18 @@ def _attribute(
     # Nothing matched firmly.  The vendor is still readable when the tokenizer
     # rows agreed with one vendor's baseline and nothing else did - but only
     # across families, where those rows really do separate one lab from another.
-    vendor_hit = next(
-        (
-            (model_name, result)
-            for _, model_name, result in candidates
-            if result["tokenizer_hits"] >= MIN_TOKENIZER_ROWS
-            and result["share"] >= 0.5
-            and _model_family(model_name) != _model_family(requested)
-        ),
-        None,
+    vendor_hits = [
+        (model_name, result)
+        for _, model_name, result in candidates
+        if result["total"] >= MIN_COMPARABLE_ROWS
+        and result["tokenizer_hits"] >= MIN_TOKENIZER_ROWS
+        and result["share"] >= 0.5
+    ]
+    families = {_model_family(model_name) for model_name, _ in vendor_hits}
+    vendor_hit = (
+        vendor_hits[0]
+        if len(families) == 1 and _model_family(requested) not in families
+        else None
     )
     if vendor_hit is not None:
         return {
@@ -1670,6 +1683,7 @@ def run(
     skipped: list[str] = []
     failed: list[str] = []
     budget_exhausted = False
+    run_error = None
     for name in names:
         if name == "cap-contextceiling" and not include_context_ladder:
             skipped.append(name)
@@ -1683,6 +1697,11 @@ def run(
         except Exception as error:  # noqa: BLE001 - one probe cannot kill the run
             row = _row(f"probe-failed: {error}")
         value = str(row.get("value", ""))
+        if row.get("run_error"):
+            run_error = row["run_error"]
+            failed.append(name)
+            skipped.extend(names[names.index(name) + 1:])
+            break
         observed[name] = value
         probes.append({"name": name, "value": value})
         if not _comparable(value):
@@ -1719,7 +1738,7 @@ def run(
         "verdict": verdict,
         "score": score,
         "summary": summary,
-        "run_error": None,
+        "run_error": run_error,
         "label": label,
         "label_confidence": attribution["confidence"],
         "label_source": attribution["source"],

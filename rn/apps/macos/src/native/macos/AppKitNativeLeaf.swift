@@ -3665,7 +3665,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         /// Core's credential-presence sentinel: non-empty means the key exists.
         let hint: String
         /// The models the station reports for the key, in its own order.
-        let modelNames: [String]
+        var modelNames: [String]
         let originalName: String
         let originalGroupID: String
         let originalEnabled: Bool
@@ -3749,6 +3749,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
     /// window already read instead of asking for another one, and the values
     /// are dropped with the controller when the window ends.
     private var revealedKeys: [String: String] = [:]
+    private var loadedModels: [String: [String]] = [:]
     /// What an earlier window read for these keys.  It fills the value row
     /// while this window's own read runs and never stands in for that read:
     /// kept apart from ``revealedKeys``, which answers "this window has read
@@ -3952,7 +3953,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
     /// moved to another group has no list for that group yet, so showing the
     /// old group's models would state a fact the station has not answered.
     private func modelNames(for row: KeyRow) -> [String] {
-        row.groupID == row.originalGroupID ? row.modelNames : []
+        row.groupID == row.originalGroupID ? (loadedModels[row.id] ?? row.modelNames) : []
     }
 
     /// The name-only group label a list row falls back to (the picker title in
@@ -4783,6 +4784,10 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
     /// draft key has no key on the station yet, and a row with no credential
     /// states that instead of a stand-in label that reads like the value.
     private func revealSelectedKey(_ row: KeyRow) {
+        if loading {
+            valueField?.stringValue = label("keyLoadingLabel")
+            return
+        }
         guard canCopy(row) else {
             // 密钥值 carries the key itself: a row whose station has no key
             // says 未提供, and a row the sheet cannot read states nothing.
@@ -4793,35 +4798,23 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
             valueField?.stringValue = revealed
             return
         }
-        // The key is read by the pass below, which starts with this row: the
-        // sheet shows what it can read rather than a stand-in label, and the
-        // rows behind this one are filled while the user looks at this one.
-        // What an earlier window read is shown until that read answers.
-        valueField?.stringValue = memoizedKeys[row.id] ?? ""
+        // Reveal only the row being inspected. New API reveals one credential
+        // per request and may rate limit it separately from the key list.
+        valueField?.stringValue = memoizedKeys[row.id] ?? label("keyLoadingLabel")
         fillRowKeys()
     }
 
-    /// Read the keys this sheet shows: the selected row first, then every other
-    /// row that still needs one.  Core answers a key it already holds at once,
-    /// and a cold account costs one station read for the whole pass, so a row
-    /// carries its key when it is selected instead of staying empty while its
-    /// own read runs.
+    /// User selection requests one key. Never prefetch the other credentials.
     private func fillRowKeys() {
         let selected = selectedRowID
-        var ids = rows
-            .filter { canCopy($0) && revealedKeys[$0.id] == nil && !revealInFlight.contains($0.id) && !revealQueue.contains($0.id) }
+        let ids = rows
+            .filter { $0.id == selected && canCopy($0) && revealedKeys[$0.id] == nil && !revealInFlight.contains($0.id) }
             .map { $0.id }
-        guard !ids.isEmpty else { return }
-        if let selected, let index = ids.firstIndex(of: selected), index > 0 {
-            ids.remove(at: index)
-            ids.insert(selected, at: 0)
-        }
-        revealQueue.append(contentsOf: ids)
+        revealQueue = ids
         drainRevealQueue()
     }
 
-    /// One read at a time: this is background work for rows the user may not
-    /// look at, and the station answers one key list for the whole account.
+    /// One selected credential at a time, followed by its own model catalog.
     private func drainRevealQueue() {
         guard !revealPassRunning, !revealQueue.isEmpty else { return }
         let keyID = revealQueue.removeFirst()
@@ -4829,12 +4822,13 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         revealPassRunning = true
         let target = "\(accountID):\(keyID)"
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let value = Self.readRevealedKey(target: target)
+            let result = Result { try Self.readRevealedKey(target: target) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.revealInFlight.remove(keyID)
                 self.revealPassRunning = false
-                if let value {
+                if case .success(let value) = result {
+                    self.showTransientStatus("")
                     self.revealedKeys[keyID] = value
                     NativeRelayKeyMemo.shared.remember(accountID: self.accountID, resourceID: keyID, value: value)
                     // The row being looked at shows what this pass read.  The
@@ -4843,32 +4837,43 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
                     // re-fit here.
                     if self.selectedRowID == keyID {
                         self.valueField?.stringValue = value
+                        self.modelsList?.setModels([self.label("modelsLoadingLabel")])
                     }
                 } else if self.selectedRowID == keyID {
-                    self.showTransientStatus(self.label("failedLabel"))
+                    let labelKey: String
+                    switch result {
+                    case .failure(CoreIPCBridge.SecretReadError.rateLimited): labelKey = "rateLimitedLabel"
+                    case .failure(CoreIPCBridge.SecretReadError.verificationRequired): labelKey = "verificationRequiredLabel"
+                    default: labelKey = "keyUnavailableLabel"
+                    }
+                    self.valueField?.stringValue = self.label(labelKey)
+                    self.modelsList?.setModels([self.label(labelKey)])
+                    self.showTransientStatus(self.label(labelKey), clearAfter: 0)
                 }
                 self.drainRevealQueue()
+            }
+            if case .success = result {
+                let models = try? CoreIPCBridge.shared.readRelayKeyModels(target: target)
+                DispatchQueue.main.async {
+                    guard let self, let index = self.rows.firstIndex(where: { $0.id == keyID }) else { return }
+                    if let models {
+                        self.loadedModels[keyID] = models
+                        self.rows[index].modelNames = models
+                    }
+                    if self.selectedRowID == keyID {
+                        self.modelsList?.setModels(models ?? [self.label("modelsUnavailableLabel")])
+                    }
+                }
             }
         }
     }
 
-    /// The key behind one relay resource, read through Core's one-time
-    /// plaintext lease.  A Core revision that moves between the lease and the
-    /// read fails that pair rather than the key, so a lost race is retried
-    /// against a fresh lease instead of leaving the row without its value.
-    private static func readRevealedKey(target: String) -> String? {
-        let attempts = 3
-        for attempt in 1...attempts {
-            if let value = try? CoreIPCBridge.shared.readPlainTextSecret(
-                domain: "relay_accounts",
-                field: "api_key",
-                target: target
-            ), !value.isEmpty {
-                return value
-            }
-            if attempt < attempts { Thread.sleep(forTimeInterval: 0.25) }
-        }
-        return nil
+    /// Read once through Core's plaintext lease. Core owns station cooldowns.
+    private static func readRevealedKey(target: String) throws -> String {
+        let value = try CoreIPCBridge.shared.readPlainTextSecret(
+            domain: "relay_accounts", field: "api_key", target: target
+        )
+        return value
     }
 
     /// A key can only be revealed or copied while the station still holds it.
@@ -4898,7 +4903,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         let target = "\(accountID):\(row.id)"
         copyButton?.isEnabled = false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let value = Self.readRevealedKey(target: target)
+            let value = try? Self.readRevealedKey(target: target)
             DispatchQueue.main.async {
                 guard let self else { return }
                 var copied = false
@@ -4921,7 +4926,7 @@ private final class NativeGroupManagerController: NSObject, NSTableViewDataSourc
         transientStatusToken += 1
         transientStatus = message.isEmpty ? nil : message
         refreshStatusText()
-        guard !message.isEmpty else { return }
+        guard !message.isEmpty, seconds > 0 else { return }
         let token = transientStatusToken
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, self.transientStatusToken == token else { return }
@@ -8238,7 +8243,7 @@ private final class NativeRelayLoginController: NSObject, NSWindowDelegate, WKNa
                     cookie: cookie,
                     accessToken: accessToken,
                     refreshToken: refreshToken,
-                    password: rememberPassword == true ? capturedPassword : nil,
+                    password: capturedPassword,
                     userID: userID,
                     stationID: stationID,
                     stationName: stationName,

@@ -477,7 +477,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         )
         mac_leaf = (ROOT / "rn/apps/macos/src/native/macos/AppKitNativeLeaf.swift").read_text(encoding="utf-8")
         self.assertIn("private func modelNames(for row: KeyRow) -> [String] {", mac_leaf)
-        self.assertIn("row.groupID == row.originalGroupID ? row.modelNames : []", mac_leaf)
+        self.assertIn("row.groupID == row.originalGroupID ? (loadedModels[row.id] ?? row.modelNames) : []", mac_leaf)
         self.assertIn("modelsList?.setModels(modelNames(for: row))", mac_leaf)
         windows_leaf = (ROOT / "rn/apps/windows/src/native/windows/WinUI3NativeLeaf.cpp").read_text(encoding="utf-8")
         self.assertIn(
@@ -955,7 +955,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '? translate("providers.probeInlineRateLimited")',
             '? translate("providers.probeInlineUnsupported")',
             'const compactFinding = [',
-            'const degradationMeasured = deepTestIncluded',
+            'const degradationMeasured = (identityOnly || kind === "full" || (!kind && deepTestIncluded))',
             'const degradationLine = degradationMeasured ? probeDegradationLine(degradation, translate) : "";',
             'const degradationSentence = degradationMeasured ? probeDegradationLine(degradation, translate, true) : "";',
             'const compact = [availabilityCount, compactFinding].filter(Boolean).join("; ");',
@@ -1081,7 +1081,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '? translate("providers.probeInlineRateLimited")',
             '? translate("providers.probeInlineUnsupported")',
             'const compactFinding = [',
-            'const degradationMeasured = deepTestIncluded',
+            'const degradationMeasured = (identityOnly || kind === "full" || (!kind && deepTestIncluded))',
             'const degradationLine = degradationMeasured ? probeDegradationLine(degradation, translate) : "";',
             'const degradationSentence = degradationMeasured ? probeDegradationLine(degradation, translate, true) : "";',
             'const compact = [availabilityCount, compactFinding].filter(Boolean).join("; ");',
@@ -1158,7 +1158,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         for marker in (
             '"providers.probe": "探测"',
             '"providers.deepTest": "探测"',
-            '"providers.deepTestHint": "先验可用性，再核对指纹"',
+            '"providers.deepTestHint": "直接采集指纹并比对模型"',
             '"providers.degradationUnavailable": "核验不可用"',
             '"providers.degradationError": "核验失败"',
         ):
@@ -1585,7 +1585,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # generates the picture, and `真伪` is the one that scans after it.
         self.assert_ui_has('const note = notes?.[kind];')
         self.assert_ui_has('return note ? `${label} \\u00b7 ${note}` : label;')
-        self.assert_ui_has('const degradationMeasured = deepTestIncluded\n    && (availableCount > 0 || Boolean(stringValue(degradation.verdict)));')
+        self.assert_ui_has('const degradationMeasured = (identityOnly || kind === "full" || (!kind && deepTestIncluded))')
+        self.assert_ui_has('&& stringValue(degradation.status) !== "not_run";')
         for locale in (self.zh, self.en):
             self.assertIn('"providers.probeImagesHint":', locale)
         self.assertIn(
@@ -1859,7 +1860,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("labels={accountPickerLabels}", wizard)
         self.assertIn("selectableAccounts.length > 1 ? <NativePicker", wizard)
         self.assertIn("const account = selectableAccounts[nativeEvent.index];", wizard)
-        self.assertIn("{selectedStationAccount ? <View style={styles.providerWizardAccountRow}>", wizard)
+        self.assertIn("const stationAccountControls = selectedStationAccount ? <View style={styles.providerWizardAccountRow}>", wizard)
+        self.assertIn("{stationAccountControls}", wizard)
         # With no usable account the card carries 登录 instead of a row of
         # names that cannot serve a key.
         self.assertIn('selectedStationAccount ? null : <NativeButton title={translate("relay.login")} primary compact', wizard)
@@ -1906,10 +1908,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('label={`${source.resourceLabel || relaySourceName(source)}${multiplier}${ungrouped}`}')
         # A read or the post-login grouping states its wait in the key area;
         # the empty card is not drawn until both have finished.
-        self.assert_ui_has('(loginBusy || resourcesBusy || autoGroupingBusy) ? <View style={styles.providerWizardKeyEmpty}>')
-        self.assert_ui_has('translate(autoGroupingBusy ? "relay.autoGroupingInProgress" : "relay.keysLoading")')
-        self.assert_ui_has('await relay.apiKeyActions?.alignAutoGrouping?.(landedID);')
-        self.assertIn('await relay.applyStagedQuietly("relay_accounts");', wizard)
+        self.assert_ui_has('(loginBusy || resourcesBusy) ? <View style={styles.providerWizardKeyEmpty}>')
+        self.assert_ui_has('label={translate("relay.keysLoading")}')
+        self.assertNotIn('alignAutoGrouping', wizard)
+        self.assertIn('if (landed?.autoGrouping && landed.passwordSaved) {', wizard)
         self.assert_ui_has('await relay.refreshAccounts();')
         zh = (ROOT / "rn/packages/shared/src/i18n/zh-Hans.ts").read_text(encoding="utf-8")
         en = (ROOT / "rn/packages/shared/src/i18n/en.ts").read_text(encoding="utf-8")
@@ -2020,11 +2022,16 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("&& selectedStationAccount?.passwordSaved === true;", wizard)
         self.assertIn("const keyStepSkipped = needsKeyStep && stationSelfGrouped;", wizard)
         # The step states the layout and offers 完成, instead of the key radios.
-        self.assertIn('{keyStepSkipped ? <View style={styles.providerWizardKeyEmpty}>', wizard)
+        self.assertIn('{keyStepSkipped ? <View style={styles.providerWizardFormSection}>', wizard)
+        self.assertIn('...(!keyStepSkipped ? [{ id: "model"', wizard)
         self.assertIn('{translate("providers.wizard.keysAutoGrouped")}', wizard)
         self.assertIn('{translate("providers.wizard.keysAutoGroupedHint")}', wizard)
         # The primary action of that step finishes the provider, and it says 完成.
-        self.assertIn('title={step === "model" || (step === "keys" && keyStepSkipped) ? translate("providers.wizard.finish") : translate("providers.wizard.next")}', wizard)
+        self.assertIn('title={keyStepSkipped ? translate("status.saveAndClose") : step === "model" ? translate("providers.wizard.finish") : translate("providers.wizard.next")}', wizard)
+        self.assertIn('translate(keyStepSkipped ? "providers.wizard.accountConfirmation" : "providers.wizard.stepKeys")', wizard)
+        self.assertIn('autoSavedAccount.current = selectedStationAccountID;', wizard)
+        self.assertIn('return () => clearTimeout(save);', wizard)
+        self.assertIn('await applyStagedQuietly("providers_models");', wizard)
         self.assertIn('if (step === "keys" && keyStepSkipped) { void finishProviderOnly(); return; }', wizard)
         zh = (ROOT / "rn/packages/shared/src/i18n/zh-Hans.ts").read_text(encoding="utf-8")
         en = (ROOT / "rn/packages/shared/src/i18n/en.ts").read_text(encoding="utf-8")
@@ -2047,7 +2054,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         wizard = self.ui.split("function ProviderSetupWizard(", 1)[1].split("function ProviderWorkspace(", 1)[0]
         provider_only = wizard.split("const finishProviderOnly = async (): Promise<void> => {", 1)[1].split("const goBack", 1)[0]
         self.assertIn("const creatingProvider = providerMode === \"new\" && !providerID;", wizard)
-        self.assertIn("if (!finishingProvider) return;", provider_only)
+        self.assertIn("if (!finishingProvider && !keyStepSkipped) return;", provider_only)
         finish_without = wizard.split("const finishWithoutModels = async (): Promise<void> => {", 1)[1].split("const finishProviderOnly", 1)[0]
         self.assertIn("if (!finishingProvider) return;", finish_without)
         self.assert_ui_has('step === "keys" && finishingProvider && !isOfficialLoginType && keyPath === "login" && loginPhase !== "sign-in"')
@@ -9055,16 +9062,18 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # 密钥值 shows the key itself: a row whose station has no key says
         # 未提供, and the sheet never replaces the value with a presence label.
         self.assertIn('valueField?.stringValue = row.hint.isEmpty ? label("emptyLabel") : ""', mac_leaf)
-        self.assertIn('valueField?.stringValue = memoizedKeys[row.id] ?? ""', mac_leaf)
-        self.assertIn("private static func readRevealedKey(target: String) -> String? {", mac_leaf)
-        self.assertIn("if attempt < attempts { Thread.sleep(forTimeInterval: 0.25) }", mac_leaf)
+        self.assertIn('valueField?.stringValue = memoizedKeys[row.id] ?? label("keyLoadingLabel")', mac_leaf)
+        self.assertIn("private static func readRevealedKey(target: String) throws -> String {", mac_leaf)
+        read_key = mac_leaf.split("private static func readRevealedKey(target: String) throws -> String {", 1)[1].split("private func canCopy", 1)[0]
+        self.assertNotIn("Thread.sleep", read_key)
         # The value row and the copy action read through that one retrying lease.
         self.assertEqual(2, mac_leaf.count("Self.readRevealedKey(target: target)"))
         # The sheet fills every row it can read, selected row first, so a row
         # carries its key when it is selected instead of staying empty.
         self.assertIn("private func fillRowKeys() {", mac_leaf)
+        self.assertIn(".filter { $0.id == selected && canCopy($0)", mac_leaf)
         self.assertIn("private func drainRevealQueue() {", mac_leaf)
-        self.assertIn("ids.remove(at: index)\n            ids.insert(selected, at: 0)", mac_leaf)
+        self.assertIn("revealQueue = ids", mac_leaf)
         # What this app already read is remembered for the next window: the
         # sheet opens on known keys instead of an empty value row.
         self.assertIn("private final class NativeRelayKeyMemo {", mac_leaf)
@@ -9128,9 +9137,9 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # applies the layout before the loaded snapshot reaches the sheet, so a
         # newly created key already carries its own catalog.
         self.assertIn("const pending = update ? loadGroupManagerAccount(account) : undefined;", relay)
-        self.assertIn("const align = current.autoGrouping ? alignAutoGroupingAction : undefined;", relay)
-        self.assertIn("if (align) {", relay)
-        self.assertIn("await align(current.id);", relay)
+        load = relay.split("const loadGroupManagerAccount =", 1)[1].split("const groupManagerSnapshot", 1)[0]
+        self.assertNotIn("alignAutoGrouping", load)
+        self.assertNotIn("applyStagedQuietly", load)
         self.assertIn("await applyStagedQuietly();", relay)
         self.assertIn("const shown = native.showGroupManager({ ...groupManagerRequest(current), loading: Boolean(pending) });", relay)
         self.assertIn("if (!update) current = await loadGroupManagerAccount(account);", relay)
@@ -9303,7 +9312,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # and Apply completes catalogs on keys the alignment creates or moves.
         self.assertIn("const pending = update ? loadGroupManagerAccount(account) : undefined;", relay)
         self.assertIn('if (await refreshResources(current.id) !== "ready") return current;', relay)
-        self.assertIn("if (align) {", relay)
+        self.assertNotIn("if (align) {", relay)
         self.assertIn("await applyStagedQuietly();", relay)
         self.assertIn("pendingDelete: entry.pending_delete === true,", relay)
         # The list is the account's own keys and only those; 自动分组 checked is
@@ -10192,7 +10201,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('stepRef.current = "keys";', wizard)
         self.assertIn('stepRef.current = "model";\n    setStep("model");', wizard)
         self.assertIn("const advanceFromProviderStep = (): void => {", wizard)
-        self.assertIn('...(needsKeyStep ? [{ id: "keys" as WizardStep, title: translate("providers.wizard.stepKeys") }] : []),', wizard)
+        self.assertIn('...(needsKeyStep ? [{ id: "keys" as WizardStep, title: translate(keyStepSkipped ? "providers.wizard.accountConfirmation" : "providers.wizard.stepKeys") }] : []),', wizard)
         self.assertIn("const advanceStepToModel = (): void => {", wizard)
         self.assertIn('stepRef.current = "model";\n    setStep("model");', wizard)
         # The guard's ref is declared with the step it mirrors.

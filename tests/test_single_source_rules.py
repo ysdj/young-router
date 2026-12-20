@@ -66,6 +66,26 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
     # Each entry is a rule, not a string: it fails on the second copy of the
     # derivation no matter what the copy happens to spell.
     PRODUCERS = (
+        Producer(
+            "the fingerprint run's shared template readings",
+            ROOT / "young_router/adapters/modelprint.py",
+            r"def baseline_pair\(",
+        ),
+        Producer(
+            "the model fingerprint candidate ordering",
+            ROOT / "young_router/adapters/modelprint.py",
+            r"def _comparable_baselines\(",
+        ),
+        Producer(
+            "a relay station's request cooldown",
+            ROOT / "young_router/core/domains/relay_accounts.py",
+            r"def rate_limit_remaining\(",
+        ),
+        Producer(
+            "a relay station's model API address",
+            ROOT / "young_router/core/domains/relay_accounts.py",
+            r"def _relay_api_base\(",
+        ),
         Producer("route insertion orders", PROVIDERS_DOMAIN, r"def _route_move_orders\("),
         Producer("route latency and throughput score", UI_DIR / "routeSpeed.ts", r"function routeSpeed\("),
         Producer(

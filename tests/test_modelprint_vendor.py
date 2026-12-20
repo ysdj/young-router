@@ -509,8 +509,16 @@ class ModelPrintPlanTests(unittest.TestCase):
         self.assertTrue(modelprint.same_model("glm-5.3", "glm-5-3-0731"))
         self.assertFalse(modelprint.same_model("gpt-5.6-sol", "gpt-5.6-luna"))
 
-    def test_a_model_without_a_baseline_is_not_promised_a_verdict(self) -> None:
+    def test_an_unlisted_model_is_scanned_against_known_candidates(self) -> None:
         plan = modelprint.plan(model="space-bunny", api_base="https://example.test/v1")
+
+        self.assertTrue(plan["includes_degradation"])
+        self.assertEqual("", plan["reason"])
+        self.assertIn("tok-english", plan["probes"])
+
+    def test_an_empty_candidate_table_cannot_compare_a_fingerprint(self) -> None:
+        with mock.patch.object(modelprint, "baselines", return_value={}):
+            plan = modelprint.plan(model="space-bunny", api_base="https://example.test/v1")
 
         self.assertFalse(plan["includes_degradation"])
         self.assertEqual("no-baseline", plan["reason"])
@@ -530,7 +538,14 @@ class ModelPrintPlanTests(unittest.TestCase):
 
     def test_the_official_baseline_is_preferred_over_a_resellers(self) -> None:
         candidates = [stem for stem, _ in modelprint._comparable_baselines("gpt-5.6-sol")]
-        self.assertEqual(["openai-gpt-5.6-sol__openai"], candidates)
+        self.assertEqual("openai-gpt-5.6-sol__openai", candidates[0])
+        self.assertIn("deepseek-deepseek-v4-flash__siliconflow", candidates)
+
+    def test_a_new_gpt_name_keeps_prefixed_gpt_baselines_in_its_family(self) -> None:
+        self.assertEqual(modelprint._model_family("gpt-6.3-astra"), modelprint._model_family("openai/gpt-5.6-sol"))
+        candidates = [stem for stem, _ in modelprint._comparable_baselines("gpt-6.3-astra")]
+        self.assertEqual("openai-gpt-5.6-sol__openai", candidates[0])
+        self.assertTrue(modelprint.plan(model="gpt-6.3-astra", api_base=None)["includes_degradation"])
 
 class ModelPrintEndpointTests(unittest.TestCase):
     """A caller that resolved the URL must not have a second path appended."""
@@ -557,7 +572,7 @@ class ModelPrintEndpointTests(unittest.TestCase):
 
         with mock.patch("urllib.request.urlopen", side_effect=fake):
             client = modelprint._Client(
-                api_base="https://example.test",
+                api_base=str(client_kwargs.pop("api_base", "https://example.test")),
                 api_key="replace-me-secret",
                 protocol="openai",
                 model="glm-5.3-flash",
@@ -575,9 +590,56 @@ class ModelPrintEndpointTests(unittest.TestCase):
 
     def test_the_root_convention_still_appends_its_path(self) -> None:
         self.assertEqual(
-            "https://example.test/chat/completions",
+            "https://example.test/v1/chat/completions",
             self.post(),
         )
+
+    def test_versioned_and_unversioned_endpoints_use_the_shared_resolver(self) -> None:
+        for configured, expected in (
+            ("https://example.test/v1", "https://example.test/v1/chat/completions"),
+            ("https://example.test/api/v1/responses", "https://example.test/api/v1/chat/completions"),
+            ("https://example.test/chat/completions", "https://example.test/chat/completions"),
+        ):
+            with self.subTest(configured=configured):
+                self.assertEqual(expected, self.post(api_base=configured))
+
+
+class ModelPrintBaselineReuseTests(unittest.TestCase):
+    def test_temperature_prose_and_error_shape_share_one_request(self) -> None:
+        client = modelprint._Client(api_base="https://example.test", api_key="secret", protocol="openai", model="gpt-6.3-astra", timeout_seconds=30)
+        with mock.patch.object(client, "chat", return_value={
+            "ok": False, "status": 400,
+            "error": '{"error":{"message":"Temperature unsupported","type":"invalid_request_error","code":"invalid_parameter"}}',
+        }) as request:
+            prose = modelprint._temperature_probe(client)
+            shape = modelprint._code_family_probe(client)
+        request.assert_called_once()
+        self.assertIn("Temperature unsupported", prose["value"])
+        self.assertIn("string-code", shape["value"])
+
+    def test_one_run_shares_two_baseline_requests_across_all_tokenizer_rows(self) -> None:
+        client = modelprint._Client(api_base="https://example.test", api_key="secret", protocol="openai", model="gpt-6.3-astra", timeout_seconds=30)
+        prompts: list[str] = []
+
+        def response(payload: dict) -> dict:
+            text = payload["messages"][0]["content"]
+            prompts.append(text)
+            return {"ok": True, "usage": {"prompt_tokens": len(text) + 7}}
+
+        with mock.patch.object(client, "chat", side_effect=response):
+            for text in ("English text", "中文文本", "def example(): pass", "🧠🚀"):
+                reading = modelprint._tokenizer_probe(client, text)
+                self.assertEqual(str(len(text) - 1), reading["value"])
+            modelprint._template_offset_probe(client)
+        self.assertEqual(2, prompts.count("a"))
+        self.assertEqual(11, len(prompts))
+
+    def test_an_unstable_baseline_cannot_produce_a_tokenizer_count(self) -> None:
+        client = modelprint._Client(api_base="https://example.test", api_key="secret", protocol="openai", model="gpt-6.3-astra", timeout_seconds=30)
+        responses = [{"ok": True, "usage": {"prompt_tokens": count}} for count in (100, 100, 8, 9)]
+        with mock.patch.object(client, "chat", side_effect=responses):
+            reading = modelprint._tokenizer_probe(client, "English text")
+        self.assertTrue(reading["value"].startswith("unstable"))
 
 
 class ModelPrintAttributionTests(unittest.TestCase):
@@ -593,6 +655,34 @@ class ModelPrintAttributionTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_full_identity_scan_measures_nine_rows_with_seventeen_requests(self) -> None:
+        response = {
+            "ok": True, "usage": {"prompt_tokens": 10}, "finish": "stop",
+            "logprobs": [{"logprob": -i} for i in range(10)],
+        }
+        with mock.patch.object(modelprint._Client, "_post", return_value=response) as post:
+            outcome = modelprint.run(
+                api_base="https://example.test", api_key="secret", model="gpt-6.3-astra", protocol="openai",
+            )
+        self.assertEqual(17, post.call_count)
+        self.assertEqual(17, outcome["calls"])
+        self.assertEqual(9, len(outcome["measured"]))
+        self.assertEqual(list(modelprint.probe_names()), outcome["measured"])
+        self.assertLessEqual(max(call.args[1]["max_tokens"] for call in post.call_args_list), 400)
+
+    def test_a_rejected_fingerprint_stops_on_the_first_real_prompt(self) -> None:
+        for status in (0, 401, 405, 429):
+            with self.subTest(status=status), mock.patch.object(
+                modelprint._Client, "_post", return_value={"ok": False, "status": status},
+            ) as post:
+                outcome = modelprint.run(
+                    api_base="https://example.test", api_key="secret", model="gpt-6.3-astra", protocol="openai",
+                )
+                post.assert_called_once()
+                self.assertEqual(modelprint.probe_texts()["tok-english"], post.call_args.args[1]["messages"][0]["content"])
+                self.assertTrue(outcome["run_error"])
+                self.assertIsNone(outcome["label"])
+
     def test_a_route_that_answers_like_the_other_model_is_named(self) -> None:
         """The whole point: a mismatch is reported as the model that answered."""
 
@@ -603,9 +693,7 @@ class ModelPrintAttributionTests(unittest.TestCase):
                 (Path(modelprint.staged_root()) / "baselines" / "deepseek-deepseek-v4-flash__siliconflow.json").read_text()
             )["values"]
         )
-        with mock.patch.object(modelprint, "_run_probe", side_effect=_replay(observed)), mock.patch.object(
-            modelprint, "_comparable_baselines", side_effect=_all_baselines
-        ):
+        with mock.patch.object(modelprint, "_run_probe", side_effect=_replay(observed)):
             outcome = modelprint.run(
                 api_base="https://example.test/v1",
                 api_key="secret",
@@ -635,6 +723,31 @@ class ModelPrintAttributionTests(unittest.TestCase):
 
         self.assertEqual("passed", outcome["verdict"])
         self.assertEqual("deepseek/deepseek-v4-flash", outcome["label"])
+
+    def test_a_new_gpt_name_can_identify_a_known_cross_vendor_substitute(self) -> None:
+        observed = modelprint.latest_values(modelprint.baselines()["deepseek-deepseek-v4-flash__siliconflow"])
+        with mock.patch.object(modelprint, "_run_probe", side_effect=_replay(observed)):
+            outcome = modelprint.run(
+                api_base="https://example.test/v1", api_key="secret",
+                model="gpt-6.3-astra", protocol="openai",
+            )
+        self.assertEqual("failed", outcome["verdict"])
+        self.assertEqual("deepseek/deepseek-v4-flash", outcome["label"])
+        self.assertGreater(len(outcome["measured"]), 0)
+
+    def test_identical_evidence_for_distinct_versions_is_inconclusive(self) -> None:
+        entry = modelprint.baselines()["openai-gpt-5.6-sol__openai"]
+        observed = modelprint.latest_values(entry)
+        with mock.patch.object(modelprint, "baselines", return_value={
+            "sol": entry, "luna": {**entry, "model": "openai/gpt-5.6-luna"},
+        }), mock.patch.object(modelprint, "_run_probe", side_effect=_replay(observed)):
+            outcome = modelprint.run(
+                api_base="https://example.test/v1", api_key="secret",
+                model="gpt-6.3-astra", protocol="openai",
+            )
+        self.assertEqual("marginal", outcome["verdict"])
+        self.assertIsNone(outcome["label"])
+        self.assertEqual(2, len(outcome["candidates"]))
 
     def test_a_reference_fingerprint_names_the_model_without_a_staged_baseline(self) -> None:
         reference = {
@@ -721,10 +834,6 @@ def _replay(values: dict) -> object:
         return modelprint._row(str(values.get(name, "")), None)
 
     return run_probe
-
-
-def _all_baselines(_model: str) -> list:
-    return sorted(modelprint.baselines().items())
 
 
 def _load_updater():

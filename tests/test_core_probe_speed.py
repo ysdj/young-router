@@ -526,17 +526,12 @@ class SpeedReplacesTheAvailabilityProbeTests(unittest.TestCase):
             return result, asked
 
     def test_the_measured_protocol_is_not_probed_again(self) -> None:
-        """The streamed turn answered the availability question on that surface.
-
-        The other surfaces keep their own probes — a recommendation compares
-        their answers — but the one the reading speaks must not be asked twice:
-        that is the duplicate press this reading replaced.
-        """
+        """Only the streamed turn is sent for a speed reading."""
 
         result, asked = self.probe()
 
-        self.assertIn("speed:openai/chat", asked)
-        self.assertNotIn("openai/chat", asked)
+        self.assertEqual(["speed:openai/chat"], asked)
+        self.assertIsNone(result["recommended_surface"])
         self.assertEqual("ok", result["speed_test"]["status"])
         self.assertEqual(24.0, result["speed_test"]["output_token_count_per_second"])
 
@@ -820,6 +815,7 @@ class NonFlashRouteTests(unittest.TestCase):
             ):
                 result = domain.probe(
                     {
+                        "kind": "reachability",
                         "provider_id": domain.snapshot()["providers"][0]["id"],
                         "model_id": domain.snapshot()["providers"][0]["models"][0]["editor_id"],
                     }

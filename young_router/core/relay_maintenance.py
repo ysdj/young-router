@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import random
 from collections.abc import Callable, Mapping, Sequence
 
 from .oplog import note
@@ -27,6 +28,14 @@ class RelayMaintenance:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._group_requests: dict[str, float] = {}
+        self._group_guard = threading.Lock()
+
+    def request_grouping(self, account_id: str, *, delay: float = 0.0) -> None:
+        with self._group_guard:
+            # Another pane refreshing the same account joins its queued work.
+            self._group_requests[account_id] = max(self._group_requests.get(account_id, 0), time.monotonic() + delay)
+        self.kick()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -63,6 +72,14 @@ class RelayMaintenance:
                 self._wake.wait(self._interval)
                 continue
             now = time.monotonic()
+            with self._group_guard:
+                group_due = next((key for key, at in self._group_requests.items() if at <= now), None)
+                if group_due is not None:
+                    del self._group_requests[group_due]
+            if group_due is not None:
+                if group_due in accounts.get(RELAY_GROUPS, ()):
+                    self._run_due(RELAY_GROUPS, [group_due])
+                continue
             if not waiting:
                 peer_check_at = None
             elif peer_check_at is None:
@@ -93,7 +110,9 @@ class RelayMaintenance:
                 else:
                     self._run_due(due, waiting)
             else:
-                self._wake.wait(min(schedule.values()) - now if schedule else None)
+                with self._group_guard:
+                    deadlines = [*schedule.values(), *self._group_requests.values()]
+                self._wake.wait(max(0, min(deadlines) - now) if deadlines else None)
         for task_id in (RELAY_LOGIN, RELAY_GROUPS):
             self._tasks.plan(task_id, interval_seconds=self._interval, delay_seconds=None)
 
@@ -105,7 +124,13 @@ class RelayMaintenance:
                 outcomes.append(TaskResult("skipped"))
                 continue
             try:
-                outcomes.append(self._run(task_id, account_id, self._stop.is_set))
+                result = self._run(task_id, account_id, self._stop.is_set)
+                outcomes.append(result)
+                detail = result.detail or {}
+                if task_id == RELAY_GROUPS and detail.get("pending_operations", 0):
+                    self.request_grouping(account_id, delay=max(
+                        float(detail.get("retry_after_seconds", 0)), random.uniform(60, 90),
+                    ))
             except Exception as exc:
                 note("relay maintenance pass could not be completed")
                 outcomes.append(TaskResult("failed", task_exception_detail(exc, phase="run_account")))

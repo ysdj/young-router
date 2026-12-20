@@ -115,6 +115,8 @@ class GenerationToolTests(HookTestCase):
         self.assertEqual(result["instructions"].count("config.toml (default"), 1)
         self.assertIn("/v1/videos", result["instructions"])
         self.assertIn("video-model", result["instructions"])
+        self.assertIn("first-frame image", result["instructions"])
+        self.assertIn("identity reference", result["instructions"])
         self.assertFalse(m.owned.get())
 
     async def test_normal_stream_with_generation_tools_stays_text_and_terminates(self):

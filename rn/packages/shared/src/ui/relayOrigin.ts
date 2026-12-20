@@ -25,10 +25,7 @@ export function normalizeRelayOrigin(value: string): string {
   while (/\/(?:login|signin|sign-in|dashboard|v1)$/iu.test(normalized)) {
     normalized = normalized.replace(/\/(?:login|signin|sign-in|dashboard|v1)$/iu, "");
   }
-  // A relay's www and bare hosts are two spellings of one deployment. Keep
-  // the bare host so station, account, login, and provider matching share one
-  // durable URL.
-  normalized = normalized.replace(/^(https?:\/\/)www\./iu, "$1");
+  // Keep the address usable for requests. Alias folding is comparison-only.
   return normalized;
 }
 
@@ -92,7 +89,7 @@ export function suggestedProviderName(value: string): string {
  * base path is a different site from the origin beside it.
  */
 export function stationOriginKey(value: string): string {
-  const normalized = normalizeRelayOrigin(value);
+  const normalized = normalizeRelayOrigin(value).replace(/^(https?:\/\/)www\./iu, "$1");
   if (!normalized) return "";
   try {
     const parsed = new URL(normalized);

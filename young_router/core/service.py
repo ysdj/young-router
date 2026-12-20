@@ -4177,8 +4177,13 @@ class CoreStore:
         if not callable(reader):
             raise CoreError("invalid_secret", "The requested secret field is unavailable")
         with self._plaintext_read_lane(name):
+            from .domains.relay_accounts import RelayRateLimitedError, RelayVerificationRequiredError
             try:
                 value = reader(field_name, target_value)
+            except RelayVerificationRequiredError:
+                raise CoreError("relay_verification_required", "Security verification is required") from None
+            except RelayRateLimitedError:
+                raise CoreError("relay_rate_limited", "Relay requests are paused") from None
             except Exception:
                 raise CoreError("invalid_secret", "The requested secret field is unavailable") from None
         if (
@@ -4540,11 +4545,11 @@ class CoreStore:
                     )
                     if not isinstance(matching, Mapping):
                         raise CoreError("relay_login_failed", "Relay account is unavailable")
-                from .domains.relay_accounts import RelayAccountsError, normalize_relay_origin
+                from .domains.relay_accounts import RelayAccountsError, _station_origin_key
 
                 try:
-                    requested_origin = normalize_relay_origin(origin)
-                    saved_origin = normalize_relay_origin(matching.get("origin", ""))
+                    requested_origin = _station_origin_key(origin)
+                    saved_origin = _station_origin_key(matching.get("origin", ""))
                 except RelayAccountsError:
                     raise CoreError("relay_login_failed", "Relay account does not match the saved site") from None
                 if matching.get("type") != account_type or saved_origin != requested_origin:
@@ -4621,6 +4626,12 @@ class CoreStore:
                     except RelayAccountsError:
                         raise CoreError("relay_login_rejected", "Relay login was rejected") from None
                 session_saved = True
+                if isinstance(password, str) and password and public.get("remember_password") is False:
+                    try:
+                        relay.capture_password(str(account_id), password)
+                        public = relay.settle_captured_password(str(account_id), keep=False)
+                    except Exception:
+                        raise CoreError("relay_key_cache_failed", "Signed in, but keys could not be cached before discarding this login password") from None
                 # Login is the durable browser-session boundary. Resource
                 # discovery is a separate explicit action so a station API
                 # outage cannot change the result of a successful sign-in.
@@ -4636,6 +4647,8 @@ class CoreStore:
                     "resources_ready": False,
                     "resource_count": 0,
                 }
+                if isinstance(public, Mapping) and public.get("auto_grouping") is True:
+                    self.relay_maintenance().request_grouping(str(public["id"]), delay=2)
                 self._persist_metadata()
             except CoreError:
                 if session_saved:
@@ -5276,6 +5289,7 @@ class CoreStore:
         revision: int | None,
         force: bool = False,
         for_grouping: bool = False,
+        metadata_only: bool = False,
     ) -> dict[str, Any]:
         """Refresh selectable relay API metadata without staging providers.
 
@@ -5299,7 +5313,14 @@ class CoreStore:
                 if account_id not in relay.maintenance_account_ids(grouping=True):
                     return {"resource_status": "skipped"}
             try:
-                result = refresher(account_id, for_grouping=True) if for_grouping else refresher(account_id, force=force)
+                if metadata_only:
+                    # The group sheet needs the current key rows, not balance,
+                    # group-rate or per-key model catalogs.  Passing only_resources
+                    # alone still entered the full refresh branch and could leave
+                    # the sheet spinning behind several optional upstream calls.
+                    result = refresher(account_id, force=force, keys_only=True, only_resources=())
+                else:
+                    result = refresher(account_id, for_grouping=True) if for_grouping else refresher(account_id, force=force)
             except Exception as exc:
                 raise CoreError("relay_resources_failed", safe_exception_message(exc)) from None
             resources = result.get("resources", []) if isinstance(result, Mapping) else []
@@ -5352,6 +5373,8 @@ class CoreStore:
                     response["revision"] = self._revision
         if should_emit:
             self._request_emit()
+        if not for_grouping and isinstance(result, Mapping) and result.get("auto_grouping") is True:
+            self.relay_maintenance().request_grouping(str(account_id), delay=2)
         return response
 
     def relay_maintenance(self) -> Any:
@@ -5364,6 +5387,11 @@ class CoreStore:
                 waiting_for_peer=self._relay_shared_login_waiters,
                 run=self._run_relay_maintenance,
             )
+            relay = self._domains.get("relay_accounts")
+            retry = getattr(relay, "group_poll_retry_account", None)
+            account_id = retry() if callable(retry) else None
+            if account_id:
+                self._relay_maintenance.request_grouping(account_id, delay=2)
         return self._relay_maintenance
 
     def _relay_shared_login_waiters(self) -> list[str]:
@@ -5397,8 +5425,12 @@ class CoreStore:
                 relay = self._domains["relay_accounts"]
                 if cancelled() or any(self._disk.get(name, {}).get("changed") for name in names):
                     return TaskResult("skipped")
+                retry_after = relay.grouping_retry_after(account_id)
+                if retry_after:
+                    return TaskResult("skipped", {"pending_operations": max(1, self._relay_operation_count(relay)), "retry_after_seconds": retry_after})
                 if relay.group_poll_retry_account() == account_id and (
                     not any(self._drafts.get(name, {}).get("dirty") for name in names)
+                    or not any(self._drafts.get(name, {}).get("edited") for name in names)
                     or (self._group_retry is not None and self._group_retry[0] == account_id
                         and self._revision_covers_settings(self._group_retry[1]))
                 ):
@@ -5410,10 +5442,12 @@ class CoreStore:
                 return self._apply_automatic_groups(account_id, retry_revision)
             result = self.refresh_relay_resources(account_id, revision=None, for_grouping=True)
             if result["resource_status"] == "skipped":
-                return TaskResult("skipped")
+                return TaskResult("skipped", {"pending_operations": 1})
             if result["resource_status"] != "ready":
                 return TaskResult("failed", {
                     "phase": "read_groups",
+                    "pending_operations": 1,
+                    "retry_after_seconds": max(60, relay.grouping_retry_after(account_id)),
                     "code": result.get("resource_error") or result["resource_status"],
                     "message": "Relay login has expired" if result.get("resource_error") == "login_expired"
                     else "Relay did not provide the API groups and keys needed for automatic grouping",
@@ -5430,7 +5464,7 @@ class CoreStore:
                     or self._relay_operation_count(relay)
                     or account_id not in relay.maintenance_account_ids(grouping=True)
                 ):
-                    return TaskResult("skipped")
+                    return TaskResult("skipped", {"pending_operations": 1})
                 staged = self.dispatch({
                     "domain": "relay_accounts", "type": "api_key.auto_group_align",
                     "payload": {"account_id": account_id},
@@ -5463,11 +5497,12 @@ class CoreStore:
             return TaskResult("succeeded")
         self._group_retry = (account_id, applied["revision"])
         completed = applied.get("completed_operations", 0)
-        return TaskResult("partial" if completed else "failed", {
+        return TaskResult("partial" if completed or not applied.get("issues") else "failed", {
             "phase": "apply_groups",
             "message": "Some relay group changes could not be applied",
             "completed_operations": completed,
             "pending_operations": applied.get("pending_operations", 0),
+            "retry_after_seconds": relay.grouping_retry_after(account_id),
         })
 
     def restore_relay_session(
@@ -5536,11 +5571,11 @@ class CoreStore:
             )
             if not isinstance(matching, Mapping):
                 raise CoreError("relay_restore_failed", "Relay account is unavailable")
-            from .domains.relay_accounts import RelayAccountsError, normalize_relay_origin
+            from .domains.relay_accounts import RelayAccountsError, _station_origin_key
 
             try:
-                requested_origin = normalize_relay_origin(origin)
-                saved_origin = normalize_relay_origin(matching.get("origin", ""))
+                requested_origin = _station_origin_key(origin)
+                saved_origin = _station_origin_key(matching.get("origin", ""))
             except RelayAccountsError:
                 raise CoreError("relay_restore_failed", "Relay account does not match the saved site") from None
             if (
@@ -7407,6 +7442,19 @@ class CoreStore:
             )
         if domain_value is not None and _canonical_domain(domain_value) == "providers_models" and normalized_action == "provider_fetch_relay_resource_models":
             return self._dispatch_relay_model_list(data.get("payload"))
+        if domain_value == "relay_accounts" and normalized_action == "resource_catalog":
+            with self._domain_scope("relay_accounts"):
+                relay = self._domains["relay_accounts"]
+                models = relay.selected_key_catalog(_as_mapping(data.get("payload")).get("target"))
+                if models is not None:
+                    self._advance_projection_revision()
+                    self._record_relay_transient_update(
+                        was_dirty=bool(self._drafts.get("relay_accounts", {}).get("dirty")),
+                        prior_baseline=self._baselines.get("relay_accounts"),
+                        prior_base_revision=self._drafts.get("relay_accounts", {}).get("base_revision"),
+                    )
+                    self._persist_metadata()
+                return {"revision": self._revision, "action_summary": {"models": models}}
         if domain_value == "relay_accounts" and normalized_action == "session_retry":
             retry = _as_mapping(data.get("payload"))
             if set(retry) != {"id", "type", "label", "origin", "refused_at"} or not isinstance(retry["refused_at"], str) or not retry["refused_at"]:
@@ -7428,6 +7476,7 @@ class CoreStore:
                     resource_data.get("id", resource_data.get("account_id")),
                     revision=expected_revision if expected_revision is not None else data.get("expected_revision"),
                     force=resource_data.get("force") is True,
+                    metadata_only=resource_data.get("metadata_only") is True,
                 )
             )
         if domain_value is not None and _canonical_domain(domain_value) == "relay_accounts" and normalized_action in _RELAY_RESOURCE_IMPORT_ACTIONS:

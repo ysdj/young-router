@@ -144,6 +144,9 @@ class RelayApiKeyDomainTests(unittest.TestCase):
             domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
 
             applied = domain.apply()
+            self.assertEqual("partial", applied["status"])
+            self.assertEqual(1, applied["pending_operations"])
+            applied = domain.apply()
             self.assertEqual("applied", applied["status"], applied["issues"])
             resources = domain.snapshot()["accounts"][0]["resources"]
             self.assertEqual(

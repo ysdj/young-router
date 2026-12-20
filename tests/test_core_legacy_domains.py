@@ -1627,7 +1627,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 path = Path(directory) / "config.yaml"
                 path.write_text(textwrap.dedent(config).lstrip(), encoding="utf-8")
                 domain = ProvidersModelsDomain(path)
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
                 model = domain.snapshot()["providers"][0]["models"][0]
 
             self.assertTrue(result["available"])
@@ -1842,7 +1842,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
 
             with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe):
                 result = domain.probe(
-                    {"provider_id": provider_id, "model_id": route["editor_id"]}
+                    {"kind": "reachability", "provider_id": provider_id, "model_id": route["editor_id"]}
                 )
 
             self.assertTrue(result["ok"])
@@ -1876,7 +1876,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
 
             with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe):
                 result = core.probe(
-                    {"provider_id": "primary", "model_id": "00000071"},
+                    {"kind": "reachability", "provider_id": "primary", "model_id": "00000071"},
                     domain="providers_models",
                 )
 
@@ -2044,7 +2044,8 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             thread.join(timeout=2)
 
         arguments = staged.call_args.kwargs
-        self.assertEqual(f"http://127.0.0.1:{port}", arguments["api_base"])
+        # Keep the configured version/path until the wire resolver runs.
+        self.assertEqual(f"http://127.0.0.1:{port}/v1", arguments["api_base"])
         self.assertEqual("replace-me-secret", arguments["api_key"])
         self.assertEqual(DEEP_TEST_PROTOCOL, arguments["protocol"])
         self.assertEqual("matched", result["degradation"]["status"])
@@ -2297,7 +2298,6 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 "api_base": "https://example.test/v1",
                 "credential": "replace-me-secret",
                 "model_name": "default-chat",
-                "surface_status": "ok",
             }
             with mock.patch.object(
                 modelprint, "engine", return_value={"name": "modelprint", "available": False, "revision": ""}
@@ -2371,7 +2371,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 path.write_text(textwrap.dedent(config).lstrip(), encoding="utf-8")
                 domain = ProvidersModelsDomain(path)
                 with mock.patch.dict(os.environ, {ProvidersModelsDomain._MODEL_PROBE_TIMEOUT_ENV: "0.4"}):
-                    result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                    result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
         finally:
             server.shutdown()
             server.server_close()
@@ -2403,7 +2403,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 path = Path(directory) / "config.yaml"
                 path.write_text(textwrap.dedent(config).lstrip(), encoding="utf-8")
                 domain = ProvidersModelsDomain(path)
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
         finally:
             server.shutdown()
             server.server_close()
@@ -2474,7 +2474,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             path.write_text(deep_test_config(protocol_mode="fixed"), encoding="utf-8")
             domain = ProvidersModelsDomain(path)
             with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         # The route is configured for Responses and that attempt was reset, so
         # the pane reports reachability instead of offering a protocol switch.
@@ -2496,7 +2496,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             path.write_text(textwrap.dedent(PROVIDER_CONFIG).lstrip(), encoding="utf-8")
             domain = ProvidersModelsDomain(path)
             with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertEqual("openai/chat", result["recommended_surface"])
         self.assertTrue(result["ok"])
@@ -2531,7 +2531,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             with mock.patch.object(
                 ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe
             ):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertEqual(["openai/images"], surfaces_asked)
         self.assertTrue(result["ok"])
@@ -2585,7 +2585,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             ), mock.patch.object(
                 ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe
             ):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertEqual(
             [("openai/images", False), ("openai/chat", True)],
@@ -2637,7 +2637,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             ), mock.patch.object(
                 ProvidersModelsDomain, "_serves_images", return_value=False
             ):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertIn("openai/images", surfaces_asked)
         self.assertTrue(result["ok"])
@@ -2667,7 +2667,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             ), mock.patch.object(
                 ProvidersModelsDomain, "_serves_images", return_value=False
             ):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertNotIn("openai/images", surfaces_asked)
         self.assertTrue(result["unreachable"])
@@ -2697,7 +2697,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             with mock.patch.object(
                 ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe
             ):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertEqual(["openai/videos"], surfaces_asked)
         self.assertTrue(result["ok"])
@@ -2990,7 +2990,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
             with mock.patch.object(
                 ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe
             ):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
         self.assertEqual(["anthropic", "openai/chat", "openai/responses"], sorted(surfaces_asked))
         self.assertNotIn("openai/images", surfaces_asked)
@@ -3097,7 +3097,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 path = Path(directory) / "config.yaml"
                 path.write_text(textwrap.dedent(config).lstrip(), encoding="utf-8")
                 domain = ProvidersModelsDomain(path)
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
         finally:
             server.shutdown()
             server.server_close()
@@ -3114,13 +3114,8 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         )
         self.assertEqual(1, len([path for path in set(attempts) if attempts.count(path) == 2]))
 
-    def test_model_deep_test_never_calls_an_unreachable_route_diluted(self) -> None:
-        """Zero usable surfaces is a reachability finding, never a dilution one.
-
-        The scan never ran, because there was no endpoint to measure. Whatever
-        the suite would have said, this probe has no evidence about what
-        answers behind the name, and the row must not print a word about it.
-        """
+    def test_model_deep_test_reports_its_own_request_failure(self) -> None:
+        """A scan failure carries no identity verdict or protocol matrix."""
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
@@ -3131,67 +3126,25 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 return {"surface": surface, "available": False, "status": "auth_error"}
 
             with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe), degradation_engine(
-                decision={"verdict": "failed", "score": 0.0, "brands": ["Amazon Q"], "summary": "x"}
+                decision={"run_error": "The fingerprint request failed: auth_error"}
             ) as staged:
                 result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
 
-        self.assertEqual([], staged.call_args_list)
+        self.assertEqual(1, len(staged.call_args_list))
         self.assertEqual(0, sum(1 for s in result["surfaces"] if s["available"]))
-        self.assertEqual("error", result["degradation"]["status"])
+        self.assertEqual("unavailable", result["degradation"]["status"])
         self.assertNotEqual("mismatch", result["degradation"]["status"])
         # An unmeasured route carries no verdict and no brand at all, so no
         # surface can turn it into "疑似注水".
         self.assertEqual("", result["degradation"]["verdict"])
         self.assertIsNone(result["degradation"]["label"])
 
-    def test_a_route_with_no_probe_transport_never_reports_a_brand(self) -> None:
-        """The protocol with no probe surface still may not invent a verdict.
-
-        A Gemini route carries no surface precondition, so the plan's surface is
-        empty and the other surfaces' statuses say nothing about that protocol.
-        The run itself is still unmeasured - the address never answered - so no
-        brand may be reported for it, however the suite's own zero score reads.
-        """
-
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.yaml"
-            path.write_text(deep_test_config(model_name="gemini-3.8-flash"), encoding="utf-8")
-            domain = ProvidersModelsDomain(path)
-
-            def run_probes(**_kwargs: object) -> dict[str, object]:
-                return {
-                    "verdict": "failed",
-                    "score": 100.0,
-                    "label": "some-other-model",
-                    "brands": ["amazon"],
-                    "summary": "x",
-                    "probes": [],
-                }
-
-            with mock.patch.object(modelprint, "engine", return_value={"name": "modelprint", "available": True, "revision": "t"}), mock.patch.object(
-                modelprint, "run", side_effect=run_probes
-            ) as staged:
-                finding = domain._degradation_probe(
-                    plan={"includes_degradation": True, "target": "gemini-3.8-flash", "protocol": "openai", "surface": ""},
-                    api_base="https://example.test/v1",
-                    credential="replace-me-secret",
-                    model_name="gemini-3.8-flash",
-                    surface_status="network_error",
-                )
-
-        self.assertEqual([], staged.call_args_list)
-        self.assertEqual("unreachable", finding["status"])
-        self.assertNotEqual("mismatch", finding["status"])
-        self.assertIsNone(finding["label"])
-        self.assertEqual("", finding["verdict"])
-        self.assertIn("No surface answered", finding["detail"])
-
     def test_a_probe_kind_names_which_layers_a_press_runs(self) -> None:
         """The button asks one of four questions, and each names its own layers.
 
         They are separate because they cost wildly different amounts: a
         reachability check is a handful of requests, identity is the
-        fingerprint table's 23, precision is a 40-request battery.  A pane that
+        fingerprint table, precision is a 40-request battery.  A pane that
         ran all of them for every press made the cheapest question cost as much
         as the most expensive one.
         """
@@ -3199,11 +3152,11 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         domain = ProvidersModelsDomain.__new__(ProvidersModelsDomain)
 
         self.assertEqual(("reachability",), domain._PROBE_KIND_LAYERS["reachability"])
-        self.assertEqual(("reachability", "identity"), domain._PROBE_KIND_LAYERS["identity"])
-        self.assertEqual(("reachability", "precision"), domain._PROBE_KIND_LAYERS["precision"])
-        self.assertEqual(("reachability", "speed"), domain._PROBE_KIND_LAYERS["speed"])
+        self.assertEqual(("identity",), domain._PROBE_KIND_LAYERS["identity"])
+        self.assertEqual(("precision",), domain._PROBE_KIND_LAYERS["precision"])
+        self.assertEqual(("speed",), domain._PROBE_KIND_LAYERS["speed"])
         self.assertEqual(
-            ("reachability", "identity", "precision", "speed"),
+            ("identity", "precision", "speed"),
             domain._PROBE_KIND_LAYERS["full"],
         )
         # Every layer set is reachable from the public names, so a kind the
@@ -3259,8 +3212,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 api_base="https://example.test/v1",
                 credential="replace-me-secret",
                 model_name="gpt-5.5",
-                surface_status="ok",
-                layers=("reachability", "precision"),
+                layers=("precision",),
             )
 
         self.assertEqual([], calls)
@@ -3296,6 +3248,30 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         # that names itself, so the record omits the key rather than sending
         # an empty object the validator refuses.
         self.assertNotIn("engine", record)
+
+    def test_precision_and_full_send_only_their_requested_measurements(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(deep_test_config(), encoding="utf-8")
+            for kind in ("precision", "full"):
+                domain = ProvidersModelsDomain(path)
+                with self.subTest(kind=kind), mock.patch.object(
+                    ProvidersModelsDomain, "_surface_probe", side_effect=AssertionError("No availability matrix"),
+                ), mock.patch.object(
+                    ProvidersModelsDomain, "_capture_precision_reference",
+                    return_value={"status": "captured", "fingerprint": {"cells": []}},
+                ) as capture, mock.patch.object(
+                    ProvidersModelsDomain, "_speed_test_run", return_value={"status": "ok"},
+                ) as speed, degradation_engine(decision={"verdict": "passed"}) as identity:
+                    result = domain.probe({"kind": kind, "provider_id": "primary", "model_id": "00000071"})
+                self.assertTrue(result["ok"])
+                self.assertIsNone(result["recommended_surface"])
+                self.assertEqual(1, capture.call_count)
+                self.assertEqual(int(kind == "full"), speed.call_count)
+                self.assertEqual(int(kind == "full"), identity.call_count)
+                self.assertEqual("captured", result["precise"]["status"])
+                if kind == "full":
+                    self.assertEqual("matched", result["degradation"]["status"])
 
     def test_a_reachable_route_without_a_probe_surface_is_still_scanned(self) -> None:
         """A protocol with no surface precondition is gated by what answered.
@@ -3381,7 +3357,6 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                     api_base="https://example.test/v1",
                     credential="replace-me-secret",
                     model_name="gpt-5.5",
-                    surface_status="ok",
                 )
 
         self.assertEqual("unavailable", finding["status"])
@@ -3391,34 +3366,27 @@ class ProvidersModelsDomainTests(unittest.TestCase):
         self.assertIsNone(finding["label"])
         self.assertIn("余额不足", finding["detail"])
 
-    def test_model_deep_test_skips_the_scan_when_the_surface_never_answered(self) -> None:
+    def test_model_deep_test_runs_directly_without_availability_requests(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
             path.write_text(deep_test_config(), encoding="utf-8")
             domain = ProvidersModelsDomain(path)
 
-            def surface_probe(*, surface: str, **_kwargs: object) -> dict[str, object]:
-                return {"surface": surface, "available": False, "status": "network_error"}
-
-            with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe), degradation_engine(
+            with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=AssertionError("Identity must not probe availability")), degradation_engine(
                 decision={"verdict": "passed", "score": 100.0}
             ) as staged:
                 result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
 
-        # The route already failed its tiny surface probe, so the longer scan
-        # never runs.
-        self.assertEqual([], staged.call_args_list)
-        self.assertFalse(result["ok"])
-        self.assertTrue(result["unreachable"])
+        self.assertEqual(1, len(staged.call_args_list))
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["unreachable"])
+        self.assertEqual([], result["surfaces"])
+        self.assertEqual([], result["protocols"])
+        self.assertIsNone(result["recommended_surface"])
         self.assertEqual([], result["summary"]["available_surfaces"])
-        self.assertEqual(
-            ["anthropic", "openai/chat", "openai/responses"],
-            sorted(result["summary"]["unreachable_surfaces"]),
-        )
-        self.assertEqual("unreachable", result["degradation"]["status"])
-        # the guard reports the surface's own status, not a generic failure
-        self.assertEqual("network_error", result["degradation"]["cause"])
-        self.assertIn("did not answer", result["degradation"]["detail"])
+        self.assertEqual([], result["summary"]["unavailable_surfaces"])
+        self.assertEqual({}, result["summary"]["statuses"])
+        self.assertEqual("matched", result["degradation"]["status"])
 
     def test_model_deep_test_scans_a_name_the_staged_tables_do_not_carry(self) -> None:
         """An unlisted name is scanned when there is something to compare it to.
@@ -3578,7 +3546,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
 
             def run_probe(key: str, model_id: str) -> None:
                 results[key] = core.probe(
-                    {"provider_id": provider_id, "model_id": model_id},
+                    {"kind": "reachability", "provider_id": provider_id, "model_id": model_id},
                     domain="providers_models",
                 )
 
@@ -3622,7 +3590,7 @@ class ProvidersModelsDomainTests(unittest.TestCase):
                 return {"surface": surface, "available": True, "status": "ok"}
 
             with mock.patch.object(ProvidersModelsDomain, "_surface_probe", side_effect=surface_probe):
-                result = domain.probe({"provider_id": "primary", "model_id": "00000071"})
+                result = domain.probe({"kind": "reachability", "provider_id": "primary", "model_id": "00000071"})
 
             model = domain.snapshot()["providers"][0]["models"][0]
             self.assertEqual("anthropic", result["recommended_surface"])
