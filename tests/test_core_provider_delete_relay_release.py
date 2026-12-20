@@ -156,6 +156,42 @@ class ProviderDeleteRelayReleaseTests(unittest.TestCase):
             self.assertGreater(providers.config_path.stat().st_mtime_ns, before_mtime)
             self.assertTrue(receipt["action_summary"]["applied"])
 
+    def test_provider_delete_does_not_enter_relay_remote_coordinator(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            core, relay, providers = self._core(Path(directory))
+            self._signed_in_station(core, relay, "https://wawapii.com")
+            provider_id = self._provider(core, providers, name="wawapii", api_base="wawapii.com")
+            core.apply(domains=["providers_models"], revision=core.revision)
+            with mock.patch.object(relay, "prepare_apply", side_effect=AssertionError("delete must not read relay")), \
+                 mock.patch.object(relay, "execute_pending_operations", side_effect=AssertionError("delete must not write relay remotely")), \
+                 mock.patch.object(relay, "binding_materials", side_effect=AssertionError("delete must not resolve relay bindings")):
+                receipt = core.dispatch(
+                    {"domain": "providers_models", "type": "provider.delete", "payload": {"provider_id": provider_id}},
+                    expected_revision=core.revision,
+                )
+            self.assertTrue(receipt["action_summary"]["applied"])
+            self.assertEqual([], providers.snapshot()["providers"])
+            self.assertEqual([], relay.snapshot()["stations"])
+            self.assertEqual([], relay.snapshot()["accounts"])
+
+    def test_deleting_one_of_two_providers_on_a_station_stays_local(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            core, relay, providers = self._core(Path(directory))
+            self._signed_in_station(core, relay, "https://wawapii.com")
+            first = self._provider(core, providers, name="wawapii-a", api_base="wawapii.com")
+            self._provider(core, providers, name="wawapii-b", api_base="wawapii.com")
+            core.apply(domains=["providers_models"], revision=core.revision)
+            with mock.patch.object(relay, "prepare_apply", side_effect=AssertionError("delete must not read relay")), \
+                 mock.patch.object(relay, "binding_materials", side_effect=AssertionError("delete must not resolve relay bindings")):
+                receipt = core.dispatch(
+                    {"domain": "providers_models", "type": "provider.delete", "payload": {"provider_id": first}},
+                    expected_revision=core.revision,
+                )
+            self.assertTrue(receipt["action_summary"]["applied"])
+            self.assertEqual(["wawapii-b"], [row["name"] for row in providers.snapshot()["providers"]])
+            self.assertEqual(1, len(relay.snapshot()["stations"]))
+            self.assertEqual(1, len(relay.snapshot()["accounts"]))
+
     def test_a_relay_write_failure_rolls_back_the_already_written_provider_file(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

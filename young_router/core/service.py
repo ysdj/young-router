@@ -1907,12 +1907,34 @@ class CoreStore:
         """
 
         frames = self._thread_lane_frames()
-        frame = frames[-1] if frames else None
-        if len(frames) != 1 or frame["released"] or frame["lane"] or len(frame["locks"]) != 1:
+        if not frames or any(
+            frame["released"] or frame["lane"] or len(frame["locks"]) != 1
+            for frame in frames
+        ):
             yield
             return
-        with self._suspend_domain_scope(frame):
+        lock = frames[0]["locks"][0]
+        if any(frame["locks"][0] is not lock for frame in frames):
             yield
+            return
+        # A nested scope on the same domain takes the RLock once more without
+        # owning a second lane.  Lending the domain means handing back every
+        # level: releasing only the innermost hold leaves the RLock owned and
+        # every other thread waiting for as long as the station takes.
+        depth = len(frames)
+        for frame in frames:
+            frame["released"] = True
+        for _ in range(depth):
+            lock.release()
+        self._note_domain_hold(-depth)
+        try:
+            yield
+        finally:
+            for _ in range(depth):
+                lock.acquire()
+            self._note_domain_hold(depth)
+            for frame in frames:
+                frame["released"] = False
 
     @contextlib.contextmanager
     def _suspend_domain_scope(self, frame: dict[str, Any]):
@@ -4137,9 +4159,16 @@ class CoreStore:
             self._note_domain_hold(-1)
             yield
             return
+        # Register the hold as a lane frame so the reader's own station calls
+        # (``_io_gate``) can lend the lane while they wait on the network.
+        frame = {"locks": [lane], "lane": False, "released": False}
+        frames = self._thread_lane_frames()
+        frames.append(frame)
         try:
             yield
         finally:
+            if frames and frames[-1] is frame:
+                frames.pop()
             lane.release()
             self._note_domain_hold(-1)
 
@@ -7269,6 +7298,7 @@ class CoreStore:
                 applied = self.apply(
                     domains=names if released else [name],
                     _relay_released=bool(released),
+                    _provider_delete=True,
                 )
                 if applied.get("applied") is not True:
                     raise CoreError("apply_failed", "Provider deletion could not be committed")
@@ -9105,7 +9135,21 @@ class CoreStore:
                         and release_issues
                     ):
                         raise CoreError("relay_apply_unavailable", "Linked model dependency handling could not be completed")
-            if providers is not None:
+            if providers is not None and relay_released:
+                # Provider deletion already staged the provider removal and the
+                # release of the last relay station it reached.  There is no
+                # remaining relay binding to resolve; materializing bindings
+                # here would expand every account resource and can perform
+                # station reads while the account is expired, overrunning the
+                # native IPC timeout and appearing as local Core unavailable.
+                validation = self.validate("providers_models")
+                if not validation["valid"]:
+                    raise CoreError("provider_model_invalid", "Fix the linked model issues")
+                providers.apply()
+                provider_locally_applied = True
+                self._mark_relay_coordinated_applied("providers_models")
+                applied.append("providers_models")
+            elif providers is not None:
                 # The same release, for a store that already holds the residue:
                 # a slot pointing at an account (or a station) this Core does
                 # not have can never resolve again, whatever policy wrote it.
@@ -9522,13 +9566,14 @@ class CoreStore:
         return bool(targets()) if callable(targets) else False
 
     @contextlib.contextmanager
-    def _apply_write_scope(self, hints: tuple[str, ...], *, relay_released: bool = False):
-        # A provider deletion already owns both writers and commits only local
-        # state. The guard belongs to the station journal's remote phases.
-        guard = self._relay_apply_guard if "relay_accounts" in hints and not relay_released else contextlib.nullcontext()
+    def _apply_write_scope(self, hints: tuple[str, ...], *, relay_released: bool = False, provider_delete: bool = False):
+        # Provider deletion commits only local documents.  It must not acquire
+        # the remote relay journal guard or pull relay_accounts in through a
+        # binding dependency when no station was released.
+        guard = self._relay_apply_guard if "relay_accounts" in hints and not (relay_released or provider_delete) else contextlib.nullcontext()
         with guard:
             with self._domain_scope(*hints):
-                if "relay_accounts" in hints or "providers_models" not in hints or not self._provider_apply_needs_relay():
+                if provider_delete or "relay_accounts" in hints or "providers_models" not in hints or not self._provider_apply_needs_relay():
                     yield hints
                     return
             with self._domain_scope(*hints, "relay_accounts"):
@@ -9543,9 +9588,10 @@ class CoreStore:
         confirmation: str | Sequence[str] | None = None,
         _direct_api: dict[str, Any] | None = None,
         _relay_released: bool = False,
+        _provider_delete: bool = False,
     ) -> dict[str, Any]:
         should_emit = False
-        with self._apply_write_scope(self._apply_domain_hints(domain, domains), relay_released=_relay_released) as write_domains:
+        with self._apply_write_scope(self._apply_domain_hints(domain, domains), relay_released=_relay_released, provider_delete=_provider_delete) as write_domains:
             # The caller's revision names the projection it read its edit from.
             # A refresh *inside* this Apply can advance the shared revision by
             # adopting a clean draft whose file changed since that read, and
@@ -9583,7 +9629,7 @@ class CoreStore:
             relay_candidate = self._domains.get("relay_accounts")
             provider_candidate = self._domains.get("providers_models")
             relay_coordinator_available = callable(getattr(relay_candidate, "prepare_apply", None))
-            relay_dependency_only = _relay_released
+            relay_dependency_only = _relay_released or _provider_delete
             dependency_summary = getattr(provider_candidate, "dependency_summary", None)
             linked_provider_key_count = 0
             if callable(dependency_summary):
@@ -9617,7 +9663,13 @@ class CoreStore:
                     # the relay's own backlog (a pending key create, an expired
                     # session) as a failure of an edit that has nothing to do
                     # with the relay.
-                    if self._provider_apply_needs_relay():
+                    if _provider_delete:
+                        # Deleting a provider is local even when other
+                        # providers still use its station.  Resolving the
+                        # remaining bindings would read every station key and
+                        # can hold the edit behind an expired session.
+                        relay_coordinator_available = False
+                    elif self._provider_apply_needs_relay():
                         names.append("relay_accounts")
                         # The relay is a *dependency* of this edit, not the
                         # user's own relay work: the edit needs the key it
@@ -9655,6 +9707,9 @@ class CoreStore:
                 # restore an older checkpoint over the newly detected file.
                 raise ConfirmationNeeded(missing_overwrite)
 
+            # Provider deletion marks this as a dependency-only transaction:
+            # the coordinator remains responsible for committing both local
+            # documents, while its relay phases are skipped below.
             if "relay_accounts" in adapters and relay_coordinator_available:
                 result = self._apply_relay_coordinated(
                     names,

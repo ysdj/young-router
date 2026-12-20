@@ -2086,6 +2086,39 @@ def _is_sub2api_keys(status: int, payload: Mapping[str, Any] | None) -> bool:
     return "code" in payload and "message" in payload
 
 
+class _GatedLoginLease:
+    """A shared WebDAV login lease whose requests lend the relay write lane."""
+
+    def __init__(self, lease: Any, gate: Callable[[], AbstractContextManager[None]]) -> None:
+        self._lease = lease
+        self._gate = gate
+
+    def __enter__(self) -> "_GatedLoginLease":
+        self._lease.__enter__()
+        return self
+
+    def __exit__(self, *args: object) -> Any:
+        with self._gate():
+            return self._lease.__exit__(*args)
+
+    def read_attempt(self) -> dict[str, Any] | None:
+        with self._gate():
+            return self._lease.read_attempt()
+
+    def write_attempt(self, at: str, state: str, *, retry_at: int = 0) -> None:
+        with self._gate():
+            self._lease.write_attempt(at, state, retry_at=retry_at)
+
+
+class _RecoveryFlight:
+    """The one recovery an account has in flight, shared by its callers."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
 class RelayAccountsDomain:
     name = DOMAIN_NAME
     _io_gate = staticmethod(nullcontext)
@@ -2145,6 +2178,11 @@ class RelayAccountsDomain:
         # Raw API keys remain process-local. They are populated from an
         # authenticated refresh/read and never enter snapshots or storage.
         self._resource_secret_cache: dict[str, str] = {}
+        # The recovery in flight per account.  Concurrent callers share its
+        # answer instead of posting a second password while the first one is
+        # waiting on the station or the shared WebDAV lease.
+        self._recovery_lock = threading.Lock()
+        self._recovery_flights: dict[str, _RecoveryFlight] = {}
         # The keys whose catalog the last read of an account actually answered
         # for, per account.  A read that could not be made keeps the stored list
         # and is deliberately absent here: a resolution must not treat that list
@@ -5251,7 +5289,10 @@ class RelayAccountsDomain:
         with self._session_write_gate():
             if restored := self.probe_saved_session(account_id):
                 return restored
-            return self._recover_rejected_session(account_id, allow_password=False)
+            return self._run_recovery(
+                account_id,
+                lambda: self._recover_rejected_session(account_id, allow_password=False),
+            )
 
     def probe_saved_session(self, account_id: str) -> dict[str, Any] | None:
         """Verify and activate an explicitly remembered browser session.
@@ -5270,7 +5311,18 @@ class RelayAccountsDomain:
         if account_id in self._pending_login_saves:
             self._save_verified_login(account, ())
             return _public_account(account)
-        return self._probe_session_candidate(account, self._session_secrets.get(account_id) or account["session"])
+        issued = str(account.get("session_issued_at", ""))
+        restored = self._probe_session_candidate(account, self._session_secrets.get(account_id) or account["session"])
+        if restored is not None:
+            return restored
+        current = self._accounts[self._index(account_id)]
+        if str(current.get("session_issued_at", "")) != issued:
+            # A concurrent caller published a new session while the rejected
+            # one was being probed; ask the replacement before reporting a
+            # failed check, or a password POST would follow a working login.
+            fresh = copy.deepcopy(current)
+            return self._probe_session_candidate(fresh, self._session_secrets.get(account_id) or fresh["session"])
+        return None
 
     def _probe_session_candidate(
         self, account: dict[str, Any], session: Mapping[str, str], *, from_peer: bool = False,
@@ -5326,10 +5378,18 @@ class RelayAccountsDomain:
         try:
             if account["type"] == "newapi":
                 refresh = getattr(self._http, "refresh_newapi_session", None)
-                renewed = refresh(account["origin"], headers=headers, session=session) if callable(refresh) else None
+                if callable(refresh):
+                    with self._io_gate():
+                        renewed = refresh(account["origin"], headers=headers, session=session)
+                else:
+                    renewed = None
             else:
                 refresh = getattr(self._http, "refresh_sub2api_session", None)
-                renewed = refresh(account["origin"], session=session) if callable(refresh) else None
+                if callable(refresh):
+                    with self._io_gate():
+                        renewed = refresh(account["origin"], session=session)
+                else:
+                    renewed = None
         except RelaySessionRejectedError:
             return None
         if renewed is None:
@@ -5351,9 +5411,47 @@ class RelayAccountsDomain:
         self, account_id: str, *, observed_status: str = "", retry_limit_at: str = "",
     ) -> dict[str, Any] | None:
         """The caller holds the local writer and just proved rejection or absence."""
-        return self._recover_rejected_session(
-            account_id, allow_password=True, observed_status=observed_status, retry_limit_at=retry_limit_at,
+        return self._run_recovery(
+            account_id,
+            lambda: self._recover_rejected_session(
+                account_id, allow_password=True, observed_status=observed_status, retry_limit_at=retry_limit_at,
+            ),
         )
+
+    def _run_recovery(
+        self, account_id: str, operation: Callable[[], dict[str, Any] | None],
+    ) -> dict[str, Any] | None:
+        """Run this account's one recovery; concurrent callers share its answer.
+
+        The owner lends the relay writer lane while it talks to the station or
+        the shared WebDAV lease (the recovery's network calls go through
+        ``_io_gate``).  A waiter waits with the same lane lent, so it neither
+        blocks the owner from returning nor starts a second password POST.
+        """
+
+        with self._recovery_lock:
+            flight = self._recovery_flights.get(account_id)
+            owner = flight is None
+            if owner:
+                flight = _RecoveryFlight()
+                self._recovery_flights[account_id] = flight
+        if not owner:
+            with self._io_gate():
+                flight.done.wait()
+            if flight.error is not None:
+                raise flight.error
+            return copy.deepcopy(flight.result) if flight.result is not None else None
+        try:
+            flight.result = operation()
+        except BaseException as exc:
+            flight.error = exc
+            raise
+        finally:
+            with self._recovery_lock:
+                if self._recovery_flights.get(account_id) is flight:
+                    self._recovery_flights.pop(account_id, None)
+            flight.done.set()
+        return flight.result
 
     def _relay_login_identity(
         self, account: Mapping[str, Any], *, origin: str = ""
@@ -5438,7 +5536,14 @@ class RelayAccountsDomain:
             shared = self._shared_recovery()
 
             def read_peer() -> dict[str, Any] | None:
-                return self._peer_login(account, shared.read_relay_document()) if shared and can_read_peer else None
+                if not (shared and can_read_peer):
+                    return None
+                # Reading the shared bundle is a WebDAV round trip (up to the
+                # sync timeout plus retries).  Lend the relay writer while it
+                # runs so a delete or a toggle does not sit behind the station.
+                with self._io_gate():
+                    document = shared.read_relay_document()
+                return self._peer_login(account, document)
 
             peer = read_peer()
             if peer:
@@ -5450,7 +5555,11 @@ class RelayAccountsDomain:
                 return None
 
             identity = "\0".join(self._relay_login_identity(account))
-            with (shared.acquire_login_lease(identity) if shared else nullcontext()) as lease:
+            lease_holder: Any = nullcontext()
+            if shared:
+                with self._io_gate():
+                    lease_holder = _GatedLoginLease(shared.acquire_login_lease(identity), self._io_gate)
+            with lease_holder as lease:
                 # The preceding read was unlocked; a prior holder may have
                 # published a new session while this device was acquiring the lease.
                 latest = read_peer()
@@ -5551,7 +5660,10 @@ class RelayAccountsDomain:
     def _submit_saved_password(self, account_id: str) -> dict[str, Any]:
         account = self._accounts[self._index(account_id)]
         try:
-            result = self._http.password_login(account["origin"], account["type"], account["username"], account["password"])
+            with self._io_gate():
+                result = self._http.password_login(
+                    account["origin"], account["type"], account["username"], account["password"]
+                )
         except RelaySessionLimitError:
             # The station will not mint another session because this account
             # already holds as many as the site allows.  That refusal is not
@@ -5696,7 +5808,8 @@ class RelayAccountsDomain:
         # refusal is answered with the station's own reason (a capped account
         # keeps its observation, a wrong password is a rejected credential) and
         # a station that was never reached is a transport error, not a verdict.
-        result = login(account["origin"], account["type"], username_value, password_value)
+        with self._io_gate():
+            result = login(account["origin"], account["type"], username_value, password_value)
         if not isinstance(result, Mapping):
             raise RelayAccountsError("Relay login was rejected")
         return self.accept_login_result(
@@ -6043,7 +6156,8 @@ class RelayAccountsDomain:
         return "/api/user/self" if kind == "newapi" else "/api/v1/auth/me"
 
     def _read_session_profile(self, origin: str, path: str, headers: Mapping[str, str]) -> Mapping[str, Any]:
-        payload = self._http.json(origin, path, headers=headers)
+        with self._io_gate():
+            payload = self._http.json(origin, path, headers=headers)
         profile = _json_data(payload)
         if not _session_payload_succeeded(payload) or not isinstance(profile, Mapping):
             raise RelayAccountsError("Relay returned an invalid session profile")
@@ -6906,7 +7020,18 @@ class RelayAccountsDomain:
         """
 
         with self._session_write_gate():
-            restored = self.probe_saved_session(account_id) or self.recover_rejected_login(account_id)
+            account = self._accounts[self._index(account_id)]
+            issued = str(account.get("session_issued_at", ""))
+            restored = self.probe_saved_session(account_id)
+            if restored is None:
+                current = self._accounts[self._index(account_id)]
+                if str(current.get("session_issued_at", "")) != issued:
+                    # A concurrent caller published a new session while this
+                    # probe was in flight; the refusal belonged to the replaced
+                    # session, so ask the new one before signing in again.
+                    restored = self.probe_saved_session(account_id)
+            if restored is None:
+                restored = self.recover_rejected_login(account_id)
             return bool(restored and restored["login_status"] == "signed_in")
 
     def _with_renewed_session(self, account_id: str, read: Callable[[], Any]) -> Any:
@@ -9145,11 +9270,11 @@ class RelayAccountsDomain:
                 material["api_key"] = stored
             # A key this round already answered for needs no second request.
             # A credential-only caller makes its own listing request.
-            catalog = (
-                None
-                if not catalogs or just_read or not reads_allowed
-                else self._gateway_catalog(account, material.get("api_key", ""))
-            )
+            if catalogs and not just_read and reads_allowed:
+                with self._io_gate():
+                    catalog = self._gateway_catalog(account, material.get("api_key", ""))
+            else:
+                catalog = None
             material["catalog_authoritative"] = reads_allowed and catalogs and (
                 catalog is not None or _catalog_confirmed_for_group(resource)
             )

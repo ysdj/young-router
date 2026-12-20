@@ -165,6 +165,68 @@ class IoLaneTests(unittest.TestCase):
                 lent.append(_another_thread_can_take(core._domain_locks["slow"]))
         self.assertEqual([False], lent)
 
+    def test_a_nested_scope_on_one_domain_lends_every_hold(self) -> None:
+        station = _GateDomain(wait=0)
+        other = _OtherDomain(wait=0)
+        core = CoreStore(domains=[station, other])
+        core.snapshot()
+        lent: list[bool] = []
+
+        with core._domain_scope("slow"):
+            with core._domain_scope("slow"):
+                with core._release_lane_for_io():
+                    lent.append(_another_thread_can_take(core._domain_locks["slow"]))
+                retaken = _another_thread_can_take(core._domain_locks["slow"])
+
+        self.assertEqual([True], lent, "a nested hold kept the lane through the gate")
+        self.assertFalse(retaken, "the lane was not reclaimed after the gate")
+
+
+class _SecretDomain(_GateDomain):
+    """A relay domain whose plaintext read talks to a station inside the gate."""
+
+    name = "relay_accounts"
+
+    def trusted_secret_value(self, field: str, target: str | None) -> str:
+        with self._gate():
+            self.entered.set()
+            self.leave.wait(2.0)
+        return "sk-fixture-secret"
+
+
+class PlaintextReadLaneTests(unittest.TestCase):
+    def test_a_plaintext_read_lends_the_lane_while_the_station_answers(self) -> None:
+        relay = _SecretDomain(wait=2.0)
+        other = _OtherDomain(wait=0)
+        core = CoreStore(domains=[relay, other])
+        core.snapshot()
+        descriptors: list[object] = []
+        worker = threading.Thread(
+            target=lambda: descriptors.append(
+                core.trusted_secret_read_descriptor(
+                    "relay_accounts", "api_key", "fixture-account:newapi-7"
+                )
+            )
+        )
+        worker.start()
+        self.assertTrue(relay.entered.wait(2.0), "the fixture never reached its station read")
+
+        started = time.perf_counter()
+        core.dispatch({"domain": "other", "type": "bump"})
+        other_elapsed = time.perf_counter() - started
+        started = time.perf_counter()
+        core.snapshot()
+        snapshot_elapsed = time.perf_counter() - started
+        lent = _another_thread_can_take(core._domain_locks["relay_accounts"])
+        relay.leave.set()
+        worker.join(timeout=5)
+
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(lent, "the relay lane stayed held across the station read")
+        self.assertLess(other_elapsed, CORE_LOCK_BUDGET_SECONDS, "another domain waited for the station")
+        self.assertLess(snapshot_elapsed, CORE_LOCK_BUDGET_SECONDS, "a snapshot waited for the station")
+        self.assertTrue(descriptors and descriptors[0]["present"])
+
 
 class _BlockingUsageReader:
     """A relay that answers one page, slowly -- the station's own budget."""
