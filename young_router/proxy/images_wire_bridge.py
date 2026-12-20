@@ -20,6 +20,7 @@ the ordinary fallback still decides what happens next.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import re
 import threading
@@ -43,6 +44,11 @@ from . import trace as _trace_module
 _INNER_CALL_IDS: "deque[str]" = deque(maxlen=1024)
 _INNER_CALL_IDS_SET: set[str] = set()
 _INNER_CALL_IDS_LOCK = threading.Lock()
+
+#: Marks the timeout this module raises for its own conversation-wire budget.
+#: The walk lets it leave the stalled deployment for a sibling before the
+#: group's configured timeout retries replay the same silent wire.
+_BRIDGE_TIMEOUT_ATTR = "_young_router_images_bridge_timeout"
 
 #: The refusals that mean "this route cannot answer the Images API", as opposed
 #: to "this attempt failed".  A 404/405 on a path the route's own text turns
@@ -234,6 +240,68 @@ def _chat_payload(call_kwargs: dict) -> dict:
     payload = _connection(call_kwargs)
     payload["messages"] = [{"role": "user", "content": content}]
     return payload
+
+
+def _bridge_budget_seconds(
+    request_kwargs: Optional[dict],
+    call_kwargs: dict,
+) -> Optional[float]:
+    """The time one bridged conversation call may wait for its answer.
+
+    The Images call's own ``timeout`` is the deployment's request budget --
+    LiteLLM's default is 6000 s -- so inheriting it lets a silent chat wire
+    hold this route, and the siblings behind it, for an hour or more.  The
+    bridge is the proxy's extra round trip on the route's other wire, so it
+    is bounded by the request's first-event budget and never outlives the
+    deployment's own timeout.  ``None`` keeps only the transport bound when
+    both budgets were explicitly disabled.
+    """
+
+    budget = _routing_module._upstream_dispatch_budget_seconds(request_kwargs)
+    existing = call_kwargs.get("timeout")
+    own_timeout = (
+        float(existing)
+        if isinstance(existing, (int, float))
+        and not isinstance(existing, bool)
+        and existing > 0
+        else None
+    )
+    candidates = [value for value in (budget, own_timeout) if value and value > 0]
+    return min(candidates) if candidates else None
+
+
+def _bridge_timeout_failure(
+    surface: str,
+    model: Any,
+    seconds: float,
+) -> Exception:
+    """The upstream-timeout shape the fallback walk already knows.
+
+    One bridge that ran out of its budget has spent the route's turn: the exit
+    marker lets the Rust dispatch patch hand the walk a ``num_retries=0``
+    outcome without the timeout class name, so the group's
+    ``TimeoutErrorRetries`` asks the sibling deployments before replaying this
+    same stalled route.
+    """
+
+    failure = litellm.Timeout(
+        message=(
+            f"the {surface} wire did not answer the Images bridge within {seconds:g}s"
+        ),
+        model=str(model) if model is not None else None,
+        llm_provider="openai",
+        exception_status_code=504,
+        num_retries=0,
+    )
+    try:
+        setattr(failure, _BRIDGE_TIMEOUT_ATTR, True)
+    except Exception:
+        pass
+    return failure
+
+
+def _is_bridge_timeout(exception: Any) -> bool:
+    return bool(getattr(exception, _BRIDGE_TIMEOUT_ATTR, False))
 
 
 def _responses_payload(call_kwargs: dict) -> dict:
@@ -465,8 +533,33 @@ def wrap_deployment_function(
             bridge_surface=surface,
             exception=_routing_module._trace_exception(refusal),
         )
+        budget_seconds = _bridge_budget_seconds(request_kwargs, call_kwargs)
+        timeout_context = (
+            asyncio.timeout(budget_seconds) if budget_seconds is not None else None
+        )
         try:
-            answer = await _call_bridge_surface(surface, call_kwargs)
+            if timeout_context is None:
+                answer = await _call_bridge_surface(surface, call_kwargs)
+            else:
+                async with timeout_context:
+                    answer = await _call_bridge_surface(surface, call_kwargs)
+        except TimeoutError as bridge_failure:
+            if timeout_context is not None and timeout_context.expired():
+                bridge_failure = _bridge_timeout_failure(
+                    surface,
+                    model,
+                    float(budget_seconds),
+                )
+            _trace_module._request_route_trace(
+                "images_wire_bridge_failed",
+                request_kwargs or {},
+                model_group=_responses_execution_module._request_model_group(
+                    request_kwargs
+                ),
+                bridge_surface=surface,
+                exception=_routing_module._trace_exception(bridge_failure),
+            )
+            raise bridge_failure from refusal
         except Exception as bridge_failure:
             _trace_module._request_route_trace(
                 "images_wire_bridge_failed",

@@ -36,6 +36,7 @@ from typing import Any, Protocol, runtime_checkable
 from .emitter import CoalescingEmitter
 from .entity_ops import MAX_PATCH_OPS, EntityOp, domain_diff
 from .log_tabs import LOG_TABS
+from .relay_maintenance import RELAY_GROUP_BATCH_RETRY_SECONDS
 from .scheduled_tasks import (
     HISTORY_LIMIT as SCHEDULED_TASK_HISTORY_LIMIT,
     RELAY_GROUPS,
@@ -9721,6 +9722,13 @@ class CoreStore:
                 )
                 if "webdav" in result["domains"]:
                     self._kick_webdav_scheduler()
+                relay = adapters.get("relay_accounts")
+                retry = getattr(relay, "group_poll_retry_account", None) if relay is not None else None
+                retry_account_id = retry() if callable(retry) else None
+                if retry_account_id and not relay_dependency_only:
+                    self.relay_maintenance().request_grouping(
+                        retry_account_id, delay=RELAY_GROUP_BATCH_RETRY_SECONDS,
+                    )
                 return result
 
             if "runtime" in names and len(names) > 1:

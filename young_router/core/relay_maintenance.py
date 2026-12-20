@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 import time
-import random
 from collections.abc import Callable, Mapping, Sequence
 
 from .oplog import note
@@ -12,6 +11,11 @@ from .scheduled_tasks import RELAY_GROUPS, RELAY_LOGIN, ScheduledTasks, TaskResu
 
 RELAY_MAINTENANCE_SECONDS = 30 * 60
 SHARED_LOGIN_RECHECK_SECONDS = 60
+# One serial batch of eight creates is followed by its key-list and per-key
+# catalog reads on the same station lane. The lane spaces requests by at least
+# 0.5 seconds, so a seven-second batch gap keeps successive create batches
+# outside the station's observed fourteen-second refusal window.
+RELAY_GROUP_BATCH_RETRY_SECONDS = 7.0
 
 
 class RelayMaintenance:
@@ -129,7 +133,7 @@ class RelayMaintenance:
                 detail = result.detail or {}
                 if task_id == RELAY_GROUPS and detail.get("pending_operations", 0):
                     self.request_grouping(account_id, delay=max(
-                        float(detail.get("retry_after_seconds", 0)), random.uniform(60, 90),
+                        float(detail.get("retry_after_seconds", 0)), RELAY_GROUP_BATCH_RETRY_SECONDS,
                     ))
             except Exception as exc:
                 note("relay maintenance pass could not be completed")

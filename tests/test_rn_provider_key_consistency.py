@@ -70,6 +70,39 @@ class ProviderKeyConsistencyTests(unittest.TestCase):
         self.assertIn('const stationID = stringValue(provider.relay_station_id).trim();', helper)
         self.assertIn("relaySources.filter((source) => source.stationID === stationID)", helper)
 
+    def test_fetching_models_pins_the_key_the_press_asked_for(self) -> None:
+        # The account's key list can move under an open chooser: a background
+        # grouping pass adds keys, a slot becomes materialized, a refresh
+        # reorders them.  preferredFetchKeyID is derived from that list, so
+        # without pinning it the picker beside 获取模型 silently named a
+        # different key than the chooser it had just opened.  The press now
+        # records the choice it dispatched, and the override wins over the
+        # derived default while the choice still exists.
+        workspace = section(UI, "function ProviderWorkspace(", "function ProviderKeysPanel(")
+        fetch = section(
+            workspace,
+            "const fetchModels = async (): Promise<void> => {",
+            "const addModel = (): void => {",
+        )
+        pinned = "if (choice) setFetchKeyOverride({ providerId, modelId: selectedModel, id: choice.id });"
+        self.assertIn(pinned, fetch)
+        # Pinned before the request leaves, so a snapshot landing mid-flight
+        # cannot move the picker away from the key whose roster is in flight.
+        self.assertLess(
+            fetch.index(pinned),
+            fetch.index('const next = await dispatchWithOutcome(action, payload, "providers_models", true);'),
+        )
+        # A snapshot-driven default only applies when no press pinned a choice.
+        self.assertIn("const selectedFetchKey = overrideKey ?? preferredFetchKeyID;", workspace)
+        # The pin follows slot-id migration and clears only when the choice is
+        # gone, so choosing another key in the picker still replaces it.
+        self.assertIn(
+            "const overrideKey = fetchKeyOverride?.providerId === providerId && fetchKeyOverride.modelId === selectedModel\n"
+            "    ? followedCredentialChoiceID(fetchKeyChoices, fetchKeyOverride.id) : undefined;",
+            workspace,
+        )
+        self.assertIn("if (overrideKey === undefined) setFetchKeyOverride(undefined);", workspace)
+
 
 if __name__ == "__main__":
     unittest.main()

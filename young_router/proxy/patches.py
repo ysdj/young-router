@@ -2852,6 +2852,26 @@ def _install_rust_dispatch_patch() -> None:
                     outcome = {**outcome, "failed_deployment_id": deployment_id, "num_retries": 0}
                 route_refusal = None
                 if op in images_ops:
+                    if _images_wire_bridge_module._is_bridge_timeout(self.last_error):
+                        # The bridge spent this route's whole first-event budget
+                        # without an answer.  Let the walk ask the sibling
+                        # deployments before the group's TimeoutErrorRetries
+                        # replays the same silent conversation wire: the walk
+                        # reads the class names in this outcome as the retry
+                        # policy's decision input, so the timeout name leaves
+                        # the decision list while the exception, its row and
+                        # the caller's final error keep the timeout class and
+                        # sentence they already carry.
+                        outcome = {
+                            **outcome,
+                            "kind": "APIError",
+                            "classes": [
+                                name
+                                for name in (outcome.get("classes") or ())
+                                if name != "Timeout"
+                            ],
+                            "num_retries": 0,
+                        }
                     # An Images refusal is the route's own safety verdict on the
                     # picture it just generated.  LiteLLM reads the class name
                     # in this outcome as the walk's decision: with
@@ -3090,6 +3110,35 @@ def _install_rust_dispatch_patch() -> None:
     PythonHost.invoke = invoke
     rust_router.open_attempt_stream = open_attempt_stream
     RustCore._drive = drive
+
+
+def _install_image_generation_header_params_patch() -> None:
+    """Keep HTTP header options out of the Images request body.
+
+    LiteLLM's ``get_optional_params_image_gen`` copies every unknown kwarg of
+    an OpenAI-compatible Images call into ``extra_body``.  The browser-header
+    step adds ``extra_headers`` to those kwargs, so a relay received the same
+    mapping twice: once as actual request headers and once as a JSON body
+    field ``"extra_headers": {...}``.  A strict validator answers the second
+    copy with 400 (live 2026-12-21 02:21 on 888api's Images API: ``请求含该型号未支持的字段``
+    while the identical request without the field returns the picture).
+
+    LiteLLM already withholds its own request-only parameters from that body;
+    the two header containers belong there too -- they are request options of
+    the SDK, never image-generation fields.
+    """
+
+    try:
+        import litellm.utils as litellm_utils
+    except Exception:
+        return
+    current = getattr(litellm_utils, "LITELLM_ONLY_PARAMS", None)
+    if not isinstance(current, frozenset):
+        return
+    header_params = frozenset({"extra_headers", "headers"})
+    if header_params <= current:
+        return
+    litellm_utils.LITELLM_ONLY_PARAMS = current | header_params
 
 
 def _install_same_deployment_retry_policy_patch() -> None:
@@ -4950,6 +4999,7 @@ def install_all() -> None:
     _install_one('_install_generic_deployment_failover_patch', lambda: _install_generic_deployment_failover_patch())
     _install_one('_install_chat_dispatch_budget_patch', lambda: _install_chat_dispatch_budget_patch())
     _install_one('_install_rust_dispatch_patch', lambda: _install_rust_dispatch_patch())
+    _install_one('_install_image_generation_header_params_patch', lambda: _install_image_generation_header_params_patch())
     _install_one('_install_same_deployment_retry_policy_patch', lambda: _install_same_deployment_retry_policy_patch())
     _install_one('_install_responses_websocket_http_bridge_patch', lambda: _install_responses_websocket_http_bridge_patch())
     _install_one('_install_stream_chunk_restamp_patch', lambda: _install_stream_chunk_restamp_patch())

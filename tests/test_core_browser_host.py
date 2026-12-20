@@ -1327,6 +1327,11 @@ class BrowserRelaySignInTests(unittest.TestCase):
     def test_the_page_route_mints_a_session_from_a_password(self) -> None:
         status, answer = self._post(self._body())
         self.assertEqual(200, status, answer)
+        self.assertEqual(
+            {"protocol_version", "revision", "login_status", "username"},
+            set(answer),
+        )
+        self.assertEqual(1, answer["protocol_version"])
         self.assertEqual("signed_in", answer["login_status"])
         self.assertEqual(
             [("https://relay.example.test", "newapi", "person@example.test", "replace-page-password")],

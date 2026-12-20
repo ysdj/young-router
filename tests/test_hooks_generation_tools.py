@@ -14,6 +14,7 @@ class GenerationToolTests(HookTestCase):
         self.routes = {
             "image_generation": ["image-model"],
             "video_generation": ["video-model"],
+            "audio_generation": ["audio-model"],
         }
         from litellm.proxy._types import UserAPIKeyAuth
 
@@ -37,6 +38,9 @@ class GenerationToolTests(HookTestCase):
             patch.object(
                 m.videos, "_video_generation_models", return_value=["video-model"]
             ),
+            patch.object(
+                m.audios, "_audio_generation_models", return_value=["audio-model"]
+            ),
         ):
             result = await m.expose(data, "aresponses", self.auth)
             self.assertEqual(m.owned.get(), self.routes)
@@ -58,7 +62,8 @@ class GenerationToolTests(HookTestCase):
                             {
                                 "type": "tool_search_output",
                                 "tools": [
-                                    {"type": "function", "name": "video_generation"}
+                                    {"type": "function", "name": "video_generation"},
+                                    {"type": "function", "name": "audio_generation"},
                                 ],
                             }
                         ],
@@ -86,7 +91,7 @@ class GenerationToolTests(HookTestCase):
                 await m.expose({**data, "tool_choice": "none"}, "aresponses", self.auth)
             )
             self.assertIsNone(await m.expose(data, "aimage_generation", self.auth))
-            for kind in ("IMAGE", "VIDEO"):
+            for kind in ("IMAGE", "VIDEO", "AUDIO"):
                 self.set_env(f"YOUNG_ROUTER_{kind}_GENERATION_GUIDANCE_ENABLED", "0")
             self.assertIsNone(await m.expose(data, "aresponses", self.auth))
 
@@ -107,6 +112,7 @@ class GenerationToolTests(HookTestCase):
         with (
             patch.object(m.images, "_image_generation_models", return_value=["image-model"]),
             patch.object(m.videos, "_video_generation_models", return_value=["video-model"]),
+            patch.object(m.audios, "_audio_generation_models", return_value=["audio-model"]),
         ):
             result = await m.expose(request, "aresponses", self.auth)
         self.assertNotIn("tools", result)
@@ -117,6 +123,8 @@ class GenerationToolTests(HookTestCase):
         self.assertIn("video-model", result["instructions"])
         self.assertIn("first-frame image", result["instructions"])
         self.assertIn("identity reference", result["instructions"])
+        self.assertIn("/v1/audio/generations", result["instructions"])
+        self.assertIn("audio-model", result["instructions"])
         self.assertFalse(m.owned.get())
 
     async def test_normal_stream_with_generation_tools_stays_text_and_terminates(self):
@@ -350,6 +358,11 @@ class GenerationToolTests(HookTestCase):
                         m.videos,
                         "_video_generation_models",
                         return_value=["video-model"],
+                    ),
+                    patch.object(
+                        m.audios,
+                        "_audio_generation_models",
+                        return_value=["audio-model"],
                     ),
                 ):
                     req = await m.expose({"messages": []}, kind, self.auth)

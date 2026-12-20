@@ -2706,8 +2706,8 @@ class LinkedEditResolvesFromTheKeyItAlreadyHolds(unittest.TestCase):
             )
 
             result = core.apply("relay_accounts", revision=core.revision)
-            self.assertEqual("partial", result["status"])
-            self.assertEqual(1, result["pending_operations"])
+            self.assertEqual("applied", result["status"])
+            self.assertEqual(0, result["pending_operations"])
 
             # The slot is gone with the key, and so is the route that named it:
             # neither can outlive the credential the station revoked.  The row

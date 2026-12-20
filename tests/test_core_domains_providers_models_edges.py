@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from young_router.core.domains import DomainError
 from young_router.core.domains.providers_models import ProvidersModelsDomain, _route_key_renamed
 from young_router.core.provider_auth import ProviderAuthManager
 
@@ -137,6 +138,64 @@ class OurFreeModelChannelProjectionTests(unittest.TestCase):
             route = provider["models"][0]
             self.assertEqual(131_072, route["upstream_context_window"])
             self.assertEqual("kilo-group", route["lane_source"])
+
+
+class ModelBatchDeleteTests(unittest.TestCase):
+    def test_delete_many_removes_the_selected_rows_and_refuses_partial_matches(self) -> None:
+        directory, domain = _domain()
+        with directory:
+            provider_id = domain.dispatch(
+                "provider.add",
+                {"provider": {"name": "batch", "api_base": "https://example.test/v1", "models": []}},
+            )["providers"][0]["editor_id"]
+            domain.dispatch(
+                "model.add_many",
+                {
+                    "provider_id": provider_id,
+                    "models": [
+                        {"name": "one", "upstream_model": "one"},
+                        {"name": "two", "upstream_model": "two"},
+                        {"name": "three", "upstream_model": "three"},
+                    ],
+                },
+            )
+            rows = domain.snapshot()["providers"][0]["models"]
+            ids = [row["editor_id"] for row in rows]
+            summary = domain.dispatch(
+                "model.delete_many",
+                {"provider_id": provider_id, "model_ids": [ids[2], ids[0], ids[2]]},
+            )["operation_summary"]
+            self.assertEqual(
+                {"operation": "model_delete_many", "deleted_models": 2},
+                summary,
+            )
+            self.assertEqual(
+                ["two"],
+                [row["model_name"] for row in domain.snapshot()["providers"][0]["models"]],
+            )
+            # One stale id must refuse the whole request rather than leave the
+            # other selected rows deleted behind a partial confirmation.
+            with self.assertRaises(DomainError):
+                domain.dispatch(
+                    "model.delete_many",
+                    {"provider_id": provider_id, "model_ids": [ids[1], "missing"]},
+                )
+            self.assertEqual(
+                ["two"],
+                [row["model_name"] for row in domain.snapshot()["providers"][0]["models"]],
+            )
+            with self.assertRaises(DomainError):
+                domain.dispatch(
+                    "model.delete_many",
+                    {"provider_id": provider_id, "model_ids": []},
+                )
+            self.assertTrue(domain.validate()["valid"])
+            domain.apply()
+            reloaded = ProvidersModelsDomain(domain.config_path)
+            self.assertEqual(
+                ["two"],
+                [row["model_name"] for row in reloaded.snapshot()["providers"][0]["models"]],
+            )
 
 
 class RouteKeyRenameTests(unittest.TestCase):

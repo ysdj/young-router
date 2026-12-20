@@ -478,6 +478,56 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual(["model-b"], fresh["models"])
             self.assertEqual(2, sum(path == "/v1/models" for _, path, _ in fake.requests))
 
+    def test_newapi_keys_only_refresh_keeps_a_stored_catalog_past_its_window(self) -> None:
+        """A reconciliation read must not empty 分组管理's 模型列表.
+
+        Background grouping, Apply reconciliation and login key caching read
+        only the key page (``keys_only``).  They never ask the station about a
+        key's models, so an aged stored answer is still the only answer this
+        account has -- dropping it left 分组管理 empty while 获取模型 on the
+        same key could still list the station's live roster.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            fake = FakeRelayHTTPClient(
+                {
+                    "/v1/models": {"data": [{"id": "model-a"}]},
+                    "/api/token/?p=1&size=100": {
+                        "data": {"items": [{"id": 1, "name": "default", "status": 1, "key": "masked", "group": "default"}]}
+                    },
+                    "/api/user/self": {"data": {"quota": 1_000_000}},
+                    "/api/status": {"data": {"quota_per_unit": 500_000}},
+                }
+            )
+            domain = RelayAccountsDomain(directory, http_client=fake)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "newapi", "label": "New API", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person", access_token="replace-token")
+            first = domain.refresh_resources(account["id"])["resources"][0]
+            self.assertEqual(["model-a"], first["models"])
+            domain.apply()
+            storage = Path(directory) / ".litellm-runtime" / "relay-accounts.json"
+            document = json.loads(storage.read_text(encoding="utf-8"))
+            for resource in document["accounts"][0]["resources"]:
+                resource["models_observed_at"] = "2020-01-01T00:00:00Z"
+            storage.write_text(json.dumps(document), encoding="utf-8")
+            reopened = RelayAccountsDomain(directory, http_client=fake)
+            before_models = len([path for _, path, _ in fake.requests if path == "/v1/models"])
+
+            kept = reopened.refresh_resources(account["id"], keys_only=True)["resources"][0]
+
+            self.assertEqual(["model-a"], kept["models"])
+            self.assertEqual("2020-01-01T00:00:00Z", kept["models_observed_at"])
+            self.assertEqual(before_models, len([path for _, path, _ in fake.requests if path == "/v1/models"]))
+            # The next ordinary read still re-asks the key, since the kept
+            # confirmation is past KEY_CATALOG_REUSE_SECONDS.
+            fake.responses["/v1/models"] = {"data": [{"id": "model-b"}]}
+            refreshed = reopened.refresh_resources(account["id"])["resources"][0]
+            self.assertEqual(["model-b"], refreshed["models"])
+            self.assertNotEqual("2020-01-01T00:00:00Z", refreshed["models_observed_at"])
+
     def test_a_newapi_group_that_serves_nothing_stops_inventing_the_union(self) -> None:
         """A group the station answers empty for serves nothing at all.
 
@@ -720,6 +770,73 @@ class RelayAccountsDomainTests(unittest.TestCase):
             self.assertEqual("Relay account balance is unavailable", result[account_id].detail["message"])
             self.assertEqual(-2.5, relay.snapshot()["accounts"][0]["balance"])
             self.assertEqual("", relay.snapshot()["accounts"][0]["balance_observed_at"])
+
+    def test_group_batch_apply_queues_the_next_serial_batch(self) -> None:
+        from young_router.core.domains.relay_accounts import MAX_CREATES_PER_APPLY
+        from young_router.core.relay_maintenance import RELAY_GROUP_BATCH_RETRY_SECONDS
+
+        group_count = MAX_CREATES_PER_APPLY + 1
+        groups = [{"id": index + 1, "name": f"Group {index + 1}"} for index in range(group_count)]
+        keys_path = "/api/v1/keys?page=1&page_size=100"
+        class Station(FakeRelayHTTPClient):
+            def __init__(self):
+                super().__init__({"/api/v1/groups/available": {"data": groups}})
+                self.keys = []
+
+            def json(self, origin, path, *, headers):
+                if path == keys_path:
+                    self.requests.append((origin, path, dict(headers)))
+                    return {"data": {"items": [dict(item) for item in self.keys]}}
+                return super().json(origin, path, headers=headers)
+
+            def post(self, origin, path, *, headers, body=None):
+                if path != "/api/v1/keys":
+                    return super().post(origin, path, headers=headers)
+                self.post_requests.append((origin, path, dict(headers)))
+                key_id = f"created-{len(self.keys) + 1}"
+                group_id = (body or {}).get("group_id")
+                self.keys.append({
+                    "id": key_id, "name": (body or {}).get("name", key_id),
+                    "status": "active", "key": f"sk-{key_id}",
+                    "group_id": group_id, "group": {"name": str(group_id)},
+                })
+                return {"data": {"id": key_id}}
+
+        fake = Station()
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.yaml"
+            config.write_text("providers: {}\nmodel_list: []\n", encoding="utf-8")
+            relay = RelayAccountsDomain(directory, http_client=fake)
+            account_id = relay.dispatch("account.add", {
+                "type": "sub2api", "label": "Relay", "origin": "https://relay.example.test",
+            })["accounts"][0]["id"]
+            relay.accept_login_result(account_id, username="person", access_token="replace-token")
+            relay.refresh_resources(account_id)
+            relay.apply()
+            core = CoreStore(domains=[ProvidersModelsDomain(config), relay])
+            self.addCleanup(core.shutdown)
+            relay.set_auto_grouping(account_id, True)
+
+            class Maintenance:
+                def __init__(self):
+                    self.requests = []
+
+                def request_grouping(self, account_id, *, delay=0):
+                    self.requests.append((account_id, delay))
+
+                def kick(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+            maintenance = Maintenance()
+            core._relay_maintenance = maintenance
+            result = core.apply("relay_accounts", revision=core.revision)
+            self.assertEqual("partial", result["status"])
+            self.assertEqual(1, result["pending_operations"])
+            self.assertEqual(MAX_CREATES_PER_APPLY, len(fake.post_requests))
+            self.assertEqual([(account_id, RELAY_GROUP_BATCH_RETRY_SECONDS)], maintenance.requests)
 
     def test_group_poll_recovers_a_lost_create_response_after_core_restart(self) -> None:
         from young_router.core.scheduled_tasks import RELAY_GROUPS
@@ -5561,6 +5678,66 @@ class RelayAccountsDomainTests(unittest.TestCase):
 
             self.assertEqual([["model-a", "model-b"]], [resource["models"] for resource in forced])
             self.assertEqual(2, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+    def test_sub2api_keys_only_refresh_keeps_a_stored_catalog_past_its_window(self) -> None:
+        """A key-page-only refresh leaves an aged sub2api catalog in place."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            domain, fixture, account_id = self._sub2api_aged_catalog_domain(directory, ["model-a"])
+            first = domain.refresh_resources(account_id)["resources"][0]
+            self.assertEqual(["model-a"], first["models"])
+            domain.apply()
+            storage = Path(directory) / ".litellm-runtime" / "relay-accounts.json"
+            document = json.loads(storage.read_text(encoding="utf-8"))
+            for resource in document["accounts"][0]["resources"]:
+                resource["models_observed_at"] = "2020-01-01T00:00:00Z"
+            storage.write_text(json.dumps(document), encoding="utf-8")
+            reopened = RelayAccountsDomain(directory, http_client=fixture)
+            before_models = len([path for _, path, _ in fixture.requests if path == "/v1/models"])
+
+            kept = reopened.refresh_resources(account_id, keys_only=True)["resources"][0]
+
+            self.assertEqual(["model-a"], kept["models"])
+            self.assertEqual("2020-01-01T00:00:00Z", kept["models_observed_at"])
+            self.assertEqual(before_models, len([path for _, path, _ in fixture.requests if path == "/v1/models"]))
+
+    def test_selected_key_catalog_resolves_a_key_whose_value_is_not_cached(self) -> None:
+        """分组管理's selected-key read resolves a key like 获取模型 does.
+
+        A key list read only carries token metadata; the key's value may not
+        be cached yet.  Answering unavailable here while 获取模型 can still
+        resolve the key and list its models made the two panes disagree for
+        the same key.
+        """
+
+        with tempfile.TemporaryDirectory() as directory:
+            fake = FakeRelayHTTPClient(
+                {
+                    "/v1/models": {"data": [{"id": "model-a"}]},
+                    "/api/token/?p=1&size=100": {
+                        "data": {"items": [{"id": 1, "name": "default", "status": 1, "key": "masked", "group": "default"}]}
+                    },
+                    "/api/user/self": {"data": {"quota": 1_000_000}},
+                    "/api/status": {"data": {"quota_per_unit": 500_000}},
+                }
+            )
+            domain = RelayAccountsDomain(directory, http_client=fake)
+            account = domain.dispatch(
+                "account.add",
+                {"type": "newapi", "label": "New API", "origin": "https://relay.example.test"},
+            )["accounts"][0]
+            domain.accept_login_result(account["id"], username="person", access_token="replace-token")
+            domain.refresh_resources(account["id"], keys_only=True)
+            domain.apply()
+            self.assertFalse(any(path == "/api/token/1/key" for _, path, _ in fake.requests))
+
+            models = domain.selected_key_catalog(f"{account['id']}:newapi-1")
+
+            self.assertEqual(["model-a"], models)
+            self.assertTrue(any(path == "/api/token/1/key" for _, path, _ in fake.requests))
+            row = domain.snapshot()["accounts"][0]["resources"][0]
+            self.assertEqual(["model-a"], row["models"])
+            self.assertTrue(row["models_observed_at"])
 
     def test_a_catalog_without_its_groups_confirmation_is_read_again(self) -> None:
         """A catalog stamped under another group cannot stand for this group.

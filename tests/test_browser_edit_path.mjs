@@ -40,6 +40,7 @@ const cutDispatch = process.argv.includes("--cut-dispatch");
 const routeNavigationIndex = process.argv.indexOf("--route-navigation");
 const routeNavigation = routeNavigationIndex >= 0 ? process.argv[routeNavigationIndex + 1] : undefined;
 const groupSelection = process.argv.includes("--group-selection");
+const modelBatchDelete = process.argv.includes("--model-batch-delete");
 const traceSelectionIndex = process.argv.indexOf("--trace-selection");
 const protocolSelectionIndex = process.argv.indexOf("--protocol-selection");
 const protocolSelection = protocolSelectionIndex >= 0 ? process.argv[protocolSelectionIndex + 1] : undefined;
@@ -104,9 +105,9 @@ async function openTarget(port, url, shaping) {
   await cdp.send("Network.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1400, height: 950, deviceScaleFactor: 1, mobile: false });
-  if (resizeColumnsIndex >= 0 || modelSelection || sessionLimitRetry || confirmedLogout || automaticLoginRelease || rowChange || routeNavigation || groupSelection || traceSelectionIndex >= 0 || protocolSelection) {
+  if (resizeColumnsIndex >= 0 || modelSelection || sessionLimitRetry || confirmedLogout || automaticLoginRelease || rowChange || routeNavigation || groupSelection || modelBatchDelete || traceSelectionIndex >= 0 || protocolSelection) {
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: `Object.defineProperty(navigator, "languages", { get: () => [${modelSelection || rowChange || routeNavigation || groupSelection || traceSelectionIndex >= 0 || protocolSelection ? '"en"' : '"zh-CN"'}] });`,
+      source: `Object.defineProperty(navigator, "languages", { get: () => [${modelSelection || rowChange || routeNavigation || groupSelection || modelBatchDelete || traceSelectionIndex >= 0 || protocolSelection ? '"en"' : '"zh-CN"'}] });`,
     });
   }
   if (confirmedLogout) {
@@ -297,10 +298,10 @@ const ENABLE_STATE = `(() => {
 
 const STRIP = `(() => document.body.innerText.split("\\n").filter((line) => /就绪|正在保存|已保存|生效|失败|错误/.test(line)).slice(-1)[0] || "")()`;
 
-async function clickAt(cdp, x, y) {
-  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0 });
-  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
-  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1 });
+async function clickAt(cdp, x, y, modifiers = 0) {
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none", buttons: 0, modifiers });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1, modifiers });
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1, modifiers });
 }
 
 async function waitForValue(cdp, expression, attempts = 125) {
@@ -312,14 +313,14 @@ async function waitForValue(cdp, expression, attempts = 125) {
   throw new Error(`The page never showed ${expression}`);
 }
 
-async function clickControl(cdp, selector, index = 0) {
+async function clickControl(cdp, selector, index = 0, modifiers = 0) {
   const point = await waitForValue(cdp, `(() => {
     const node = document.querySelectorAll(${JSON.stringify(selector)})[${index}];
     if (!node || node.disabled || node.getAttribute("aria-disabled") === "true") return null;
     const rect = node.getBoundingClientRect();
     return rect.width && rect.height ? { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 } : null;
   })()`);
-  await clickAt(cdp, point.x, point.y);
+  await clickAt(cdp, point.x, point.y, modifiers);
 }
 
 async function checkModelSelection(cdp) {
@@ -377,6 +378,37 @@ async function checkModelSelection(cdp) {
     ? [...beforeArrival, "upstream-0-3"]
     : ["upstream-0-2", "added-model"]);
   return { selections };
+}
+
+async function checkModelBatchDelete(cdp) {
+  const selectedRow = (name) => `[aria-label^="${name},"][aria-selected="true"]`;
+  await clickControl(cdp, '[aria-label^="upstream-0-0,"]');
+  await waitForValue(cdp, `document.querySelector('${selectedRow("upstream-0-0")}') !== null`);
+  // Command-click adds to the selection; the last clicked row stays active.
+  await clickControl(cdp, '[aria-label^="upstream-0-2,"]', 0, 4);
+  await waitForValue(cdp, `document.querySelector('${selectedRow("upstream-0-2")}') !== null`);
+  await clickControl(cdp, '[aria-label^="upstream-0-3,"]', 0, 4);
+  await waitForValue(cdp, `document.querySelector('${selectedRow("upstream-0-3")}') !== null`);
+  const selected = await evaluate(cdp, `[...document.querySelectorAll('button[aria-selected="true"][aria-label^="upstream-0-"]')].map((row) => row.getAttribute('aria-label').split(',')[0]).sort()`);
+  assert.deepEqual(selected, ["upstream-0-0", "upstream-0-2", "upstream-0-3"]);
+  await clickControl(cdp, '#root [aria-label="Delete"]', 1);
+  const dialog = await waitForValue(cdp, `(() => {
+    const text = document.querySelector('#host-chrome')?.innerText ?? '';
+    return text.includes('Delete 3 models?') ? text : null;
+  })()`);
+  for (const name of ["public-0-0", "public-0-2", "public-0-3"]) {
+    assert.ok(dialog.includes(name), `confirmation did not name ${name}: ${dialog}`);
+  }
+  assert.ok(dialog.includes('Delete these 3 models:'), `confirmation did not state the batch: ${dialog}`);
+  await clickControl(cdp, '#host-chrome [aria-label="Delete"]');
+  for (const name of selected) {
+    await waitForValue(cdp, `document.querySelector('[aria-label^="${name},"]') === null`);
+  }
+  await waitForValue(cdp, 'document.querySelector(\'[aria-label^="upstream-0-1,"][aria-selected="true"]\') !== null');
+  await waitForValue(cdp, 'document.body.innerText.includes("Saved")');
+  const remaining = await evaluate(cdp, `[...document.querySelectorAll('button[aria-label^="upstream-0-"]')].map((row) => row.getAttribute('aria-label').split(',')[0]).sort()`);
+  assert.deepEqual(remaining, ["upstream-0-1"]);
+  return { dialog, selected, remaining };
 }
 
 const rowChanges = {
@@ -925,6 +957,13 @@ async function main() {
         result.reasons.push(`the status strip never stated the save (last: ${edit.strip}, calls: ${edit.methods.join(", ")})`);
       }
       result.ok = result.reasons.length === 0;
+      return;
+    }
+
+    if (modelBatchDelete) {
+      cdp = await openTarget(port, new URL("#/providers-models", pageUrl).href);
+      result.measured = await checkModelBatchDelete(cdp);
+      result.ok = true;
       return;
     }
 

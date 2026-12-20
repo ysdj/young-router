@@ -10,7 +10,7 @@ from unittest import mock
 import pytest
 
 from young_router.core.domains import relay_accounts as relay
-from young_router.core.relay_maintenance import RelayMaintenance
+from young_router.core.relay_maintenance import RELAY_GROUP_BATCH_RETRY_SECONDS, RelayMaintenance
 from young_router.core.scheduled_tasks import RELAY_GROUPS, ScheduledTasks, TaskResult
 
 
@@ -118,6 +118,6 @@ def test_group_queue_continues_one_key_later_without_a_user_refresh(retry_after)
     before = time.monotonic()
     maintenance._run_due(RELAY_GROUPS, ["fixture"])
     assert calls == [(RELAY_GROUPS, "fixture")]
-    assert maintenance._group_requests["fixture"] >= before + max(60, retry_after)
+    assert maintenance._group_requests["fixture"] >= before + max(RELAY_GROUP_BATCH_RETRY_SECONDS, retry_after)
     maintenance.request_grouping("fixture", delay=2)
-    assert maintenance._group_requests["fixture"] >= before + max(60, retry_after)
+    assert maintenance._group_requests["fixture"] >= before + max(RELAY_GROUP_BATCH_RETRY_SECONDS, retry_after)

@@ -186,6 +186,43 @@ class ModeFamilyTests(unittest.TestCase):
         rows = {"sora-2": {"mode": "video_generation"}}
         self.assertEqual("video_generation", self._mode(rows, "sora-3"))
 
+    def test_a_provider_prefixed_video_model_is_still_recognized(self) -> None:
+        # Public aliases may prepend an arbitrary route label to the upstream
+        # family name, for example C4-seedance2.6flash-C.
+        self.assertTrue(
+            model_contexts._name_states_video_generation("C4-seedance2.6flash-C")
+        )
+        self.assertTrue(
+            model_contexts._name_states_video_generation("seedance-2.6-flash(720p)")
+        )
+        for name in ("kk-muse-10s", "kk-muse-30s", "kk-muse-60s"):
+            with self.subTest(name=name):
+                self.assertTrue(model_contexts._name_states_video_generation(name))
+        for name in (
+            "MF-MuseVideo2",
+            "ME-MiniMax-H3-2K",
+            "RB-MiniMax-H3-768P-15S",
+            "minimax-h3(768p)",
+        ):
+            with self.subTest(name=name):
+                self.assertTrue(model_contexts._name_states_video_generation(name))
+        self.assertFalse(
+            model_contexts._name_states_video_generation("MF-MuseImage2")
+        )
+
+    def test_camel_case_model_names_keep_their_declared_media_family(self) -> None:
+        registry = model_contexts.ModelContextRegistry()
+        self.assertTrue(registry.states_image_generation(["MF-MuseImage2"]))
+        self.assertFalse(registry.states_video_generation(["MF-MuseImage2"]))
+        self.assertTrue(registry.states_video_generation(["MF-MuseVideo2"]))
+        self.assertTrue(
+            registry.states_audio_generation(["MF-SeedAudio-1.5-Video"])
+        )
+        with mock.patch.object(
+            model_contexts, "_cost_map", return_value={"vendor-audio": {"mode": "audio_generation"}}
+        ):
+            self.assertTrue(registry.states_audio_generation(["vendor-audio"]))
+
     def test_a_tail_that_starts_at_a_version_names_no_family(self) -> None:
         """``.../v2/pro`` is a statement about that edition, not about ``v5-pro``."""
 

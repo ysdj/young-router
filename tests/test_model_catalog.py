@@ -2803,6 +2803,8 @@ class SharedContextCacheTests(unittest.TestCase):
         registry = mock.Mock()
         registry.route_model_ids.side_effect = lambda name: [name]
         registry.states_image_generation.return_value = False
+        registry.states_audio_generation.return_value = False
+        registry.states_video_generation.return_value = False
         registry.states_video_generation.side_effect = (
             lambda model_ids: any("sora" in str(model_id) for model_id in model_ids)
         )
@@ -2829,6 +2831,8 @@ class SharedContextCacheTests(unittest.TestCase):
         registry = mock.Mock()
         registry.route_model_ids.return_value = ["openai/sora-2", "openai/plain-chat"]
         registry.states_image_generation.return_value = False
+        registry.states_audio_generation.return_value = False
+        registry.states_video_generation.return_value = False
         registry.states_video_generation.side_effect = lambda model_ids: any(
             "sora-2" in str(model_id) for model_id in model_ids
         )

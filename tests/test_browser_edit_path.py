@@ -351,6 +351,35 @@ class BrowserEditCostTests(_CorePageFixture):
         saved = self._check_row_change("delete-model", yaml.safe_dump(doc, sort_keys=False))
         self.assertNotIn("public-0-2", [row["model_name"] for row in saved["model_list"]])
 
+    def test_model_list_batch_delete_removes_every_selected_row(self) -> None:
+        self._start_core(_provider_document())
+        endpoint = self.server.endpoint
+        completed = run_browser_driver(
+            DRIVER,
+            f"http://{endpoint.address}:{endpoint.port}/ui/",
+            "--json",
+            "--model-batch-delete",
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + "\n" + completed.stderr)
+        payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertIn("Delete 3 models?", payload["measured"]["dialog"])
+        saved = yaml.safe_load(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            [
+                "public-0-1",
+                "public-1-0",
+                "public-1-1",
+                "public-1-2",
+                "public-1-3",
+                "public-2-0",
+                "public-2-1",
+                "public-2-2",
+                "public-2-3",
+            ],
+            [row["model_name"] for row in saved["model_list"]],
+        )
+
     def test_row_change_delete_relay_account(self) -> None:
         origin = "http://127.0.0.1:9"
         self._start_core(_provider_document(relay_origin=origin))

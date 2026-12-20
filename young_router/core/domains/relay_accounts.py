@@ -91,19 +91,11 @@ MAX_PENDING_CLEANUPS = MAX_ACCOUNTS
 # one per account, with the same ceiling as the rows themselves.
 MAX_REMOVED_ROWS = MAX_ACCOUNTS + MAX_STATIONS
 MAX_PENDING_OPERATIONS = 512
-# How many remote API-key creates one Apply pass may send.
-#
-# A station mints keys under a budget of its own, and the budget is per account
-# and per hour: the upstream limit is 60, and a sub2api fork adds a create ban
-# once its own count is spent.  One pass used to send every staged create, so a
-# first automatic layout of twenty-four groups fired twenty-four POSTs in a
-# couple of seconds -- measured on ai.api-server.cc (2026-12-10) as ten keys in
-# fourteen seconds, then 429 ``API_KEY_CREATE_RATE_LIMITED``, then
-# ``API_KEY_CREATE_BANNED``.  This ceiling is a fraction of the hourly budget so
-# that a large first layout arrives over several passes instead of spending the
-# account's whole allowance at once; the creates a pass leaves behind stay
-# staged and the next Apply continues them.
-MAX_CREATES_PER_APPLY = 1
+# API-key creates stay serial per station. One station returned 429 after ten
+# creates in fourteen seconds, so each Apply sends at most eight and leaves a
+# margin below that observed threshold. The HTTP client adds a gap between all
+# requests to the origin.
+MAX_CREATES_PER_APPLY = 8
 #: How many times one journaled create may be reconciled before it is written
 #: off.  A lost response leaves a create that may or may not exist on the
 #: station: read the key list, and if the key is not there after this many
@@ -4302,18 +4294,8 @@ class RelayAccountsDomain:
         completed = 0
         creates = [operation for operation in candidates if operation.get("kind") == "api_key_create"]
         others = [operation for operation in candidates if operation.get("kind") != "api_key_create"]
-        # How many creates one pass may send.
-        #
-        # A station mints keys under a budget of its own: the upstream rate
-        # limit is 60 per hour, and a fork adds a ban once its own create count
-        # is spent.  One pass used to send every staged create, so a first
-        # automatic layout of twenty-four groups fired twenty-four POSTs inside
-        # a couple of seconds -- measured on ai.api-server.cc (2026-12-10) as
-        # ten keys in fourteen seconds, then 429, then
-        # ``API_KEY_CREATE_BANNED``.  The pass is bounded well under the hourly
-        # budget instead, and the remaining creates stay staged for the next
-        # Apply, so a large layout arrives over several passes rather than
-        # spending a station's whole allowance at once.
+        # Keep each mutation sequential and stop below the station's observed
+        # burst-refusal point. A later pass resumes the remaining journal rows.
         create_budget = MAX_CREATES_PER_APPLY
         refused: RelayOperationRefusedError | None = None
         for operation in [*creates, *others]:
@@ -4433,19 +4415,34 @@ class RelayAccountsDomain:
                 self._sending_operation = None
             completed += 1
         if phase == "non_destructive" and refused is None and not any(item["code"] == "relay_rate_limited" for item in issues):
+            created_by_account: dict[str, list[dict[str, Any]]] = {}
             for operation in creates:
                 if not self._operation_is_current(operation, state="remote_applied"):
                     continue
-                account_result = self._operation_account(operation)
                 account_id = str(operation.get("account_id", ""))
-                if account_result is None:
-                    issues.append(self._apply_issue("account_unavailable", account_id=account_id))
-                    self._update_pending_operation(operation, state="failed", error="Relay account is unavailable")
+                created_by_account.setdefault(account_id, []).append(operation)
+
+            # Reconcile serial creates from one authoritative key-list read per
+            # account instead of making the same read after every create. Each
+            # POST remains journaled before the next one, so a restart can
+            # resolve a lost response without replaying it.
+            for account_id, account_operations in created_by_account.items():
+                if self._operation_account(account_operations[0]) is None:
+                    for operation in account_operations:
+                        issues.append(self._apply_issue("account_unavailable", account_id=account_id))
+                        self._update_pending_operation(operation, state="failed", error="Relay account is unavailable")
                     self._persist_journal()
                     continue
-                _, account = account_result
                 try:
                     self._refresh_resources_for_apply(account_id)
+                except Exception:
+                    for operation in account_operations:
+                        if not self._operation_is_current(operation, state="remote_applied"):
+                            continue
+                        issues.append(self._apply_issue("remote_operation_failed", account_id=account_id, resource_id=str(operation.get("resource_id", ""))))
+                        self._mark_operation_uncertain(operation)
+                    continue
+                for operation in account_operations:
                     if not self._operation_is_current(operation, state="remote_applied"):
                         continue
                     account_result = self._operation_account(operation)
@@ -4457,19 +4454,18 @@ class RelayAccountsDomain:
                         )
                         issues.append(self._apply_issue("created_resource_unresolved", account_id=account_id, resource_id=str(operation.get("resource_id", ""))))
                         continue
-                    account = account_result[1]
                     self._sending_operation = operation
                     try:
-                        if self._apply_create_metadata(account, operation):
+                        if self._apply_create_metadata(account_result[1], operation):
                             self._mark_account_written(account_id)
+                        self._update_pending_operation(operation, state="remote_applied", error="")
+                        self._persist_journal()
+                    except Exception:
+                        issues.append(self._apply_issue("remote_operation_failed", account_id=account_id, resource_id=str(operation.get("resource_id", ""))))
+                        if self._operation_is_current(operation):
+                            self._mark_operation_uncertain(operation)
                     finally:
                         self._sending_operation = None
-                    self._update_pending_operation(operation, state="remote_applied", error="")
-                    self._persist_journal()
-                except Exception:
-                    issues.append(self._apply_issue("remote_operation_failed", account_id=account_id, resource_id=str(operation.get("resource_id", ""))))
-                    if self._operation_is_current(operation):
-                        self._mark_operation_uncertain(operation)
         return {
             "status": "partial" if issues else "applied",
             "completed_operations": completed,
@@ -6539,6 +6535,13 @@ class RelayAccountsDomain:
                 or not _catalog_confirmed_recently(previous.get((resource_id, _group_id(item.get("group"))), ([], ""))[1])
             )
         ]
+        # A read that did not ask about a key's catalog learned nothing about
+        # it: keys_only refreshes (reconciliation, background grouping, login
+        # key caching) and a scoped refresh must keep the stored answer even
+        # after its reuse window, or 分组管理's 模型列表 empties while 获取模型
+        # still lists the same key's live roster.  Only a read that actually
+        # asked this key may drop an aged answer that went unanswered.
+        target_ids = {item.get("id") for item in targets}
         values = self._newapi_key_values(account, [item["id"] for item in targets], headers) if targets else {}
         catalogs = self._gateway_catalogs(account, values)
 
@@ -6548,7 +6551,7 @@ class RelayAccountsDomain:
             group_id = _group_id(item.get("group"))
             enabled = _newapi_token_enabled(item.get("status"))
             models, observed = previous.get((resource_id, group_id), ([], ""))
-            if not enabled or not _catalog_confirmed_recently(observed):
+            if not enabled or (token_id in target_ids and not _catalog_confirmed_recently(observed)):
                 models, observed = [], ""
             catalog_fresh = token_id in catalogs
             if catalog_fresh:
@@ -6630,12 +6633,15 @@ class RelayAccountsDomain:
                 ))
             ]
         gateway_models = self._gateway_catalogs(account, {entry[0]: entry[1] for entry in gateway_items})
+        # See _newapi_resources: a key this read did not ask about keeps the
+        # catalog it already carries, even after KEY_CATALOG_REUSE_SECONDS.
+        read_indexes = {entry[0] for entry in gateway_items}
 
         resources: list[dict[str, Any]] = []
         for index, key, enabled, resource_id, name, group_id, group_name in key_items:
             gateway_list = gateway_models.get(index)
             resource_models, observed = stored_catalogs.get((resource_id, group_id), ([], ""))
-            if not enabled or not _catalog_confirmed_recently(observed):
+            if not enabled or (index in read_indexes and not _catalog_confirmed_recently(observed)):
                 resource_models, observed = [], ""
             catalog_fresh = gateway_list is not None
             if catalog_fresh:
@@ -7862,41 +7868,6 @@ class RelayAccountsDomain:
             _allow_auto_grouping=_allow_auto_grouping,
         )
 
-    @staticmethod
-    def _orphan_for_group(
-        orphans: Sequence[Mapping[str, Any]], group_name: str
-    ) -> Mapping[str, Any] | None:
-        """Pick the orphan a group's own key was renamed into, if any.
-
-        The station renames a group in place, so the key that used to serve it
-        still carries the name it had under the old group.  The evidence for
-        that is the *name*: the group was renamed, so its key reads as the name
-        the group had, and the group's new name begins with it (``Claude Max``
-        for ``Claude Max（禁蒸馏）``).
-
-        A group the station renamed in place therefore adopts its own key.  A
-        group the station has genuinely added adopts nothing — its own key is
-        minted — and the orphans left over are retired, which is what keeps a
-        key whose group is gone from being parked on an unrelated group.  An
-        unconditional fallback to the first orphan read as "any orphan fills any
-        gap", so a dead key was adopted by whichever group came first in the
-        station's list: the layout looked aligned while a route behind it served
-        a group no user chose, and nothing was ever retired.
-        """
-
-        if not orphans:
-            return None
-        target = group_name.strip().casefold()
-        if not target:
-            return None
-        for orphan in orphans:
-            name = str(orphan.get("name", "")).strip().casefold()
-            # ``Claude Max`` -> ``Claude Max（禁蒸馏）``: the key carries the name
-            # the group was renamed away from.
-            if name and target.startswith(name):
-                return orphan
-        return None
-
     def align_auto_grouping(self, account_id: str) -> dict[str, Any]:
         """Stage one enabled, group-named key for every current relay group.
 
@@ -7966,6 +7937,28 @@ class RelayAccountsDomain:
             for operation in self._pending_operations
         )
         valid_group_ids = {str(group.get("id", "")) for group in groups}
+        account_operations = [
+            operation for operation in self._pending_operations
+            if operation.get("account_id") == account.get("id")
+            and operation.get("state") != "completed"
+        ]
+        pending_by_resource: dict[str, list[dict[str, Any]]] = {}
+        for operation in account_operations:
+            for resource_id in {
+                str(operation.get("resource_id", "")),
+                str(operation.get("remote_resource_id", "")),
+            } - {""}:
+                pending_by_resource.setdefault(resource_id, []).append(operation)
+        pending_delete_ids = {
+            resource_id
+            for resource_id, operations in pending_by_resource.items()
+            if any(operation.get("kind") == "api_key_delete" for operation in operations)
+        }
+        resources_by_group: dict[str, list[Mapping[str, Any]]] = {}
+        for resource in resources:
+            group_id = str(resource.get("group_id", ""))
+            if group_id:
+                resources_by_group.setdefault(group_id, []).append(resource)
         # A group whose only key is staged for retirement is not an empty
         # group.  The refresh hides that key from the pane, so alignment no
         # longer sees a resource naming the group — and used to mint a
@@ -7976,10 +7969,8 @@ class RelayAccountsDomain:
         # Apply instead of inventing work beside it.
         retiring_group_ids = {
             str(operation.get("changes", {}).get("group_id", ""))
-            for operation in self._pending_operations
+            for operation in account_operations
             if operation.get("kind") == "api_key_delete"
-            and operation.get("account_id") == account.get("id")
-            and operation.get("state") != "completed"
         } - {""}
         # A group whose key this layout already staged a create for is not an
         # empty group either.  That create is not a remote row yet, so no
@@ -7994,10 +7985,8 @@ class RelayAccountsDomain:
         # wait.
         staged_create_group_ids = {
             str(operation.get("changes", {}).get("group_id", ""))
-            for operation in self._pending_operations
+            for operation in account_operations
             if operation.get("kind") == "api_key_create"
-            and operation.get("account_id") == account.get("id")
-            and operation.get("state") != "completed"
         } - {""}
         # Every remote deletion this pass stages, with the policy that governs
         # it.  A retirement is not one call site: a group's duplicates are
@@ -8040,20 +8029,40 @@ class RelayAccountsDomain:
             resource for resource in resources
             if str(resource.get("id", ""))
             and str(resource.get("group_id", "")) not in valid_group_ids
-            and not any(
-                operation.get("kind") == "api_key_delete"
-                for operation in self._pending_for_resource(
-                    account["id"], str(resource.get("id", ""))
-                )
-            )
+            and str(resource.get("id", "")) not in pending_delete_ids
         ]
+        orphan_order = {str(orphan.get("id", "")): position for position, orphan in enumerate(orphans)}
+        orphans_by_name: dict[str, list[Mapping[str, Any]]] = {}
+        for orphan in orphans:
+            name = str(orphan.get("name", "")).strip().casefold()
+            if name:
+                orphans_by_name.setdefault(name, []).append(orphan)
+        adopted_orphan_ids: set[str] = set()
+
+        def matching_orphan(group_name: str) -> Mapping[str, Any] | None:
+            target = group_name.strip().casefold()
+            if not target:
+                return None
+            selected: Mapping[str, Any] | None = None
+            selected_order = len(orphans)
+            for end in range(1, len(target) + 1):
+                candidates = orphans_by_name.get(target[:end], ())
+                orphan = next(
+                    (item for item in candidates if str(item.get("id", "")) not in adopted_orphan_ids),
+                    None,
+                )
+                if orphan is None:
+                    continue
+                order = orphan_order[str(orphan.get("id", ""))]
+                if order < selected_order:
+                    selected = orphan
+                    selected_order = order
+            return selected
+
         for group in groups:
             group_id = str(group.get("id", ""))
             group_name = _resource_name(group.get("name"), group_id)
-            matching = [
-                resource for resource in resources
-                if str(resource.get("group_id", "")) == group_id
-            ]
+            matching = resources_by_group.get(group_id, [])
             if not matching:
                 if group_id in retiring_group_ids or group_id in staged_create_group_ids:
                     # The group's key is on its way out, or one this pass already
@@ -8063,7 +8072,7 @@ class RelayAccountsDomain:
                 # Re-home an orphan before minting a key: the orphan already
                 # holds the credential this group's routes were answered with,
                 # and its resource id is what a provider slot binds.
-                adopted = self._orphan_for_group(orphans, group_name)
+                adopted = matching_orphan(group_name)
                 if adopted is None:
                     self.create_api_key(
                         account_id,
@@ -8073,7 +8082,7 @@ class RelayAccountsDomain:
                         _allow_auto_grouping=True,
                     )
                     continue
-                orphans.remove(adopted)
+                adopted_orphan_ids.add(str(adopted.get("id", "")))
                 matching = [adopted]
                 resource_id = str(adopted.get("id", ""))
                 self.set_api_key_group(
@@ -8097,12 +8106,9 @@ class RelayAccountsDomain:
                     )
                 continue
             pending_deletes = {
-                str(operation.get("resource_id", ""))
+                str(resource.get("id", ""))
                 for resource in matching
-                for operation in self._pending_for_resource(
-                    account["id"], str(resource.get("id", ""))
-                )
-                if operation.get("kind") == "api_key_delete"
+                if str(resource.get("id", "")) in pending_delete_ids
             }
             available = [
                 resource for resource in matching
@@ -8140,7 +8146,9 @@ class RelayAccountsDomain:
         # governs it, and the coordinator applies that policy to the linked
         # provider slot and its routes before the station call.
         for orphan in orphans:
-            retire(str(orphan.get("id", "")))
+            resource_id = str(orphan.get("id", ""))
+            if resource_id not in adopted_orphan_ids:
+                retire(resource_id)
         # A pass that retires nothing reports nothing: the dispatcher hands these
         # rows straight to the provider dependency policy, so an empty list is
         # only a slower way of saying the same thing.
@@ -8674,7 +8682,18 @@ class RelayAccountsDomain:
             return resource["models"]
         key = self._stored_resource_key(account, resource)
         if not key:
-            return None
+            # The key's own value has not been cached yet (a freshly created
+            # key, or a Core that loaded the account list without its
+            # secrets).  Resolve it the way 获取模型 does instead of answering
+            # unavailable while the chooser can still list this key's models.
+            try:
+                key = self._read_key(account, resource)
+            except RelayAccountsError:
+                return None
+            account = self._accounts[self._index(account_id)]
+            resource = self._selected_resource(account, resource_id)
+            if not key:
+                return None
         source = {"station_id": account["station_id"], "account_id": account_id, "resource_id": resource_id,
                   "group_id": self._station_key_group(account, resource)}
         with self._io_gate():

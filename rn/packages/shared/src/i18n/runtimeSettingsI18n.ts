@@ -94,6 +94,7 @@ const zh: Record<string, RuntimeCopy> = {
   YOUNG_ROUTER_IMAGE_TOOL_UNSUPPORTED_TTL_SECONDS: { label: "图像工具不支持记忆", help: "某部署明确拒绝 image_generation 工具后，在此时长内跳过它。参数错误、超时、策略拒绝和其他上游错误不会写入该记忆；设为 0 可关闭跨请求记忆。" },
   YOUNG_ROUTER_IMAGE_GENERATION_GUIDANCE_ENABLED: { label: "生图工具", help: "有可用图片模型且客户端未提供同名工具时，向支持工具的对话提供 image_generation。" },
   YOUNG_ROUTER_VIDEO_GENERATION_GUIDANCE_ENABLED: { label: "生视频工具", help: "有可用视频模型且客户端未提供同名工具时，向支持工具的对话提供 video_generation。" },
+  YOUNG_ROUTER_AUDIO_GENERATION_GUIDANCE_ENABLED: { label: "生音频工具", help: "有可用音频模型且客户端未提供同名工具时，向支持工具的对话提供 audio_generation。" },
   YOUNG_ROUTER_AGENT_MODEL_LIST_HIDE_GENERATION: { label: "Agent 模型列表隐藏生图生视频", help: "Codex、Claude 等 agent 客户端读取模型列表（/v1/models、/models、/codex/models 或 Antigravity 目录）时，不列出只生成图像或视频的路由。默认开启。生图和生视频工具仍可使用相应路由；这些路由仍可通过 API 调用，并对普通浏览器类客户端可见。" },
   YOUNG_ROUTER_AUDIO_INPUT_UNSUPPORTED_MINUTES: { label: "音频输入拒绝记忆", help: "某部署明确表示不支持音频输入后，含音频的请求在这段时间内会跳过它。修改即时生效。设为 0 可关闭跨请求记忆。" },
   YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_ENABLED: { label: "Codex 图片上下文", help: "历史图片换成保留编号、轮次和尺寸的占位符，本轮用户上传的图保留。编号和手动选图沿用 Context Attachment Manager。" },

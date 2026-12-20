@@ -6,12 +6,14 @@ from contextvars import ContextVar
 from uuid import uuid4
 
 from . import image_generation as images
+from . import audio_generation as audios
 from . import request_context, responses_request
 from . import video_generation as videos
 from .base import _CODEX_COMPACTION_CAPABILITY_PROBE_METADATA_KEY
 
 IMAGE = "image_generation"
 VIDEO = "video_generation"
+AUDIO = "audio_generation"
 owned = ContextVar("generation_tools", default=None)
 wire_context = ContextVar("generation_tool_wire", default="responses")
 
@@ -44,8 +46,11 @@ def guide(name, models):
         "Kling Omni may use image_list and video_list; check whether the gateway supports them. "
         "Poll GET /v1/videos/{id} until completed or failed. On success download "
         "GET /v1/videos/{id}/content and inspect frames against the requested scene and references."
+        if name == VIDEO
+        else "POST /v1/audio/generations with model, prompt, and (when requested) separate videos and audios reference lists, matching the prompt's @videoN and @audioN labels. Use the media formats accepted by the active provider. Save and inspect the generated audio result."
     )
-    return f"{'Image' if name == IMAGE else 'Video'} model IDs: {', '.join(models)}. {instructions}"
+    kind = {IMAGE: "Image", VIDEO: "Video", AUDIO: "Audio"}[name]
+    return f"{kind} model IDs: {', '.join(models)}. {instructions}"
 
 
 def _media_instructions(request):
@@ -142,6 +147,7 @@ async def expose(data, call_type, auth):
     for name, enabled, available in (
         (IMAGE, images._image_generation_tool_enabled, images._image_generation_models),
         (VIDEO, videos._video_generation_tool_enabled, videos._video_generation_models),
+        (AUDIO, audios._audio_generation_tool_enabled, audios._audio_generation_models),
     ):
         if not enabled() or any(declared(t, name) for t in existing):
             continue
@@ -151,7 +157,7 @@ async def expose(data, call_type, auth):
         routes[name] = models
         if codex_client:
             continue
-        kind = "image" if name == IMAGE else "video"
+        kind = {IMAGE: "image", VIDEO: "video", AUDIO: "audio"}[name]
         function = {
             "name": name,
             "description": f"For {kind} generation, call once for API instructions. {_NEXT_STEP}",

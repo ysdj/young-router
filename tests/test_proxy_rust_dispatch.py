@@ -1664,6 +1664,252 @@ class RustDispatchTests(unittest.TestCase):
             asyncio.run(main())
             ''')
 
+    def test_a_silent_images_bridge_times_out_and_reaches_a_sibling_route(self) -> None:
+        """A conversation wire that never answers cannot hold the Images turn.
+
+        The route refused ``/v1/images/generations`` (404, the platform has no
+        Images API) and then stayed silent on ``/v1/chat/completions``.  The
+        bridge inherited the Images call's 6000 s timeout, so the deployment
+        was still waiting when a worker roll cancelled it -- the sibling route
+        was never asked (live 2026-12-21 01:59 and 02:04).  The bridge now
+        spends the request's first-event budget, fails as a timeout, and the
+        walk asks the healthy sibling before the group's TimeoutErrorRetries
+        replays the same silent route.
+        """
+
+        self.run_router_probe('''
+            import asyncio
+            import base64
+            import json
+            import os
+            import threading
+            import time
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            from unittest.mock import patch
+
+            os.environ["LITELLM_RECENT_REQUESTS_LOG"] = os.path.join(
+                os.environ["LITELLM_RUNTIME_ROOT"], "recent-requests.jsonl"
+            )
+            os.environ["YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS"] = "1"
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import patches, trace
+
+            litellm.callbacks = [image_generation_routing_hook]
+            patches.install_all()
+
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            b64 = base64.b64encode(png).decode()
+            calls = []
+            stop = threading.Event()
+
+            def make_relay(name, silent_chat):
+                class Relay(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        self.rfile.read(int(self.headers.get("content-length") or 0))
+                        calls.append((name, self.path))
+                        try:
+                            if self.path.endswith("/images/generations"):
+                                if silent_chat:
+                                    self._answer(404, {"error": {
+                                        "message": "Images API is not supported for this platform",
+                                        "type": "not_found_error",
+                                    }})
+                                else:
+                                    self._answer(200, {"created": 1, "data": [{"b64_json": b64}]})
+                            elif self.path.endswith("/chat/completions"):
+                                if silent_chat:
+                                    stop.wait(15)
+                                self._answer(200, {"id": "chat", "object": "chat.completion",
+                                    "created": 1, "model": "banana", "choices": [{
+                                        "index": 0, "finish_reason": "stop",
+                                        "message": {"role": "assistant", "content": "no image"},
+                                    }]})
+                            else:
+                                self._answer(200, {"created": 1, "data": [{"b64_json": b64}]})
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+
+                    def _answer(self, status, payload):
+                        body = json.dumps(payload).encode()
+                        self.send_response(status)
+                        self.send_header("content-type", "application/json")
+                        self.send_header("content-length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def log_message(self, *args):
+                        pass
+
+                relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+                threading.Thread(target=relay.serve_forever, daemon=True).start()
+                return relay, f"http://127.0.0.1:{relay.server_address[1]}/v1"
+
+            async def main():
+                silent, silent_base = make_relay("silent", True)
+                healthy, healthy_base = make_relay("healthy", False)
+                router = Router(model_list=[
+                    {
+                        "model_name": "probe-image",
+                        "litellm_params": {
+                            "model": "openai/gemini-nano-banana-3",
+                            "api_base": base,
+                            "api_key": f"sk-fake-{name}",
+                            "order": 0,
+                        },
+                        "model_info": {
+                            "id": f"route-{name}",
+                            "order": 1,
+                            "upstream_url_surface": "openai/chat",
+                            "upstream_protocol_mode": "fallback",
+                        },
+                    }
+                    for name, base in (("silent", silent_base), ("healthy", healthy_base))
+                ], num_retries=2, retry_after=0, enable_weighted_failover=True,
+                    disable_cooldowns=True, retry_policy={
+                        "TimeoutErrorRetries": 2,
+                        "BadRequestErrorRetries": 0,
+                        "InternalServerErrorRetries": 2,
+                        "RateLimitErrorRetries": 8,
+                        "AuthenticationErrorRetries": 0,
+                    })
+                proxy_server.llm_router = router
+                events = []
+                try:
+                    for _ in range(20):
+                        calls.clear()
+                        events.clear()
+                        started = time.monotonic()
+                        with patch.object(trace, "_route_trace", lambda event, **kw: events.append((event, kw))):
+                            answer = await asyncio.wait_for(
+                                router.aimage_generation(model="probe-image", prompt="a cat"),
+                                10,
+                            )
+                        picked_silent = calls[0][0] == "silent"
+                        if picked_silent:
+                            break
+                    else:
+                        raise AssertionError("the weighted shuffle never picked the silent route first")
+                finally:
+                    stop.set()
+                    silent.shutdown()
+                    healthy.shutdown()
+
+                assert answer.data[0].b64_json.strip() == b64, answer
+                assert calls == [
+                    ("silent", "/v1/images/generations"),
+                    ("silent", "/v1/chat/completions"),
+                    ("healthy", "/v1/images/generations"),
+                ], calls
+                assert time.monotonic() - started < 8, "the bridge waited longer than its budget"
+                failures = [kw for event, kw in events if event == "images_wire_bridge_failed"]
+                assert failures and failures[-1]["exception"]["class"] == "Timeout", failures
+                assert failures[-1]["exception"]["status_code"] == 504, failures
+
+            asyncio.run(main())
+            ''')
+
+    def test_images_generation_sends_the_owned_user_agent_as_a_header_only(self) -> None:
+        """The browser User-Agent must not land inside the Images JSON body.
+
+        Young Router gives every outgoing request a browser User-Agent through
+        ``extra_headers``.  LiteLLM's Images pipeline also copied unknown kwargs
+        into ``extra_body``, so the relay received the mapping twice: once as
+        the HTTP header and again as a JSON field named ``extra_headers``.  A
+        strict validator rejected that field with 400 (live 2026-12-21 02:21
+        on 888api's Images API: ``请求含该型号未支持的字段``) while the same
+        request without it returned the picture.
+        """
+
+        self.run_router_probe('''
+            import asyncio
+            import base64
+            import json
+            import os
+            import threading
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+            from unittest.mock import patch
+
+            os.environ["LITELLM_RECENT_REQUESTS_LOG"] = os.path.join(
+                os.environ["LITELLM_RUNTIME_ROOT"], "recent-requests.jsonl"
+            )
+
+            import litellm
+            from litellm import Router
+            from litellm.proxy import proxy_server
+            from young_router.callbacks import image_generation_routing_hook
+            from young_router.proxy import patches, trace
+
+            litellm.callbacks = [image_generation_routing_hook]
+            patches.install_all()
+
+            png = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            )
+            b64 = base64.b64encode(png).decode()
+            seen = []
+
+            class Relay(BaseHTTPRequestHandler):
+                def do_POST(self):
+                    raw = self.rfile.read(int(self.headers.get("content-length") or 0))
+                    seen.append((self.path, self.headers.get("user-agent"), raw))
+                    body = json.dumps({"created": 1, "data": [{"b64_json": b64}]}).encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            relay = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+            threading.Thread(target=relay.serve_forever, daemon=True).start()
+            api_base = f"http://127.0.0.1:{relay.server_address[1]}/v1"
+
+            async def main():
+                router = Router(model_list=[{
+                    "model_name": "probe-image",
+                    "litellm_params": {
+                        "model": "openai/MF-NanoBanana-3",
+                        "api_base": api_base,
+                        "api_key": "sk-fake",
+                        "order": 0,
+                    },
+                    "model_info": {
+                        "id": "route-888api",
+                        "order": 1,
+                        "upstream_url_surface": "openai/chat",
+                    },
+                }], num_retries=0, disable_cooldowns=True)
+                proxy_server.llm_router = router
+                try:
+                    with patch.object(trace, "_route_trace"):
+                        answer = await router.aimage_generation(
+                            model="probe-image", prompt="a tiny red dot"
+                        )
+                finally:
+                    relay.shutdown()
+
+                assert answer.data[0].b64_json.strip() == b64, answer
+                assert len(seen) == 1, seen
+                path, user_agent, raw = seen[0]
+                assert path == "/v1/images/generations", seen
+                assert isinstance(user_agent, str) and user_agent.startswith("Mozilla/"), user_agent
+                sent = json.loads(raw)
+                assert sent == {"model": "MF-NanoBanana-3", "prompt": "a tiny red dot"}, sent
+                assert "extra_headers" not in sent and "headers" not in sent, sent
+
+            asyncio.run(main())
+            ''')
+
     def test_an_images_content_refusal_advances_to_a_sibling_route(self) -> None:
         """One relay's content-policy 400 is that route's verdict, not the turn's.
 

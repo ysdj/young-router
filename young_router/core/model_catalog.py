@@ -339,9 +339,9 @@ def _native_profile_for_name(
 
 #: The LiteLLM listing ``mode`` markers that name a generator rather than a
 #: conversation.  ``image`` covers ``image_generation``/``image_edit`` and
-#: ``video`` covers ``video_generation``; a chat, responses, embedding or
-#: audio mode carries neither.
-_GENERATION_LISTING_MODE_MARKERS: Final = ("image", "video")
+#: ``video`` and ``audio`` cover their generation modes; a chat, responses,
+#: embedding or audio-input mode carries none.
+_GENERATION_LISTING_MODE_MARKERS: Final = ("image", "video", "audio_generation")
 _CONVERSATIONAL_LISTING_MODES: Final = frozenset({"chat", "completion", "responses"})
 
 
@@ -377,6 +377,14 @@ def listing_mode_serves_video_generation(mode: object) -> bool:
         return False
     normalized = mode.strip().lower()
     return bool(normalized) and "video" in normalized
+
+
+def listing_mode_serves_audio_generation(mode: object) -> bool:
+    """Whether one listing row's ``mode`` names audio generation."""
+
+    if not isinstance(mode, str):
+        return False
+    return "audio_generation" in mode.strip().lower()
 
 
 def _listing_mode_serves_conversation(mode: object) -> bool:
@@ -475,7 +483,7 @@ def _route_is_video_model(registry: ModelContextRegistry, name: str) -> bool:
 def _route_is_generation_model(
     registry: ModelContextRegistry, name: str
 ) -> bool:
-    """Whether this public route serves only image or video generation."""
+    """Whether this public route serves only image, video or audio generation."""
 
     return _route_serves_only_generation_model(
         registry,
@@ -483,6 +491,7 @@ def _route_is_generation_model(
         lambda model_ids: (
             registry.states_image_generation(model_ids)
             or registry.states_video_generation(model_ids)
+            or registry.states_audio_generation(model_ids)
         ),
     )
 

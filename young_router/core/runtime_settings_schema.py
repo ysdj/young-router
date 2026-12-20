@@ -25,6 +25,8 @@ IMAGE_GENERATION_GUIDANCE_ENABLED_KEY: Final = "YOUNG_ROUTER_IMAGE_GENERATION_GU
 IMAGE_GENERATION_GUIDANCE_ENABLED_DEFAULT: Final = "1"
 VIDEO_GENERATION_TOOL_ENABLED_KEY: Final = "YOUNG_ROUTER_VIDEO_GENERATION_GUIDANCE_ENABLED"
 VIDEO_GENERATION_TOOL_ENABLED_DEFAULT: Final = "1"
+AUDIO_GENERATION_TOOL_ENABLED_KEY: Final = "YOUNG_ROUTER_AUDIO_GENERATION_GUIDANCE_ENABLED"
+AUDIO_GENERATION_TOOL_ENABLED_DEFAULT: Final = "1"
 AGENT_MODEL_LIST_HIDE_GENERATION_KEY: Final = "YOUNG_ROUTER_AGENT_MODEL_LIST_HIDE_GENERATION"
 AGENT_MODEL_LIST_HIDE_GENERATION_DEFAULT: Final = "1"
 ALTERNATING_TOOL_LOOP_HINT_KEY: Final = "YOUNG_ROUTER_ALTERNATING_TOOL_LOOP_HINT_ENABLED"
@@ -141,6 +143,7 @@ RUNTIME_SETTINGS_SCHEMA: Final[tuple[dict[str, object], ...]] = (
     {'key': 'YOUNG_ROUTER_IMAGE_TOOL_UNSUPPORTED_TTL_SECONDS', 'category': 'Fallback', 'label': 'Image tool unsupported memory', 'unit': 'seconds', 'kind': 'float', 'default': '600', 'minimum': 0, 'maximum': 86400, 'help': 'How long a deployment is skipped after a deterministic image_generation capability rejection. Parameter errors, timeouts, policy failures, and other upstream errors do not populate this memory. 0 disables cross-request memory.'},
     {'key': IMAGE_GENERATION_GUIDANCE_ENABLED_KEY, 'category': 'Fallback', 'label': 'Expose image_generation tool', 'kind': 'bool', 'default': IMAGE_GENERATION_GUIDANCE_ENABLED_DEFAULT, 'help': 'Offer image generation in supported conversations when permitted and missing from the client.'},
     {'key': VIDEO_GENERATION_TOOL_ENABLED_KEY, 'category': 'Fallback', 'label': 'Expose video_generation tool', 'kind': 'bool', 'default': VIDEO_GENERATION_TOOL_ENABLED_DEFAULT, 'help': 'Offer video generation in supported conversations when permitted and missing from the client.'},
+    {'key': AUDIO_GENERATION_TOOL_ENABLED_KEY, 'category': 'Fallback', 'label': 'Expose audio_generation tool', 'kind': 'bool', 'default': AUDIO_GENERATION_TOOL_ENABLED_DEFAULT, 'help': 'Offer audio generation in supported conversations when permitted and missing from the client.'},
     {'key': AGENT_MODEL_LIST_HIDE_GENERATION_KEY, 'category': 'Fallback', 'label': 'Hide image/video models from agent model lists', 'kind': 'bool', 'default': AGENT_MODEL_LIST_HIDE_GENERATION_DEFAULT, 'help': 'Hide generation-only routes from agent lists. Tools and API access are unaffected.'},
     {'key': AUDIO_INPUT_UNSUPPORTED_MINUTES, 'category': 'Fallback', 'label': 'Audio input refusal memory', 'unit': 'minutes', 'kind': 'int', 'default': str(AUDIO_INPUT_UNSUPPORTED_DEFAULT_MINUTES), 'minimum': 0, 'maximum': AUDIO_INPUT_UNSUPPORTED_MAX_MINUTES, 'help': 'How long audio requests skip a deployment that explicitly declined audio input. Changes take effect immediately. 0 disables memory across requests.'},
     {'key': 'YOUNG_ROUTER_WEB_SEARCH_UNSUPPORTED_TTL_SECONDS', 'category': 'Web Search', 'label': 'Hosted search unsupported memory', 'unit': 'seconds', 'kind': 'float', 'default': '600', 'minimum': 0, 'maximum': 86400, 'help': 'After a deployment explicitly rejects hosted web_search, stop attaching that declaration for this long and let the Chat bridge serve the turn instead of paying the same rejection on every request. Transient, network, quota, and provider-search failures do not populate this memory. 0 disables cross-request memory.'},

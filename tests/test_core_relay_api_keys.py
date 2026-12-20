@@ -143,11 +143,18 @@ class RelayApiKeyDomainTests(unittest.TestCase):
             domain.refresh_resources(account["id"])
             domain.dispatch("api_key.set_auto_grouping", {"account_id": account["id"], "enabled": True})
 
-            applied = domain.apply()
-            self.assertEqual("partial", applied["status"])
-            self.assertEqual(1, applied["pending_operations"])
+            keys_before_apply = sum(
+                call[0] == "GET" and call[1].startswith("/api/v1/keys")
+                for call in client.calls
+            )
             applied = domain.apply()
             self.assertEqual("applied", applied["status"], applied["issues"])
+            self.assertEqual(0, applied["pending_operations"])
+            keys_after_apply = sum(
+                call[0] == "GET" and call[1].startswith("/api/v1/keys")
+                for call in client.calls
+            )
+            self.assertEqual(1, keys_after_apply - keys_before_apply)
             resources = domain.snapshot()["accounts"][0]["resources"]
             self.assertEqual(
                 {"Alpha": ["model-7"], "Beta": ["model-8"]},
@@ -1225,7 +1232,7 @@ class RelayApiKeyDomainTests(unittest.TestCase):
                 self.assertEqual(["One", "Two"], creates())
 
     def test_one_pass_does_not_spend_the_stations_whole_create_budget(self) -> None:
-        """A first layout is bounded per Apply, not one POST per group at once.
+        """A first layout sends a small serial batch, not one POST per group.
 
         A station mints keys under a budget of its own: the upstream limit is 60
         per hour, and a sub2api fork bans the account once its own count is
@@ -1233,9 +1240,8 @@ class RelayApiKeyDomainTests(unittest.TestCase):
         layout of twenty-four groups fired twenty-four POSTs in a couple of
         seconds — measured on ai.api-server.cc (2026-12-10) as ten keys in
         fourteen seconds, then 429 `API_KEY_CREATE_RATE_LIMITED`, then
-        `API_KEY_CREATE_BANNED`.  The pass is bounded under that budget and the
-        remaining creates stay staged, so a large layout arrives over several
-        passes instead of spending the account's whole allowance at once.
+        `API_KEY_CREATE_BANNED`. The serial batch stays below that observed
+        threshold and leaves remaining creates staged for a later pass.
         """
 
         group_count = MAX_CREATES_PER_APPLY * 3
@@ -1280,7 +1286,7 @@ class RelayApiKeyDomainTests(unittest.TestCase):
             domain.dispatch("api_key.auto_group_align", {"account_id": account["id"]})
 
             domain.apply()
-            # One pass sends the ceiling and no more; the rest stay staged.
+            # One pass sends the serial ceiling and no more; the rest stay staged.
             self.assertEqual(MAX_CREATES_PER_APPLY, len(client.created), client.created)
             staged = [
                 operation for operation in domain._pending_operations

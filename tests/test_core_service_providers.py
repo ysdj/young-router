@@ -1224,6 +1224,70 @@ class ServiceProviderBoundaryTests(unittest.TestCase):
             # through 获取模型, which asks the account or key the user picked.
             self.assertEqual([], saved["models"])
 
+    def test_a_custom_key_can_join_a_provider_with_a_relay_key(self) -> None:
+        """A relay slot does not own the provider's other key slots.
+
+        The provider pane adds a custom key through the same ``provider.key_add``
+        action whether the relay is the only credential or one of several.  The
+        independent slot must remain valid beside a station-backed slot and
+        survive an apply/reload with its value.
+        """
+
+        directory, domain = self._domain()
+        with directory:
+            provider_id = domain.dispatch(
+                "provider.add",
+                {
+                    "provider": {
+                        "name": "relay-with-custom",
+                        "enabled": True,
+                        "api_base": "https://relay.example.test/v1",
+                        "api_keys": [
+                            {
+                                "id": "slot-relay",
+                                "name": "default",
+                                "value": "",
+                                "source": {
+                                    "kind": "relay",
+                                    "station_id": "station-1",
+                                    "account_id": "account-1",
+                                    "resource_id": "resource-1",
+                                },
+                            }
+                        ],
+                        "models": [],
+                    }
+                },
+            )["providers"][0]["id"]
+
+            added = domain.dispatch(
+                "provider.key_add", {"provider_id": provider_id, "name": "custom"}
+            )
+            sources = {
+                key["name"]: key["source"]["kind"]
+                for key in added["providers"][0]["key_states"]
+            }
+            self.assertEqual({"default": "relay", "custom": "independent"}, sources)
+
+            domain.stage_secret(
+                "api_key", f"{provider_id}\x1fcustom", "sk-replace-custom-key"
+            )
+            self.assertTrue(domain.validate()["valid"], domain.validate())
+            self.assertTrue(domain.apply()["applied"])
+
+            saved = ProvidersModelsDomain(domain.config_path).snapshot()["providers"][0]
+            saved_sources = {
+                key["name"]: (key["configured"], key["source"]["kind"])
+                for key in saved["key_states"]
+            }
+            self.assertEqual(
+                {
+                    "default": (False, "relay"),
+                    "custom": (True, "independent"),
+                },
+                saved_sources,
+            )
+
     def test_a_credential_route_never_borrows_the_rows_base_or_its_account(
         self,
     ) -> None:

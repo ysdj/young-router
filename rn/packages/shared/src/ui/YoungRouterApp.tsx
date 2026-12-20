@@ -1818,9 +1818,12 @@ const NON_STAGING_ACTIONS: ReadonlySet<string> = new Set([
  */
 const PRIORITY_MUTATION_ACTIONS: ReadonlySet<string> = new Set([
   "model_delete",
+  "model_delete_many",
   "public_model_delete",
   "model_discard_added",
 ]);
+
+const MODEL_DELETE_CONFIRM_SAMPLE = 8;
 
 const READ_BACKED_MUTATIONS: ReadonlySet<string> = new Set([
   "model_import_service_catalog",
@@ -7606,6 +7609,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
   );
   const [providerSelection, setSelectedProvider] = useState<string>();
   const [modelSelection, setSelectedModel] = useState<string>();
+  const [modelSelectionKeys, setSelectedModelKeys] = useState<string[]>([]);
   const [routeSelection, setRouteSelection] = useState<string>();
   const [viewMode, setViewMode] = useState<"providers" | "routes">("providers");
   const [providerNameDrafts, setProviderNameDrafts] = useState<Record<string, string>>({});
@@ -8366,6 +8370,12 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
       : "";
     const choice = fetchChoice;
     if (!ownerService && !choice) return;
+    // The account's key list can change while the listing is in flight (a
+    // background grouping pass adding keys, a slot becoming materialized), and
+    // `preferredFetchKeyID` would then point at another credential while this
+    // chooser still names the one that was asked.  Pin the pressed choice so
+    // the picker stays on the key whose models are on screen.
+    if (choice) setFetchKeyOverride({ providerId, modelId: selectedModel, id: choice.id });
     const relaySource = choice?.kind === "relay" ? choice.source : undefined;
     // A service that mints its own slot has no user credential to address and
     // no address this app may request: its roster is read through the catalog
@@ -8753,9 +8763,34 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
     }));
   };
   const confirmDeleteModel = (): void => {
-    if (!model) return;
-    const modelId = editorIdentifier(model);
-    runMutationOnce(`model.delete:${providerId}:${modelId}`, () => native.showConfirmation({ title: translate("providers.deleteModel"), message: modelDisplayName(providerId, model) || modelId, confirmLabel: translate("common.delete"), destructive: true }).then((confirmed) => confirmed ? dispatch("model.delete", { provider_id: providerId, model_id: modelId }) : undefined));
+    const selectedIDs = visibleSelectedModelRowKeys
+      .map((key) => modelIDFromRowKey(key))
+      .filter((id): id is string => id !== undefined && modelKeys.includes(id));
+    const targets = selectedIDs.length > 0
+      ? models.filter((item) => selectedIDs.includes(editorIdentifier(item)))
+      : model ? [model] : [];
+    if (targets.length === 0) return;
+    const targetIds = targets.map(editorIdentifier);
+    const modelLabel = (item: UnknownRecord): string => modelDisplayName(providerId, item) || editorIdentifier(item);
+    const title = targets.length === 1
+      ? translate("providers.deleteModel")
+      : translate("providers.deleteModels", { count: targets.length });
+    const shown = targets.slice(0, MODEL_DELETE_CONFIRM_SAMPLE).map(modelLabel);
+    const listed = targets.length > MODEL_DELETE_CONFIRM_SAMPLE ? `${shown.join("\n")}\n…` : shown.join("\n");
+    const message = targets.length === 1
+      ? modelLabel(targets[0])
+      : translate("providers.deleteModelsMessage", { count: targets.length, models: listed });
+    runMutationOnce(`model.delete:${providerId}:${targetIds.join("\u001f")}`, () => native.showConfirmation({
+      title,
+      message,
+      confirmLabel: translate("common.delete"),
+      destructive: true,
+    }).then((confirmed) => {
+      if (!confirmed) return undefined;
+      return targetIds.length === 1
+        ? dispatch("model.delete", { provider_id: providerId, model_id: targetIds[0] })
+        : dispatch("model.delete_many", { provider_id: providerId, model_ids: targetIds });
+    }));
   };
   const moveModel = (sourceId: string, modelId: string, destinationId: string, fromRoute?: string): void => {
     if (sourceId === destinationId) return;
@@ -8830,6 +8865,36 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
     [bindingIssueFor, modelRowKeys, models, provider, translate, validationIssues],
   );
   const selectedModelRowKey = modelRowKeyByID.get(selectedModel) ?? "";
+  const selectableModelRowKeys = useMemo(
+    () => modelRows.filter((row) => !row.spanning).map((row) => row.key),
+    [modelRows],
+  );
+  const visibleSelectedModelRowKeys = useMemo(() => {
+    const selectable = new Set(selectableModelRowKeys);
+    return modelSelectionKeys.filter((key) => selectable.has(key));
+  }, [modelSelectionKeys, selectableModelRowKeys]);
+  // NativeTable owns the visual multi-selection and reports the set through
+  // onSelectedKeysChange.  Mirror it for the delete action, and let a
+  // selection event through without collapsing the set back to the active row
+  // (the inspector still edits that one row).
+  const modelSelectionOrigin = useRef<string | undefined>(undefined);
+  const reconciledModelRowKey = useRef<string | undefined>(selectedModelRowKey);
+  React.useLayoutEffect(() => {
+    if (viewMode !== "providers") {
+      reconciledModelRowKey.current = selectedModelRowKey;
+      modelSelectionOrigin.current = undefined;
+      setSelectedModelKeys(selectedModelRowKey ? [selectedModelRowKey] : []);
+      return;
+    }
+    if (reconciledModelRowKey.current === selectedModelRowKey) return;
+    reconciledModelRowKey.current = selectedModelRowKey;
+    if (modelSelectionOrigin.current === selectedModelRowKey) {
+      modelSelectionOrigin.current = undefined;
+      return;
+    }
+    modelSelectionOrigin.current = undefined;
+    setSelectedModelKeys(selectedModelRowKey ? [selectedModelRowKey] : []);
+  }, [selectedModelRowKey, viewMode]);
   // An empty column is not a pane: the inspector is drawn when there is
   // something in it to inspect, and the middle column takes the room otherwise.
   const inspectorHasContent = viewMode === "routes"
@@ -9038,7 +9103,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
           </TablePane>
           <View style={[styles.providerMiddlePane, compactWeb && styles.providerMiddlePaneCompact]} onLayout={({ nativeEvent }) => setModelTableWidth(nativeEvent.layout.width)}>
             <TablePane style={[styles.modelListPane]} title={translate("providers.models")} actions={<>{provider ? <IconButton label="+" title={translate("providers.newModel")} disabled={busy} onPress={addModel} /> : null}{model ? <IconButton label="⧉" title={translate("common.copy")} disabled={busy} onPress={duplicateModel} /> : null}{model ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteModel} /> : null}</>}>
-              <View style={styles.nativeModelTable}><NativeTable columns={modelTableColumns(modelTableWidth, translate)} rows={modelRows} secondaryRowKeys={offModelKeys} alertRowKeys={alertModelKeys} selectedKey={selectedModelRowKey} compact firstColumnHorizontalPadding={0} preserveColumnWidths onSelectionChange={selectModelRow} style={styles.modelTable} /></View>
+              <View style={styles.nativeModelTable}><NativeTable columns={modelTableColumns(modelTableWidth, translate)} rows={modelRows} secondaryRowKeys={offModelKeys} alertRowKeys={alertModelKeys} selectedKey={selectedModelRowKey} compact firstColumnHorizontalPadding={0} preserveColumnWidths onSelectionChange={selectModelRow} onSelectedKeysChange={(keys, key) => { modelSelectionOrigin.current = key; setSelectedModelKeys([...keys]); }} style={styles.modelTable} /></View>
               {provider && providerHasModelCredential ? <View style={styles.tableBottomRow}>{fetchKeyChoices.length > 0 ? <NativePicker labels={fetchKeyOptions.length > 0 ? fetchKeyOptions.map((option) => option.label) : [translate("common.default")]} selectedValue={fetchKeyOptions.find((option) => option.value === selectedFetchKey)?.label ?? translate("common.default")} disabled={busy} accessibilityLabel={translate("providers.providerKey")} onChange={({ nativeEvent }) => { const option = fetchKeyOptions[nativeEvent.index]; if (option) chooseFetchKey(option.value); }} style={styles.fetchKeyPicker} /> : null}<ActionButton title={translate("providers.fetch")} busy={fetchModelsBusy} disabled={(busy && !fetchModelsBusy) || (fetchChoice?.kind === "independent" && !fetchChoice.state?.configured) || (fetchKeyChoices.length > 0 && !selectedFetchKey)} onPress={() => { void fetchModels(); }} /></View> : null}
             </TablePane>
           </View>
@@ -9233,12 +9298,10 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
       setFormBusy(false);
     }
   };
-  const addKey = (): void => {
-    if (selectedGroup === "provided" && isRelay) {
-      if (autoGrouping || stationAccounts.length === 0) return;
-      setCreateOpen(true);
-      return;
-    }
+  // The key table's + is this provider's own key.  Relay keys have their own
+  // credentials and lifecycle, so selecting one (or turning 自动分组 on) must
+  // never take away or redirect the action that adds a custom key beside it.
+  const addCustomKey = (): void => {
     const name = uniqueKeyName(customKeyNames);
     setPendingCustomKeyName(name);
     void dispatch("provider.key_add", { provider_id: providerId, name }).then((added) => {
@@ -9298,18 +9361,20 @@ function ProviderKeysPanel({ provider, providerId, kind, stationAccounts, native
       return dispatch("provider.key_delete", { provider_id: providerId, name: selectedKeyName });
     });
   };
-  const canAddKey = !(selectedGroup === "provided" && (autoGrouping || stationAccounts.length === 0 || !relay.apiKeyActions.create));
+  // Creating a relay key still waits for an account that can create one and
+  // for 自动分组 to stop owning the layout.  It is an action of its own and
+  // never shares the custom key's +.
+  const canCreateRelayKey = selectedGroup === "provided" && !autoGrouping
+    && stationAccounts.length > 0 && Boolean(relay.apiKeyActions.create);
   const canDeleteKey = Boolean(selectedCustom) || Boolean(selectedOrphan) || Boolean(selectedProvided && !autoGrouping);
-  // A ＋ and a − the current state cannot use are hidden instead of greyed out:
-  // the list header keeps only the actions that apply to what is selected.  A
-  // ＋ always adds a key of the user's, on every kind of row: on an
-  // account-backed row that is the action the pane did not offer at all — Core
-  // refused it — so the button was there and did nothing.  Signing another
-  // account in is a different action and states its own name, beside the
-  // account it would add to.
+  // A − the current state cannot use is hidden instead of greyed out.  The + is
+  // always available because it adds this provider's own key, regardless of
+  // which relay key is selected.  Creating a remote station key is a different
+  // action and names itself when the station can accept it.
   const toolbar = <>
     {help ?? null}
-    {canAddKey ? <IconButton label="+" title={translate("providers.addKey")} disabled={controlsBusy} onPress={addKey} /> : null}
+    {canCreateRelayKey ? <NativeButton title={translate("relay.apiKeyCreateAction")} titleWidth="tight" compact accessibilityLabel={translate("relay.apiKeyCreateTitle")} disabled={controlsBusy} onPress={() => setCreateOpen(true)} /> : null}
+    <IconButton label="+" title={translate("providers.addKey")} disabled={controlsBusy} onPress={addCustomKey} />
     {canDeleteKey ? <IconButton label="−" title={translate("common.delete")} disabled={controlsBusy} onPress={deleteSelected} /> : null}
   </>;
   const selectedProvidedName = selectedProvided ? providedNameDrafts[selectedProvided.key] ?? selectedProvided.keyName : "";

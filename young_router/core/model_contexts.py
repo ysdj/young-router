@@ -675,6 +675,26 @@ def _candidate_ids(value: str) -> list[str]:
     return unique
 
 
+def _modality_name_candidates(model_ids: Sequence[str] | str) -> list[str]:
+    """Candidate model names with the camel-case family boundary restored.
+
+    Providers frequently export ids such as ``MF-MuseImage2`` and
+    ``MF-SeedAudio-1.5-Video``.  Lowercasing first erases the boundary which
+    distinguishes ``MuseImage`` from ``MuseVideo``, so modality checks split
+    it before reading either the original or its normalized spelling.
+    """
+
+    names = [model_ids] if isinstance(model_ids, str) else list(model_ids)
+    candidates: list[str] = []
+    for value in names:
+        if not isinstance(value, str):
+            continue
+        split = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", value.strip())
+        candidates.extend(_candidate_ids(value))
+        candidates.extend(_candidate_ids(split))
+    return list(dict.fromkeys(candidates))
+
+
 # Video-generation product families the bundled tables may not carry yet.
 # A station's model list can name a video model before LiteLLM's cost map or
 # the public catalogs learn it (``MAGI-2``, ``vidu-q4``, ``gemini-omni-1.2-flash``),
@@ -682,12 +702,14 @@ def _candidate_ids(value: str) -> list[str]:
 # Only family names whose products are video-only are listed; a chat model
 # that merely talks about video is not matched.
 _BUNDLED_VIDEO_GENERATION_NAME_RE = re.compile(
-    r"^(?:"
+    r"(?<![a-z0-9])(?:"
     r"magi(?:[-_.:]|\d|$)"
     r"|vidu-q\d+(?:[-_.:]|$)"
     r"|gemini-omni(?:[-_.:]|$)"
+    r"|kk-muse-\d+s(?:[-_.:]|$)"
     r"|muse-(?:video|podcast)(?:[-_.:]|\d|$)"
-    r"|minimax-h3(?:[-_.:]|\d|$)"
+    r"|musevideo(?:[-_.:]|\d|$)"
+    r"|minimax-h3(?:[-_.:(]|\d|$)"
     r"|omni-(?:fast|v2v)(?:[-_.:]|$)"
     r"|seedance(?:[-_.:]|\d|$)"
     r"|kling(?:[-_.:]|\d|$)"
@@ -701,6 +723,14 @@ _BUNDLED_VIDEO_GENERATION_NAME_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_BUNDLED_IMAGE_GENERATION_NAME_RE = re.compile(
+    r"(?<![a-z0-9])(?:muse[-_]?image)(?:[-_.:(]|\d|$)",
+    re.IGNORECASE,
+)
+_BUNDLED_AUDIO_GENERATION_NAME_RE = re.compile(
+    r"(?<![a-z0-9])(?:seed[-_]?audio)(?:[-_.:(]|\d|$)",
+    re.IGNORECASE,
+)
 
 
 def _name_states_video_generation(model_ids: Sequence[str] | str) -> bool:
@@ -708,10 +738,34 @@ def _name_states_video_generation(model_ids: Sequence[str] | str) -> bool:
 
     names = [model_ids] if isinstance(model_ids, str) else list(model_ids)
     for model_id in names:
-        for candidate in _candidate_ids(str(model_id)):
-            if _BUNDLED_VIDEO_GENERATION_NAME_RE.match(candidate):
+        for candidate in _modality_name_candidates(str(model_id)):
+            if _BUNDLED_VIDEO_GENERATION_NAME_RE.search(candidate):
                 return True
     return False
+
+
+def _name_states_image_generation(model_ids: Sequence[str] | str) -> bool:
+    """Whether one of these ids names a bundled image-generation family."""
+
+    return any(
+        _BUNDLED_IMAGE_GENERATION_NAME_RE.search(candidate)
+        for candidate in _modality_name_candidates(model_ids)
+    )
+
+
+def _name_states_audio_generation(model_ids: Sequence[str] | str) -> bool:
+    """Whether one of these ids names a bundled audio-generation family."""
+
+    return any(
+        _BUNDLED_AUDIO_GENERATION_NAME_RE.search(candidate)
+        for candidate in _modality_name_candidates(model_ids)
+    )
+
+
+def _litellm_states_audio_generation(model_ids: Sequence[str] | str) -> bool:
+    """Whether LiteLLM's cost map calls one of these ids an audio generator."""
+
+    return litellm_mode(model_ids) == "audio_generation"
 
 
 def _image_generator_keys(model_id: object) -> list[str]:
@@ -2923,6 +2977,8 @@ class ModelContextRegistry:
             return True
         if _litellm_states_image_generation(model_ids):
             return True
+        if _name_states_image_generation(model_ids):
+            return True
         return self._remembered_image_generator(model_ids)
 
     def states_video_generation(self, model_ids: Sequence[str]) -> bool:
@@ -2950,6 +3006,15 @@ class ModelContextRegistry:
             if isinstance(record, Mapping) and record.get("generates_video") is True:
                 return True
         return self._remembered_video_generator(ids)
+
+    def states_audio_generation(self, model_ids: Sequence[str] | str) -> bool:
+        """Whether one of these ids states the audio-generation family."""
+
+        self._sync_cache()
+        return (
+            _litellm_states_audio_generation(model_ids)
+            or _name_states_audio_generation(model_ids)
+        )
 
     def is_remembered_image_generator(self, model_ids: Sequence[str]) -> bool:
         """Whether a probe already established that one of these ids is a generator.

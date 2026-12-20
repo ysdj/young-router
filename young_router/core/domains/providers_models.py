@@ -11473,7 +11473,13 @@ class ProvidersModelsDomain:
             ):
                 self._forget_codex_persistent(model)
             models[index] = model
-        elif action in {"model_delete", "delete_model", "model_discard_added"}:
+        elif action in {
+            "model_delete",
+            "delete_model",
+            "model_delete_many",
+            "delete_models",
+            "model_discard_added",
+        }:
             if action == "model_discard_added":
                 selected = data.get("model_ids")
                 if not isinstance(selected, list) or any(not isinstance(value, str) for value in selected):
@@ -11493,9 +11499,28 @@ class ProvidersModelsDomain:
                     and self._editor_id(model, model=True) in model_ids
                     and str(model.get("deployment_id", "")).strip().lower() not in saved
                 ]
+            elif action in {"model_delete_many", "delete_models"}:
+                selected = data.get("model_ids")
+                if (
+                    not isinstance(selected, Sequence)
+                    or isinstance(selected, (str, bytes, bytearray))
+                    or not selected
+                    or any(not isinstance(value, str) or not value.strip() for value in selected)
+                ):
+                    raise DomainError("Models must be a list")
+                selected_ids = [value.strip() for value in selected]
+                indices = []
+                for model_id in selected_ids:
+                    index = self._model_index(provider, {"model_id": model_id})
+                    if index not in indices:
+                        indices.append(index)
+                self._last_operation = {
+                    "operation": "model_delete_many",
+                    "deleted_models": len(indices),
+                }
             else:
                 indices = [self._model_index(provider, data)]
-            for index in reversed(indices):
+            for index in sorted(indices, reverse=True):
                 removed = models.pop(index)
                 if not isinstance(removed, Mapping):
                     continue

@@ -3301,6 +3301,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assert_ui_has('return { key: modelCredentials.length > 0 ? modelRowKey(id, modelId) : modelId, cells: modelCells(item) };')
         model_table = self.ui.split("<NativeTable columns={modelTableColumns(", 1)[1].split("/></View>", 1)[0]
         self.assertIn("onSelectionChange={selectModelRow}", model_table)
+        self.assertIn("onSelectedKeysChange=", model_table)
 
     def test_a_key_group_sits_where_its_key_sits_not_where_its_first_route_falls(
         self,
@@ -9856,7 +9857,8 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # Every confirmation that deletes or discards says so: the provider,
         # model, and API key deletes, the route close that drops staged changes,
         # and the raw file editor's discarded draft.
-        self.assertEqual(2, ui.count('confirmLabel: translate("common.delete"), destructive: true }).then('))
+        self.assertEqual(1, ui.count('confirmLabel: translate("common.delete"), destructive: true }).then('))
+        self.assertIn('      confirmLabel: translate("common.delete"),\n      destructive: true,\n    }).then((confirmed) => {', ui)
         self.assertIn('      confirmLabel: translate("common.delete"),\n      destructive: true,\n', ui)
         self.assertIn('        confirmLabel: translate("status.close"),\n        destructive: true,\n', ui)
         self.assertIn('          confirmLabel: translate("common.discard"),\n          destructive: true,\n', ui)
@@ -11058,8 +11060,22 @@ class ReactNativeUiParityTests(unittest.TestCase):
             '{model ? <IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteModel} /> : null}',
             self.ui,
         )
+        # Adding a custom key is always available, including while a relay key
+        # is selected and 自动分组 owns the station layout.  Creating a remote
+        # station key is a separate named action and keeps its own guards.
+        add_custom = self.ui.split("const addCustomKey = ", 1)[1].split(
+            "const deleteSelected = ", 1
+        )[0]
+        self.assertIn('dispatch("provider.key_add"', add_custom)
+        self.assertNotIn("selectedGroup", add_custom)
+        self.assertNotIn("autoGrouping", add_custom)
+        self.assertNotIn("const canAddKey =", self.ui)
         self.assertIn(
-            'const canAddKey = !(selectedGroup === "provided" && (autoGrouping || stationAccounts.length === 0 || !relay.apiKeyActions.create));',
+            'const canCreateRelayKey = selectedGroup === "provided" && !autoGrouping',
+            self.ui,
+        )
+        self.assertIn(
+            'title={translate("relay.apiKeyCreateAction")}',
             self.ui,
         )
         self.assertIn(
@@ -11067,7 +11083,7 @@ class ReactNativeUiParityTests(unittest.TestCase):
             self.ui,
         )
         self.assertIn(
-            '{canAddKey ? <IconButton label="+" title={translate("providers.addKey")} disabled={controlsBusy} onPress={addKey} /> : null}',
+            '<IconButton label="+" title={translate("providers.addKey")} disabled={controlsBusy} onPress={addCustomKey} />',
             self.ui,
         )
         self.assertIn(
@@ -11120,6 +11136,35 @@ class ReactNativeUiParityTests(unittest.TestCase):
         # runtime table of contents, and the data tabs always show one surface.
         self.assertIn('onSelectionChange={(key) => { if (key) switchDataManagementTab(key as DataManagementTab); }}', self.ui)
         self.assertIn('if (!name) return;', self.ui)
+
+    def test_model_delete_uses_the_whole_selected_set(self) -> None:
+        # The model table can hold several rows through the shared selection
+        # contract; deleting has to act on that set rather than only the active
+        # row the inspector edits.  A plain single-row delete keeps its old
+        # action and message.
+        model_table = self.ui.split("<NativeTable columns={modelTableColumns(", 1)[1].split("/></View>", 1)[0]
+        self.assertIn("selectedKey={selectedModelRowKey}", model_table)
+        self.assertIn("onSelectionChange={selectModelRow}", model_table)
+        self.assertIn("onSelectedKeysChange=", model_table)
+        model_delete = self.ui.split("const confirmDeleteModel = ", 1)[1].split("const moveModel = ", 1)[0]
+        self.assertIn("visibleSelectedModelRowKeys", model_delete)
+        self.assertIn("modelIDFromRowKey", model_delete)
+        self.assertIn('dispatch("model.delete_many", { provider_id: providerId, model_ids: targetIds })', model_delete)
+        self.assertIn('dispatch("model.delete", { provider_id: providerId, model_id: targetIds[0] })', model_delete)
+        self.assertIn('translate("providers.deleteModels", { count: targets.length })', model_delete)
+        self.assertIn('translate("providers.deleteModelsMessage"', model_delete)
+        self.assertIn("MODEL_DELETE_CONFIRM_SAMPLE", model_delete)
+        self.assertIn('"model_delete_many"', self.ui)
+        for locale in (self.zh, self.en):
+            self.assertIn('"providers.deleteModels"', locale)
+            self.assertIn('"providers.deleteModelsMessage"', locale)
+        self.assertIn('"providers.deleteModels": "删除 {count} 个模型?"', self.zh)
+        self.assertIn('"providers.deleteModelsMessage": "将删除以下 {count} 个模型：\\n{models}"', self.zh)
+        self.assertIn('"providers.deleteModels": "Delete {count} models?"', self.en)
+        self.assertIn('"providers.deleteModelsMessage": "Delete these {count} models:\\n{models}"', self.en)
+        domain = (ROOT / "young_router/core/domains/providers_models.py").read_text(encoding="utf-8")
+        self.assertIn('"model_delete_many"', domain)
+        self.assertIn('"operation": "model_delete_many"', domain)
 
     def test_new_entries_fall_back_to_placeholder_names(self) -> None:
         # New entries are created under the localized placeholder name (with a
