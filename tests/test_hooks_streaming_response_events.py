@@ -6076,6 +6076,12 @@ class StreamNoProgressWatchdogTests(HookTestCase):
     on "waiting for the model" until a person pressed stop.
     """
 
+    def test_default_no_progress_budget_is_two_minutes(self) -> None:
+        from young_router.proxy import routing
+
+        with mock.patch.dict("os.environ", {"YOUNG_ROUTER_STREAM_NO_PROGRESS_SECONDS": ""}):
+            self.assertEqual(120.0, routing._stream_no_progress_seconds_for_request({}))
+
     async def test_network_recovery_survives_both_watchdogs_inside_a_wrapped_stream(self) -> None:
         hooks, _ = load_hook_module()
         request = {
