@@ -11,7 +11,7 @@ from .core.runtime_settings_schema import (
 
 
 def agent_model_list_filter_enabled() -> bool:
-    """Whether agent model lists omit image/video generator routes."""
+    """Whether agent model lists omit image, video and audio generators."""
 
     value = os.environ.get(AGENT_MODEL_LIST_HIDE_GENERATION_KEY, "").strip().lower()
     if not value:

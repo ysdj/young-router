@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -21,6 +20,12 @@ class AgentModelListFilterTests(unittest.TestCase):
             "antigravity/2.38.0 (aidev_client; auth_method=gateway)",
             "opencode/0.15.0",
             "pi/0.9.0",
+            "MiniMaxCode",
+            "minimax-code/0.6.8",
+            "ZCode/3.14.0",
+            "workbuddy/5.0.0",
+            "workbuddy-ai/2.1.0",
+            "qodercli/1.1.0",
         ):
             with self.subTest(user_agent=user_agent):
                 self.assertTrue(
@@ -29,6 +34,8 @@ class AgentModelListFilterTests(unittest.TestCase):
         for headers in (
             {"user-agent": "curl/8.7.1"},
             {"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Safari/605.1.15"},
+            {"user-agent": "Bun/1.3.14"},
+            {"user-agent": "OpenAI/JS 4.0.0"},
             {},
         ):
             with self.subTest(headers=headers):
@@ -39,6 +46,92 @@ class AgentModelListFilterTests(unittest.TestCase):
         self.assertTrue(
             agent_listing.is_agent_client({"x-gateway-client": "claude-code"})
         )
+
+    def test_tagged_credential_identifies_a_generic_client_and_keeps_media_clients_visible(self) -> None:
+        payload = {
+            "object": "list",
+            "data": [
+                {"id": "chat-model", "object": "model"},
+                {"id": "audio", "type": "audio_generation"},
+                {"id": "img", "mode": "image_generation"},
+            ],
+        }
+        body = json.dumps(payload).encode("utf-8")
+        seen: list[dict[str, str]] = []
+
+        async def fake_app(scope, receive, send):
+            seen.append(
+                {
+                    name.decode().lower(): value.decode()
+                    for name, value in scope["headers"]
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": [(b"content-type", b"application/json")],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+
+        def run(scope):
+            sent: list[dict[str, object]] = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                sent.append(message)
+
+            middleware = agent_listing.AgentModelListMiddleware(
+                fake_app, key_provider=lambda: "router-secret"
+            )
+            asyncio.run(middleware(scope, receive, send))
+            response = b"".join(
+                message.get("body", b"")
+                for message in sent
+                if message["type"] == "http.response.body"
+            )
+            return json.loads(response)
+
+        qoder_scope = {
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/models",
+            "headers": [
+                (b"user-agent", b"Bun/1.3.14"),
+                (b"authorization", b"Bearer router-secret-qoder"),
+            ],
+        }
+        filtered = run(qoder_scope)
+        self.assertEqual(["chat-model"], [row["id"] for row in filtered["data"]])
+        self.assertEqual("Bearer router-secret", seen[-1]["authorization"])
+
+        chat_scope = {
+            **qoder_scope,
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [
+                (b"user-agent", b"Bun/1.3.14"),
+                (b"x-api-key", b"router-secret-qoder"),
+            ],
+        }
+        run(chat_scope)
+        self.assertEqual("router-secret", seen[-1]["x-api-key"])
+
+        cherry_scope = {
+            **qoder_scope,
+            "headers": [
+                (b"user-agent", b"Bun/1.3.14"),
+                (b"authorization", b"Bearer router-secret"),
+            ],
+        }
+        visible = run(cherry_scope)
+        self.assertEqual(
+            ["chat-model", "audio", "img"], [row["id"] for row in visible["data"]]
+        )
+        self.assertEqual("Bearer router-secret", seen[-1]["authorization"])
 
     def test_generator_rows_are_removed_from_every_list_shape(self) -> None:
         response = {

@@ -17,6 +17,7 @@ version = { file = ["VERSION"] }
 include = ["young_router*"]
 
 [tool.setuptools.package-data]
+"young_router" = ["agent_clients.json"]
 "young_router.adapters" = ["*.mjs", "modelprint-official/*.json"]
 # ``core/protocol.py`` reads the IPC contract beside itself at import; a wheel
 # without it starts no Core ("Core IPC schema is unavailable").

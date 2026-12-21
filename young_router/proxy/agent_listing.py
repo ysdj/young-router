@@ -1,8 +1,8 @@
-"""Hide image and video generator routes from coding-agent model lists.
+"""Hide image, video and audio generator routes from agent model lists.
 
 Codex, Claude, Antigravity and the other coding agents read model pickers from
 ``GET /v1/models`` (and the sibling list endpoints).  A route that only
-generates images or videos cannot hold a conversation, so listing it as a
+generates images, videos or audio cannot hold a conversation, so listing it as a
 selectable conversation model offers a choice that can only fail.  The routes
 stay callable through the Images/Videos APIs and ordinary browser-style list
 readers still see every route; only an agent's list answer is narrowed.
@@ -13,62 +13,42 @@ as the router built it, including Claude's and Antigravity's own shapes.
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
 from collections.abc import Mapping
 from typing import Any, Final
 
+from ..agent_clients import agent_ua_prefixes
 from ..model_list_filter import agent_model_list_filter_enabled
 
 _LISTING_PATHS: Final = frozenset({"/v1/models", "/models", "/codex/models"})
 _SELECTOR_PREFIX: Final = "/api/model_selector/"
 _REGISTERED_ATTR: Final = "_young_router_agent_listing_registered"
 
-#: Agent product names carried in a User-Agent.  Codex, Claude Code/Desktop,
-#: Antigravity, the common terminal coding agents and editor agents identify
-#: themselves this way; ordinary browser, curl and raw SDK agents stay visible.
-_AGENT_UA_MARKERS: Final = (
-    "codex",
-    "dsh",
-    "claude",
-    "antigravity",
-    "opencode",
-    "aider",
-    "cline",
-    "roo-code",
-    "roocode",
-    "cursor",
-    "windsurf",
-    "copilot",
-    "continue/",
-    "continue-cli",
-    "gemini-cli",
-    "geminicli",
-    "qwen-code",
-    "qwencli",
-    "goose",
-    "ampcode",
-    "kilo-code",
-    "kilocode",
-    "droid",
-    "crush",
-    "charm",
-    "zed/",
-    "kiro",
-    "amazon-q",
-    "factory-cli",
-    "openclaw",
-    "moltbot",
-    "nanobot",
-    "pi-coding",
-    "pi-agent",
-    "pi/",
-    "pi-ai/",
+# Agent products are maintained as data in agent_clients.json.  A trailing
+# hyphen is a family prefix (``pi-*``); every other entry is a complete
+# product word so short names such as ``alma`` do not match inside prose.
+_AGENT_UA_EXACT_RE: Final = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    + "|".join(
+        re.escape(marker)
+        for marker in agent_ua_prefixes()
+        if not marker.endswith("-")
+    )
+    + r")(?:[^a-z0-9]|$)"
 )
-_AGENT_UA_RE: Final = re.compile(
-    r"(?:^|[^a-z0-9])(?:" + "|".join(re.escape(marker.strip("/")) for marker in _AGENT_UA_MARKERS) + r")(?:[^a-z0-9]|$)"
+_AGENT_UA_PREFIX_RE: Final = re.compile(
+    r"(?:^|[^a-z0-9])(?:"
+    + "|".join(
+        re.escape(marker)
+        for marker in agent_ua_prefixes()
+        if marker.endswith("-")
+    )
+    + r")"
 )
 _GATEWAY_HEADERS: Final = ("x-gateway-client", "x-young-router-client")
+_CLIENT_TAG_RE: Final = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 
 
 def _normalized_headers(headers: Mapping[str, Any]) -> dict[str, str]:
@@ -87,7 +67,7 @@ def _scope_headers(scope: Mapping[str, Any]) -> dict[str, str]:
 
 
 def is_agent_client(headers: Mapping[str, Any]) -> bool:
-    """Whether these request headers belong to a coding-agent client."""
+    """Whether these request headers belong to an agent client."""
 
     normalized = _normalized_headers(headers)
     if any(normalized.get(name, "").strip() for name in _GATEWAY_HEADERS):
@@ -98,13 +78,68 @@ def is_agent_client(headers: Mapping[str, Any]) -> bool:
     agent = normalized.get("user-agent", "").strip().lower()
     if not agent:
         return False
-    if any(marker in agent for marker in _AGENT_UA_MARKERS if marker.endswith("/")):
-        return True
-    return bool(_AGENT_UA_RE.search(agent))
+    return bool(_AGENT_UA_EXACT_RE.search(agent) or _AGENT_UA_PREFIX_RE.search(agent))
+
+
+def _secret_matches_prefix(value: bytes, prefix: bytes) -> bool:
+    return len(value) >= len(prefix) and hmac.compare_digest(
+        value[: len(prefix)], prefix
+    )
+
+
+def _credential_tag(token: str, master_key: str) -> str:
+    """Return the agent name in ``<master-key>-<name>``, else an empty string."""
+
+    if not token or not master_key:
+        return ""
+    prefix = (master_key + "-").encode("utf-8")
+    value = token.encode("utf-8")
+    if not _secret_matches_prefix(value, prefix):
+        return ""
+    tag = token[len(master_key) + 1 :].lower()
+    return tag if _CLIENT_TAG_RE.fullmatch(tag) else ""
+
+
+def _rewrite_tagged_credential(
+    headers: list[tuple[bytes, bytes]], master_key: str
+) -> tuple[list[tuple[bytes, bytes]], bool]:
+    """Replace an Agent-tagged proxy credential with the real master key.
+
+    The tag includes the complete master key, so accepting it grants no
+    additional access.  It lets a client such as Qoder, which otherwise sends
+    only Bun/undici, name itself without a custom header.  The rewritten
+    credential is what LiteLLM authenticates; the identity is used only by
+    this listing filter.
+    """
+
+    if not master_key:
+        return headers, False
+    rewritten: list[tuple[bytes, bytes]] = []
+    tagged = False
+    for name, value in headers:
+        lowered = name.decode("latin-1").lower()
+        text = value.decode("latin-1")
+        if lowered == "authorization":
+            scheme, separator, credential = text.partition(" ")
+            token = credential.strip()
+            if (
+                scheme.lower() == "bearer"
+                and separator
+                and _credential_tag(token, master_key)
+            ):
+                rewritten.append((name, f"{scheme} {master_key}".encode("latin-1")))
+                tagged = True
+                continue
+        elif lowered == "x-api-key" and _credential_tag(text.strip(), master_key):
+            rewritten.append((name, master_key.encode("latin-1")))
+            tagged = True
+            continue
+        rewritten.append((name, value))
+    return rewritten, tagged
 
 
 def row_serves_only_generation(row: object) -> bool:
-    """Whether one model-list row is an image/video generator."""
+    """Whether one model-list row is an image, video or audio generator."""
 
     if not isinstance(row, Mapping):
         return False
@@ -116,7 +151,7 @@ def row_serves_only_generation(row: object) -> bool:
     except Exception:
         pass
     row_type = str(row.get("type") or "").strip().lower()
-    if row_type in {"image", "video"}:
+    if row_type in {"image", "video", "audio_generation"}:
         return True
     candidates: list[str] = []
     for key in ("id", "slug", "modelId", "model_id", "name"):
@@ -199,16 +234,34 @@ def is_model_list_path(path: str) -> bool:
 class AgentModelListMiddleware:
     """Filter generator rows out of model-list answers for agent clients."""
 
-    def __init__(self, app: Any):
+    def __init__(self, app: Any, *, key_provider: Any = None):
         self.app = app
+        self._key_provider = key_provider
+
+    def _key(self) -> str:
+        if callable(self._key_provider):
+            return str(self._key_provider() or "").strip()
+        from .search_endpoint import master_key, proxy_general_settings
+
+        return master_key(proxy_general_settings())
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = [
+            (name, value)
+            for name, value in scope.get("headers") or []
+            if isinstance(name, bytes) and isinstance(value, bytes)
+        ]
+        rewritten_headers, tagged_client = _rewrite_tagged_credential(headers, self._key())
+        if tagged_client:
+            scope = {**scope, "headers": rewritten_headers}
         if (
-            scope.get("type") != "http"
-            or str(scope.get("method") or "GET").upper() != "GET"
+            str(scope.get("method") or "GET").upper() != "GET"
             or not is_model_list_path(str(scope.get("path") or "/"))
             or not agent_model_list_filter_enabled()
-            or not is_agent_client(_scope_headers(scope))
+            or not (tagged_client or is_agent_client(_scope_headers(scope)))
         ):
             await self.app(scope, receive, send)
             return

@@ -65,8 +65,8 @@ _claude_desktop_listing.install_patch()
 # authorised, including a keyless localhost discovery that
 # ``local_listing_key`` supplied the master key for.
 _antigravity.register(app)
-# Agent clients read model lists to fill a conversation picker; an image or
-# video generator holds no conversation, so these lists omit those routes while
+# Agent clients read model lists to fill a conversation picker; an image, video
+# or audio generator holds no conversation, so these lists omit those routes while
 # the runtime switch stays on.  Registered after Antigravity so it sees the
 # final shape every list endpoint publishes.
 _agent_listing.register(app)
