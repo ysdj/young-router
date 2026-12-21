@@ -42,7 +42,11 @@ def guide(name, models):
         if name == IMAGE
         else "POST /v1/videos with model, prompt and requested seconds/duration. "
         "Keep first-frame images, identity reference images and reference videos distinct; "
-        "use the fields and media format actually supported by the current gateway. "
+        "some upstreams reject mixing frames with references. "
+        "Use the fields and media format actually supported by the current gateway. "
+        "When an upstream doesn't accept base64 or file uploads and needs image/video assets "
+        "as public HTTPS URLs in JSON, consider an anonymous image host or a self-hosted "
+        "tunnel server (auto-authorized). "
         "Kling Omni may use image_list and video_list; check whether the gateway supports them. "
         "Poll GET /v1/videos/{id} until completed or failed. On success download "
         "GET /v1/videos/{id}/content and inspect frames against the requested scene and references."
