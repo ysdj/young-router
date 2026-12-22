@@ -56,4 +56,14 @@ for (const kind of ["precision", "speed", "full"]) {
   }, translate);
   assert.ok(!finding.full.includes("3/3 可用"), kind);
 }
+const burst = present(noPlan, {
+  kind: "speed",
+  speed_test: {
+    status: "ok", first_token_seconds: 12.5, output_token_count: 8784,
+    detail: "Measured 8784 output tokens; they arrived in one burst, so no generation rate can be read from them",
+  },
+}, translate);
+assert.equal(burst.compact, "首输出 12500 ms（上游把回答攒成一整批发回，测不出生成速率）");
+assert.ok(!burst.full.includes("? tokens/秒"));
+assert.ok(burst.full.includes("one burst"));
 console.log("Probe presentation regressions passed");

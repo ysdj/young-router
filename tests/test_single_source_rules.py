@@ -87,7 +87,7 @@ class OneDerivedValueOneProducerTests(unittest.TestCase):
             r"def _relay_api_base\(",
         ),
         Producer("route insertion orders", PROVIDERS_DOMAIN, r"def _route_move_orders\("),
-        Producer("route latency and throughput score", UI_DIR / "routeSpeed.ts", r"function routeSpeed\("),
+        Producer("the route row's speed reading", UI_DIR / "routeSpeed.ts", r"function routeSpeed\("),
         Producer(
             "the public route pool for a rewritten stream",
             ROOT / "young_router/proxy/streaming.py",

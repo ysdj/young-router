@@ -2989,8 +2989,10 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn('return onRename(group.name, renamed);', inspector)
         self.assert_ui_has('dispatch("public.model_patch", { public_model: from, changes: { name: to } })')
         self.assertIn('translate("providers.contextWindow")', inspector)
-        self.assertIn('void runBatch(false)', inspector)
-        self.assertIn('void runBatch(true)', inspector)
+        self.assertIn('void runBatch()', inspector)
+        self.assertNotIn('void runBatch(true)', inspector)
+        self.assertNotIn('speedSort', inspector)
+        self.assertIn('translate("providers.speedBatchTest")', inspector)
         self.assertIn('onResponderRelease=', inspector)
         # The window is declared for the *group*, so this pane is where it is
         # written: one commit lands the number on every route of the public
@@ -11298,10 +11300,11 @@ class ReactNativeUiParityTests(unittest.TestCase):
         self.assertIn("def _is_unbound_entry(model_info: dict[str, Any]) -> bool:", loader)
         self.assertIn("if _is_unbound_entry(model_info):", loader)
 
-    def test_route_actions_share_single_moves_and_confirm_bulk_order(self) -> None:
+    def test_route_actions_share_single_moves_and_keep_batch_speed_test(self) -> None:
         self.assertIn("moveGroupRoute(dispatch, activeRouteGroup", self.ui)
         self.assertIn("moveGroupRoute(dispatch, entries", self.ui)
-        self.assertIn("if (confirmed && running.current)", self.ui)
+        self.assertNotIn("if (confirmed && running.current)", self.ui)
+        self.assertIn("await Promise.all(Array.from({ length: Math.min(3, entries.length) }, worker));", self.ui)
 
         self.assertIn('<IconButton label="+" title={translate("providers.newRoute")} disabled={busy || providers.length === 0} onPress={addRoute} />', self.ui)
         self.assertIn('<IconButton label="−" title={translate("common.delete")} onPress={confirmDeleteRoute} />', self.ui)
@@ -11330,12 +11333,17 @@ class ReactNativeUiParityTests(unittest.TestCase):
                 '"providers.newRoute"',
                 '"providers.deleteRoute"',
                 '"providers.deleteRouteMessage"',
+            ):
+                self.assertIn(key, locale)
+            for key in (
+                '"providers.speedSort"',
                 '"providers.speedSortTitle"',
                 '"providers.speedSortMessage"',
                 '"providers.speedSortConfirm"',
+                '"providers.speedNoResults"',
                 '"providers.reorderCancelMove"',
             ):
-                self.assertIn(key, locale)
+                self.assertNotIn(key, locale)
 
         core = (ROOT / "young_router/core/codex_config.py").read_text(encoding="utf-8")
         self.assertIn('"api_key_name": str(info.get("api_key_name") or "").strip(),', core)

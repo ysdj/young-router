@@ -9,7 +9,7 @@ import { NativeButton, NativeBusySpinner, NativeCheckbox, NativePersistentScroll
 import { CodeEditorWebView, editorMenuLabels, readOnlyCodeEditorHtml, type CodeEditorLanguage } from "./code-editor/CodeEditorWebView";
 import { modelGroupRowKey, modelIDFromRowKey, modelRowKey } from "./modelRowKeys";
 import { orderedModelGroupIDs } from "./modelGroupOrder";
-import { rankRoutes, REPLY_TOKENS, routeSpeed } from "./routeSpeed";
+import { routeSpeed } from "./routeSpeed";
 import { useRowSelection } from "./rowSelection";
 import {
   PARALLEL_REASON_KEYS, formatLogTokenSpeed, requestLogPresentation, requestStatusLabel, routeTraceOutcome, routeTraceState,
@@ -9110,7 +9110,7 @@ function ProviderWorkspace({ snapshot, providerToggles, ipc, onSnapshot, native,
         </View>
       </View>}
     </View>}
-    {showProviderInspector ? <View style={[styles.providerInspector, compactWeb && styles.providerInspectorCompact]}>{compactWeb && !compactProviderInline ? <CompactDetailBar title={compactDetailTitle} onBack={() => setCompactDetail(false)} translate={translate} /> : null}{viewMode === "routes" ? (activePublicGroup ? <PublicModelInspector key={`public:${activePublicGroup.name}`} group={activePublicGroup} modelContexts={modelContexts} backLabel={publicModelReturn?.label} onBackToModel={returnToPublicModelOrigin} busy={busy} translate={translate} dispatch={dispatch} native={native} onStatus={onStatus} labels={(entry) => [providerDisplayName(entry.provider), modelProviderKeyLabel(entry.model, entry.provider, translate, undefined, relaySources, providerCredentials(entry.provider, translate)), modelUpstreamDisplay(editorIdentifier(entry.provider), entry.model)]} readProbe={(entry) => modelProbeProps(...routeProbeArgs(entry))} measure={(entry) => probeModel(...routeProbeArgs(entry), { kind: "speed", batch: true })} onRename={renamePublicModel} /> : activeRoute ? (providerSourceModel === editorIdentifier(activeRoute.model) ? <ProviderEditor key={`provider:${editorIdentifier(activeRoute.provider)}`} provider={activeRoute.provider} relayStations={relayStations} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onNameDraftChange={(value) => setProviderNameDraft(editorIdentifier(activeRoute.provider), value)} sourceModel={activeRoute.model} onReturnToModel={() => { setProviderSourceModel(undefined); setSelectedModel(editorIdentifier(activeRoute.model)); }} station={stationForProvider(activeRoute.provider)} stationAccounts={stationAccountsFor(activeRoute.provider)} relay={relay} onStatus={onStatus} language={snapshot?.language ?? "system"} bindingIssues={bindingIssues} snapshotForCleanups={snapshot} /> : <ModelInspector key={`model:${editorIdentifier(activeRoute.provider)}:${editorIdentifier(activeRoute.model)}`} providers={providers} providerLabels={providers.map(providerDisplayName)} provider={activeRoute.provider} providerId={editorIdentifier(activeRoute.provider)} model={activeRoute.model} relaySources={relaySources} relayAccountPrefixByID={relayAccountPrefixByID} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchSnapshot={dispatchWithOutcome} modelContexts={modelContexts} bindingIssue={bindingIssueFor(activeRoute.model)} globalConcurrencyLimit={globalConcurrencyLimit} {...modelProbeProps(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), probeInputFingerprint(providerBaseURL(activeRoute.provider), modelUpstreamDisplay(editorIdentifier(activeRoute.provider), activeRoute.model), activeRoute.model))} onNameDraftChange={(value) => setModelNameDraft(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), value)} onProviderClick={() => setProviderSourceModel(editorIdentifier(activeRoute.model))} onOpenPublicModel={() => { // The pane is keyed by the name the routes table groups under, which is
+    {showProviderInspector ? <View style={[styles.providerInspector, compactWeb && styles.providerInspectorCompact]}>{compactWeb && !compactProviderInline ? <CompactDetailBar title={compactDetailTitle} onBack={() => setCompactDetail(false)} translate={translate} /> : null}{viewMode === "routes" ? (activePublicGroup ? <PublicModelInspector key={`public:${activePublicGroup.name}`} group={activePublicGroup} modelContexts={modelContexts} backLabel={publicModelReturn?.label} onBackToModel={returnToPublicModelOrigin} busy={busy} translate={translate} dispatch={dispatch} onStatus={onStatus} labels={(entry) => [providerDisplayName(entry.provider), modelProviderKeyLabel(entry.model, entry.provider, translate, undefined, relaySources, providerCredentials(entry.provider, translate)), modelUpstreamDisplay(editorIdentifier(entry.provider), entry.model)]} readProbe={(entry) => modelProbeProps(...routeProbeArgs(entry))} measure={(entry) => probeModel(...routeProbeArgs(entry), { kind: "speed", batch: true })} onRename={renamePublicModel} /> : activeRoute ? (providerSourceModel === editorIdentifier(activeRoute.model) ? <ProviderEditor key={`provider:${editorIdentifier(activeRoute.provider)}`} provider={activeRoute.provider} relayStations={relayStations} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onNameDraftChange={(value) => setProviderNameDraft(editorIdentifier(activeRoute.provider), value)} sourceModel={activeRoute.model} onReturnToModel={() => { setProviderSourceModel(undefined); setSelectedModel(editorIdentifier(activeRoute.model)); }} station={stationForProvider(activeRoute.provider)} stationAccounts={stationAccountsFor(activeRoute.provider)} relay={relay} onStatus={onStatus} language={snapshot?.language ?? "system"} bindingIssues={bindingIssues} snapshotForCleanups={snapshot} /> : <ModelInspector key={`model:${editorIdentifier(activeRoute.provider)}:${editorIdentifier(activeRoute.model)}`} providers={providers} providerLabels={providers.map(providerDisplayName)} provider={activeRoute.provider} providerId={editorIdentifier(activeRoute.provider)} model={activeRoute.model} relaySources={relaySources} relayAccountPrefixByID={relayAccountPrefixByID} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchSnapshot={dispatchWithOutcome} modelContexts={modelContexts} bindingIssue={bindingIssueFor(activeRoute.model)} globalConcurrencyLimit={globalConcurrencyLimit} {...modelProbeProps(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), probeInputFingerprint(providerBaseURL(activeRoute.provider), modelUpstreamDisplay(editorIdentifier(activeRoute.provider), activeRoute.model), activeRoute.model))} onNameDraftChange={(value) => setModelNameDraft(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), value)} onProviderClick={() => setProviderSourceModel(editorIdentifier(activeRoute.model))} onOpenPublicModel={() => { // The pane is keyed by the name the routes table groups under, which is
                   // the display name the drafts already project, so 设置 opens that
                   // group's settings even while the name field holds a draft.
                   const publicModel = activeRoute.publicModel.trim(); if (!publicModel) return; selectRouteTableRow(routePublicModelRowKey(publicModel)); setPublicModelReturn({ routeKey: activeRoute.key, label: modelUpstreamDisplay(editorIdentifier(activeRoute.provider), activeRoute.model) || publicModel }); }} onProviderChange={(destinationId) => moveModel(editorIdentifier(activeRoute.provider), editorIdentifier(activeRoute.model), destinationId, activeRoute.key)} />) : <EmptyState message={translate("providers.selectToEdit")} />) : provider && model ? <ModelInspector key={`model:${providerId}:${editorIdentifier(model)}`} providers={providers} providerLabels={providers.map(providerDisplayName)} provider={provider} providerId={providerId} model={model} relaySources={relaySources} relayAccountPrefixByID={relayAccountPrefixByID} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchSnapshot={dispatchWithOutcome} modelContexts={modelContexts} bindingIssue={bindingIssueFor(model)} globalConcurrencyLimit={globalConcurrencyLimit} {...modelProbeProps(providerId, editorIdentifier(model), probeInputFingerprint(providerBaseURL(provider), modelUpstreamDisplay(providerId, model), model))} onNameDraftChange={(value) => setModelNameDraft(providerId, editorIdentifier(model), value)} onProviderClick={() => { clearPendingSelection(); setProviderSourceModel(editorIdentifier(model)); setSelectedModel(undefined); }} onOpenPublicModel={() => { const publicModel = modelDisplayName(providerId, model).trim(); if (!publicModel) return; const originRouteKey = `${providerId}:${stringValue(model.editor_id, stringValue(model.deployment_id, identifier(model))).trim()}`; setViewMode("routes"); selectRouteTableRow(routePublicModelRowKey(publicModel)); setPublicModelReturn({ routeKey: originRouteKey, label: modelUpstreamDisplay(providerId, model) || publicModel }); }} onProviderChange={(destinationId) => moveModel(providerId, editorIdentifier(model), destinationId)} /> : provider ? <ProviderEditor key={`provider:${providerId}`} provider={provider} relayStations={relayStations} ipc={ipc} native={native} busy={busy} translate={translate} dispatch={dispatch} dispatchWithOutcome={dispatchWithOutcome} onSecretState={onSecretState} onNameDraftChange={(value) => setProviderNameDraft(providerId, value)} sourceModel={models.find((item) => editorIdentifier(item) === providerSourceModel)} onReturnToModel={() => { if (providerSourceModel) setSelectedModel(providerSourceModel); setProviderSourceModel(undefined); }} station={selectedStation} stationAccounts={selectedStationAccounts} relay={relay} onStatus={onStatus} language={snapshot?.language ?? "system"} bindingIssues={bindingIssues} snapshotForCleanups={snapshot} /> : <EmptyState message={translate("providers.selectToEdit")} />}</View>
@@ -9704,11 +9704,11 @@ function moveGroupRoute(dispatch: Dispatch, entries: RouteGroupEntry[], from: nu
 
 const ROUTE_SPEED_HEIGHT = 42;
 
-function PublicModelInspector({ group, modelContexts, backLabel, busy, translate, dispatch, labels, measure, readProbe, onStatus, native, onBackToModel, onRename }: { group: { name: string; entries: RouteGroupEntry[] }; modelContexts: UnknownRecord; backLabel?: string; busy: boolean; translate: Translate; dispatch: Dispatch;
+function PublicModelInspector({ group, modelContexts, backLabel, busy, translate, dispatch, labels, measure, readProbe, onStatus, onBackToModel, onRename }: { group: { name: string; entries: RouteGroupEntry[] }; modelContexts: UnknownRecord; backLabel?: string; busy: boolean; translate: Translate; dispatch: Dispatch;
   labels: (entry: RouteGroupEntry) => [string, string, string];
   measure: (entry: RouteGroupEntry) => Promise<IpcResults["probe"] | undefined>;
   readProbe: (entry: RouteGroupEntry) => { probing: boolean; probeResult?: IpcResults["probe"] | null };
-  onStatus: (text: string) => void; native: NativeLeafAdapter; onBackToModel?: () => void; onRename: (from: string, to: string) => Promise<boolean> }): React.JSX.Element {
+  onStatus: (text: string) => void; onBackToModel?: () => void; onRename: (from: string, to: string) => Promise<boolean> }): React.JSX.Element {
   const providers = useMemo(() => group.entries.map((entry) => entry.provider), [group.entries]);
   // The table beside the field is keyed by the name the document serves, not by
   // the draft the field shows while a rename is being typed: looking a draft up
@@ -9726,40 +9726,21 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
   const { entries } = group;
   const unavailable = busy || done !== null || entries.some((entry) => readProbe(entry).probing);
   useEffect(() => () => { running.current = false; }, []);
-  const runBatch = async (sort: boolean) => {
+  const runBatch = async () => {
     if (running.current || unavailable) return;
     running.current = true;
     setDone(0);
     try {
-      const durations = new Map<string, number>();
       let cursor = 0;
       const worker = async () => {
         while (running.current && cursor < entries.length) {
           const entry = entries[cursor++];
-          const answer = await measure(entry);
+          await measure(entry);
           if (!running.current) return;
-          const reading = routeSpeed(asRecord(answer?.speed_test));
-          if (reading) durations.set(entry.key, reading.seconds);
           setDone((count) => (count ?? 0) + 1);
         }
       };
       await Promise.all(Array.from({ length: Math.min(3, entries.length) }, worker));
-      if (!running.current) return;
-      if (!durations.size) return onStatus(translate("providers.speedNoResults"));
-      if (!sort) return;
-      const ranked = rankRoutes(entries, durations);
-      const [provider, credential] = labels(ranked[0]);
-      const confirmed = await native.showConfirmation({
-        title: translate("providers.speedSortTitle", { model: group.name }),
-        message: translate("providers.speedSortMessage", {
-          first: [provider, credential].filter(Boolean).join(" · "), lengths: REPLY_TOKENS.join(" / "),
-          count: entries.length, failed: entries.length - durations.size,
-        }),
-        confirmLabel: translate("providers.speedSortConfirm"), cancelLabel: translate("providers.reorderCancelMove"),
-      });
-      if (confirmed && running.current) await dispatch("routes.reorder_group", {
-        public_model: group.name, route_ids: ranked.map((entry) => entry.deploymentID), renumber: true, detach_multipliers: true,
-      });
     } catch (error) {
       onStatus(errorMessage(error, translate));
     } finally {
@@ -9811,8 +9792,7 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
     <View style={styles.tableTitleRow}>
       <Text numberOfLines={1} style={styles.providerEditorHeading}>{done === null ? translate("providers.routes") + " · " + entries.length : translate("providers.speedBatchProgress", { current: done, total: entries.length })}</Text>
       <View style={styles.tableActions}>
-        <NativeButton title={translate("providers.speedBatchTest")} disabled={unavailable} onPress={() => void runBatch(false)} />
-        <NativeButton title={translate("providers.speedSort")} disabled={unavailable || entries.length < 2} onPress={() => void runBatch(true)} />
+        <NativeButton title={translate("providers.speedBatchTest")} disabled={unavailable} onPress={() => void runBatch()} />
       </View>
     </View>
     <PersistentScrollView style={styles.speedList}>
@@ -9821,8 +9801,7 @@ function PublicModelInspector({ group, modelContexts, backLabel, busy, translate
         const { probing, probeResult } = readProbe(entry);
         const probe = probeResult === undefined ? asRecord(entry.model.probe) : asRecord(probeResult);
         const speed = asRecord(probe.speed_test);
-        const reading = routeSpeed(speed);
-        const rate = reading?.rate;
+        const rate = routeSpeed(speed);
         const failed = rate === undefined && (Boolean(speed.status) || probe.ok === false);
         const following = modelOrderMode(entry.model) === "relay_multiplier";
         const order = String(modelEffectiveOrder(entry.model));
@@ -18432,9 +18411,34 @@ function probeSpeedTestPresentation(speed: UnknownRecord, translate: Translate):
   const perSecond = speed.output_token_count_per_second;
   const ttftText = typeof ttft === "number" ? (ttft * 1000).toFixed(0) : "";
   const rateText = typeof perSecond === "number" ? perSecond.toFixed(1) : "";
+  const protocol = stringValue(speed.protocol) || stringValue(speed.surface);
+  const window = speed.window_seconds;
+  const rounds = speed.rounds;
+  const protocolLine = protocol
+    ? translate("providers.speedTestWindow", {
+      protocol,
+      window: typeof window === "number" ? String(window) : "?",
+      rounds: typeof rounds === "number" ? String(rounds) : "?",
+    })
+    : "";
+  const sample = stringValue(speed.sample);
+  const sampleLine = sample ? translate("providers.speedTestSample", { sample }) : "";
+  if (!rateText) {
+    // A buffered flush delivered tokens but left no generation window to
+    // divide them by: name that finding rather than printing "? tokens/sec"
+    // beside a real token count.
+    return {
+      rate: ttftText
+        ? translate("providers.speedLineBurst", { ttft: ttftText })
+        : translate("providers.speedUnavailable"),
+      detail: stringValue(speed.detail),
+      protocolLine,
+      sampleLine,
+    };
+  }
   const phrase = [
     ttftText ? translate("providers.speedLine", { ttft: ttftText }) : "",
-    rateText ? translate("providers.speedTestTokensPerSecond", { rate: rateText }) : "",
+    translate("providers.speedTestTokensPerSecond", { rate: rateText }),
   ].filter(Boolean).join(" \u00b7 ");
   const counted = stringValue(speed.counted_by) === "upstream"
     ? translate("providers.speedBasisUsage")
@@ -18450,22 +18454,11 @@ function probeSpeedTestPresentation(speed: UnknownRecord, translate: Translate):
       total: typeof seconds === "number" ? seconds.toFixed(1) : "?",
     })
     : stringValue(speed.detail);
-  const protocol = stringValue(speed.protocol) || stringValue(speed.surface);
-  const window = speed.window_seconds;
-  const rounds = speed.rounds;
-  const protocolLine = protocol
-    ? translate("providers.speedTestWindow", {
-      protocol,
-      window: typeof window === "number" ? String(window) : "?",
-      rounds: typeof rounds === "number" ? String(rounds) : "?",
-    })
-    : "";
-  const sample = stringValue(speed.sample);
   return {
-    rate: phrase ? `${translate("providers.speedTestPrefix")} ${phrase}` : "",
+    rate: `${translate("providers.speedTestPrefix")} ${phrase}`,
     detail,
     protocolLine,
-    sampleLine: sample ? translate("providers.speedTestSample", { sample }) : "",
+    sampleLine,
   };
 }
 
