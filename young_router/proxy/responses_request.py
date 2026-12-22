@@ -28,6 +28,7 @@ from .base import (
     _MAX_COMPAT_REASONING_EFFORT,
     _PROVIDER_NATIVE_WEB_SEARCH_TOOL_TYPES,
     _REPLAY_REASONING_ELIDED_REQUEST_KEY,
+    _INTERNAL_CONTEXT_PREFIXES,
     _HOSTED_TOOL_UNSUPPORTED_MESSAGE_KEY,
     _HOSTED_WEB_SEARCH_UNSUPPORTED_BRIDGE_KEY,
     _RESPONSES_CHAT_BRIDGE_METADATA_KEY,
@@ -1456,7 +1457,7 @@ def _responses_input_with_elided_history(
     user_indexes = [
         index
         for index, item in enumerate(items)
-        if isinstance(item, dict) and str(item.get("role") or "").lower() == "user"
+        if _codex_user_message_starts_turn(item)
     ]
     if len(user_indexes) < 2:
         return None
@@ -2700,6 +2701,89 @@ def _codex_message_text(item: Any) -> str:
     return "\n".join(parts)
 
 
+_LIFTED_TOOL_RESULT_IMAGE_TEXT = re.compile(
+    r"^Tool result [^,\n]+, image \d+\.$"
+)
+
+
+def _codex_synthetic_user_message(
+    item: Any,
+    final_authors: Optional[dict] = None,
+) -> bool:
+    """Whether a user-role replay item is turn-internal context.
+
+    A real user message opens a new lifecycle and loop-evidence segment.
+    Three kinds of user-role items are written inside the current turn:
+
+    * Codex's goal loop wraps harness continuations in
+      ``<codex_internal_context ...>`` messages (and other harness blocks);
+    * the Responses tool adapter lifts an image out of a tool result into an
+      adjacent user message whose text parts are ``Tool result <call id>,
+      image N.``;
+    * a descendant's ``agent_message`` converted for a non-OpenAI wire keeps
+      its ``amsg_`` id (or is named by the bridge's final-author map).
+
+    Resetting descendant snapshots on a screenshot's lifted image message
+    made every next request look like ``snapshot_missing``: the barrier forced
+    a named ``list_agents`` call, the model printed it as text, the recovery
+    turned that back into an unchanged call, and the loop repeated.
+    """
+
+    if not isinstance(item, dict):
+        return False
+    item_id = item.get("id")
+    if (
+        item.get("type") == _agent_message_module.AGENT_MESSAGE_TYPE
+        or (isinstance(item_id, str) and item_id.startswith("amsg_"))
+        or (
+            isinstance(item_id, str)
+            and isinstance(final_authors, dict)
+            and item_id in final_authors
+        )
+    ):
+        return True
+    text = _codex_message_text(item).strip()
+    if any(
+        text.lower().startswith(prefix)
+        for prefix in _INTERNAL_CONTEXT_PREFIXES
+    ):
+        return True
+    content = item.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    saw_image = False
+    saw_reference = False
+    for part in content:
+        if not isinstance(part, dict):
+            return False
+        part_type = part.get("type")
+        if part_type in {"input_image", "image_url"}:
+            saw_image = True
+            continue
+        part_text = part.get("text")
+        if (
+            isinstance(part_text, str)
+            and _LIFTED_TOOL_RESULT_IMAGE_TEXT.fullmatch(part_text.strip())
+        ):
+            saw_reference = True
+            continue
+        return False
+    return saw_image and saw_reference
+
+
+def _codex_user_message_starts_turn(
+    item: Any,
+    final_authors: Optional[dict] = None,
+) -> bool:
+    """Whether a replay item is a real user message that opens a new turn."""
+
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("role") or "").lower() != "user":
+        return False
+    return not _codex_synthetic_user_message(item, final_authors)
+
+
 _CODEX_ROOT_AGENT_MARKER = "You are `/root`, the primary agent"
 _CODEX_SUBAGENT_PATH_MARKER = "You are `/root/"
 _CODEX_GENERIC_AGENT_MARKER = (
@@ -2874,7 +2958,6 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
         if not isinstance(item, dict):
             continue
         item_type = item.get("type")
-        role = str(item.get("role") or "").lower()
         final_author = (
             item["author"]
             if _agent_message_module.is_descendant_final_message(item)
@@ -2886,17 +2969,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             snapshot_interrupted.discard(final_author)
             known_active_descendants.discard(final_author)
             resumed_descendants.discard(final_author)
-        if role == "user" and not (
-            item.get("type") == _agent_message_module.AGENT_MESSAGE_TYPE
-            or (
-                isinstance(item.get("id"), str)
-                and item.get("id") in final_authors
-            )
-            or (
-                isinstance(item.get("id"), str)
-                and item.get("id", "").startswith("amsg_")
-            )
-        ):
+        if _codex_user_message_starts_turn(item, final_authors):
             # A user turn is a new lifecycle observation segment. Do not let a
             # child that disappeared from an old turn's full snapshot become a
             # synthetic interrupted child in this turn. Preserve only explicit
@@ -3128,10 +3201,7 @@ def _codex_replay_tool_loop_evidence(
     # Older turns cannot contribute evidence. In particular, do not parse
     # all of a long thread's shell history to decide its next user request.
     start = len(input_value)
-    while start and not (
-        isinstance(input_value[start - 1], dict)
-        and input_value[start - 1].get("role") == "user"
-    ):
+    while start and not _codex_user_message_starts_turn(input_value[start - 1]):
         start -= 1
     codex_client = _request_has_codex_client_evidence(request_kwargs)
     edits = _edit_replay.EditRun()
@@ -3306,7 +3376,7 @@ def _codex_replay_apply_patch_context_failure(request_kwargs: Optional[dict]) ->
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "").lower()
-        if role == "user":
+        if _codex_user_message_starts_turn(item):
             # A new task must not inherit a stale patch failure from the
             # previous turn.
             pending.clear()
@@ -3387,6 +3457,9 @@ def _codex_replay_trailing_progress_messages(request_kwargs: dict) -> int:
             # turn boundary. Keep counting the assistant-only tail after it so
             # a model that ignores the checkpoint cannot restart the ordinary
             # one-message continuation path indefinitely.
+            continue
+        if role == "user" and _codex_synthetic_user_message(item):
+            # Turn-internal context belongs to the current assistant tail.
             continue
         if role and role != "assistant":
             # A replayed user/developer message starts a request of its own;

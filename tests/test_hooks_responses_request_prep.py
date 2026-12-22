@@ -2847,6 +2847,165 @@ class HookResponsesRequestPrepTests(HookTestCase):
                         hooks._codex_descendant_cleanup_runtime_state(request), expected
                     )
 
+    def test_codex_goal_context_does_not_clear_descendant_snapshot(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._as_root_collaboration_request(
+            self._codex_collaboration_request()
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-list-active",
+            name="list_agents",
+            arguments="{}",
+            output=json.dumps(
+                {"agents": [
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]}
+            ),
+        )
+        request["input"].append({
+            "type": "message",
+            "role": "user",
+            "content": [{
+                "type": "input_text",
+                "text": '<codex_internal_context source="goal">\n'
+                        "Continue working toward the active thread goal.\n"
+                        "</codex_internal_context>",
+            }],
+        })
+
+        # The goal continuation is harness context, not a new user turn: the
+        # active snapshot from before it still describes the tree.
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "active_descendants",
+        )
+        modified = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(modified["tool_choice"], "required")
+
+    def test_codex_lifted_tool_result_image_does_not_clear_snapshot(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        for status, expected in (
+            ("running", "active_descendants"),
+            ("completed", None),
+        ):
+            with self.subTest(status=status):
+                request = self._as_root_collaboration_request(
+                    self._codex_collaboration_request()
+                )
+                self._append_collaboration_call(
+                    request,
+                    call_id="call-list-shot",
+                    name="list_agents",
+                    arguments="{}",
+                    output=json.dumps(
+                        {"agents": [
+                            {"agent_name": "/root/audit", "agent_status": status},
+                        ]}
+                    ),
+                )
+                # What _with_responses_tool_output_images writes after a CUA
+                # screenshot: a user-role carrier for the lifted image.
+                request["input"].append({
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": "Tool result call-list-shot, image 1.",
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/png;base64,AAAA",
+                        },
+                    ],
+                })
+
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(request),
+                    expected,
+                )
+                modified = contract.with_descendant_cleanup_barrier(request)
+                if expected is None:
+                    self.assertIsNone(modified)
+                else:
+                    self.assertIsNotNone(modified)
+                    assert modified is not None
+                    # The surviving snapshot asks for some call, never a named
+                    # list_agents that could hijack an unrelated tool choice.
+                    self.assertEqual(modified["tool_choice"], "required")
+
+    def test_codex_real_user_message_still_starts_a_new_snapshot_segment(self) -> None:
+        hooks, _ = load_hook_module()
+        request = self._as_root_collaboration_request(
+            self._codex_collaboration_request()
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-list-active",
+            name="list_agents",
+            arguments="{}",
+            output=json.dumps(
+                {"agents": [
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]}
+            ),
+        )
+        request["input"].append({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Now fix the remaining issue."}],
+        })
+
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "snapshot_missing",
+        )
+
+    def test_codex_lifted_tool_result_image_keeps_lifecycle_loop_evidence(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._loop_request_with_descendant()
+        snapshot = json.dumps(
+            {
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            },
+            sort_keys=True,
+        )
+        for index in range(contract._CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD):
+            self._append_collaboration_call(
+                request,
+                call_id=f"call-loop-list-{index}",
+                name="list_agents",
+                arguments='{"path_prefix":"/root"}',
+                output=snapshot,
+            )
+        request["input"].append({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "Tool result call-shot, image 1.",
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,AAAA",
+                },
+            ],
+        })
+
+        # The lifted screenshot carrier sits at the tail of the request; it
+        # must not hide the repeated lifecycle calls behind it.
+        self.assertTrue(contract.descendant_tool_loop_exhausted(request))
+
     def test_codex_snapshot_in_flight_cannot_revive_a_completed_descendant(self) -> None:
         hooks, _ = load_hook_module()
         for bridge in (False, True):
