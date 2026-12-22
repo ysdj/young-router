@@ -171,7 +171,9 @@ class FakeStream(BaseHTTPRequestHandler):
     requests: list[dict[str, object]] = []
     scenario = "chat"
     pieces = 6
-    delay = 0.001
+    # Slow enough that the route reads as a normal streaming model (~600
+    # tokens/s) rather than tripping the buffered-flush guard under test.
+    delay = 0.01
 
     def do_POST(self) -> None:  # noqa: N802 - the framework's spelling
         length = int(self.headers.get("Content-Length", "0"))
@@ -256,7 +258,7 @@ class SpeedMeasurementTests(unittest.TestCase):
         FakeStream.requests = []
         FakeStream.scenario = "chat"
         FakeStream.pieces = 6
-        FakeStream.delay = 0.001
+        FakeStream.delay = 0.01
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.domain = ProvidersModelsDomain(
             root / "config.yaml", runtime_settings_path=root / "runtime-settings.env"
@@ -331,6 +333,82 @@ class SpeedMeasurementTests(unittest.TestCase):
         self.assertGreater(result["output_token_count"], 0)
         self.assertGreater(result["output_token_count_per_second"], 0)
         self.assertIn("/v1/messages", FakeStream.requests[0]["path"])
+
+    def test_a_buffered_flush_is_one_burst_not_a_generation_rate(self) -> None:
+        """A relay that replays a saved answer in one flush has no rate to give.
+
+        Live on hanbao 2026-12-22 the Responses stream waited ~100 s and then
+        arrived as 4000+ deltas in about a second; the old zero-span guard
+        missed it because reading those events took a positive fraction of a
+        second, and the reading reported thousands of tokens per second.  That
+        is the buffer draining, not the model answering.
+        """
+
+        FakeStream.pieces = 200
+        FakeStream.delay = 0.0
+
+        result = self.measure()
+
+        self.assertEqual("ok", result["status"])
+        self.assertIsNone(result["output_token_count_per_second"])
+        self.assertIn("one burst", result["detail"])
+        self.assertEqual(FakeStream.pieces * 5, result["output_token_count"])
+        self.assertEqual(1, result["rounds"])
+
+    def test_reasoning_tokens_do_not_enter_the_answer_count(self) -> None:
+        """Thinking tokens are not answer tokens and must not be divided by its seconds."""
+
+        responses = {
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "output_tokens": 500,
+                    "output_tokens_details": {"reasoning_tokens": 200},
+                }
+            },
+        }
+        self.assertEqual(
+            300, ProvidersModelsDomain._speed_test_reported_tokens(responses)
+        )
+        chat = {
+            "choices": [],
+            "usage": {
+                "completion_tokens": 90,
+                "completion_tokens_details": {"reasoning_tokens": 30},
+            },
+        }
+        self.assertEqual(60, ProvidersModelsDomain._speed_test_reported_tokens(chat))
+        plain = {"type": "message_delta", "usage": {"output_tokens": 44}}
+        self.assertEqual(44, ProvidersModelsDomain._speed_test_reported_tokens(plain))
+
+    def test_responses_speed_request_carries_instructions_on_every_route(self) -> None:
+        """The bare prompt triggered a buffered relay path; the standard shape streams.
+
+        Measured live on hanbao: the same Responses request without
+        instructions sat silent for ~100 s and flushed 4000+ deltas in about
+        a second, while adding instructions restored token-by-token output.
+        """
+
+        for account_id, input_type in (("", str), ("account-1", list)):
+            with self.subTest(account_id=account_id):
+                request = ProvidersModelsDomain._speed_test_request(
+                    protocol="openai/responses",
+                    root="https://example.test",
+                    credential="replace-me-secret",
+                    model_name="gpt-6.3-astra",
+                    account_id=account_id,
+                )
+                body = request["body"]
+                self.assertEqual(
+                    ProvidersModelsDomain._SPEED_TEST_INSTRUCTIONS,
+                    body["instructions"],
+                )
+                self.assertIs(True, body["stream"])
+                self.assertIsInstance(body["input"], input_type)
+                if account_id:
+                    self.assertIs(False, body["store"])
+                else:
+                    self.assertNotIn("store", body)
 
     def test_an_empty_window_is_silence_and_not_a_speed(self) -> None:
         """A route that emits nothing has not been measured at zero tokens a second."""

@@ -457,6 +457,13 @@ class ProvidersModelsDomain:
     # eight seconds (a 300 tok/s route emits ~2400 tokens there) without asking
     # any upstream for a budget it would refuse.
     _SPEED_TEST_MAX_OUTPUT_TOKENS = 4096
+    #: No model on these routes streams above this many answer tokens a second.
+    #: A relay that waits for the whole answer and then replays its saved
+    #: deltas shows thousands of tokens per second over the sub-second drain:
+    #: that is the buffer emptying, not generation, so the reading is a burst
+    #: with no rate to publish.  300 tok/s is already a fast route above; a
+    #: ceiling six times beyond that leaves every real stream in range.
+    _SPEED_TEST_MAX_STREAM_RATE = 2000.0
     #: The published field names, spelled out because the redactor classifies a
     #: key by the words in it and a bare ``tokens`` reads as a bearer token
     #: there: ``{"tokens": 300}`` arrives at the pane as the string
@@ -470,9 +477,13 @@ class ProvidersModelsDomain:
         "Write a continuous explanation of how a computer boots, in as much "
         "detail as you can. Do not stop early and do not ask questions."
     )
-    #: The instruction the account door carries beside that prompt.  It is the
-    #: only shape with an ``instructions`` field, and stating the task there is
-    #: what keeps a tuned account from answering briefly.
+    #: The instruction every Responses request carries beside that prompt.
+    #: Stating the task there keeps a tuned account from answering briefly, and
+    #: keeps a relay on its ordinary streaming path: measured on hanbao
+    #: 2026-12-22, a Responses request without it (the speed test's old bare
+    #: string input) sat behind sub2api.timing for ~100 s and then flushed
+    #: 4000+ deltas in about a second, while the same request with this field
+    #: streamed token by token from the first second.
     _SPEED_TEST_INSTRUCTIONS = "You are measuring throughput. Answer at length."
     # The inputs a stored probe result is a claim about: which address was
     # called, which model name was asked for, which protocol was tried, and
@@ -3258,6 +3269,7 @@ class ProvidersModelsDomain:
         tokens_counted = 0
         counted_by_upstream = True
         seconds_emitting = 0.0
+        burst_detected = False
         text: list[str] = []
         rounds = 0
         retries = 0
@@ -3265,6 +3277,39 @@ class ProvidersModelsDomain:
         ttft_seconds: float | None = None
         failure_status = ""
         failure_detail = ""
+
+        def record_round(
+            round_arrived: int, round_stated: int, round_span: float | None
+        ) -> None:
+            """Add one round's count and flag a buffered flush.
+
+            A route that waits for the complete answer and then replays its
+            saved deltas over the drain states thousands of tokens while the
+            first-to-last delta span is about a second.  No real model turns
+            out that many tokens a second; the rate is the buffer emptying, so
+            the reading is kept as a burst with no generation speed.  A round
+            that contributed no tokens (an empty timed-out round) leaves the
+            source label alone: what did arrive came from whichever count
+            stated it.
+            """
+
+            nonlocal arrived, tokens_counted, counted_by_upstream
+            nonlocal seconds_emitting, burst_detected
+            arrived += round_arrived
+            round_count = round_stated or round_arrived
+            if not round_count:
+                return
+            tokens_counted += round_count
+            counted_by_upstream = counted_by_upstream and bool(round_stated)
+            if round_span is None:
+                return
+            seconds_emitting += max(round_span, 0.0)
+            if (
+                round_span <= 0.0
+                or round_count / round_span > self._SPEED_TEST_MAX_STREAM_RATE
+            ):
+                burst_detected = True
+
         while rounds < self._SPEED_TEST_MAX_ROUNDS:
             now = time.monotonic()
             # Before the first token the press is waiting, not measuring: the
@@ -3332,10 +3377,7 @@ class ProvidersModelsDomain:
                         # left by ``break`` does not.
                         round_ended = True
             except urllib.error.HTTPError as exc:
-                round_arrived = self._count_tokens("".join(round_text))
-                arrived += round_arrived
-                tokens_counted += round_stated or round_arrived
-                counted_by_upstream = counted_by_upstream and bool(round_stated)
+                record_round(self._count_tokens("".join(round_text)), round_stated, None)
                 failure_status = self._probe_status_for_http_error(
                     exc, account_backed=bool(account_id)
                 )
@@ -3344,12 +3386,14 @@ class ProvidersModelsDomain:
                 )
                 break
             except Exception as exc:
-                round_arrived = self._count_tokens("".join(round_text))
-                arrived += round_arrived
-                tokens_counted += round_stated or round_arrived
-                counted_by_upstream = counted_by_upstream and bool(round_stated)
-                if round_first is not None and round_last is not None:
-                    seconds_emitting += max(round_last - round_first, 0.0)
+                round_span = (
+                    max(round_last - round_first, 0.0)
+                    if round_first is not None and round_last is not None
+                    else None
+                )
+                record_round(
+                    self._count_tokens("".join(round_text)), round_stated, round_span
+                )
                 first_failure = self._probe_failure_status(exc)
                 # A dropped TLS handshake is this edge's habit, not a verdict
                 # about the route, and nothing was measured by it: asking again
@@ -3378,14 +3422,18 @@ class ProvidersModelsDomain:
             # time: a tokenizer asked about each fragment separately starts a
             # new encoding every time, and the sum of those is not the count of
             # the text they make.
-            round_arrived = self._count_tokens("".join(round_text))
-            arrived += round_arrived
-            tokens_counted += round_stated or round_arrived
-            counted_by_upstream = counted_by_upstream and bool(round_stated)
+            round_span = (
+                max(round_last - round_first, 0.0)
+                if round_first is not None and round_last is not None
+                else None
+            )
+            record_round(
+                self._count_tokens("".join(round_text)), round_stated, round_span
+            )
             ended_by_itself = ended_by_itself or round_ended
-            if round_first is not None and round_last is not None:
-                seconds_emitting += max(round_last - round_first, 0.0)
-            if deadline is not None and time.monotonic() >= deadline:
+            if burst_detected or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
                 break
         finished = time.monotonic()
         result["rounds"] = rounds
@@ -3413,7 +3461,7 @@ class ProvidersModelsDomain:
         # The denominator is the time the rounds spent emitting, not the wall
         # clock: the prefill between rounds is not generation, and including it
         # would report a number that depends on how many rounds happened to fit.
-        if seconds_emitting <= 0.0:
+        if burst_detected or seconds_emitting <= 0.0:
             # Output arrived, but all at once: there is no generation window to
             # divide by, and a rate taken over a millisecond floor is a number
             # about this side's clock rather than the route's speed.  The wait
@@ -3424,7 +3472,7 @@ class ProvidersModelsDomain:
             )
             result["output_token_count"] = tokens
             result["counted_by"] = "upstream" if counted_by_upstream else "estimate"
-            result["seconds"] = 0.0
+            result["seconds"] = round(seconds_emitting, 3)
             result["detail"] = (
                 f"Measured {tokens} output tokens; they arrived in one burst, "
                 "so no generation rate can be read from them"
@@ -3495,6 +3543,14 @@ class ProvidersModelsDomain:
                 f"{root}/responses" if account_backed else f"{responses_root}/responses"
             )
             headers["Authorization"] = f"Bearer {credential}"
+            # Every Responses route carries ``instructions``.  A bare string
+            # ``input`` with no instructions let hanbao's sub2api path sit
+            # silent for ~100 s and then flush the whole saved answer in one
+            # burst, so the speed press could only ever read the drain as
+            # thousands of tokens a second (live, 2026-12-22).  Stating the
+            # task keeps that route on its ordinary token-by-token stream; the
+            # non-account branch keeps the bare-string input it has always sent
+            # so a relay that only implements that form is untouched.
             payload = (
                 {
                     "model": model_name,
@@ -3517,6 +3573,7 @@ class ProvidersModelsDomain:
                     "model": model_name,
                     "max_output_tokens": cls._SPEED_TEST_MAX_OUTPUT_TOKENS,
                     "stream": True,
+                    "instructions": cls._SPEED_TEST_INSTRUCTIONS,
                     "input": cls._SPEED_TEST_PROMPT,
                 }
             )
@@ -3595,7 +3652,13 @@ class ProvidersModelsDomain:
 
     @staticmethod
     def _speed_test_reported_tokens(event: Mapping[str, Any]) -> int:
-        """The output-token count the upstream states in one event, if any."""
+        """The answer-token count the upstream states in one event, if any.
+
+        ``output_tokens`` and ``completion_tokens`` include the model's hidden
+        reasoning tokens.  The reading is of the answer text, so the reasoning
+        part the OpenAI shapes break out in their details block is subtracted;
+        a count with no breakdown is kept whole.
+        """
 
         candidates: list[Any] = [event.get("usage")]
         response = event.get("response")
@@ -3610,10 +3673,19 @@ class ProvidersModelsDomain:
         for usage in candidates:
             if not isinstance(usage, Mapping):
                 continue
-            for key in ("output_tokens", "completion_tokens"):
+            for key, details_key in (
+                ("output_tokens", "output_tokens_details"),
+                ("completion_tokens", "completion_tokens_details"),
+            ):
                 value = usage.get(key)
                 if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                    return value
+                    reasoning = 0
+                    details = usage.get(details_key)
+                    if isinstance(details, Mapping):
+                        raw = details.get("reasoning_tokens")
+                        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+                            reasoning = raw
+                    return max(value - reasoning, 0)
         return 0
 
     @staticmethod
