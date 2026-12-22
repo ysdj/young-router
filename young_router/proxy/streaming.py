@@ -706,16 +706,59 @@ def _delivered_frames(
             yield delivered
 
 
+_DELIVERED_STREAM_CHUNKS_KEY = "_young_router_delivered_stream_chunks"
+
+
+def _delivered_stream_chunk_cache(request_data: Any) -> Optional[list]:
+    if not isinstance(request_data, dict):
+        return None
+    cache = request_data.get(_DELIVERED_STREAM_CHUNKS_KEY)
+    if not isinstance(cache, list):
+        cache = []
+        request_data[_DELIVERED_STREAM_CHUNKS_KEY] = cache
+    return cache
+
+
+def _stream_chunk_was_delivered(chunk: Any, request_data: Any) -> bool:
+    cache = _delivered_stream_chunk_cache(request_data)
+    if cache is None:
+        return False
+    return any(delivered is chunk for delivered in cache)
+
+
+def _remember_delivered_stream_chunk(chunk: Any, request_data: Any) -> None:
+    if chunk is None:
+        return
+    cache = _delivered_stream_chunk_cache(request_data)
+    if cache is None:
+        return
+    cache.append(chunk)
+    if len(cache) > 64:
+        del cache[:-64]
+
+
 def _responses_stream_chunk_for_delivery(
     chunk: Any,
     request_data: Optional[dict] = None,
 ) -> Any:
     """Adapt one chunk, then keep it under the id the client was given."""
 
-    return _align_announced_response_identity(
+    # A chunk can pass through two delivery layers: the guarded stream yields
+    # frames it already adapted, and the hook pipeline adapts every frame it
+    # receives again.  The reasoning-wrapper filter keeps per-item stream
+    # state, so consuming the same already-cleaned frame twice corrupts it
+    # (``<summary>answer</summary>`` came out as ``</summary>answer`` live).
+    # The exact delivered object is remembered for the request; a repeated
+    # delivery of that object is passed through untouched while a genuinely
+    # new frame (even with equal content) is a different object.
+    if _stream_chunk_was_delivered(chunk, request_data):
+        return chunk
+    delivered = _align_announced_response_identity(
         _responses_stream_chunk_adapted_for_delivery(chunk, request_data),
         request_data,
     )
+    _remember_delivered_stream_chunk(delivered, request_data)
+    return delivered
 
 
 def _responses_stream_chunk_adapted_for_delivery(
@@ -8687,6 +8730,7 @@ async def _yield_guarded_original_stream(
         if delivered is not None:
             delivered = _shape_browser_complete_chunk(delivered, request_data)
         if delivered is not None:
+            _remember_delivered_stream_chunk(delivered, request_data)
             yield delivered
 
     def undeclared_tool_call_name(chunk: Any) -> Optional[str]:

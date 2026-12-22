@@ -438,6 +438,42 @@ class HookReasoningWrapperTests(HookTestCase):
         self.assertEqual("".join(delivered), "answer")
         self.assertNotIn("scratch work", "".join(delivered))
 
+    def test_repeated_delivery_of_a_cleaned_delta_does_not_corrupt_the_stream(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        request_data = {"model": "default-chat", "stream": True, "input": "go"}
+        delivered = []
+        for delta in (
+            "[reasoning unavailable]<analysis>scratch</analysis>\n\n<sum",
+            "mary>answer</summary>",
+        ):
+            event = {
+                "type": "response.output_text.delta",
+                "item_id": "msg_double",
+                "delta": delta,
+            }
+            first = hooks._responses_stream_chunk_for_delivery(event, request_data)
+            second = hooks._responses_stream_chunk_for_delivery(first, request_data)
+            delivered.append(second["delta"])
+
+        self.assertEqual("".join(delivered), "answer")
+        self.assertNotIn("</summary>", "".join(delivered))
+
+    def test_repeated_delivery_of_a_cleaned_thinking_close_keeps_the_text(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        request_data = {"model": "default-chat", "stream": True, "input": "go"}
+        delivered = []
+        for delta in ("Build now.</thinking>", "\nNext step"):
+            event = {
+                "type": "response.output_text.delta",
+                "item_id": "msg_double_thinking",
+                "delta": delta,
+            }
+            first = hooks._responses_stream_chunk_for_delivery(event, request_data)
+            second = hooks._responses_stream_chunk_for_delivery(first, request_data)
+            delivered.append(second["delta"])
+
+        self.assertEqual("".join(delivered), "Build now.\nNext step")
+
     def test_reasoning_items_are_cleaned_in_the_finished_payload(self) -> None:
         hooks, _proxy_server = load_hook_module()
         payload = {
