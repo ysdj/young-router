@@ -31,6 +31,7 @@ app = _load_app()
 
 from . import agent_listing as _agent_listing
 from . import antigravity as _antigravity
+from . import audio_generation_endpoint as _audio_generation_endpoint
 from . import claude_desktop_listing as _claude_desktop_listing
 from . import image_context_endpoint as _image_context_endpoint
 from . import local_listing_key as _local_listing_key
@@ -73,4 +74,5 @@ _agent_listing.register(app)
 # The fetch tool of the image-context pass, when this host has to serve it
 # itself: a gateway whose client is elsewhere has no configuration file to edit.
 _image_context_endpoint.register(app)
+_audio_generation_endpoint.register(app)
 _reasoning_capability.register()

@@ -50,6 +50,7 @@ def build_app():  # noqa: ANN201 - FastAPI is a test-time import
         "completions",
         "embeddings",
         "images/generations",
+        "audio/generations",
     ):
         app.add_api_route(f"/v1/{tail}", ok, methods=["POST"])
 

@@ -62,6 +62,7 @@ WIRE_TAILS = (
     "models",
     "embeddings",
     "images/generations",
+    "audio/generations",
 )
 
 _REGISTERED_ATTR = "_young_router_route_miss"
