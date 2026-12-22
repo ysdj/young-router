@@ -1108,12 +1108,21 @@ _REASONING_WRAPPER_TEXT_EVENT_TYPES = frozenset(
     {
         "response.output_text.delta",
         "response.output_text.done",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_text.delta",
+        "response.reasoning_text.done",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
         "response.content_part.added",
         "response.content_part.done",
         "response.output_item.added",
         "response.output_item.done",
         "response.completed",
     }
+)
+_REASONING_WRAPPER_PART_TYPES = frozenset(
+    {"output_text", "reasoning_text", "summary_text"}
 )
 
 
@@ -1133,6 +1142,23 @@ def _reasoning_wrapper_opener(text: str) -> Optional[tuple[str, int, int]]:
         opener = f"<{tag}>"
         if text.startswith(opener, start):
             return tag, start, start + len(opener)
+        # Some reasoning routes drop the closing ``>`` while retaining the
+        # opening tag token, producing ``<thinkingThe next step...``. Accept
+        # that exact marker when the following character begins prose, while
+        # keeping custom tags such as ``<thinking-out-loud>`` untouched.
+        bare_opener = f"<{tag}"
+        if text.startswith(bare_opener, start):
+            end = start + len(bare_opener)
+            if end == len(text):
+                return tag, start, end
+            following = text[end]
+            if (
+                following.isspace()
+                or following in "[("
+                or following.isupper()
+                or "\u3400" <= following <= "\u9fff"
+            ):
+                return tag, start, end
     return None
 
 
@@ -1161,7 +1187,18 @@ def _reasoning_wrapper_opener_incomplete(text: str) -> bool:
 #: reader.  A token that shares its line with other words is the model talking
 #: about a tag (``see the <thinking> tag``) and stays.
 _REASONING_WRAPPER_STANDALONE_RE = re.compile(
-    r"(?m)^[ \t]*</?(?:thinking|think|budget:thinking)>[ \t]*(?=\n|$)"
+    r"(?m)^[ \t]*</?(?:budget:thinking|thinking|think)>[ \t]*(?=\r?\n|$)"
+)
+# A wrapper that ended one line and a malformed opener that began the next
+# line are both left behind by relays that strip only one side of the token.
+# Removing a closing marker at a line boundary also handles the common
+# ``Build now.</thinking>`` shape, where the marker shares the line with text.
+_REASONING_WRAPPER_LINE_END_CLOSE_RE = re.compile(
+    r"(?m)[ \t]*</(?:budget:thinking|thinking|think)>[ \t]*(?=\r?\n|$)"
+)
+_REASONING_WRAPPER_LINE_START_OPEN_RE = re.compile(
+    r"(?m)^[ \t]*<(?:budget:thinking|thinking|think)"
+    r"(?:>|[ \t]*(?=\r?\n|$)|(?=[A-Z\[\(\u3400-\u9fff]))"
 )
 
 
@@ -1172,12 +1209,22 @@ def _reasoning_wrapper_pending_len(text: str) -> int:
         return 0
     best = 0
     for tag in _REASONING_WRAPPER_TAGS:
-        for token in (f"<{tag}>", f"</{tag}>"):
+        for token, needs_boundary in (
+            (f"<{tag}>", True),
+            (f"</{tag}>", False),
+        ):
             for length in range(1, len(token)):
                 if text.endswith(token[:length]) and length > best:
                     # Only a fragment that starts at a plausible boundary
-                    # counts: a plain "<" mid-sentence is text.
-                    if text[: -length].endswith(("\n", "\r", ">", " ", "\t")):
+                    # counts for an opener: a plain "<" mid-sentence is text.
+                    # A closing marker is unambiguous even when attached to
+                    # the thought text it terminates.
+                    prefix = text[: -length]
+                    if (
+                        not needs_boundary
+                        or not prefix
+                        or prefix.endswith(("\n", "\r", ">", " ", "\t"))
+                    ):
                         best = length
     return best
 
@@ -1191,10 +1238,14 @@ def _strip_reasoning_wrapper(text: str) -> str:
         tag, start, end = opener
         closer = f"</{tag}>"
         index = cleaned.find(closer, end)
+        malformed = not cleaned.startswith(f"<{tag}>", start)
         if index >= 0:
-            cleaned = (
-                cleaned[:start] + cleaned[end:index] + cleaned[index + len(closer) :]
-            )
+            body = cleaned[end:index]
+            if malformed and body.endswith("]>"):
+                # A relay can move the angle bracket that closes a malformed
+                # opener to the end of the thought it wraps.
+                body = body[:-1]
+            cleaned = cleaned[:start] + body + cleaned[index + len(closer) :]
         else:
             # The wrapper was never closed: everything after the opener is the
             # thought summary.  A trailing fragment of the closer is a truncated
@@ -1203,10 +1254,13 @@ def _strip_reasoning_wrapper(text: str) -> str:
                 cleaned,
                 closer,
             )
-            cleaned = cleaned[:start] + (
-                cleaned[end : len(cleaned) - trailing] if trailing else cleaned[end:]
-            )
-    return _REASONING_WRAPPER_STANDALONE_RE.sub("", cleaned)
+            body = cleaned[end : len(cleaned) - trailing] if trailing else cleaned[end:]
+            if malformed and body.endswith("]>"):
+                body = body[:-1]
+            cleaned = cleaned[:start] + body
+    cleaned = _REASONING_WRAPPER_STANDALONE_RE.sub("", cleaned)
+    cleaned = _REASONING_WRAPPER_LINE_END_CLOSE_RE.sub("", cleaned)
+    return _REASONING_WRAPPER_LINE_START_OPEN_RE.sub("", cleaned)
 
 
 class _LeakedReasoningWrapperFilter:
@@ -1227,12 +1281,12 @@ class _LeakedReasoningWrapperFilter:
         self.seen += text
         if _reasoning_wrapper_opener_incomplete(self.seen):
             return ""
-        visible = _strip_reasoning_wrapper(self.seen)
         pending = _reasoning_wrapper_pending_len(self.seen)
-        if pending:
-            # A marker split across two deltas: hold the fragment back until the
-            # next chunk says whether it is one.
-            visible = visible[: len(visible) - pending]
+        # A marker split across two deltas: hold the fragment back before
+        # cleaning. Removing it from the raw text keeps line-start cleanup from
+        # swallowing a partial token and then trimming unrelated characters.
+        candidate = self.seen[:-pending] if pending else self.seen
+        visible = _strip_reasoning_wrapper(candidate)
         if not visible.startswith(self.emitted):
             # Safety net: hand over the whole visible text rather than a diff
             # that would drop text the client is still holding.
@@ -1299,6 +1353,29 @@ def _sanitize_reasoning_wrapper_message_item(item: Any) -> bool:
     return changed
 
 
+def _sanitize_reasoning_wrapper_reasoning_item(item: Any) -> bool:
+    """Strip leaked wrapper markers from a reasoning item's visible text."""
+
+    if not isinstance(item, dict) or item.get("type") != "reasoning":
+        return False
+    changed = False
+    for field in ("summary", "content"):
+        parts = item.get(field)
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict) or part.get("type") not in _REASONING_WRAPPER_PART_TYPES:
+                continue
+            text = part.get("text")
+            if not isinstance(text, str):
+                continue
+            cleaned = _strip_reasoning_wrapper(text)
+            if cleaned != text:
+                part["text"] = cleaned
+                changed = True
+    return changed
+
+
 def _sanitize_reasoning_wrapper_response_objects(response: Any) -> bool:
     """Strip leaked wrappers from every message item of a finished response."""
 
@@ -1309,6 +1386,8 @@ def _sanitize_reasoning_wrapper_response_objects(response: Any) -> bool:
     if isinstance(output, list):
         for item in output:
             if _sanitize_reasoning_wrapper_message_item(item):
+                changed = True
+            if _sanitize_reasoning_wrapper_reasoning_item(item):
                 changed = True
     output_text = response.get("output_text")
     if isinstance(output_text, str) and output_text:
@@ -1336,13 +1415,22 @@ def _sanitize_reasoning_wrapper_event(payload: Any, request_data: Any = None) ->
     if not isinstance(event_type, str) or event_type not in _REASONING_WRAPPER_TEXT_EVENT_TYPES:
         return False
 
-    if event_type == "response.output_text.delta":
+    if event_type in {
+        "response.output_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+    }:
         delta = payload.get("delta")
         if not isinstance(delta, str) or not delta:
             return False
         state = _reasoning_wrapper_stream_state(request_data)
+        stream_key = payload.get("item_id")
+        if event_type != "response.output_text.delta":
+            # A raw reasoning delta is often mirrored into a summary delta
+            # with the same item id. Each event stream consumes its own copy.
+            stream_key = f"{event_type}:{stream_key}"
         cleaned = (
-            state.consume_delta(payload.get("item_id"), delta)
+            state.consume_delta(stream_key, delta)
             if state is not None
             else _strip_reasoning_wrapper(delta)
         )
@@ -1351,7 +1439,11 @@ def _sanitize_reasoning_wrapper_event(payload: Any, request_data: Any = None) ->
         payload["delta"] = cleaned
         return True
 
-    if event_type == "response.output_text.done":
+    if event_type in {
+        "response.output_text.done",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_text.done",
+    }:
         text = payload.get("text")
         if not isinstance(text, str) or not text:
             return False
@@ -1361,9 +1453,14 @@ def _sanitize_reasoning_wrapper_event(payload: Any, request_data: Any = None) ->
         payload["text"] = cleaned
         return True
 
-    if event_type in {"response.content_part.added", "response.content_part.done"}:
+    if event_type in {
+        "response.content_part.added",
+        "response.content_part.done",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
+    }:
         part = payload.get("part")
-        if not isinstance(part, dict) or part.get("type") != "output_text":
+        if not isinstance(part, dict) or part.get("type") not in _REASONING_WRAPPER_PART_TYPES:
             return False
         text = part.get("text")
         if not isinstance(text, str) or not text:
@@ -1375,7 +1472,9 @@ def _sanitize_reasoning_wrapper_event(payload: Any, request_data: Any = None) ->
         return True
 
     if event_type in {"response.output_item.added", "response.output_item.done"}:
-        return _sanitize_reasoning_wrapper_message_item(payload.get("item"))
+        item = payload.get("item")
+        changed = _sanitize_reasoning_wrapper_message_item(item)
+        return _sanitize_reasoning_wrapper_reasoning_item(item) or changed
 
     response = payload.get("response")
     return _sanitize_reasoning_wrapper_response_objects(response)

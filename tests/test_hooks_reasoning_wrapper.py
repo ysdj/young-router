@@ -36,6 +36,39 @@ class HookReasoningWrapperTests(HookTestCase):
             LEAKED_TAIL,
         )
 
+    def test_strip_removes_malformed_and_line_boundary_markers(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+
+        # The DeepSeek route has emitted all of these shapes: an opener whose
+        # ``>`` was lost, a closer attached to the last word, and a new
+        # malformed opener on the next line.
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("<thinkingThe window is open.</thinking>"),
+            "The window is open.",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "<thinking[reasoning unavailable]></thinking>"
+            ),
+            "[reasoning unavailable]",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "<thinking[reasoning unavailable]</thinking>\n<thinkingNow update"
+            ),
+            "[reasoning unavailable]\nNow update",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "Build now.</thinking>\n<thinkingNext step"
+            ),
+            "Build now.\nNext step",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("<thinking-out-loud>answer"),
+            "<thinking-out-loud>answer",
+        )
+
     def test_strip_keeps_leading_whitespace_and_plain_text(self) -> None:
         hooks, _proxy_server = load_hook_module()
 
@@ -62,6 +95,9 @@ class HookReasoningWrapperTests(HookTestCase):
         for text in (
             LEAKED_TEXT,
             "<thinking>**Weighing options**</thinking>\nThe answer is 4.",
+            "<thinkingThe window is open.</thinking>",
+            "<thinking[reasoning unavailable]</thinking>\n<thinkingNow update",
+            "Build now.</thinking>\n<thinkingNext step",
             "plain answer",
         ):
             once = hooks._strip_reasoning_wrapper(text)
@@ -73,6 +109,9 @@ class HookReasoningWrapperTests(HookTestCase):
         for text in (
             LEAKED_TEXT,
             "<thinking>**Weighing options**</thinking>\nThe answer is 4.",
+            "<thinkingThe window is open.</thinking>",
+            "<thinking[reasoning unavailable]></thinking>\n<thinkingNow update",
+            "Build now.</thinking>\n<thinkingNext step",
             "<think>a</think>b",
             "plain answer",
             "<thinking-out-loud>answer",
@@ -154,13 +193,17 @@ class HookReasoningWrapperTests(HookTestCase):
             },
             request_data,
         )
+        reasoning_request = {
+            **request_data,
+            "reasoning": {"effort": "high", "summary": "auto"},
+        }
         reasoning = hooks._responses_stream_chunk_for_delivery(
             {
                 "type": "response.reasoning_summary_text.delta",
                 "item_id": "item_318fad174018cec3980401ab",
                 "delta": "<thinking>not message text</thinking>",
             },
-            request_data,
+            reasoning_request,
         )
         part = hooks._responses_stream_chunk_for_delivery(
             {
@@ -178,8 +221,117 @@ class HookReasoningWrapperTests(HookTestCase):
         self.assertEqual(done["item"]["type"], "message")
         self.assertEqual(done["output_index"], 3)
         self.assertEqual(done["item"]["content"][0]["text"], LEAKED_TAIL)
-        self.assertIsNone(reasoning)
-        self.assertEqual(part["part"]["text"], "<thinking>kept</thinking>")
+        self.assertEqual(reasoning["delta"], "not message text")
+        self.assertEqual(part["part"]["text"], "kept")
+
+    def test_reasoning_stream_cleans_malformed_markers_across_deltas(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        request_data = {
+            "model": "default-chat",
+            "stream": True,
+            "input": "go",
+            "reasoning": {"effort": "high", "summary": "auto"},
+        }
+        deltas = []
+        for delta in (
+            "Build now.</think",
+            "ing>\n<think",
+            "ingNext step",
+        ):
+            chunk = hooks._responses_stream_chunk_for_delivery(
+                {
+                    "type": "response.reasoning_summary_text.delta",
+                    "item_id": "rs_split",
+                    "delta": delta,
+                },
+                request_data,
+            )
+            deltas.append(chunk["delta"])
+
+        self.assertEqual("".join(deltas), "Build now.\nNext step")
+
+        done = hooks._responses_stream_chunk_for_delivery(
+            {
+                "type": "response.reasoning_summary_text.done",
+                "item_id": "rs_split",
+                "text": "<thinkingThe window is open.</thinking>",
+            },
+            request_data,
+        )
+        self.assertEqual(done["text"], "The window is open.")
+        item_done = hooks._responses_stream_chunk_for_delivery(
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "reasoning",
+                    "id": "rs_split",
+                    "summary": [
+                        {"type": "summary_text", "text": "Build now.</thinking>"}
+                    ],
+                },
+            },
+            request_data,
+        )
+        self.assertEqual(
+            item_done["item"]["summary"][0]["text"],
+            "Build now.",
+        )
+
+    def test_reasoning_items_are_cleaned_in_the_finished_payload(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        payload = {
+            "id": "resp_reasoning_clean",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_clean",
+                    "summary": [
+                        {
+                            "type": "summary_text",
+                            "text": "Build now.</thinking>",
+                        }
+                    ],
+                    "content": [
+                        {
+                            "type": "reasoning_text",
+                            "text": "<thinkingThe window is open.</thinking>",
+                        }
+                    ],
+                },
+                {
+                    "type": "message",
+                    "id": "msg_clean",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "<thinkingNow update</thinking>\nDone.",
+                            "annotations": [],
+                        }
+                    ],
+                },
+            ],
+        }
+
+        cleaned = hooks._sanitize_reasoning_wrapper_response(
+            payload,
+            {"model": "default-chat", "input": "go"},
+        )
+
+        self.assertEqual(cleaned["output"][0]["summary"][0]["text"], "Build now.")
+        self.assertEqual(
+            cleaned["output"][0]["content"][0]["text"],
+            "The window is open.",
+        )
+        self.assertEqual(
+            cleaned["output"][1]["content"][0]["text"],
+            "Now update\nDone.",
+        )
+        self.assertEqual(cleaned["output"][0]["id"], "rs_clean")
 
     def test_public_reasoning_follows_the_summary_the_request_named(self) -> None:
         hooks, _proxy_server = load_hook_module()
