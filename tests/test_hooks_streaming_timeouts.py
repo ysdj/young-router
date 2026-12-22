@@ -4045,6 +4045,19 @@ class HookHeadHedgeTests(HookTestCase):
             self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
             self.assertTrue(streaming._stream_hedge_eligible(request))
 
+    def test_prompt_cache_key_disables_cross_deployment_hedge(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        request = self._request()
+        request["prompt_cache_key"] = "pi-thread-1"
+        self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.01")
+        with mock.patch.object(
+            streaming._routing_module,
+            "_request_group_deployment_count",
+            return_value=2,
+        ):
+            self.assertFalse(streaming._stream_hedge_eligible(request))
+
     def test_a_rewritten_upstream_model_still_counts_the_public_route_pool(self) -> None:
         hooks, proxy_server = load_hook_module()
         streaming = sys.modules["young_router.proxy.streaming"]

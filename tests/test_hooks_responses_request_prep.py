@@ -1863,20 +1863,263 @@ class HookResponsesRequestPrepTests(HookTestCase):
                 del markerless["litellm_metadata"][contract._INJECTED_TOOL_CHOICE_KEY]
                 self._assert_no_loop_recovery(contract, markerless)
 
-    def test_codex_loop_recovery_distinguishes_active_lifecycle_calls_from_ordinary_work(self) -> None:
+    def test_codex_new_user_turn_does_not_inherit_stale_interrupted_children(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
-        request = self._loop_request_with_descendant()
-        for index in range(3):
-            self._append_active_loop_snapshot(request, index)
-        self.assertEqual(hooks._codex_descendant_cleanup_runtime_state(request), "active_descendants")
-        self.assertEqual(hooks._responses_request_module._codex_replay_tool_loop_pairs(request), 3)
-        self._assert_no_loop_recovery(contract, request)
+        for current_agents, expected_state, expected_choice in (
+            ([], None, None),
+            ([{"agent_name": "/root/b7h4_class_deepening", "agent_status": "running"}],
+             "active_descendants", "required"),
+        ):
+            with self.subTest(current_agents=current_agents):
+                request = self._as_root_collaboration_request(
+                    self._codex_collaboration_request()
+                )
+                self._append_collaboration_call(
+                    request,
+                    call_id="call-old-snapshot",
+                    name="list_agents",
+                    arguments='{"path_prefix":"/root"}',
+                    output=json.dumps({
+                        "agents": [
+                            {"agent_name": "/root", "agent_status": "running"},
+                            {"agent_name": "/root/b7h4_class_evidence", "agent_status": "running"},
+                        ]
+                    }),
+                )
+                self._append_collaboration_call(
+                    request,
+                    call_id="call-old-interrupt",
+                    name="interrupt_agent",
+                    arguments='{"target":"/root/b7h4_class_evidence"}',
+                    output='{"previous_status":"running"}',
+                )
+                # This is the delayed pre-interrupt inventory that must not
+                # resurrect the deliberately stopped child later.
+                self._append_collaboration_call(
+                    request,
+                    call_id="call-stale-snapshot",
+                    name="list_agents",
+                    arguments='{"path_prefix":"/root"}',
+                    output=json.dumps({
+                        "agents": [
+                            {"agent_name": "/root", "agent_status": "running"},
+                            {"agent_name": "/root/b7h4_class_evidence", "agent_status": "running"},
+                        ]
+                    }),
+                )
+                request["input"].append(
+                    {"role": "user", "content": "Continue with the current task."}
+                )
+                self._append_collaboration_call(
+                    request,
+                    call_id="call-current-snapshot",
+                    name="list_agents",
+                    arguments='{"path_prefix":"/root"}',
+                    output=json.dumps({
+                        "agents": [
+                            {"agent_name": "/root", "agent_status": "running"},
+                            *current_agents,
+                        ]
+                    }),
+                )
 
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(request),
+                    expected_state,
+                )
+                modified = contract.with_descendant_cleanup_barrier(request)
+                if expected_choice is None:
+                    self.assertIsNone(modified)
+                    self.assertIsNone(contract.required_tool_call_choice(request))
+                else:
+                    self.assertIsNotNone(modified)
+                    assert modified is not None
+                    self.assertEqual(modified["tool_choice"], expected_choice)
+                    self.assertEqual(
+                        contract.required_tool_call_choice(modified), expected_choice
+                    )
+
+    def test_codex_followup_releases_interrupted_state_for_a_running_child(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._as_root_collaboration_request(
+            self._codex_collaboration_request()
+        )
+        request["input"][0]["tools"][0]["tools"].append(
+            {"type": "function", "name": "wait_agent"}
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-previous-snapshot",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/old-audit", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            }),
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-stop-old-audit",
+            name="interrupt_agent",
+            arguments='{"target":"/root/old-audit"}',
+            output='{"previous_status":"running"}',
+        )
+        request["input"].append(
+            {"role": "user", "content": "Continue the current audit."}
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-current-interrupted-snapshot",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "interrupted"},
+                ]
+            }),
+        )
+
+        resume = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(resume)
+        assert resume is not None
+        self.assertEqual(
+            resume["tool_choice"],
+            {"type": "function", "name": "followup_task"},
+        )
+
+        self._append_collaboration_call(
+            request,
+            call_id="call-resume-current-audit",
+            name="followup_task",
+            arguments='{"target":"/root/audit","message":"Continue the existing audit."}',
+            output='{"status":"running"}',
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-running-audit-snapshot",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            }),
+        )
+
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "awaiting_descendant_result",
+        )
+        after_resume = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(after_resume)
+        assert after_resume is not None
+        self.assertEqual(after_resume["tool_choice"], {"type": "function", "name": "wait_agent"})
+        self.assertEqual(
+            contract.required_tool_call_choice(after_resume), "wait_agent"
+        )
+
+    def test_codex_descendant_lifecycle_loop_gets_one_checkpoint_then_exhausts(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+
+        ordinary = self._loop_request_with_descendant()
         for index in range(3):
-            request["input"].extend(self._custom_pair(index))
-        recovered = self._assert_loop_recovery(contract, request)
-        self.assertEqual(hooks._codex_descendant_cleanup_runtime_state(recovered), "active_descendants")
+            self._append_active_loop_snapshot(ordinary, index)
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(ordinary),
+            "active_descendants",
+        )
+        self.assertEqual(
+            hooks._responses_request_module._codex_replay_tool_loop_pairs(ordinary),
+            3,
+        )
+        self._assert_no_loop_recovery(contract, ordinary)
+
+        request = self._loop_request_with_descendant()
+        snapshot = json.dumps(
+            {
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            },
+            sort_keys=True,
+        )
+
+        def append_snapshot(target: dict, index: int) -> None:
+            self._append_collaboration_call(
+                target,
+                call_id=f"call-loop-list-{index}",
+                name="list_agents",
+                arguments='{"path_prefix":"/root"}',
+                output=snapshot,
+            )
+
+        for index in range(contract._CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD):
+            append_snapshot(request, index)
+
+        recovered = contract.with_repeated_tool_loop_contract(request)
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        self.assertEqual(recovered["input"][:-1], request["input"])
+        self.assertEqual(recovered["input"][-1]["role"], "developer")
+        self.assertFalse(contract.descendant_tool_loop_exhausted(request))
+
+        # The recovery note is internal to the dispatch. The next Codex replay
+        # carries the calls/results, not that note, so exhaustion is derived
+        # from the same user's repeated structured results rather than metadata
+        # written onto a deployment-only copy.
+        continued = deepcopy(request)
+        for index in range(
+            contract._CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD,
+            contract._CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD,
+        ):
+            append_snapshot(continued, index)
+        self.assertTrue(contract.descendant_tool_loop_exhausted(continued))
+        self.assertIsNone(contract.with_repeated_tool_loop_contract(continued))
+
+        new_turn = deepcopy(continued)
+        new_turn["input"].append({"role": "user", "content": "Check the next child."})
+        self.assertFalse(contract.descendant_tool_loop_exhausted(new_turn))
+        changed_snapshot = deepcopy(request)
+        append_snapshot(changed_snapshot, contract._CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD)
+        changed_snapshot["input"][-1]["output"] = json.dumps(
+            {
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "completed"},
+                ]
+            },
+            sort_keys=True,
+        )
+        self.assertFalse(contract.descendant_tool_loop_exhausted(changed_snapshot))
+
+        alternating = self._loop_request_with_descendant()
+        sequence = (
+            ("followup_task", '{"target":"/root/audit"}', ""),
+            ("list_agents", '{"path_prefix":"/root"}', snapshot),
+        )
+        for index in range(6):
+            name, arguments, output = sequence[index % len(sequence)]
+            self._append_collaboration_call(
+                alternating,
+                call_id=f"call-alternating-lifecycle-{index}",
+                name=name,
+                arguments=arguments,
+                output=output,
+            )
+        evidence = hooks._responses_request_module._codex_replay_tool_loop_evidence(
+            alternating
+        )
+        self.assertEqual(evidence.active_lifecycle_repeated_pairs, 6)
+        self.assertIsNotNone(contract.with_repeated_tool_loop_contract(alternating))
 
     def test_codex_evidence_survives_native_tool_passthrough(self) -> None:
         hooks, _ = load_hook_module()

@@ -48,6 +48,13 @@ class SessionAffinityIdTests(HookTestCase):
         self.assertIsNone(hooks._request_session_affinity_id({"model": "m"}))
         self.assertIsNone(hooks._request_session_affinity_id(None))
 
+    def test_prompt_cache_key_is_a_fallback_session_id(self) -> None:
+        hooks, _ = load_hook_module()
+        self.assertEqual(
+            "pi-thread-1",
+            hooks._request_session_affinity_id({"prompt_cache_key": "pi-thread-1"}),
+        )
+
 
 class SessionAffinityRecordingTests(HookTestCase):
     def test_only_explicitly_rejected_signed_items_are_skipped_on_the_same_route(self):
@@ -654,7 +661,7 @@ class HookFilterSessionAffinityTests(HookTestCase):
 
 
 class AffinityTransientStateResetTests(HookTestCase):
-    def test_reset_transient_routing_state_removes_affinity_file(self) -> None:
+    def test_reset_transient_routing_state_keeps_affinity_file(self) -> None:
         from young_router.core.operations import CoreServiceController
 
         with tempfile.TemporaryDirectory() as directory:
@@ -664,7 +671,7 @@ class AffinityTransientStateResetTests(HookTestCase):
             affinity_path.write_text("{}", encoding="utf-8")
 
             controller.reset_transient_routing_state()
-            self.assertFalse(affinity_path.exists())
+            self.assertTrue(affinity_path.exists())
 
     def test_runtime_env_exports_affinity_file(self) -> None:
         from young_router.core.operations import CoreServiceController

@@ -302,6 +302,26 @@ def _request_has_responses_shape(request_kwargs: Optional[dict]) -> bool:
     return _request_is_responses_api(request_kwargs) or "input" in request_kwargs
 
 
+def _request_has_prompt_cache_key(request_kwargs: Optional[dict]) -> bool:
+    """Whether this request names an upstream prompt-cache namespace."""
+
+    if not isinstance(request_kwargs, dict):
+        return False
+    # LiteLLM can rebuild the body with these fields nested under either
+    # container between the routing hook and the stream wrapper.
+    for container in (
+        request_kwargs,
+        request_kwargs.get("extra_body"),
+        request_kwargs.get("litellm_params"),
+    ):
+        if not isinstance(container, dict):
+            continue
+        value = container.get("prompt_cache_key")
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
 _REPLAY_PAYLOAD_BYTES_METADATA_KEY = "young_router_replay_payload_bytes"
 
 
@@ -2835,6 +2855,13 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     snapshot_active: set[str] = set()
     snapshot_interrupted: set[str] = set()
     known_active_descendants: set[str] = set()
+    resumed_descendants: set[str] = set()
+    # An explicit interrupt is a deliberate stop, not an interrupted child that
+    # the root asked the router to recover.  Keep the tombstone while replaying
+    # the whole thread: list_agents can briefly return the old ``running`` row
+    # after interrupt_agent, and treating that stale row as live would make a
+    # later user turn resume work the root intentionally stopped.
+    explicitly_interrupted: set[str] = set()
     snapshot_valid = False
     snapshot_invalidated = False
     final_positions: dict[str, int] = {}
@@ -2846,6 +2873,8 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     for position, item in enumerate(input_value):
         if not isinstance(item, dict):
             continue
+        item_type = item.get("type")
+        role = str(item.get("role") or "").lower()
         final_author = (
             item["author"]
             if _agent_message_module.is_descendant_final_message(item)
@@ -2856,26 +2885,66 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             snapshot_active.discard(final_author)
             snapshot_interrupted.discard(final_author)
             known_active_descendants.discard(final_author)
-        item_type = item.get("type")
+            resumed_descendants.discard(final_author)
+        if role == "user" and not (
+            item.get("type") == _agent_message_module.AGENT_MESSAGE_TYPE
+            or (
+                isinstance(item.get("id"), str)
+                and item.get("id") in final_authors
+            )
+            or (
+                isinstance(item.get("id"), str)
+                and item.get("id", "").startswith("amsg_")
+            )
+        ):
+            # A user turn is a new lifecycle observation segment. Do not let a
+            # child that disappeared from an old turn's full snapshot become a
+            # synthetic interrupted child in this turn. Preserve only explicit
+            # interrupt tombstones; a later followup_task for that exact target
+            # clears its tombstone and can resume it deliberately.
+            calls.clear()
+            batch = 0
+            batch_open = False
+            lifecycle_batches.clear()
+            snapshot_active.clear()
+            snapshot_interrupted.clear()
+            known_active_descendants.clear()
+            snapshot_valid = False
+            snapshot_invalidated = False
+            final_positions.clear()
+            continue
         if isinstance(item_type, str) and item_type in {"function_call", "custom_tool_call"}:
             if not batch_open:
                 batch += 1
                 batch_open = True
             call_id = item.get("call_id") or item.get("id")
             name = _codex_tool_definition_name(item)
+            call_target: Optional[str] = None
+            if name in {"interrupt_agent", "followup_task"}:
+                arguments = _codex_call_arguments(item) or {}
+                target = arguments.get("target")
+                if isinstance(target, str) and target.strip():
+                    call_target = target.strip()
             if isinstance(call_id, str) and name is not None:
                 covers_root = name == "list_agents" and _codex_list_agents_call_covers_root(item)
                 calls[call_id] = (name, covers_root, batch, position)
             if name in _CODEX_DESCENDANT_LIFECYCLE_TOOLS:
                 lifecycle_batches.add(batch)
                 snapshot_invalidated = True
-                if name == "interrupt_agent":
-                    arguments = _codex_call_arguments(item) or {}
-                    target = arguments.get("target")
-                    if isinstance(target, str):
-                        known_active_descendants.discard(target)
-                        snapshot_active.discard(target)
-                        snapshot_interrupted.discard(target)
+                if name == "interrupt_agent" and call_target is not None:
+                    explicitly_interrupted.add(call_target)
+                    resumed_descendants.discard(call_target)
+                    known_active_descendants.discard(call_target)
+                    snapshot_active.discard(call_target)
+                    snapshot_interrupted.discard(call_target)
+                elif name == "followup_task" and call_target is not None:
+                    # A follow-up is an explicit request to resume this exact
+                    # child.  Clear a prior interrupt tombstone immediately;
+                    # the next root-covering snapshot decides whether it is
+                    # running, interrupted again, or gone.
+                    explicitly_interrupted.discard(call_target)
+                    resumed_descendants.add(call_target)
+                    snapshot_interrupted.discard(call_target)
             continue
         if item_type not in {"function_call_output", "custom_tool_call_output"}:
             continue
@@ -2893,15 +2962,26 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
         if descendants is None:
             continue
         active, interrupted, listed = descendants
+        # ``interrupt_agent`` is authoritative for the root's intent.  A
+        # delayed inventory may still report the stopped child as running, but
+        # that must not resurrect cleanup debt on a later user turn.
+        active.difference_update(explicitly_interrupted)
+        interrupted.difference_update(explicitly_interrupted)
         known_active_descendants.update(active)
         known_active_descendants.difference_update(listed - active)
+        # A child explicitly resumed by followup_task is now owned by the
+        # existing child turn. Once the authoritative root snapshot says it is
+        # running, wait for its mailbox instead of issuing another followup.
+        resumed_descendants.intersection_update(listed)
+        resumed_descendants.difference_update(interrupted | (listed - active))
         snapshot_active = {
             name for name in active if final_positions.get(name, -1) < call[3]
         }
         snapshot_interrupted = {
             name
             for name in interrupted | (known_active_descendants - listed)
-            if final_positions.get(name, -1) < call[3]
+            if name not in explicitly_interrupted
+            and final_positions.get(name, -1) < call[3]
         }
         snapshot_valid = True
         snapshot_invalidated = False
@@ -2911,6 +2991,8 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     if snapshot_interrupted:
         return "interrupted_descendants"
     if snapshot_valid and snapshot_active:
+        if snapshot_active & resumed_descendants:
+            return "awaiting_descendant_result"
         return "active_descendants"
     if not snapshot_valid:
         return "snapshot_missing"
@@ -2972,6 +3054,7 @@ class _ToolLoopEvidence(NamedTuple):
     active_repeated_pairs: int = 0
     active_edit_revisits: int = 0
     new_alternating_loop: bool = False
+    active_lifecycle_repeated_pairs: int = 0
 
     @property
     def confirmed(self) -> bool:
@@ -3059,6 +3142,25 @@ def _codex_replay_tool_loop_evidence(
     active_edits = 0
     previous_pair = None
     tail_tool = None
+    lifecycle_tools = _CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"}
+    lifecycle_pairs: list[tuple[str, str, str, str]] = []
+    active_lifecycle_repeated_pairs = 0
+
+    def trailing_repeated_cycle_length(
+        pairs: list[tuple[str, str, str, str]],
+    ) -> int:
+        longest = 0
+        for period in range(1, min(3, len(pairs) // 2) + 1):
+            repeated_cycles = 1
+            while (
+                (repeated_cycles + 1) * period <= len(pairs)
+                and pairs[-period:]
+                == pairs[-(repeated_cycles + 1) * period : -repeated_cycles * period]
+            ):
+                repeated_cycles += 1
+            if repeated_cycles >= 2:
+                longest = max(longest, repeated_cycles * period)
+        return longest
 
     for index in range(start, len(input_value)):
         item = input_value[index]
@@ -3075,6 +3177,8 @@ def _codex_replay_tool_loop_evidence(
             repeated = 0
             previous_pair = None
             active_edits = 0
+            lifecycle_pairs.clear()
+            active_lifecycle_repeated_pairs = 0
             edits.observe(None)
             if alternating is not None:
                 if checkpoint == _edit_replay.ALTERNATING_TOOL_LOOP_HINT:
@@ -3090,6 +3194,8 @@ def _codex_replay_tool_loop_evidence(
                 active_edits = 0
                 repeated = 0
                 previous_pair = None
+                lifecycle_pairs.clear()
+                active_lifecycle_repeated_pairs = 0
                 if alternating is not None:
                     alternating.reset()
             pending.clear()
@@ -3104,6 +3210,9 @@ def _codex_replay_tool_loop_evidence(
                 pending[identifier] = item
             continue
         if item_type not in _CODEX_TOOL_LOOP_OUTPUT_TYPES:
+            if item_type != "reasoning":
+                lifecycle_pairs.clear()
+                active_lifecycle_repeated_pairs = 0
             if alternating is not None and item_type not in (None, "message", "reasoning"):
                 # Hosted tools and new evidence from other agents break the run.
                 alternating.reset()
@@ -3119,6 +3228,8 @@ def _codex_replay_tool_loop_evidence(
             previous_pair = tail_tool = None
             repeated = 0
             active_edits = 0
+            lifecycle_pairs.clear()
+            active_lifecycle_repeated_pairs = 0
             edits.observe(None)
             if alternating is not None:
                 alternating.reset()
@@ -3147,6 +3258,15 @@ def _codex_replay_tool_loop_evidence(
         previous_pair = pair
         maximum_repeated = max(maximum_repeated, repeated)
         tail_tool = name
+        if name in lifecycle_tools:
+            lifecycle_pairs.append(pair)
+            lifecycle_pairs = lifecycle_pairs[-18:]
+            active_lifecycle_repeated_pairs = trailing_repeated_cycle_length(
+                lifecycle_pairs
+            )
+        else:
+            lifecycle_pairs.clear()
+            active_lifecycle_repeated_pairs = 0
 
     if not tail_tool or pending:
         return _ToolLoopEvidence()
@@ -3157,6 +3277,7 @@ def _codex_replay_tool_loop_evidence(
         repeated,
         active_edits,
         alternating is not None and alternating.just_detected,
+        active_lifecycle_repeated_pairs,
     )
 
 

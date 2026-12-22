@@ -96,6 +96,56 @@ def _tool_definition_name(tool: Any) -> Optional[str]:
 _CODEX_DESCENDANT_CLEANUP_ENV = "YOUNG_ROUTER_CODEX_DESCENDANT_CLEANUP"
 _CODEX_COMMENTARY_DISCIPLINE_ENV = "YOUNG_ROUTER_CODEX_COMMENTARY_DISCIPLINE"
 _INJECTED_TOOL_CHOICE_KEY = "codex_contract_injected_tool_choice"
+# The deployment hook injects ``tool_choice`` onto a shallow copy. The proxy
+# stream still reads the client body, whose choice stays ``auto``, so a
+# remembered id is the only way the response half can tell that *this* attempt
+# asked for the call. A missing id means nothing was remembered. ``None`` is
+# not stored: forgetting deletes the id, which is what a route that refused
+# the forced choice must do before its text answer is allowed to end the turn.
+_DESCENDANT_WIRE_CHOICE_BY_REQUEST: dict[str, str] = {}
+_DESCENDANT_WIRE_CHOICE_LOCK = threading.Lock()
+_DESCENDANT_WIRE_CHOICE_LIMIT = 1024
+
+
+def _descendant_wire_choice_request_id(request_kwargs: Optional[dict]) -> Optional[str]:
+    if not isinstance(request_kwargs, dict):
+        return None
+    request_id = _routing_module._trace_request_id(request_kwargs)
+    if isinstance(request_id, str) and request_id.strip():
+        return request_id.strip()
+    return None
+
+
+def _remember_descendant_wire_choice(request_kwargs: dict, choice: str) -> None:
+    """Record the call the deployment copy will actually send."""
+
+    request_id = _descendant_wire_choice_request_id(request_kwargs)
+    if request_id is None or not isinstance(choice, str) or not choice.strip():
+        return
+    with _DESCENDANT_WIRE_CHOICE_LOCK:
+        _DESCENDANT_WIRE_CHOICE_BY_REQUEST[request_id] = choice.strip()
+        if len(_DESCENDANT_WIRE_CHOICE_BY_REQUEST) > _DESCENDANT_WIRE_CHOICE_LIMIT:
+            oldest = next(iter(_DESCENDANT_WIRE_CHOICE_BY_REQUEST))
+            _DESCENDANT_WIRE_CHOICE_BY_REQUEST.pop(oldest, None)
+
+
+def _forget_descendant_wire_choice(request_kwargs: Optional[dict]) -> None:
+    """Drop a remembered call once this attempt no longer sends it."""
+
+    request_id = _descendant_wire_choice_request_id(request_kwargs)
+    if request_id is None:
+        return
+    with _DESCENDANT_WIRE_CHOICE_LOCK:
+        _DESCENDANT_WIRE_CHOICE_BY_REQUEST.pop(request_id, None)
+
+
+def _remembered_descendant_wire_choice(request_kwargs: Optional[dict]) -> Optional[str]:
+    request_id = _descendant_wire_choice_request_id(request_kwargs)
+    if request_id is None:
+        return None
+    with _DESCENDANT_WIRE_CHOICE_LOCK:
+        choice = _DESCENDANT_WIRE_CHOICE_BY_REQUEST.get(request_id)
+    return choice if isinstance(choice, str) and choice.strip() else None
 
 #: How many trailing tool-free progress messages make a replay a loop rather
 #: than a continuation.  One is the ordinary shape: the client recorded the
@@ -104,6 +154,29 @@ _INJECTED_TOOL_CHOICE_KEY = "codex_contract_injected_tool_choice"
 #: progress sentence, and the client will ask again forever (2026-11-19: one
 #: Codex turn spent an hour and forty-two minutes emitting them).
 _CODEX_PROGRESS_LOOP_MESSAGES = 2
+
+# Descendant lifecycle calls are allowed to repeat while a child is genuinely
+# running, but unchanged snapshots cannot drive an unbounded Codex replay. Five
+# identical serial results earn one recovery checkpoint; ten are terminal.
+_CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD = 5
+_CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD = 10
+
+
+def descendant_tool_loop_exhausted(request_kwargs: Optional[dict]) -> bool:
+    if not isinstance(request_kwargs, dict) or not _is_codex_responses_request(request_kwargs):
+        return False
+    evidence = _responses_request_module._codex_replay_tool_loop_evidence(
+        request_kwargs,
+        detect_alternating=False,
+    )
+    return (
+        evidence.tail_tool
+        in (_responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"})
+        and max(
+            evidence.active_repeated_pairs,
+            evidence.active_lifecycle_repeated_pairs,
+        ) >= _CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD
+    )
 
 _INTERRUPTED_DESCENDANT_RECOVERY_MESSAGE = (
     "A previously running child agent was interrupted when this Codex session "
@@ -409,6 +482,7 @@ def _with_deepseek_thinking_passthrough(request_kwargs: dict, surface: str) -> d
 def _with_deepseek_automatic_tool_choice(request_kwargs: dict, surface: str) -> dict:
     """Adapt a forced choice without altering the request's thinking settings."""
 
+    _forget_descendant_wire_choice(request_kwargs)
     updated = request_kwargs.copy()
     updated["tool_choice"] = (
         {"type": "auto"} if surface == _UPSTREAM_URL_SURFACE_ANTHROPIC else "auto"
@@ -598,6 +672,9 @@ def with_descendant_cleanup_barrier(
 
     runtime_state = _responses_request_module._codex_descendant_cleanup_runtime_state(request_kwargs)
     if runtime_state is None:
+        # This attempt does not owe a call. A previous pass of the same
+        # request id may have remembered one before the body was shortened.
+        _forget_descendant_wire_choice(request_kwargs)
         return None
 
     modified_kwargs = request_kwargs.copy()
@@ -626,21 +703,40 @@ def with_descendant_cleanup_barrier(
     # A protocol fallback reaches this step again after the surface adapter
     # deliberately relaxed a named choice the upstream rejected, so the barrier
     # keeps its state but does not re-inject the refused choice.
+    wire_refused = (
+        _routing_module._protocol_fallback_relax_tool_choice(request_kwargs)
+        or _deepseek_thinking_rejects_forced_choice(request_kwargs)
+    )
     if (
-        not _routing_module._protocol_fallback_relax_tool_choice(request_kwargs)
-        and not _deepseek_thinking_rejects_forced_choice(request_kwargs)
+        not wire_refused
         and request_kwargs.get("tool_choice") in (None, "auto")
     ):
         # Snapshot recovery has one valid action; a generic ``required`` lets
         # the model pick an unrelated tool and repeat the same turn.
         required_tool_choice: Any = "required"
+        remembered_choice = "required"
         if runtime_state in {"snapshot_missing", "snapshot_invalidated"}:
             required_tool_choice = {"type": "function", "name": "list_agents"}
+            remembered_choice = "list_agents"
         elif runtime_state == "interrupted_descendants":
             required_tool_choice = {"type": "function", "name": "followup_task"}
+            remembered_choice = "followup_task"
+        elif runtime_state == "awaiting_descendant_result":
+            if "wait_agent" in _responses_request_module._codex_declared_tool_names(
+                request_kwargs
+            ):
+                required_tool_choice = {"type": "function", "name": "wait_agent"}
+                remembered_choice = "wait_agent"
         if request_kwargs.get("tool_choice") != required_tool_choice:
             modified_kwargs = _with_injected_tool_choice(modified_kwargs, required_tool_choice)
             changed = True
+        # The returned copy is what the upstream sees. The response stream is
+        # handed the client body, which still says ``auto`` (live 2026-12-22:
+        # root spawned three children, printed ``list_agents`` as text, and
+        # the turn ended because the stream could not see this injection).
+        _remember_descendant_wire_choice(request_kwargs, remembered_choice)
+    elif wire_refused:
+        _forget_descendant_wire_choice(request_kwargs)
 
     return modified_kwargs if changed else None
 
@@ -676,7 +772,7 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
             request_choice
         )
         if request_choice_name and request_choice_name not in {
-            "list_agents", "followup_task"
+            "list_agents", "followup_task", "wait_agent"
         }:
             return None
     metadata = _request_context_module._request_metadata_dict(
@@ -700,6 +796,12 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
         return "list_agents"
     if state == "interrupted_descendants":
         return "followup_task"
+    if state == "awaiting_descendant_result":
+        if "wait_agent" in _responses_request_module._codex_declared_tool_names(
+            request_kwargs
+        ):
+            return "wait_agent"
+        return "required"
     return "required"
 
 
@@ -715,6 +817,11 @@ def required_tool_call_choice_on_wire(request_kwargs: dict) -> Optional[str]:
     required call converted a completed answer into ``invalid_prompt`` (live
     2026-12-04: the root interrupted its last child, answered in text, and the
     router failed the turn over a call it never asked for).
+
+    The deployment hook writes the injected choice onto a copy the stream
+    never sees, so an ``auto`` on the client body is not proof the wire asked
+    for nothing.  A choice remembered for this request id is the copy's
+    choice; forgetting it is how a refused wire stays ``auto``.
     """
 
     if not isinstance(request_kwargs, dict):
@@ -734,21 +841,21 @@ def required_tool_call_choice_on_wire(request_kwargs: dict) -> Optional[str]:
             value = choice.strip()
             kind = value.casefold()
             if kind in {"", "auto", "none"}:
-                return None
+                return _remembered_descendant_wire_choice(request_kwargs)
             if kind in {"required", "any"}:
                 return "required"
             return value
         if isinstance(choice, dict):
             kind = str(choice.get("type") or "").strip().casefold()
             if kind in {"auto", "none"}:
-                return None
+                return _remembered_descendant_wire_choice(request_kwargs)
             if kind in {"required", "any"}:
                 return "required"
             name = _responses_request_module._codex_tool_choice_name(choice)
             if isinstance(name, str) and name.strip():
                 return name.strip()
-        return None
-    return None
+        return _remembered_descendant_wire_choice(request_kwargs)
+    return _remembered_descendant_wire_choice(request_kwargs)
 
 
 def required_tool_call_trailing_progress(request_kwargs: dict) -> int:
@@ -959,30 +1066,60 @@ def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
         or _responses_request_module._request_is_codex_compaction(request_kwargs)
     ):
         return None
-    # A caller or the agent lifecycle can require a particular next action.
-    # Repetition does not give the router authority to change that choice.
-    for fields in (request_kwargs, request_kwargs.get("extra_body"), request_kwargs.get("litellm_params")):
-        if isinstance(fields, dict) and fields.get("tool_choice") not in (None, "auto"):
-            return None
+    # A caller's explicit choice still wins. The only exception is a choice
+    # injected by the descendant barrier when the repeated tail is itself a
+    # lifecycle call; that narrow case needs the dedicated loop guard below.
+    injected_choice = any(
+        _has_injected_tool_choice(fields)
+        for fields in (
+            request_kwargs,
+            request_kwargs.get("extra_body"),
+            request_kwargs.get("litellm_params"),
+        )
+        if isinstance(fields, dict)
+    )
+    explicit_choice = any(
+        isinstance(fields, dict)
+        and fields.get("tool_choice") not in (None, "auto")
+        for fields in (
+            request_kwargs,
+            request_kwargs.get("extra_body"),
+            request_kwargs.get("litellm_params"),
+        )
+    )
     evidence = _responses_request_module._codex_replay_tool_loop_evidence(
         request_kwargs, detect_alternating=detect_alternating,
     )
+    lifecycle_tools = _responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {
+        "list_agents"
+    }
+    lifecycle_loop = evidence.tail_tool in lifecycle_tools
+    if explicit_choice and not (injected_choice and lifecycle_loop):
+        return None
     patch_context_failure = codex_client and (
         _responses_request_module._codex_replay_apply_patch_context_failure(request_kwargs)
     )
+    from . import trace as _trace_module
     if patch_context_failure:
         reason = "apply_patch_context_failure"
+    elif codex_client and lifecycle_loop:
+        if max(
+            evidence.active_repeated_pairs,
+            evidence.active_lifecycle_repeated_pairs,
+        ) < _CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD:
+            return None
+        if max(
+            evidence.active_repeated_pairs,
+            evidence.active_lifecycle_repeated_pairs,
+        ) >= _CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD:
+            return None
+        reason = "descendant_lifecycle_tool_loop"
     elif codex_client and evidence.confirmed:
         reason = "repeated_tool_loop"
     elif evidence.new_alternating_loop and _responses_request_module._codex_declared_tool_names(request_kwargs):
         reason = "alternating_tool_loop"
     else:
         return None
-    if evidence.tail_tool in (_responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"}):
-        if _responses_request_module._codex_descendant_cleanup_runtime_state(request_kwargs) is not None:
-            return None
-
-    from . import trace as _trace_module
 
     _trace_module._request_route_trace(
         "codex_tool_loop_recovery", request_kwargs,

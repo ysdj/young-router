@@ -152,6 +152,35 @@ class _EmptyMessageStream:
         #: upstream bridge reuses the index of the empty message it opened for
         #: the next item, and that next item is not always a message.
         self.index_owners: dict[int, set[str]] = {}
+        #: A whitespace-only text frame can arrive without an output item
+        #: opener. Hold it until the item proves it has visible text; otherwise
+        #: Codex creates a synthetic assistant message containing one space,
+        #: which renders as a large blank activity row.
+        self.text_pending: dict[str, list[Any]] = {}
+        self.text_visible_ids: set[str] = set()
+
+    def _deliver_pending_text(self, item_id: str) -> list[Any]:
+        frames = self.text_pending.pop(item_id, [])
+        delivered: list[Any] = []
+        for frame in frames:
+            output = self._deliver(frame)
+            if output is not None:
+                delivered.append(output)
+        return delivered
+
+    def _discard_pending_text(self) -> None:
+        self.text_pending.clear()
+
+    def _text_frame_value(self, frame: dict) -> str | None:
+        kind = frame.get("type")
+        if kind == "response.output_text.delta":
+            value = frame.get("delta")
+        elif kind == "response.output_text.done":
+            value = frame.get("text")
+        else:
+            return None
+        return value if isinstance(value, str) else None
+
 
     def _kept_owner(self, output_index: int) -> bool:
         return any(
@@ -253,7 +282,39 @@ class _EmptyMessageStream:
         ):
             self.index_owners.setdefault(owner_index, set()).add(owner)
 
+        text_value = self._text_frame_value(frame)
+        text_item_id = frame.get("item_id")
+        if text_value is not None:
+            if not isinstance(text_item_id, str) or not text_item_id:
+                # A whitespace-only text event without an item owner cannot
+                # become a real answer. Letting it through makes Codex invent
+                # ``msg_synthetic_space_*`` activity rows.
+                if not _text_has_visible_content(text_value):
+                    return []
+            elif not (
+                self.pending and text_item_id in self.candidates
+            ) and text_item_id not in self.removed_ids:
+                if text_item_id in self.text_visible_ids:
+                    pass
+                elif _text_has_visible_content(text_value):
+                    self.text_visible_ids.add(text_item_id)
+                    return [
+                        output
+                        for output in (
+                            *self._deliver_pending_text(text_item_id),
+                            self._deliver(frame),
+                        )
+                        if output is not None
+                    ]
+                else:
+                    self.text_pending.setdefault(text_item_id, []).append(frame)
+                    return []
         if not self.pending:
+            if kind == _ITEM_DONE and (item_id := _message_id(frame.get("item"))) is not None:
+                if _empty_assistant_message(frame.get("item")) and item_id in self.text_pending:
+                    self.text_pending.pop(item_id, None)
+                    self._remove(item_id, frame.get("output_index"))
+                    return []
             if kind == _ITEM_ADDED and (item_id := _message_id(frame.get("item"))) is not None:
                 if _empty_assistant_message(frame["item"]):
                     index = frame.get("output_index")
@@ -272,6 +333,7 @@ class _EmptyMessageStream:
         # A call may open before the preceding message's first text delta.
         # Only a close or the terminal snapshot can prove that item empty.
         if kind in _EMPTY_MESSAGE_TERMINALS:
+            self._discard_pending_text()
             response = frame.get("response")
             output = response.get("output") if isinstance(response, dict) else None
             visible = {
@@ -288,6 +350,8 @@ class _EmptyMessageStream:
             if kind == _ITEM_DONE:
                 if _empty_assistant_message(frame.get("item")):
                     self._remove(item_id, output_index)
+                    self.text_pending.pop(item_id, None)
+                    self.text_visible_ids.discard(item_id)
                 self.candidates.pop(item_id, None)
             elif _frame_has_visible_text(frame):
                 self.candidates.pop(item_id, None)
@@ -296,6 +360,7 @@ class _EmptyMessageStream:
         return []
 
     def finish(self) -> list[Any]:
+        self._discard_pending_text()
         for item_id, output_index in self.candidates.items():
             self._remove(item_id, output_index)
         return self._drain() if self.pending else []

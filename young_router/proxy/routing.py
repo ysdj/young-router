@@ -2368,6 +2368,22 @@ def _request_session_affinity_id(request_kwargs: Optional[dict]) -> Optional[str
                     visit(nested, depth + 1)
 
     visit(request_kwargs)
+    # Pi and other OpenAI Responses clients use the prompt-cache key as their
+    # stable conversation identifier while omitting session headers. It names
+    # the same upstream cache namespace, so retain the deployment by this key
+    # when no explicit session/thread id is present.
+    if not found:
+        for container in (
+            request_kwargs,
+            request_kwargs.get("extra_body"),
+            request_kwargs.get("litellm_params"),
+        ):
+            if not isinstance(container, dict):
+                continue
+            value = container.get("prompt_cache_key")
+            if isinstance(value, (str, int)) and str(value).strip():
+                found.append(str(value).strip())
+                break
     return found[0] if found else None
 
 
@@ -4909,6 +4925,11 @@ def _mark_protocol_fallback_relax_tool_choice(
     updated_metadata = metadata.copy()
     updated_metadata[_PROTOCOL_FALLBACK_RELAX_TOOL_CHOICE_KEY] = True
     request_kwargs["litellm_metadata"] = updated_metadata
+    # The relaxed retry sends ``auto``. The response stream must not keep
+    # enforcing a choice this attempt has already withdrawn.
+    from . import codex_contract as _codex_contract_module
+
+    _codex_contract_module._forget_descendant_wire_choice(request_kwargs)
 
 
 def _can_relax_tool_choice(*requests: Optional[dict]) -> bool:

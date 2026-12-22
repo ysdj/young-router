@@ -1604,9 +1604,16 @@ class CoreServiceController:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def reset_transient_routing_state(self) -> None:
-        """Remove recovery/cooldown/affinity data at the start of a new app/proxy run."""
+        """Remove recovery/cooldown data before a new app/proxy run.
 
-        for path in (self.paths.recovery, self.paths.cooldowns, self.paths.affinity):
+        Session deployment affinity is kept because it ties a prompt-cache
+        namespace to the deployment that warmed it. Deleting it on every worker
+        reload made the next Pi turn cold-start on another account and lose
+        encrypted reasoning continuity; stale entries are bounded and ignored
+        when their deployment is no longer configured.
+        """
+
+        for path in (self.paths.recovery, self.paths.cooldowns):
             try:
                 runtime_store.delete_document(path)
             except OSError as exc:

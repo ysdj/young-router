@@ -2368,6 +2368,19 @@ def _synthesized_failed_response_event(
             "a new turn."
         )
         error_type, error_code = "invalid_request_error", "invalid_prompt"
+    elif getattr(exception, "_young_router_descendant_tool_loop_exhausted", False):
+        model_group = (
+            _responses_execution_module._request_model_group(request_data)
+            or request_data.get("model")
+            or "the requested model"
+        )
+        message = (
+            f"{model_group} repeated descendant lifecycle tool calls without a "
+            "changed result after the router's recovery checkpoint. The router "
+            "stopped this turn to prevent an infinite replay; review the child "
+            "agent state and start a new turn."
+        )
+        error_type, error_code = "invalid_request_error", "invalid_prompt"
     elif _routing_module._is_sanitized_upstream_route_failure_error(exception):
         # The sentence was already decided where the turn ended; choosing a new
         # one from this wrapper replaces its cause with the wrapper's own status.
@@ -2893,6 +2906,14 @@ def _required_call_unanswered_exception(choice: Optional[str]) -> RuntimeError:
     exception._young_router_required_call_unanswered = True  # type: ignore[attr-defined]
     exception._young_router_required_call_choice = choice  # type: ignore[attr-defined]
     return exception
+
+def _descendant_tool_loop_exhausted_exception() -> RuntimeError:
+    exception = RuntimeError(
+        "descendant lifecycle tool calls made no progress after the recovery checkpoint"
+    )
+    exception._young_router_descendant_tool_loop_exhausted = True  # type: ignore[attr-defined]
+    return exception
+
 
 def _register_terminal_turn_failure(
     request_data: dict,
@@ -4917,6 +4938,12 @@ def _stream_hedge_eligible(request_data: dict) -> bool:
         return False
     if _request_is_image_generation(request_data):
         # A lost race would generate a second image, not a second prefill.
+        return False
+    if _responses_request_module._request_has_prompt_cache_key(request_data):
+        # A hedge sends the same replay to another deployment, defeating the
+        # cache namespace and potentially sending encrypted reasoning to an
+        # account that did not mint it. Let normal route failure advance the
+        # request instead of racing a warm prefix onto a cold account.
         return False
     # A Responses request rebuilt by LiteLLM may lose its endpoint/call-type
     # markers while retaining the native ``input`` body. The stream helper
@@ -8435,6 +8462,17 @@ async def _yield_guarded_original_stream(
             request_data,
         ):
             yield chunk
+        return
+
+    if _codex_contract_module.descendant_tool_loop_exhausted(request_data):
+        exception = _descendant_tool_loop_exhausted_exception()
+        _trace_module._request_route_trace(
+            "codex_descendant_tool_loop_terminal",
+            request_data,
+            reason="repeated_lifecycle_tool_calls_after_recovery",
+        )
+        yield _synthesized_failed_response_event(request_data, exception)
+        await _close_async_iterator_safely(response)
         return
 
     event_tail: List[Any] = []

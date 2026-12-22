@@ -460,3 +460,215 @@ class RequiredToolCallResponseTests(HookTestCase):
             codex_edit_replay.REQUIRED_CALL_CONTINUATION_MESSAGE,
             [item["content"][0]["text"] for item in text_items],
         )
+
+    async def test_injected_choice_is_enforced_on_the_client_body(self) -> None:
+        """The stream sees the client body, not the deployment hook's copy.
+
+        Live 2026-12-22: after ``spawn_agent`` the hook injected
+        ``list_agents`` onto the copy sent upstream, the proxy stream still
+        held ``tool_choice=auto``, and a text answer ended the turn.
+        """
+
+        hooks, _ = load_hook_module()
+        request = self._root_request()
+        request["request_id"] = "req-barrier-client-body"
+        request["tool_choice"] = "auto"
+
+        modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
+            request,
+            call_type="aresponses",
+        )
+
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(
+            {"type": "function", "name": "list_agents"},
+            modified.get("tool_choice"),
+        )
+        self.assertEqual("auto", request.get("tool_choice"))
+        self.assertEqual(
+            "list_agents",
+            hooks._codex_contract_module.required_tool_call_choice_on_wire(request),
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("final answer"),
+                request,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        self.assertIs(False, terminal["response"]["end_turn"])
+        self.assertTrue(
+            any(
+                item.get("phase") == "commentary"
+                for item in terminal["response"]["output"]
+                if item.get("type") == "message"
+            )
+        )
+
+    async def test_printed_json_tool_transcript_is_not_executed(self) -> None:
+        """Assistant prose must never become executable tool calls.
+
+        A relay returned a JSON transcript of ``followup_task`` calls. The
+        previous repair promoted every array entry, so a 631-entry transcript
+        became 631 parallel calls and amplified the loop. Keep the transcript
+        as text; only real structured Responses tool items are executable.
+        """
+
+        hooks, request = await self._contract_request()
+        printed = json.dumps(
+            [
+                {
+                    "name": "followup_task" if index % 2 == 0 else "list_agents",
+                    "parameters": (
+                        {"target": "/root/b7h4_class_deepening", "message": "continue"}
+                        if index % 2 == 0
+                        else {}
+                    ),
+                }
+                for index in range(631)
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream(printed),
+                request,
+            )
+        ]
+        output = chunks[-1]["response"]["output"]
+        self.assertFalse(
+            [item for item in output if item.get("type") in {"function_call", "custom_tool_call"}]
+        )
+        texts = [
+            part.get("text")
+            for item in output
+            if item.get("type") == "message"
+            for part in item.get("content") or []
+            if isinstance(part, dict)
+        ]
+        self.assertIn(printed, texts)
+
+    async def test_codex_whitespace_only_text_does_not_create_blank_activity_rows(self) -> None:
+        hooks, _ = load_hook_module()
+        phase = hooks._codex_message_phase_module
+
+        async def stream():
+            yield {
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "delta": " ",
+            }
+            yield {
+                "type": "response.output_text.done",
+                "output_index": 0,
+                "text": " ",
+            }
+            yield {
+                "type": "response.completed",
+                "response": {"output": []},
+            }
+
+        chunks = [
+            chunk
+            async for chunk in phase.drop_empty_activity_messages(stream())
+        ]
+        self.assertEqual([chunk["type"] for chunk in chunks], ["response.completed"])
+        self.assertEqual(chunks[0]["response"]["output"], [])
+
+    async def test_codex_descendant_loop_exhaustion_is_terminal_response(self) -> None:
+        hooks, request = await self._contract_request()
+        snapshot = '{"agents":[{"agent_name":"/root","agent_status":"running"},' \
+                   '{"agent_name":"/root/audit","agent_status":"running"}]}'
+        for index in range(
+            hooks._codex_contract_module._CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD
+        ):
+            call_id = f"call-list-loop-{index}"
+            request["input"].extend(
+                [
+                    {
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": "list_agents",
+                        "namespace": "collaboration",
+                        "arguments": '{"path_prefix":"/root"}',
+                        "status": "completed",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": snapshot,
+                    },
+                ]
+            )
+
+        self.assertTrue(
+            hooks._codex_contract_module.descendant_tool_loop_exhausted(request)
+        )
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("ignored upstream answer"),
+                request,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.failed", terminal["type"])
+        self.assertEqual("invalid_prompt", terminal["response"]["error"]["code"])
+        self.assertIn("descendant lifecycle", terminal["response"]["error"]["message"])
+
+    async def test_alternating_descendant_calls_are_terminal_after_no_progress(self) -> None:
+        hooks, request = await self._contract_request()
+        snapshot = '{"agents":[{"agent_name":"/root","agent_status":"running"},' \
+                   '{"agent_name":"/root/audit","agent_status":"running"}]}'
+        sequence = (
+            ("followup_task", '{"target":"/root/audit"}', ""),
+            ("list_agents", '{"path_prefix":"/root"}', snapshot),
+        )
+        for index in range(
+            hooks._codex_contract_module._CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD
+        ):
+            call_id = f"call-alternating-loop-{index}"
+            name, arguments, output = sequence[index % len(sequence)]
+            request["input"].extend(
+                [
+                    {
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "namespace": "collaboration",
+                        "arguments": arguments,
+                        "status": "completed",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": output,
+                        "status": "completed",
+                    },
+                ]
+            )
+
+        self.assertTrue(
+            hooks._codex_contract_module.descendant_tool_loop_exhausted(request)
+        )
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("ignored upstream answer"),
+                request,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.failed", terminal["type"])
+        self.assertEqual("invalid_prompt", terminal["response"]["error"]["code"])
