@@ -95,7 +95,7 @@ class GenerationToolTests(HookTestCase):
                 self.set_env(f"YOUNG_ROUTER_{kind}_GENERATION_GUIDANCE_ENABLED", "0")
             self.assertIsNone(await m.expose(data, "aresponses", self.auth))
 
-    async def test_codex_gets_media_guide_in_instructions_without_unregistered_tools(self):
+    async def test_codex_gets_media_guide_as_developer_message_without_unregistered_tools(self):
         m = self.media
         request = {
             "input": [
@@ -105,7 +105,9 @@ class GenerationToolTests(HookTestCase):
                         {"type": "namespace", "name": "functions", "tools": []},
                         {"type": "namespace", "name": "collaboration", "tools": []},
                     ],
-                }
+                },
+                {"role": "developer", "content": "Answer the user."},
+                {"role": "user", "content": "生成音频"},
             ],
             "instructions": "Answer the user.",
         }
@@ -116,15 +118,25 @@ class GenerationToolTests(HookTestCase):
         ):
             result = await m.expose(request, "aresponses", self.auth)
         self.assertNotIn("tools", result)
-        self.assertTrue(result["instructions"].startswith(request["instructions"]))
-        self.assertEqual(result["input"], request["input"])
-        self.assertEqual(result["instructions"].count("config.toml (default"), 1)
-        self.assertIn("/v1/videos", result["instructions"])
-        self.assertIn("video-model", result["instructions"])
-        self.assertIn("first-frame image", result["instructions"])
-        self.assertIn("identity reference", result["instructions"])
-        self.assertIn("/v1/audio/generations", result["instructions"])
-        self.assertIn("audio-model", result["instructions"])
+        self.assertEqual(result["instructions"], request["instructions"])
+        self.assertEqual(result["input"][0], request["input"][0])
+        self.assertEqual(result["input"][2:], request["input"][1:])
+        guidance = result["input"][1]
+        self.assertEqual(guidance["role"], "developer")
+        text = guidance["content"][0]["text"]
+        self.assertEqual(text.count("config.toml (default"), 1)
+        self.assertIn("/v1/videos", text)
+        self.assertIn("video-model", text)
+        self.assertIn("first-frame image", text)
+        self.assertIn("identity reference", text)
+        self.assertIn("/v1/audio/generations", text)
+        self.assertIn("audio-model", text)
+        self.assertIn("prefer using the configured media model", text)
+        self.assertIn("GET /v1/audio/generations/{id}", text)
+        self.assertIn("usually best to submit once", text)
+        self.assertIn("result_url", text)
+        self.assertIn("public HTTPS", text)
+        self.assertIsNone(await m.expose(result, "aresponses", self.auth))
         self.assertFalse(m.owned.get())
 
     async def test_normal_stream_with_generation_tools_stays_text_and_terminates(self):

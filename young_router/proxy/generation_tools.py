@@ -22,6 +22,7 @@ _NEXT_STEP = (
     "Use the requested model on the configured endpoint. Correct only fields the API rejects. "
     "Report access or transport failures and stop."
 )
+_MEDIA_GUIDE_MARKER = "Young Router media generation guide"
 
 
 def _connection_hint(request):
@@ -35,6 +36,8 @@ def _connection_hint(request):
 
 
 def guide(name, models):
+    if name == AUDIO:
+        return audios.guide(models)
     instructions = (
         "POST /v1/images/generations with model and prompt. For edits, POST "
         "/v1/images/edits with model, prompt and the source image as multipart form data. "
@@ -64,15 +67,19 @@ def guide(name, models):
         "poll the content route instead and back off on 429, where 400 or 404 can mean not ready yet. "
         "A completed job doesn't show whether the first frame was used, so compare the first output frame "
         "with the requested first frame before delivering, then inspect frames against the scene and references."
-        if name == VIDEO
-        else "POST /v1/audio/generations with model, prompt, and (when requested) separate videos and audios reference lists, matching the prompt's @videoN and @audioN labels. Use the media formats accepted by the active provider. Save and inspect the generated audio result."
     )
     kind = {IMAGE: "Image", VIDEO: "Video", AUDIO: "Audio"}[name]
     return f"{kind} model IDs: {', '.join(models)}. {instructions}"
 
 
 def _media_instructions(request):
-    return f"{_connection_hint(request)} Use HTTP via shell or client; include /v1 once. {_NEXT_STEP}"
+    return (
+        "For any request to generate or randomly generate audio, video, or an image, "
+        "prefer using the configured media model through the gateway API below rather "
+        "than delivering locally synthesized media as the result. "
+        f"{_connection_hint(request)} Use HTTP via shell or client; include /v1 once. "
+        f"{_NEXT_STEP}"
+    )
 
 
 def declared(tool, name):
@@ -203,12 +210,34 @@ async def expose(data, call_type, auth):
     if routes and codex_client:
         # Codex can dispatch only tools registered by the host. A model can
         # otherwise repeat a proxy-only call after the internal guide turn.
-        current = data.get("instructions") or ""
         manuals = "\n".join(guide(name, models) for name, models in routes.items())
-        note = f"For media generation requests only: {_media_instructions(data)}\n{manuals}"
-        if note in current:
+        note = f"{_MEDIA_GUIDE_MARKER}\n{_media_instructions(data)}\n{manuals}"
+        items = data.get("input")
+        if isinstance(items, str):
+            items = [{"role": "user", "content": items}]
+        elif not isinstance(items, list):
+            items = []
+        duplicate = any(
+            isinstance(item, dict)
+            and item.get("role") == "developer"
+            and _MEDIA_GUIDE_MARKER in json.dumps(item, ensure_ascii=False)
+            for item in items
+        )
+        if duplicate:
             return None
-        return {**data, "instructions": f"{current}\n\n{note}" if current else note}
+        insert_at = 0
+        while (
+            insert_at < len(items)
+            and isinstance(items[insert_at], dict)
+            and items[insert_at].get("type") == "additional_tools"
+        ):
+            insert_at += 1
+        guidance = {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": note}],
+        }
+        return {**data, "input": [*items[:insert_at], guidance, *items[insert_at:]]}
     if routes:
         owned.set(routes)
         return {**data, "tools": tools}
