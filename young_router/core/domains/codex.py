@@ -397,7 +397,8 @@ def _surface_sync_patch(
 # this app's own name and its argument list, so nothing a user configured for
 # another purpose is ever mistaken for it, and only this entry is added or
 # removed when the image-context setting changes.
-IMAGE_CONTEXT_SERVER_ID = "young_router_image_context"
+IMAGE_CONTEXT_SERVER_ID = "image_context"
+_LEGACY_IMAGE_CONTEXT_SERVER_ID = "young_router_image_context"
 IMAGE_CONTEXT_SERVER_ARGS = [
     "-m",
     "young_router.proxy.image_context_mcp",
@@ -418,7 +419,9 @@ def image_context_mcp_registered(config: Mapping[str, Any]) -> bool:
             for item in raw
             if isinstance(item, Mapping) and item.get("id")
         }
-    server = servers.get(IMAGE_CONTEXT_SERVER_ID)
+    server = servers.get(IMAGE_CONTEXT_SERVER_ID) or servers.get(
+        _LEGACY_IMAGE_CONTEXT_SERVER_ID
+    )
     return isinstance(server, Mapping) and bool(
         str(server.get("command") or "").strip()
     )
@@ -446,7 +449,8 @@ def image_context_mcp_patch(
     retained = [
         {"id": str(item.get("id"))}
         for item in _mcp_server_entries(config)
-        if str(item.get("id")) != IMAGE_CONTEXT_SERVER_ID
+        if str(item.get("id"))
+        not in (IMAGE_CONTEXT_SERVER_ID, _LEGACY_IMAGE_CONTEXT_SERVER_ID)
     ]
     if enabled:
         entry: dict[str, Any] = {

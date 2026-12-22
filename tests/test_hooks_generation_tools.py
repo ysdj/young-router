@@ -106,7 +106,7 @@ class GenerationToolTests(HookTestCase):
                         {"type": "namespace", "name": "collaboration", "tools": []},
                     ],
                 },
-                {"role": "developer", "content": "Answer the user."},
+                {"role": "developer", "content": "Media generation guide: answer the user."},
                 {"role": "user", "content": "生成音频"},
             ],
             "instructions": "Answer the user.",
@@ -124,6 +124,7 @@ class GenerationToolTests(HookTestCase):
         guidance = result["input"][1]
         self.assertEqual(guidance["role"], "developer")
         text = guidance["content"][0]["text"]
+        self.assertNotIn("Young Router", text)
         self.assertEqual(text.count("config.toml (default"), 1)
         self.assertIn("/v1/videos", text)
         self.assertIn("video-model", text)

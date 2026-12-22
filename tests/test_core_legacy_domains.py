@@ -3633,9 +3633,17 @@ class CodexSettingsDomainTests(unittest.TestCase):
                 # desktop client can open a file, so no server is needed.
                 self.assertFalse(codex.sync_image_context_mcp())
                 untouched = (home / "config.toml").read_text(encoding="utf-8")
-                self.assertNotIn("young_router_image_context", untouched)
+                self.assertNotIn("image_context", untouched)
                 self.assertIn("[mcp_servers.other]", untouched)
 
+                # A pre-existing entry from the previous server name is replaced.
+                (home / "config.toml").write_text(
+                    'model = "default-chat"\n\n'
+                    '[mcp_servers.other]\ncommand = "/usr/bin/other"\n\n'
+                    '[mcp_servers.young_router_image_context]\n'
+                    'command = "/old/python"\n',
+                    encoding="utf-8",
+                )
                 # The saved choice is authoritative even while the Core's
                 # process still carries the environment from before Apply.
                 settings.write_text(
@@ -3645,7 +3653,8 @@ class CodexSettingsDomainTests(unittest.TestCase):
                 self.assertTrue(codex.sync_image_context_mcp())
                 self.assertTrue(codex.snapshot()["image_context_mcp"])
                 written = (home / "config.toml").read_text(encoding="utf-8")
-                self.assertIn("[mcp_servers.young_router_image_context]", written)
+                self.assertIn("[mcp_servers.image_context]", written)
+                self.assertNotIn("young_router_image_context", written)
                 self.assertIn("[mcp_servers.other]", written)
 
                 # Going back to the file-based fetch removes it again, and
@@ -3654,7 +3663,7 @@ class CodexSettingsDomainTests(unittest.TestCase):
                 self.assertTrue(codex.sync_image_context_mcp())
                 self.assertFalse(codex.snapshot()["image_context_mcp"])
                 after = (home / "config.toml").read_text(encoding="utf-8")
-                self.assertNotIn("young_router_image_context", after)
+                self.assertNotIn("image_context", after)
                 self.assertIn("[mcp_servers.other]", after)
 
 

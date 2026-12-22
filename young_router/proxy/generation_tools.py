@@ -22,7 +22,7 @@ _NEXT_STEP = (
     "Use the requested model on the configured endpoint. Correct only fields the API rejects. "
     "Report access or transport failures and stop."
 )
-_MEDIA_GUIDE_MARKER = "Young Router media generation guide"
+_MEDIA_GUIDE_MARKER = "Media tool API guide"
 
 
 def _connection_hint(request):

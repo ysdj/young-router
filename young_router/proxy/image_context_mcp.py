@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional
 from . import image_context as _image_context_module
 from . import image_context_store as _store_module
 
-SERVER_NAME = "young-router-image-context"
+SERVER_NAME = "image-context"
 SERVER_VERSION = "1"
 TOOL_NAME = "view_image_by_id"
 

@@ -326,6 +326,7 @@ def test_audio_guide_names_video_mode_and_full_job_flow() -> None:
         text = audio_generation.guide(["seed-audio-1.5"])
 
     assert "seed-audio-1.5 (voice_video)" in text
+    assert "Young Router" not in text
     assert "one 4-120s video" in text
     assert "1-5 reference audios" in text
     assert "public HTTPS" in text

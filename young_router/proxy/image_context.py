@@ -353,12 +353,12 @@ _REPLAY_ASK_NOTE = {
     _LANG_ZH: (
         "上下文管理说明：带 IMG 编号的占位符省略了之前提供的图片。"
         "若回答确实需要重看原图，请在回复里单独写一行“需要 IMG-xxx”。"
-        "下一次请求只要仍回放该图，漾路由就会带上原图。不要猜测不可见的细节。"
+        "下一次请求只要仍回放该图，就会带上原图。不要猜测不可见的细节。"
     ),
     _LANG_EN: (
         "Context management note: IMG placeholders stand for images provided earlier. "
         'If the original is needed, write "need IMG-xxx" on its own line. '
-        "Young Router will include the original on the next request if it is still in the replay. "
+        "The original will be included on the next request if it is still in the replay. "
         "Do not guess details you cannot see."
     ),
 }
@@ -368,13 +368,13 @@ _ANTIGRAVITY_ASK_NOTE = {
         "带 IMG 编号的占位符只代表旧图片。继续原任务，先用已有文字和工具结果；"
         "需要本地源文件时，先用可用的读文件工具。"
         "只有任务需要图中的具体细节、而已有内容无法提供时，才单独写一行“需要 IMG-xxx”。"
-        "如果客户端仍回放这张图，漾路由会在下一次请求带回原图。"
+        "如果客户端仍回放这张图，下一次请求会带回原图。"
     ),
     _LANG_EN: (
         "IMG placeholders stand only for earlier images. Continue the original task using the text and tool results "
         "already provided. Use available file tools when you need to read a source file. "
         'Write "need IMG-xxx" on its own line only when the task requires a specific visual detail you cannot get '
-        "from the provided context. Young Router can restore that image on the next request if the client still replays it."
+        "from the provided context. The image can be restored on the next request if the client still replays it."
     ),
 }
 

@@ -679,7 +679,7 @@ def _truncation_marker(removed: int, kind: str) -> str:
     """What the model is told about the middle that did not fit."""
 
     return (
-        f"[young-router: {removed} characters of this {kind} were removed because "
+        f"[context truncated: {removed} characters of this {kind} were removed because "
         "the request exceeded the upstream input window; the beginning and the "
         "end of it are kept]"
     )
