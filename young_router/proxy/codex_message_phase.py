@@ -49,8 +49,12 @@ def _is_client_call(item: Any) -> bool:
 def _empty_assistant_message(item: Any) -> bool:
     if _message_id(item) is None:
         return False
+    # A relay's whitespace placeholder can also carry its own
+    # ``"synthetic": true`` marker.  It is still an empty assistant message
+    # whose frames only make Codex draw a blank activity row.
     if any(
         key not in {"id", "type", "role", "status", "phase", "content"}
+        and not (key == "synthetic" and value is True)
         and value not in (None, "", [], {})
         for key, value in item.items()
     ):

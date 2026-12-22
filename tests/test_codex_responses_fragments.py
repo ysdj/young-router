@@ -229,6 +229,40 @@ class CodexResponsesFragmentTests(HookTestCase):
         ))
         self.assertEqual([call], frames[-1]["response"]["output"])
 
+    async def test_synthetic_whitespace_commentary_without_text_delta_is_dropped(self):
+        empty_id = "msg_synthetic_space_synthetic_fixture"
+        part = {"type": "output_text", "text": " ", "annotations": [], "logprobs": []}
+        empty = {"id": empty_id, "type": "message", "role": "assistant", "status": "completed",
+                 "synthetic": True, "content": [part]}
+        events = [
+            {"type": "response.output_item.added", "output_index": 0, "synthetic": True,
+             "item": {**empty, "status": "in_progress", "phase": "commentary", "content": []}},
+            {"type": "response.content_part.added", "item_id": empty_id, "output_index": 0,
+             "content_index": 0, "synthetic": True, "part": {**part, "text": ""}},
+            {"type": "response.content_part.done", "item_id": empty_id, "output_index": 0,
+             "content_index": 0, "synthetic": True, "part": part},
+            {"type": "response.output_item.done", "output_index": 0, "synthetic": True,
+             "item": empty},
+        ]
+        answer = _message("msg_answer", "Checking the file.")
+        _item(events, answer, ["Checking the file."])
+        call = {"id": "fc_check", "type": "function_call", "call_id": "call_check",
+                "name": "check", "arguments": "{}", "status": "completed"}
+        _item(events, call)
+
+        frames = await self._deliver(events, output_text="Checking the file.")
+
+        self.assertFalse(any(
+            frame.get("item_id") == empty_id
+            or (frame.get("item") or {}).get("id") == empty_id
+            for frame in frames
+        ))
+        done = [frame for frame in frames if frame["type"] == "response.output_item.done"]
+        self.assertEqual([answer, call], [frame["item"] for frame in done])
+        self.assertEqual([0, 1], [frame["output_index"] for frame in done])
+        self.assertEqual([answer, call], frames[-1]["response"]["output"])
+        self.assertEqual("Checking the file.", frames[-1]["response"]["output_text"])
+
     async def test_zero_width_message_before_a_tool_does_not_create_a_blank_row(self):
         events = []
         blank = _message("msg_ft_placeholder", "\u200b")
