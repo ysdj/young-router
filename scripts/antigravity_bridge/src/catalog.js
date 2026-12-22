@@ -20,7 +20,6 @@ const LEVEL_NAMES = {
   max: 'Max',
 };
 const CHECKPOINT_DEFAULT = 50000;
-const CHECKPOINT_RESERVE = 1024;
 const PLACEHOLDER_CAPACITY = 651;
 const PLACEHOLDER_START = 100;
 const IDENTITY_FILE = 'custom_model_identities.json';
@@ -135,10 +134,13 @@ function allocatePlaceholders(rows, identity) {
 }
 
 function checkpoint(row) {
-  const context = Number(row.contextWindow);
+  const maxTokens = Number(row.contextWindow);
   const output = Number(row.maxOutputTokens);
-  if (!Number.isFinite(context) || !Number.isFinite(output) || context <= output) return undefined;
-  const maxTokenLimit = Math.max(0, Math.floor(context - output - CHECKPOINT_RESERVE));
+  if (!Number.isFinite(maxTokens) || !Number.isFinite(output) || maxTokens <= output) return undefined;
+  // Antigravity's context indicator and checkpoint limit use the input budget
+  // left after reserving the model's output allowance.
+  const context = maxTokens - output;
+  const maxTokenLimit = Math.max(0, Math.floor(context));
   const percent = Number(row.compactionThresholdPercent);
   const threshold = Number.isFinite(percent) && percent > 0 && percent < 100
     ? Math.floor(context * percent / 100)

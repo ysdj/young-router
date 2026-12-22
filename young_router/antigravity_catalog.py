@@ -203,13 +203,18 @@ def _entry(
     output = _positive_int(fact.get("max_output_tokens")) if fact is not None else 0
     if output <= 0:
         output = DEFAULT_MAX_OUTPUT_TOKENS
+    # Antigravity reserves maxOutputTokens inside the model's context window:
+    # its usable input budget is maxTokens - maxOutputTokens.  This route's
+    # window is an input window, so add the output allowance back to maxTokens
+    # to keep Antigravity's usable context equal to the route's own window.
+    output = min(output, window)
     model_id = f"{name}:{level}" if level else name
     display = f"{name} ({LEVEL_NAMES[level]})" if level else name
     entry: dict[str, object] = {
         "modelId": model_id,
         "displayName": display,
-        "maxTokens": window,
-        "maxOutputTokens": min(output, window),
+        "maxTokens": window + output,
+        "maxOutputTokens": output,
     }
     if _thinks(registry, name, facts):
         entry["supportsThinking"] = True

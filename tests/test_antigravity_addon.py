@@ -22,21 +22,21 @@ ENTRIES = [
     {
         "modelId": "alpha:low",
         "displayName": "alpha (Low)",
-        "maxTokens": 200_000,
+        "maxTokens": 232_768,
         "maxOutputTokens": 32_768,
         "supportsThinking": True,
     },
     {
         "modelId": "alpha:high",
         "displayName": "alpha (High)",
-        "maxTokens": 200_000,
+        "maxTokens": 232_768,
         "maxOutputTokens": 32_768,
         "supportsThinking": True,
     },
     {
         "modelId": "beta",
         "displayName": "beta",
-        "maxTokens": 100_000,
+        "maxTokens": 108_192,
         "maxOutputTokens": 8_192,
         "supportsImages": True,
     },
@@ -63,7 +63,8 @@ class ModelEntryTests(unittest.TestCase):
         self.assertEqual(low["effortGroup"], "alpha")
         self.assertEqual(high["apiUrl"], "http://127.0.0.1:12390/v1/chat/completions")
         self.assertTrue(high["supportsThinking"])
-        self.assertEqual(high["contextWindow"], 200_000)
+        self.assertEqual(high["contextWindow"], 232_768)
+        self.assertEqual(high["maxOutputTokens"], 32_768)
         # The App's 50k default would checkpoint far below this route's window.
         self.assertEqual(high["compactionThresholdPercent"], 80)
 

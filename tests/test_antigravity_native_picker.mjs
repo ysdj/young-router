@@ -37,7 +37,7 @@ function fixtureRow(overrides = {}) {
     name: 'models/router', displayName: 'Routed (High)', externalModelName: 'routed',
     effortGroup: 'routed', reasoningEffort: 'high', apiUrl: 'http://127.0.0.1:1/v1/chat/completions',
     apiKey: 'local-test-key', provider: 'custom', apiFormat: 'openai', supportsThinking: true,
-    supportsVision: true, enabled: true, youngRouter: true, contextWindow: 1000000, maxOutputTokens: 32768,
+    supportsVision: true, enabled: true, youngRouter: true, contextWindow: 1000000 + 32768, maxOutputTokens: 32768,
     ...overrides,
   };
 }
@@ -131,7 +131,7 @@ test('the catalog serves managed rows, effort groups, experiments and Google ven
       rows.push(fixtureRow({
         name: `models/router-${index}-${effort}`, displayName: `${family} (${effort.charAt(0).toUpperCase()}${effort.slice(1)})`,
         externalModelName: family, effortGroup: family, reasoningEffort: effort,
-        contextWindow: index === 0 ? 65536 : 1000000,
+        contextWindow: index === 0 ? 65536 : 1032768,
         ...(index === 1 ? { compactionThresholdPercent: 20 } : {}),
       }));
     }
@@ -171,12 +171,12 @@ test('the catalog serves managed rows, effort groups, experiments and Google ven
 
       const checkpoint = entry => JSON.parse(entry.modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue);
       const managed = catalog.models['custom-deepseek-v4-1-flash-max'];
-      assert.equal(managed.maxTokens, 1000000);
+      assert.equal(managed.maxTokens, 1032768);
       assert.equal(managed.maxOutputTokens, 32768);
       assert.deepEqual(checkpoint(managed), { tokenThreshold: 50000 });
       assert.equal(resolveConfiguredSubagentModel(rows, managed.model).externalModelName, 'deepseek-v4.1-flash');
       assert.equal(catalog.models['custom-test-0-low'].modelExperiments, undefined);
-      assert.deepEqual(checkpoint(catalog.models['custom-test-1-low']), { maxTokenLimit: 966208, tokenThreshold: 200000 });
+      assert.deepEqual(checkpoint(catalog.models['custom-test-1-low']), { maxTokenLimit: 1000000, tokenThreshold: 200000 });
 
       const ids = [];
       for (const [family, group] of Object.entries(catalog.groupedModels)) {
@@ -197,6 +197,28 @@ test('the catalog serves managed rows, effort groups, experiments and Google ven
   } finally {
     await new Promise(resolve => fixture.close(resolve));
   }
+});
+
+test('a large output allowance keeps the route input window in Antigravity', () => {
+  const row = fixtureRow({
+    name: 'models/deepseek-high',
+    displayName: 'deepseek-v4.1-flash (High)',
+    externalModelName: 'deepseek-v4.1-flash',
+    effortGroup: 'deepseek-v4.1-flash',
+    reasoningEffort: 'high',
+    contextWindow: 500000 + 393216,
+    maxOutputTokens: 393216,
+    compactionThresholdPercent: 80,
+  });
+  const catalog = buildLocalCatalog([row]);
+  const entry = catalog.models['custom-deepseek-v4-1-flash-high'];
+  assert.equal(entry.maxTokens, 893216);
+  assert.equal(entry.maxOutputTokens, 393216);
+  assert.equal(entry.maxTokens - entry.maxOutputTokens, 500000);
+  const experiment = JSON.parse(
+    entry.modelExperiments.experiments.CASCADE_USE_EXPERIMENT_CHECKPOINTER.stringValue,
+  );
+  assert.deepEqual(experiment, { maxTokenLimit: 500000, tokenThreshold: 400000 });
 });
 
 test('saved native identities keep an open selection on the same placeholder', async t => {

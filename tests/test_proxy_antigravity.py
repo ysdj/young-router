@@ -113,7 +113,11 @@ class AntigravityCatalogMiddlewareTests(unittest.TestCase):
             [row["modelId"] for row in payload["list"]],
             ["chat-model:low", "chat-model:medium", "chat-model:high"],
         )
-        self.assertTrue(all(row["maxTokens"] == 131_072 for row in payload["list"]))
+        self.assertTrue(all(row["maxTokens"] == 163_840 for row in payload["list"]))
+        self.assertTrue(all(row["maxOutputTokens"] == 32_768 for row in payload["list"]))
+        self.assertTrue(
+            all(row["maxTokens"] - row["maxOutputTokens"] == 131_072 for row in payload["list"])
+        )
         headers = {key.lower(): value for key, value in messages[0]["headers"]}
         self.assertEqual(int(headers[b"content-length"]), len(messages[1]["body"]))
 
@@ -149,8 +153,37 @@ class AntigravityCatalogMiddlewareTests(unittest.TestCase):
             [row["modelId"] for row in payload["list"]],
             ["alpha:low", "alpha:high", "beta:low", "beta:medium"],
         )
-        self.assertEqual([row["maxTokens"] for row in payload["list"]], [111_111] * 2 + [333_333] * 2)
+        self.assertEqual([row["maxTokens"] for row in payload["list"]], [113_333] * 2 + [337_777] * 2)
         self.assertEqual([row["maxOutputTokens"] for row in payload["list"]], [2_222] * 2 + [4_444] * 2)
+        self.assertEqual(
+            [row["maxTokens"] - row["maxOutputTokens"] for row in payload["list"]],
+            [111_111] * 2 + [333_333] * 2,
+        )
+
+    def test_a_large_output_allowance_does_not_shrink_the_route_window(self) -> None:
+        with mock.patch(
+            "young_router.proxy.reasoning._reasoning_registry",
+            return_value=_Registry(),
+        ):
+            messages = asyncio.run(
+                self._run(
+                    "/v1/models",
+                    "format=antigravity",
+                    [
+                        {
+                            "id": "chat-model",
+                            "mode": "chat",
+                            "context_window": 500_000,
+                            "max_output_tokens": 393_216,
+                        },
+                    ],
+                )
+            )
+        payload = json.loads(messages[1]["body"])
+        row = payload["list"][0]
+        self.assertEqual(row["maxTokens"], 893_216)
+        self.assertEqual(row["maxOutputTokens"], 393_216)
+        self.assertEqual(row["maxTokens"] - row["maxOutputTokens"], 500_000)
 
     def test_a_plain_listing_is_untouched(self) -> None:
         messages = asyncio.run(

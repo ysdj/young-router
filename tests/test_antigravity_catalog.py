@@ -59,7 +59,14 @@ class GatewayCatalogTests(unittest.TestCase):
             ["m1:low", "m1:medium", "m1:high"],
         )
         self.assertEqual(entries[1]["displayName"], "m1 (Medium)")
-        self.assertEqual(entries[1]["maxTokens"], 1_000_000)
+        # Antigravity reserves maxOutputTokens inside maxTokens; the route's
+        # input window stays 1M after that allowance (32K default) is added.
+        self.assertEqual(entries[1]["maxTokens"], 1_032_768)
+        self.assertEqual(entries[1]["maxOutputTokens"], 32_768)
+        self.assertEqual(
+            entries[1]["maxTokens"] - entries[1]["maxOutputTokens"],
+            1_000_000,
+        )
         self.assertTrue(entries[1]["supportsThinking"])
         self.assertEqual(default_model_id(["m1"], registry=registry), "m1:medium")
 
@@ -161,10 +168,34 @@ class BridgeCatalogTests(unittest.TestCase):
             [entry["modelId"] for entry in entries],
             ["m1:low", "m1:high"],
         )
-        self.assertEqual(entries[0]["maxTokens"], 500_000)
+        self.assertEqual(entries[0]["maxTokens"], 512_345)
         self.assertEqual(entries[0]["maxOutputTokens"], 12_345)
+        self.assertEqual(
+            entries[0]["maxTokens"] - entries[0]["maxOutputTokens"],
+            500_000,
+        )
         self.assertNotIn("m1:medium", {entry["modelId"] for entry in entries})
         self.assertTrue(entries[0]["supportsImages"])
+
+    def test_a_large_output_allowance_does_not_shrink_the_route_window(self) -> None:
+        registry = _Registry(levels={"m1": ("low", "high")})
+        entries = bridge_entries(
+            ["m1"],
+            registry=registry,
+            facts={
+                "m1": {
+                    "supported_levels": ("low", "high"),
+                    "context_window": 500_000,
+                    "max_output_tokens": 393_216,
+                }
+            },
+        )
+        self.assertEqual(entries[0]["maxTokens"], 893_216)
+        self.assertEqual(entries[0]["maxOutputTokens"], 393_216)
+        self.assertEqual(
+            entries[0]["maxTokens"] - entries[0]["maxOutputTokens"],
+            500_000,
+        )
 
     def test_bridge_and_gateway_agree_until_the_gateway_limit(self) -> None:
         names = ["m1", "m2"]
