@@ -2158,6 +2158,70 @@ class HookResponsesRequestPrepTests(HookTestCase):
             {"type": "function", "name": "wait_agent"},
         )
 
+    def test_codex_wait_attempt_releases_running_child_barrier(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._as_root_collaboration_request(
+            self._codex_collaboration_request()
+        )
+        request["input"][0]["tools"][0]["tools"].append(
+            {"type": "function", "name": "wait_agent"}
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-list-running",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            }),
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-wait-timeout",
+            name="wait_agent",
+            arguments='{"timeout_ms":180000}',
+            output=json.dumps({"message": "Wait timed out.", "timed_out": True}),
+        )
+
+        # One completed wait is the root's part of a running child: when it
+        # times out the turn may end, and Codex resumes the root when the child
+        # actually reports back. Re-arming the barrier here made every wrap-up
+        # sample another wait_agent forever.
+        self.assertIsNone(
+            hooks._codex_descendant_cleanup_runtime_state(request)
+        )
+        self.assertIsNone(contract.with_descendant_cleanup_barrier(request))
+        self.assertIsNone(contract.required_tool_call_choice(request))
+
+        # A fresh resume starts a fresh wait obligation.
+        self._append_collaboration_call(
+            request,
+            call_id="call-resume-again",
+            name="followup_task",
+            arguments='{"target":"/root/audit","message":"Finish the report."}',
+            output='{"status":"running"}',
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-list-running-again",
+            name="list_agents",
+            arguments='{"path_prefix":"/root"}',
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root", "agent_status": "running"},
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            }),
+        )
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "awaiting_descendant_result",
+        )
+
     def test_codex_descendant_lifecycle_loop_gets_one_checkpoint_then_exhausts(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
@@ -2939,6 +3003,79 @@ class HookResponsesRequestPrepTests(HookTestCase):
                     # list_agents that could hijack an unrelated tool choice.
                     self.assertEqual(modified["tool_choice"], "required")
 
+    def test_codex_image_context_rewritten_tool_image_keeps_snapshot(self) -> None:
+        hooks, _ = load_hook_module()
+        carriers = {
+            "separate_zh_placeholder": [
+                {"type": "input_text", "text": "Tool result call-shot, image 1."},
+                {
+                    "type": "input_text",
+                    "text": (
+                        "[图片 IMG-001 已省略｜未命名｜用户上传｜第 1 轮｜900×600]\n"
+                        "需要重看时，在回复里写“需要 IMG-001”。"
+                    ),
+                },
+            ],
+            "joined_zh_placeholder": [
+                {
+                    "type": "input_text",
+                    "text": (
+                        "Tool result call-shot, image 1.\n"
+                        "[图片 IMG-001 已省略｜未命名｜用户上传｜第 1 轮｜900×600]"
+                    ),
+                },
+            ],
+            "zh_included_label": [
+                {"type": "input_text", "text": "Tool result call-shot, image 1."},
+                {
+                    "type": "input_text",
+                    "text": (
+                        "[图片 IMG-028（[Image #47]） 已提供｜未命名｜用户上传｜"
+                        "第 47 轮｜1980×1320]"
+                    ),
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,AAAA",
+                },
+            ],
+            "joined_en_placeholder": [
+                {
+                    "type": "input_text",
+                    "text": (
+                        "Tool result call-shot, image 1.\n"
+                        "[Image IMG-001 omitted | unnamed | tool | turn 1 | 900×600]"
+                    ),
+                },
+            ],
+        }
+        for name, content in carriers.items():
+            with self.subTest(carrier=name):
+                request = self._as_root_collaboration_request(
+                    self._codex_collaboration_request()
+                )
+                self._append_collaboration_call(
+                    request,
+                    call_id="call-list-shot",
+                    name="list_agents",
+                    arguments="{}",
+                    output=json.dumps({
+                        "agents": [
+                            {"agent_name": "/root/audit", "agent_status": "running"},
+                        ]
+                    }),
+                )
+                request["input"].append({
+                    "type": "message",
+                    "role": "user",
+                    "content": content,
+                })
+
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(request),
+                    "active_descendants",
+                )
+
     def test_codex_real_user_message_still_starts_a_new_snapshot_segment(self) -> None:
         hooks, _ = load_hook_module()
         request = self._as_root_collaboration_request(
@@ -2961,6 +3098,41 @@ class HookResponsesRequestPrepTests(HookTestCase):
             "content": [{"type": "input_text", "text": "Now fix the remaining issue."}],
         })
 
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "snapshot_missing",
+        )
+
+        # An image-context placeholder without the lifted tool-result reference
+        # can still be a real user attachment rather than a tool carrier.
+        request = self._as_root_collaboration_request(
+            self._codex_collaboration_request()
+        )
+        self._append_collaboration_call(
+            request,
+            call_id="call-list-real-image",
+            name="list_agents",
+            arguments="{}",
+            output=json.dumps({
+                "agents": [
+                    {"agent_name": "/root/audit", "agent_status": "running"},
+                ]
+            }),
+        )
+        request["input"].append({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": "[图片 IMG-001 已省略｜未命名｜用户上传｜第 1 轮｜900×600]",
+                },
+                {
+                    "type": "input_image",
+                    "image_url": "data:image/png;base64,AAAA",
+                },
+            ],
+        })
         self.assertEqual(
             hooks._codex_descendant_cleanup_runtime_state(request),
             "snapshot_missing",

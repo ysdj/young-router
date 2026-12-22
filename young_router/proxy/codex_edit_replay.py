@@ -42,6 +42,11 @@ REQUIRED_CALL_CONTINUATION_MESSAGE = (
     "The task is unfinished. The turn still requires a tool call before it can "
     "finish, so continue the original request from the progress so far."
 )
+WAIT_AGENT_CONTINUATION_MESSAGE = (
+    "A child agent is still running. Call wait_agent before ending the turn so "
+    "its result can be received. A timed-out wait may yield the turn; Codex "
+    "will resume it when the child reports back."
+)
 PROGRESS_LOOP_RECOVERY_MESSAGES = frozenset({PROGRESS_LOOP_RECOVERY_MESSAGE})
 LOOP_RECOVERY_MESSAGES = frozenset(
     {

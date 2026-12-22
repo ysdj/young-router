@@ -2704,6 +2704,39 @@ def _codex_message_text(item: Any) -> str:
 _LIFTED_TOOL_RESULT_IMAGE_TEXT = re.compile(
     r"^Tool result [^,\n]+, image \d+\.$"
 )
+_IMAGE_CONTEXT_PLACEHOLDER_TEXT = re.compile(
+    r"^(?:"
+    r"\[图片 IMG-\d{3,}[^\n]*? "
+    r"(?:已省略|已提供|未重复提供|取回的原图)(?:｜|\])"
+    r"|\[Image IMG-\d{3,}[^\n]*? "
+    r"(?:omitted|provided|not repeated|fetched original)(?: \||\])"
+    r"|\[IMG-\d{3,} 的原图：[^\n]*\]"
+    r"|\[original of IMG-\d{3,}:[^\n]*\]"
+    r")"
+)
+
+
+def _codex_lifted_image_part_kind(text: str) -> Optional[str]:
+    """Classify one text part of a lifted tool-result image carrier.
+
+    The tool adapter writes the reference and image as consecutive parts. The
+    image-context pass then labels the image or replaces it with a placeholder,
+    and some post-processing joins the reference and placeholder into one
+    multi-line text part. All of those still identify a tool result, not the
+    user speaking.
+    """
+
+    stripped = text.strip()
+    if _LIFTED_TOOL_RESULT_IMAGE_TEXT.fullmatch(stripped):
+        return "reference"
+    first_line, separator, remainder = stripped.partition("\n")
+    if separator and _LIFTED_TOOL_RESULT_IMAGE_TEXT.fullmatch(first_line):
+        if _IMAGE_CONTEXT_PLACEHOLDER_TEXT.match(remainder.lstrip()):
+            return "reference_and_image_context"
+        return None
+    if _IMAGE_CONTEXT_PLACEHOLDER_TEXT.match(stripped):
+        return "image_context"
+    return None
 
 
 def _codex_synthetic_user_message(
@@ -2753,6 +2786,7 @@ def _codex_synthetic_user_message(
         return False
     saw_image = False
     saw_reference = False
+    saw_image_context = False
     for part in content:
         if not isinstance(part, dict):
             return False
@@ -2761,14 +2795,22 @@ def _codex_synthetic_user_message(
             saw_image = True
             continue
         part_text = part.get("text")
-        if (
-            isinstance(part_text, str)
-            and _LIFTED_TOOL_RESULT_IMAGE_TEXT.fullmatch(part_text.strip())
-        ):
-            saw_reference = True
+        part_kind = (
+            _codex_lifted_image_part_kind(part_text)
+            if isinstance(part_text, str)
+            else None
+        )
+        if part_kind is not None:
+            saw_reference = saw_reference or part_kind in {
+                "reference",
+                "reference_and_image_context",
+            }
+            saw_image_context = (
+                saw_image_context or "image_context" in part_kind
+            )
             continue
         return False
-    return saw_image and saw_reference
+    return saw_reference and (saw_image or saw_image_context)
 
 
 def _codex_user_message_starts_turn(
@@ -2946,6 +2988,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     # after interrupt_agent, and treating that stale row as live would make a
     # later user turn resume work the root intentionally stopped.
     explicitly_interrupted: set[str] = set()
+    waited_for_descendants = False
     snapshot_valid = False
     snapshot_invalidated = False
     final_positions: dict[str, int] = {}
@@ -2984,6 +3027,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             known_active_descendants.clear()
             snapshot_valid = False
             snapshot_invalidated = False
+            waited_for_descendants = False
             final_positions.clear()
             continue
         if isinstance(item_type, str) and item_type in {"function_call", "custom_tool_call"}:
@@ -3018,6 +3062,17 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
                     explicitly_interrupted.discard(call_target)
                     resumed_descendants.add(call_target)
                     snapshot_interrupted.discard(call_target)
+                if name in {"spawn_agent", "followup_task"}:
+                    # New child work creates a new wait obligation. A later
+                    # wait_agent call discharges it for this user turn.
+                    waited_for_descendants = False
+            elif name == "wait_agent":
+                # A timed-out wait still answers the lifecycle obligation: the
+                # child is running and the root has come back to let the
+                # mailbox deliver its result. Keeping ``required`` here made
+                # every attempted wrap-up sample another wait_agent forever
+                # (live 2026-12-22, HS20089).
+                waited_for_descendants = True
             continue
         if item_type not in {"function_call_output", "custom_tool_call_output"}:
             continue
@@ -3064,6 +3119,8 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     if snapshot_interrupted:
         return "interrupted_descendants"
     if snapshot_valid and snapshot_active:
+        if waited_for_descendants:
+            return None
         if snapshot_active & resumed_descendants:
             return "awaiting_descendant_result"
         return "active_descendants"

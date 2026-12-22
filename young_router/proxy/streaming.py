@@ -9506,7 +9506,11 @@ async def _yield_guarded_original_stream(
                 continue
             item["phase"] = "commentary"
             item["status"] = "completed"
-        continuation_text = _edit_replay_module.REQUIRED_CALL_CONTINUATION_MESSAGE
+        continuation_text = (
+            _edit_replay_module.WAIT_AGENT_CONTINUATION_MESSAGE
+            if required_call_choice == "wait_agent"
+            else _edit_replay_module.REQUIRED_CALL_CONTINUATION_MESSAGE
+        )
         modified_output.append(
             {
                 "id": f"msg_required_call_{os.getpid()}_{time.time_ns()}",

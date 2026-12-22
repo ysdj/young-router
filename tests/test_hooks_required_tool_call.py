@@ -525,6 +525,81 @@ class RequiredToolCallResponseTests(HookTestCase):
             ]
         )
 
+    async def test_a_wait_timeout_lets_the_root_return_a_final_answer(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._wait_agent_request()
+        request["input"].extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call-wait-timeout",
+                    "name": "wait_agent",
+                    "namespace": "collaboration",
+                    "arguments": '{"timeout_ms":180000}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-wait-timeout",
+                    "output": json.dumps(
+                        {"message": "Wait timed out.", "timed_out": True}
+                    ),
+                },
+            ]
+        )
+
+        # The root has already waited once. A timeout means the child has not
+        # reported yet; it must not turn every subsequent wrap-up attempt into
+        # another forced wait_agent call.
+        self.assertIsNone(contract.required_tool_call_choice(request))
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("The report is complete."),
+                request,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        messages = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") == "message"
+        ]
+        self.assertEqual("The report is complete.", messages[0]["content"][0]["text"])
+        self.assertNotEqual("commentary", messages[0].get("phase"))
+        self.assertNotIn("end_turn", terminal["response"])
+
+    async def test_the_wait_continuation_names_wait_agent(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        from young_router.proxy import codex_edit_replay
+
+        request = self._wait_agent_request()
+        modified = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream("The report is complete."),
+                modified,
+            )
+        ]
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        texts = [
+            part.get("text")
+            for item in terminal["response"]["output"]
+            if item.get("type") == "message"
+            for part in item.get("content") or []
+            if isinstance(part, dict)
+        ]
+        self.assertIn(codex_edit_replay.WAIT_AGENT_CONTINUATION_MESSAGE, texts)
+
     async def test_generic_required_list_agents_call_is_repaired_after_reasoning(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
