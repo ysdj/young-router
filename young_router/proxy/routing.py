@@ -2630,9 +2630,15 @@ def _with_session_deployment_affinity(
     sticky = entry.get("deployment_id")
     if not sticky:
         return candidates, None, False
+    input_items = (request_kwargs or {}).get("input")
+    cache_bound_replay = _responses_request_module._request_has_prompt_cache_key(
+        request_kwargs
+    ) or (
+        isinstance(input_items, list)
+        and any(map(_responses_request_module._signed_reasoning_id, input_items))
+    )
     avoided = entry.get("unstable_deployments")
-    items = (request_kwargs or {}).get("input")
-    if avoided and isinstance(items, list) and any(map(_responses_request_module._signed_reasoning_id, items)):
+    if avoided and cache_bound_replay:
         # Never leave a signed replay without a route or force it onto a
         # different protocol. Explicit retry constraints have already run.
         compatible = [
@@ -2646,6 +2652,16 @@ def _with_session_deployment_affinity(
                 model_group=model_group, deployment_ids=avoided,
             )
             candidates = compatible
+    if cache_bound_replay:
+        # A warm prompt-cache namespace and encrypted reasoning are bound to the
+        # deployment that served the earlier turn. Keeping the sticky route is
+        # more important than reapplying order tiers for this replay: sending
+        # it to a newly available lower-order account causes a cold prefill and
+        # organization_mismatch on every signed reasoning item. The candidate
+        # list has already removed unavailable, cooling, and excluded routes.
+        for deployment in candidates:
+            if _responses_request_module._deployment_id(deployment) == sticky:
+                return [deployment], sticky, True
     for deployment in litellm.utils.get_order_filtered_deployments(candidates):
         if _responses_request_module._deployment_id(deployment) == sticky:
             return [deployment], sticky, True

@@ -265,6 +265,31 @@ class SessionAffinityFilterTests(HookTestCase):
             self.assertEqual(sticky, "dep-sticky")
             self.assertEqual(unchanged, candidates)
 
+    def test_cache_bound_replay_keeps_a_higher_order_sticky_deployment(self) -> None:
+        hooks, _ = load_hook_module()
+        with tempfile.TemporaryDirectory() as directory:
+            self.set_env(
+                hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV,
+                str(Path(directory) / "session-deployment-affinity.json"),
+            )
+            hooks._record_session_deployment_affinity(
+                {
+                    "proxy_server_request": {"headers": {"session_id": "sess-123"}},
+                    "model_info": {"id": "dep-sticky"},
+                    "metadata": {"model_group": "default-chat"},
+                }
+            )
+            request = self._request()
+            request["prompt_cache_key"] = "sess-123"
+            candidates, sticky, applied = hooks._with_session_deployment_affinity(
+                [_deployment("dep-sticky", order=2), _deployment("dep-preferred", order=1)],
+                request,
+                "default-chat",
+            )
+            self.assertTrue(applied)
+            self.assertEqual(sticky, "dep-sticky")
+            self.assertEqual([candidates[0]["model_info"]["id"]], ["dep-sticky"])
+
     def test_a_signed_replay_follows_the_same_affinity_rule(self) -> None:
         """Affinity never reads the replay: cache is the only question it asks.
 
