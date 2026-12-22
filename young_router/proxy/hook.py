@@ -559,6 +559,7 @@ class YoungRouterHook(CustomLogger):
             _responses_request_module._with_agent_message_items_as_messages,
             _responses_request_module._with_codex_function_call_arguments_repaired,
             _responses_request_module._with_codex_function_call_output_text,
+            _responses_request_module._with_replayed_reasoning_placeholders_removed,
             _responses_request_module._with_historical_reasoning_notes_removed,
             _responses_request_module._with_replayed_tool_control_transcripts_removed,
             *(_image_context_module.CODEX_IMAGE_CONTEXT_REQUEST_STEPS),

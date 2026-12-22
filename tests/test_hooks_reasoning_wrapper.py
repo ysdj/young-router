@@ -50,13 +50,13 @@ class HookReasoningWrapperTests(HookTestCase):
             hooks._strip_reasoning_wrapper(
                 "<thinking[reasoning unavailable]></thinking>"
             ),
-            "[reasoning unavailable]",
+            "",
         )
         self.assertEqual(
             hooks._strip_reasoning_wrapper(
                 "<thinking[reasoning unavailable]</thinking>\n<thinkingNow update"
             ),
-            "[reasoning unavailable]\nNow update",
+            "Now update",
         )
         self.assertEqual(
             hooks._strip_reasoning_wrapper(
@@ -67,6 +67,34 @@ class HookReasoningWrapperTests(HookTestCase):
         self.assertEqual(
             hooks._strip_reasoning_wrapper("<thinking-out-loud>answer"),
             "<thinking-out-loud>answer",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "[reasoning unavailable]The session is still running."
+            ),
+            "The session is still running.",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "[reasoning unavailable][reasoning unavailable]\n\nNext step"
+            ),
+            "Next step",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("[reasoning unavailable]"),
+            "",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "Keep literal [reasoning unavailable] in prose."
+            ),
+            "Keep literal [reasoning unavailable] in prose.",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "[reasoning unavailable]<thinkingThe window is open.</thinking>"
+            ),
+            "The window is open.",
         )
 
     def test_strip_keeps_leading_whitespace_and_plain_text(self) -> None:
@@ -89,6 +117,39 @@ class HookReasoningWrapperTests(HookTestCase):
             "<thinking-out-loud>answer",
         )
 
+    def test_analysis_block_is_removed_and_summary_content_is_kept(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "<analysis>scratch work</analysis>\n\n<summary>answer</summary>"
+            ),
+            "answer",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper(
+                "[reasoning unavailable]<analysis>scratch</analysis>\n\n"
+                "<summary>answer</summary>"
+            ),
+            "answer",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("<analysis>unfinished scratch"),
+            "",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("<analysis>scratch</analysis>"),
+            "",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("<summary>answer</summary>"),
+            "answer",
+        )
+        self.assertEqual(
+            hooks._strip_reasoning_wrapper("plain <summary> tag"),
+            "plain <summary> tag",
+        )
+
     def test_strip_is_idempotent(self) -> None:
         hooks, _proxy_server = load_hook_module()
 
@@ -98,6 +159,9 @@ class HookReasoningWrapperTests(HookTestCase):
             "<thinkingThe window is open.</thinking>",
             "<thinking[reasoning unavailable]</thinking>\n<thinkingNow update",
             "Build now.</thinking>\n<thinkingNext step",
+            "[reasoning unavailable][reasoning unavailable]\n\nNext step",
+            "[reasoning unavailable]<thinkingThe window is open.</thinking>",
+            "<analysis>scratch</analysis>\n\n<summary>answer</summary>",
             "plain answer",
         ):
             once = hooks._strip_reasoning_wrapper(text)
@@ -112,6 +176,9 @@ class HookReasoningWrapperTests(HookTestCase):
             "<thinkingThe window is open.</thinking>",
             "<thinking[reasoning unavailable]></thinking>\n<thinkingNow update",
             "Build now.</thinking>\n<thinkingNext step",
+            "[reasoning unavailable][reasoning unavailable]\n\nNext step",
+            "[reasoning unavailable]<thinkingThe window is open.</thinking>",
+            "<analysis>scratch</analysis>\n\n<summary>answer</summary>",
             "<think>a</think>b",
             "plain answer",
             "<thinking-out-loud>answer",
@@ -278,6 +345,99 @@ class HookReasoningWrapperTests(HookTestCase):
             "Build now.",
         )
 
+    def test_reasoning_unavailable_markers_are_cleaned_from_stream_and_items(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        request_data = {
+            "model": "default-chat",
+            "stream": True,
+            "input": "go",
+            "reasoning": {"effort": "high", "summary": "auto"},
+        }
+
+        deltas = []
+        for delta in (
+            "[reason",
+            "ing unavailable]The session is still running.",
+        ):
+            chunk = hooks._responses_stream_chunk_for_delivery(
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_placeholder",
+                    "delta": delta,
+                },
+                request_data,
+            )
+            deltas.append(chunk["delta"])
+        self.assertEqual("".join(deltas), "The session is still running.")
+
+        reasoning_deltas = []
+        for delta in (
+            "[reasoning unavailable][reason",
+            "ing unavailable]\n\nNext step",
+        ):
+            chunk = hooks._responses_stream_chunk_for_delivery(
+                {
+                    "type": "response.reasoning_summary_text.delta",
+                    "item_id": "rs_placeholder",
+                    "delta": delta,
+                },
+                request_data,
+            )
+            reasoning_deltas.append(chunk["delta"])
+        self.assertEqual("".join(reasoning_deltas), "Next step")
+
+        done = hooks._responses_stream_chunk_for_delivery(
+            {
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "type": "message",
+                    "id": "msg_placeholder",
+                    "role": "assistant",
+                    "status": "completed",
+                    "phase": "commentary",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "[reasoning unavailable]The session is still "
+                                "running.</thinking>"
+                            ),
+                        }
+                    ],
+                },
+            },
+            request_data,
+        )
+        self.assertEqual(
+            done["item"]["content"][0]["text"],
+            "The session is still running.",
+        )
+
+    def test_analysis_block_is_not_streamed_and_summary_is_delivered(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        request_data = {"model": "default-chat", "stream": True, "input": "go"}
+        delivered = []
+        for delta in (
+            "<ana",
+            "lysis>scratch work</ana",
+            "lysis>\n\n<sum",
+            "mary>answer</sum",
+            "mary>",
+        ):
+            chunk = hooks._responses_stream_chunk_for_delivery(
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_analysis",
+                    "delta": delta,
+                },
+                request_data,
+            )
+            delivered.append(chunk["delta"])
+
+        self.assertEqual("".join(delivered), "answer")
+        self.assertNotIn("scratch work", "".join(delivered))
+
     def test_reasoning_items_are_cleaned_in_the_finished_payload(self) -> None:
         hooks, _proxy_server = load_hook_module()
         payload = {
@@ -291,13 +451,19 @@ class HookReasoningWrapperTests(HookTestCase):
                     "summary": [
                         {
                             "type": "summary_text",
-                            "text": "Build now.</thinking>",
+                            "text": (
+                                "[reasoning unavailable]"
+                                "[reasoning unavailable]Build now.</thinking>"
+                            ),
                         }
                     ],
                     "content": [
                         {
                             "type": "reasoning_text",
-                            "text": "<thinkingThe window is open.</thinking>",
+                            "text": (
+                                "[reasoning unavailable]"
+                                "<thinkingThe window is open.</thinking>"
+                            ),
                         }
                     ],
                 },
@@ -309,7 +475,10 @@ class HookReasoningWrapperTests(HookTestCase):
                     "content": [
                         {
                             "type": "output_text",
-                            "text": "<thinkingNow update</thinking>\nDone.",
+                            "text": (
+                                "[reasoning unavailable]"
+                                "<thinkingNow update</thinking>\nDone."
+                            ),
                             "annotations": [],
                         }
                     ],

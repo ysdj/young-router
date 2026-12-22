@@ -4838,6 +4838,97 @@ class HookResponsesRequestPrepTests(HookTestCase):
         self.assertEqual(calls[1]["model_info"], {"id": "chat-only-route"})
         self.assertFalse(hasattr(error, "failed_deployment_id"))
 
+    def test_replayed_reasoning_placeholders_are_removed_without_rewriting_user_text(self) -> None:
+        hooks, _ = load_hook_module()
+        request = {
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "Keep literal [reasoning unavailable] in this request.",
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "commentary",
+                    "content": [{
+                        "type": "output_text",
+                        "text": (
+                            "[reasoning unavailable]The session is still "
+                            "running.</thinking>"
+                        ),
+                    }],
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": (
+                            "<analysis>scratch work</analysis>\n\n"
+                            "<summary>Visible summary.</summary>"
+                        ),
+                    }],
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_replayed",
+                    "summary": [{
+                        "type": "summary_text",
+                        "text": (
+                            "[reasoning unavailable]"
+                            "[reasoning unavailable]Real thought.</thinking>"
+                        ),
+                    }],
+                    "content": [{
+                        "type": "reasoning_text",
+                        "text": "[reasoning unavailable]Raw thought.",
+                    }],
+                },
+                {
+                    "type": "reasoning",
+                    "id": "rs_only_placeholder",
+                    "summary": [{
+                        "type": "summary_text",
+                        "text": "[reasoning unavailable]",
+                    }],
+                    "content": [{
+                        "type": "reasoning_text",
+                        "text": "[reasoning unavailable][reasoning unavailable]",
+                    }],
+                },
+            ]
+        }
+
+        modified = hooks._with_replayed_reasoning_placeholders_removed(request)
+
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(
+            modified["input"][0]["content"],
+            "Keep literal [reasoning unavailable] in this request.",
+        )
+        self.assertEqual(
+            modified["input"][1]["content"][0]["text"],
+            "The session is still running.",
+        )
+        self.assertEqual(
+            modified["input"][2]["content"][0]["text"],
+            "Visible summary.",
+        )
+        self.assertEqual(
+            modified["input"][3]["summary"][0]["text"],
+            "Real thought.",
+        )
+        self.assertEqual(
+            modified["input"][3]["content"][0]["text"],
+            "Raw thought.",
+        )
+        self.assertEqual(modified["input"][4]["summary"][0]["text"], "")
+        self.assertEqual(modified["input"][4]["content"][0]["text"], "")
+        # The client's local replay is untouched; only the outbound copy is cleaned.
+        self.assertIn("[reasoning unavailable]", request["input"][1]["content"][0]["text"])
+
     def test_an_unsigned_reasoning_item_counts_by_identity(self) -> None:
         """Its summary text is billed as a message and sent by nobody.
 

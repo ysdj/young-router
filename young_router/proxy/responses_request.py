@@ -3577,6 +3577,103 @@ def _with_historical_reasoning_notes_removed(
     return modified_kwargs
 
 
+def _with_replayed_reasoning_placeholders_removed(
+    request_kwargs: Optional[dict],
+) -> Optional[dict]:
+    """Keep synthetic reasoning markers from being replayed to the model.
+
+    A relay can put ``[reasoning unavailable]`` at the start of reasoning or
+    commentary text when it has no readable thought. Codex stores that text
+    and replays it on the next turn; the next model sample then copies the
+    marker and the accumulation grows (live 2026-12-22: up to seven copies in
+    one reasoning item). Clean the outbound copy without rewriting the
+    client's local transcript, and do it only on assistant text and reasoning
+    items so a user or tool can still quote the marker literally.
+    """
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    input_items = request_kwargs.get("input")
+    if not isinstance(input_items, list) or not input_items:
+        return None
+    from . import responses_output as _responses_output_module
+
+    strip = _responses_output_module._strip_reasoning_wrapper
+    updated_items: list[Any] = []
+    changed_items = 0
+    changed_parts = 0
+    for item in input_items:
+        if not isinstance(item, dict):
+            updated_items.append(item)
+            continue
+        kind = item.get("type")
+        if kind == "reasoning":
+            next_item = item
+            for field in ("summary", "content"):
+                parts = item.get(field)
+                if not isinstance(parts, list):
+                    continue
+                next_parts: list[Any] = []
+                parts_changed = False
+                for part in parts:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        cleaned = strip(part["text"])
+                        if cleaned != part["text"]:
+                            part = {**part, "text": cleaned}
+                            parts_changed = True
+                            changed_parts += 1
+                    next_parts.append(part)
+                if parts_changed:
+                    if next_item is item:
+                        next_item = item.copy()
+                    next_item[field] = next_parts
+            if next_item is not item:
+                changed_items += 1
+            updated_items.append(next_item)
+            continue
+        if kind in (None, "message") and str(item.get("role") or "").lower() == "assistant":
+            content = item.get("content")
+            if isinstance(content, str):
+                cleaned = strip(content)
+                if cleaned != content:
+                    updated_items.append({**item, "content": cleaned})
+                    changed_items += 1
+                    changed_parts += 1
+                    continue
+            elif isinstance(content, list):
+                next_parts = []
+                parts_changed = False
+                for part in content:
+                    if (
+                        isinstance(part, dict)
+                        and part.get("type") in {"output_text", "input_text", "text"}
+                        and isinstance(part.get("text"), str)
+                    ):
+                        cleaned = strip(part["text"])
+                        if cleaned != part["text"]:
+                            part = {**part, "text": cleaned}
+                            parts_changed = True
+                            changed_parts += 1
+                    next_parts.append(part)
+                if parts_changed:
+                    updated_items.append({**item, "content": next_parts})
+                    changed_items += 1
+                    continue
+        updated_items.append(item)
+
+    if not changed_items:
+        return None
+    modified_kwargs = request_kwargs.copy()
+    modified_kwargs["input"] = updated_items
+    _trace_module._request_route_trace(
+        "codex_replayed_reasoning_placeholders_removed",
+        request_kwargs,
+        changed_items=changed_items,
+        changed_parts=changed_parts,
+    )
+    return modified_kwargs
+
+
 def _with_replayed_tool_control_transcripts_removed(request_kwargs: dict) -> Optional[dict]:
     from . import codex_contract as _codex_contract_module
 
@@ -3599,6 +3696,7 @@ def _with_replayed_tool_control_transcripts_removed(request_kwargs: dict) -> Opt
 # contract steps (tool registry, descendant barrier, progress-message rule).
 _CODEX_REQUEST_INSTRUCTION_STEPS = (
     _with_session_replay_reasoning_elided,
+    _with_replayed_reasoning_placeholders_removed,
     _with_historical_reasoning_notes_removed,
     _with_replayed_tool_control_transcripts_removed,
     _with_empty_tool_controls_removed,

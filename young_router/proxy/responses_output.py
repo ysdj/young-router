@@ -1103,6 +1103,11 @@ def _append_missing_pending_tool_search_done_events(
 # the wrapper is still reporting what the model thought, and that summary is
 # part of the turn.
 _REASONING_WRAPPER_TAGS = ("thinking", "think", "budget:thinking")
+_REASONING_UNAVAILABLE_MARKER = "[reasoning unavailable]"
+_ANALYSIS_OPEN = "<analysis>"
+_ANALYSIS_CLOSE = "</analysis>"
+_SUMMARY_OPEN = "<summary>"
+_SUMMARY_CLOSE = "</summary>"
 _REASONING_WRAPPER_STATE_KEY = "_young_router_reasoning_wrapper_state"
 _REASONING_WRAPPER_TEXT_EVENT_TYPES = frozenset(
     {
@@ -1200,6 +1205,42 @@ _REASONING_WRAPPER_LINE_START_OPEN_RE = re.compile(
     r"(?m)^[ \t]*<(?:budget:thinking|thinking|think)"
     r"(?:>|[ \t]*(?=\r?\n|$)|(?=[A-Z\[\(\u3400-\u9fff]))"
 )
+_REASONING_UNAVAILABLE_PREFIX_RE = re.compile(
+    r"^(?:[ \t\r\n]*\[reasoning unavailable\])+[ \t\r\n]*"
+)
+_REASONING_UNAVAILABLE_LINE_START_RE = re.compile(
+    r"(?m)^[ \t]*\[reasoning unavailable\][ \t]*"
+)
+_SUMMARY_OPEN_AT_START_RE = re.compile(r"^[ \t\r\n]*<summary>[ \t]*(?:\r?\n)?")
+_SUMMARY_TAG_LINE_RE = re.compile(r"(?m)^[ \t]*</?summary>[ \t]*(?=\r?\n|$)")
+_SUMMARY_CLOSE_AT_END_RE = re.compile(r"[ \t]*</summary>[ \t\r\n]*$")
+
+
+def _strip_leading_analysis_block(text: str) -> str:
+    """Drop an internal ``<analysis>`` block from the start of a response.
+
+    DeepSeek-style summarization emits ``<analysis>...</analysis><summary>
+    ...</summary>``. The analysis block is scratch work for the model; only
+    the summary belongs in the conversation. An unclosed analysis block is
+    dropped to the end so a truncated stream cannot leak it as prose.
+    """
+
+    stripped = text.lstrip(" \t\r\n")
+    if not stripped.startswith(_ANALYSIS_OPEN):
+        return text
+    close = stripped.find(_ANALYSIS_CLOSE, len(_ANALYSIS_OPEN))
+    if close < 0:
+        return ""
+    return stripped[close + len(_ANALYSIS_CLOSE) :].lstrip(" \t\r\n")
+
+
+def _strip_summary_wrapper(text: str) -> str:
+    match = _SUMMARY_OPEN_AT_START_RE.match(text)
+    if match is None:
+        return text
+    cleaned = text[match.end() :]
+    cleaned = _SUMMARY_TAG_LINE_RE.sub("", cleaned)
+    return _SUMMARY_CLOSE_AT_END_RE.sub("", cleaned)
 
 
 def _reasoning_wrapper_pending_len(text: str) -> int:
@@ -1223,16 +1264,42 @@ def _reasoning_wrapper_pending_len(text: str) -> int:
                     if (
                         not needs_boundary
                         or not prefix
-                        or prefix.endswith(("\n", "\r", ">", " ", "\t"))
+                        or prefix.endswith(("\n", "\r", ">", "]", " ", "\t"))
                     ):
                         best = length
+    marker = _REASONING_UNAVAILABLE_MARKER
+    for length in range(1, len(marker)):
+        if text.endswith(marker[:length]) and length > best:
+            # The marker may begin at the start, after a newline, after the
+            # previous marker, or directly after a malformed ``<thinking``
+            # opener. Hold every trailing prefix; a non-marker continuation
+            # releases it unchanged on the next delta.
+            best = length
+    for token, needs_boundary in (
+        (_ANALYSIS_OPEN, True),
+        (_ANALYSIS_CLOSE, False),
+        (_SUMMARY_OPEN, True),
+        (_SUMMARY_CLOSE, False),
+    ):
+        for length in range(1, len(token)):
+            if not text.endswith(token[:length]) or length <= best:
+                continue
+            prefix = text[: -length]
+            if (
+                not needs_boundary
+                or not prefix
+                or prefix.endswith(("\n", "\r", ">", "]", " ", "\t"))
+            ):
+                best = length
     return best
 
 
 def _strip_reasoning_wrapper(text: str) -> str:
     """Remove a leaked reasoning wrapper from an assistant message's text."""
 
-    cleaned = text
+    cleaned = _REASONING_UNAVAILABLE_PREFIX_RE.sub("", text)
+    cleaned = _REASONING_UNAVAILABLE_LINE_START_RE.sub("", cleaned)
+    cleaned = _strip_leading_analysis_block(cleaned)
     opener = _reasoning_wrapper_opener(cleaned)
     if opener is not None:
         tag, start, end = opener
@@ -1260,7 +1327,11 @@ def _strip_reasoning_wrapper(text: str) -> str:
             cleaned = cleaned[:start] + body
     cleaned = _REASONING_WRAPPER_STANDALONE_RE.sub("", cleaned)
     cleaned = _REASONING_WRAPPER_LINE_END_CLOSE_RE.sub("", cleaned)
-    return _REASONING_WRAPPER_LINE_START_OPEN_RE.sub("", cleaned)
+    cleaned = _REASONING_WRAPPER_LINE_START_OPEN_RE.sub("", cleaned)
+    cleaned = _REASONING_UNAVAILABLE_PREFIX_RE.sub("", cleaned)
+    cleaned = _REASONING_UNAVAILABLE_LINE_START_RE.sub("", cleaned)
+    cleaned = _strip_leading_analysis_block(cleaned)
+    return _strip_summary_wrapper(cleaned)
 
 
 class _LeakedReasoningWrapperFilter:
