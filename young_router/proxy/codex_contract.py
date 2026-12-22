@@ -593,6 +593,16 @@ async def _call_with_tool_choice_compat(
         return await call(**retry)
 
 
+def _injected_wire_choice_name(choice: Any) -> Optional[str]:
+    if isinstance(choice, str):
+        value = choice.strip()
+        if value.casefold() in {"required", "any"}:
+            return "required"
+        return value or None
+    name = _responses_request_module._codex_tool_choice_name(choice)
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
 def _with_injected_tool_choice(request_kwargs: dict, choice: Any) -> dict:
     """Remember the caller's choice when a Codex contract replaces it."""
 
@@ -612,6 +622,12 @@ def _with_injected_tool_choice(request_kwargs: dict, choice: Any) -> dict:
         metadata[_INJECTED_TOOL_CHOICE_KEY] = {**previous, "injected": choice}
     modified["litellm_metadata"] = metadata
     modified["tool_choice"] = choice
+    litellm_params = request_kwargs.get("litellm_params")
+    if isinstance(litellm_params, dict):
+        modified["litellm_params"] = {**litellm_params, "tool_choice": choice}
+    remembered_choice = _injected_wire_choice_name(choice)
+    if remembered_choice is not None:
+        _remember_descendant_wire_choice(request_kwargs, remembered_choice)
     return modified
 
 
@@ -791,6 +807,12 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
             request_kwargs
         )
     if state is None:
+        # A request-side progress barrier may have been written onto a
+        # deployment copy while the stream still holds the client's body.
+        # The attempt-level carrier is authoritative for this response.
+        remembered_choice = _remembered_descendant_wire_choice(request_kwargs)
+        if remembered_choice in {"required", "list_agents", "followup_task", "wait_agent"}:
+            return remembered_choice
         return None
     if state in {"snapshot_missing", "snapshot_invalidated"}:
         return "list_agents"
@@ -951,6 +973,68 @@ def _with_progress_loop_checkpoint(request_kwargs: dict) -> Optional[dict]:
     return modified_kwargs
 
 
+def _codex_textual_lifecycle_call(
+    request_kwargs: dict,
+) -> Optional[tuple[str, dict[str, Any]]]:
+    """Read one exact one-entry lifecycle transcript from the assistant tail.
+
+    Some fallback models print a one-entry ``[{name, parameters}]`` object
+    instead of emitting a Responses tool item. Request-side callers use only
+    its declared lifecycle name to ask the provider for a fresh structured
+    call. The response side may repair one exact call under its active barrier.
+    Multi-entry transcripts are excluded so a printed history cannot be
+    promoted.
+    """
+
+    items = request_kwargs.get("input")
+    if not isinstance(items, list):
+        return None
+    allowed = {
+        "list_agents", "followup_task", "wait_agent", "interrupt_agent",
+        "spawn_agent",
+    }
+    declared = _responses_request_module._codex_declared_tool_names(request_kwargs)
+    if not allowed.intersection(declared):
+        return None
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("role") or "").casefold() != "assistant":
+            break
+        text = _responses_request_module._codex_message_text(item).strip()
+        if not text:
+            continue
+        if text.startswith("```") and text.endswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 3:
+                text = "\n".join(lines[1:-1]).strip()
+        if len(text) > 2048:
+            return None
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        entries = parsed if isinstance(parsed, list) else [parsed]
+        if len(entries) != 1 or not isinstance(entries[0], dict):
+            return None
+        entry = entries[0]
+        name = entry.get("name")
+        if (
+            not isinstance(name, str)
+            or name not in allowed
+            or name not in declared
+            or not isinstance(entry.get("parameters"), dict)
+        ):
+            return None
+        return name, entry["parameters"]
+    return None
+
+
+def _codex_textual_lifecycle_tool_choice(request_kwargs: dict) -> Optional[str]:
+    parsed = _codex_textual_lifecycle_call(request_kwargs)
+    return parsed[0] if parsed is not None else None
+
+
 def with_progress_message_contract(
     request_kwargs: dict,
 ) -> Optional[dict]:
@@ -1003,6 +1087,8 @@ def with_progress_message_contract(
         # request has not yet shown the repeated-tail failure that warrants a
         # checkpoint.
         return None
+    textual_choice = _codex_textual_lifecycle_tool_choice(request_kwargs)
+    lifecycle_choice = required_tool_call_choice(request_kwargs)
     checkpointed_kwargs = request_kwargs
     if trailing_progress >= _CODEX_PROGRESS_LOOP_MESSAGES:
         checkpoint = _with_progress_loop_checkpoint(request_kwargs)
@@ -1024,7 +1110,34 @@ def with_progress_message_contract(
     elif protocol_fallback_relaxed or forced_choice_unsupported:
         return None
 
-    modified_kwargs = _with_injected_tool_choice(checkpointed_kwargs, "required")
+    effective_choice = (
+        textual_choice
+        if textual_choice is not None and lifecycle_choice in (None, "required")
+        else lifecycle_choice
+    )
+    forced_choice: Any = (
+        {"type": "function", "name": effective_choice}
+        if effective_choice not in (None, "required")
+        else "required"
+    )
+    # LiteLLM's fallback Responses adapter can retain the original request
+    # object for its provider payload even after accepting this returned copy.
+    # Mirror only this progress barrier's internal wire choice so the named
+    # call reaches the provider and the response hook sees the same attempt.
+    modified_kwargs = _with_injected_tool_choice(checkpointed_kwargs, forced_choice)
+    request_kwargs["tool_choice"] = forced_choice
+    if isinstance(modified_kwargs.get("litellm_metadata"), dict):
+        request_kwargs["litellm_metadata"] = modified_kwargs["litellm_metadata"]
+    for carrier in (request_kwargs, modified_kwargs):
+        extra_body = carrier.get("extra_body")
+        extra_body = extra_body.copy() if isinstance(extra_body, dict) else {}
+        extra_body["tool_choice"] = forced_choice
+        carrier["extra_body"] = extra_body
+        litellm_params = carrier.get("litellm_params")
+        if isinstance(litellm_params, dict):
+            litellm_params = litellm_params.copy()
+            litellm_params["tool_choice"] = forced_choice
+            carrier["litellm_params"] = litellm_params
     # The request summary is taken before the deployment pre-call hook runs, so
     # a metadata flag written here would never appear in a trace.  The event is
     # what makes an injected ``required`` tell itself apart from a client's own
@@ -1037,7 +1150,7 @@ def with_progress_message_contract(
         request_kwargs,
         trailing_progress_messages=trailing_progress,
         thinking=thinking,
-        forced_tool_choice="required",
+        forced_tool_choice=effective_choice or "required",
     )
     return modified_kwargs
 

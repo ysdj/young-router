@@ -744,6 +744,7 @@ class HookResponsesRequestPrepTests(HookTestCase):
         contract = hooks._codex_contract_module
         original = self._codex_collaboration_request()
         request = json.loads(json.dumps(original))
+        request["request_id"] = "req-progress-wire-choice"
         request["input"].append(
             {
                 "role": "assistant",
@@ -759,11 +760,108 @@ class HookResponsesRequestPrepTests(HookTestCase):
         assert modified is not None
         self.assertEqual(modified["tool_choice"], "required")
         self.assertEqual(
-            modified["instructions"],
-            original["instructions"],
+            contract.required_tool_call_choice(request), "required"
+        )
+        self.assertEqual(
+            contract.required_tool_call_choice_on_wire(request), "required"
         )
 
-    def test_codex_progress_contract_never_forces_a_choice_while_thinking(self) -> None:
+    def test_codex_single_lifecycle_transcript_selects_a_real_named_call(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._codex_collaboration_request()
+        request["request_id"] = "req-progress-named-lifecycle"
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+        request["input"].extend(
+            {"role": "assistant", "content": [{"type": "output_text", "text": transcript}]}
+            for _ in range(2)
+        )
+
+        modified = contract.with_progress_message_contract(request)
+
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(
+            modified["tool_choice"], {"type": "function", "name": "list_agents"}
+        )
+        self.assertEqual(contract.required_tool_call_choice(request), "list_agents")
+        self.assertEqual(
+            contract.required_tool_call_choice_on_wire(request), "list_agents"
+        )
+
+    def test_codex_generic_required_progress_uses_exact_lifecycle_name(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._loop_request_with_descendant()
+        self._append_active_loop_snapshot(request, 0)
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "active_descendants",
+        )
+        self.assertEqual(contract.required_tool_call_choice(request), "required")
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        request["input"].extend(
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": transcript}],
+            }
+            for _ in range(2)
+        )
+
+        pre_call_request = deepcopy(request)
+        progress = contract.with_progress_message_contract(request)
+        self.assertIsNotNone(progress)
+        assert progress is not None
+        self.assertEqual(
+            progress["tool_choice"],
+            {"type": "function", "name": "list_agents"},
+        )
+        prepared = asyncio.run(
+            hooks.YoungRouterHook().async_pre_call_hook({}, None, pre_call_request, None)
+        )
+        self.assertIsNotNone(prepared)
+        assert prepared is not None
+        self.assertEqual(
+            prepared["tool_choice"],
+            {"type": "function", "name": "list_agents"},
+        )
+
+    def test_completed_lifecycle_call_does_not_change_reasoning(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._codex_collaboration_request()
+        request["model"] = "deepseek-v4.1-flash"
+        request["use_chat_completions_api"] = True
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+        request["input"].extend(
+            {"role": "assistant", "content": [{"type": "output_text", "text": transcript}]}
+            for _ in range(2)
+        )
+        request["input"].extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call-list-agents",
+                    "name": "list_agents",
+                    "namespace": "collaboration",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-list-agents",
+                    "output": "[]",
+                },
+            ]
+        )
+
+        modified = contract.with_progress_message_contract(request)
+
+        self.assertIsNone(modified)
+        self.assertEqual(request["reasoning"], {"effort": "ultra", "summary": "detailed"})
+
         """A thinking wire refuses every forced choice, so forcing ends the turn.
 
         Measured through this proxy on the official DeepSeek endpoint, one
@@ -2023,6 +2121,41 @@ class HookResponsesRequestPrepTests(HookTestCase):
         self.assertEqual(after_resume["tool_choice"], {"type": "function", "name": "wait_agent"})
         self.assertEqual(
             contract.required_tool_call_choice(after_resume), "wait_agent"
+        )
+        printed_resume = json.dumps(
+            [
+                {
+                    "name": "followup_task",
+                    "parameters": {
+                        "target": "/root/audit",
+                        "message": "Continue the existing audit.",
+                    },
+                }
+            ]
+        )
+        request["input"].extend(
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": printed_resume}],
+            }
+            for _ in range(2)
+        )
+        pre_call_request = json.loads(json.dumps(request))
+        progress = contract.with_progress_message_contract(request)
+        self.assertIsNotNone(progress)
+        assert progress is not None
+        self.assertEqual(
+            progress["tool_choice"],
+            {"type": "function", "name": "wait_agent"},
+        )
+        prepared = asyncio.run(
+            hooks.YoungRouterHook().async_pre_call_hook({}, None, pre_call_request, None)
+        )
+        self.assertIsNotNone(prepared)
+        assert prepared is not None
+        self.assertEqual(
+            prepared["tool_choice"],
+            {"type": "function", "name": "wait_agent"},
         )
 
     def test_codex_descendant_lifecycle_loop_gets_one_checkpoint_then_exhausts(self) -> None:

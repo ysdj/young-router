@@ -1465,6 +1465,96 @@ class HookResponsesToolBridgeTests(HookTestCase):
             ["list_agents", "interrupt_agent"],
         )
 
+    async def test_textual_lifecycle_recovery_choice_reaches_adapter_provider(self) -> None:
+        hooks, _ = load_hook_module()
+        request_kwargs = {
+            "call_type": "aresponses",
+            "request_id": "req-textual-lifecycle-adapter-wire",
+            "model": "default-chat",
+            "input": [
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [
+                        {
+                            "type": "namespace",
+                            "name": "collaboration",
+                            "tools": [
+                                {"type": "function", "name": "list_agents"},
+                                {"type": "function", "name": "followup_task"},
+                            ],
+                        }
+                    ],
+                },
+                {"role": "user", "content": "Check the running agents."},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": '[{"name":"list_agents","parameters":{}}]',
+                        }
+                    ],
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": '[{"name":"list_agents","parameters":{}}]',
+                        }
+                    ],
+                },
+            ],
+            "tools": [],
+            "tool_choice": "auto",
+            "litellm_params": {"tool_choice": "auto"},
+            "stream": True,
+            "client_metadata": {"x-codex-turn-metadata": '{"request_kind":"turn"}'},
+            "model_info": {
+                "id": "third-party-responses",
+                "provider": "third-party",
+                "upstream_url_surface": "openai/responses",
+                "supports_responses_client_tools": False,
+                "supports_responses_function_tools": True,
+            },
+        }
+
+        recovered = hooks._codex_contract_module.with_progress_message_contract(
+            request_kwargs
+        )
+        self.assertIsNotNone(recovered)
+        assert recovered is not None
+        expected_choice = {"type": "function", "name": "list_agents"}
+        self.assertEqual(recovered["tool_choice"], expected_choice)
+        self.assertEqual(recovered["extra_body"]["tool_choice"], expected_choice)
+        self.assertEqual(request_kwargs["tool_choice"], expected_choice)
+        self.assertEqual(request_kwargs["extra_body"]["tool_choice"], expected_choice)
+        self.assertEqual(recovered["litellm_params"]["tool_choice"], expected_choice)
+        self.assertEqual(request_kwargs["litellm_params"]["tool_choice"], expected_choice)
+
+        bridge_kwargs = hooks._responses_tool_adapter_preemptive_kwargs(recovered)
+        self.assertIsNotNone(bridge_kwargs)
+        assert bridge_kwargs is not None
+        provider_requests = []
+
+        async def fake_provider(**kwargs):
+            provider_requests.append(kwargs)
+            return {"ok": True}
+
+        result = await hooks._execute_responses_tool_adapter_call(
+            fake_provider,
+            bridge_kwargs,
+            original_request_kwargs=request_kwargs,
+        )
+
+        self.assertEqual(result, {"ok": True})
+        self.assertEqual(len(provider_requests), 1)
+        self.assertEqual(provider_requests[0]["tool_choice"], expected_choice)
+        self.assertEqual(provider_requests[0]["extra_body"]["tool_choice"], expected_choice)
+        self.assertEqual(provider_requests[0]["litellm_params"]["tool_choice"], expected_choice)
+        self.assertNotIn("parameters", provider_requests[0]["tool_choice"])
+
     def test_unknown_client_tool_support_does_not_preemptively_bridge(self) -> None:
         hooks, _ = load_hook_module()
         request_kwargs = {

@@ -8531,6 +8531,102 @@ async def _yield_guarded_original_stream(
         request_data.get("input"),
         request_data,
     )
+    declared_lifecycle_choices = {
+        name
+        for name in ("list_agents", "followup_task", "wait_agent")
+        if namespace_by_name.get(name) == "collaboration"
+        and name in _codex_contract_module.declared_tool_names(request_data)
+    }
+    if required_call_choice in {"list_agents", "followup_task", "wait_agent"}:
+        allowed_lifecycle_recovery_choices = (
+            {required_call_choice}
+            if required_call_choice in declared_lifecycle_choices
+            else set()
+        )
+    elif required_call_choice == "required":
+        allowed_lifecycle_recovery_choices = declared_lifecycle_choices
+    else:
+        allowed_lifecycle_recovery_choices = set()
+    textual_lifecycle_call_allowed = bool(allowed_lifecycle_recovery_choices)
+
+    def assistant_message_text_fragment(chunk: Any) -> Optional[str]:
+        """The first visible assistant answer text carried by one frame."""
+
+        dumped_chunk = _stream_chunk_dump(chunk)
+        if not isinstance(dumped_chunk, dict):
+            return None
+        chunk_kind = _stream_chunk_type(dumped_chunk)
+        fragment: Any = None
+        if chunk_kind == "response.output_text.delta":
+            fragment = dumped_chunk.get("delta")
+        elif chunk_kind == "response.output_text.done":
+            fragment = dumped_chunk.get("text")
+        elif chunk_kind in {"response.output_item.added", "response.output_item.done"}:
+            streamed_item = dumped_chunk.get("item")
+            if (
+                isinstance(streamed_item, dict)
+                and streamed_item.get("type") == "message"
+                and str(streamed_item.get("role") or "").lower() == "assistant"
+            ):
+                streamed_content = streamed_item.get("content")
+                if isinstance(streamed_content, list):
+                    fragment = "".join(
+                        part.get("text", "")
+                        for part in streamed_content
+                        if isinstance(part, dict)
+                        and isinstance(part.get("text"), str)
+                    )
+        elif chunk_kind == "response.completed":
+            response = dumped_chunk.get("response")
+            streamed_output = response.get("output") if isinstance(response, dict) else None
+            if isinstance(streamed_output, list):
+                fragments = []
+                for streamed_item in streamed_output:
+                    if (
+                        isinstance(streamed_item, dict)
+                        and streamed_item.get("type") == "message"
+                        and str(streamed_item.get("role") or "").lower() == "assistant"
+                    ):
+                        streamed_content = streamed_item.get("content")
+                        if isinstance(streamed_content, list):
+                            fragments.append(
+                                "".join(
+                                    part.get("text", "")
+                                    for part in streamed_content
+                                    if isinstance(part, dict)
+                                    and isinstance(part.get("text"), str)
+                                )
+                            )
+                fragment = "".join(fragments)
+        if isinstance(fragment, str) and fragment.strip():
+            return fragment
+        return None
+
+    initial_lifecycle_fragment = next(
+        (
+            fragment
+            for raw_chunk in buffer
+            if (fragment := assistant_message_text_fragment(raw_chunk)) is not None
+        ),
+        None,
+    )
+    textual_lifecycle_call_candidate = (
+        textual_lifecycle_call_allowed
+        and initial_lifecycle_fragment is not None
+        and initial_lifecycle_fragment.lstrip()[0] in ("[", "{", chr(96))
+    )
+    # A reasoning summary releases the start buffer before the model writes its
+    # first answer token.  The lifecycle choice still decides whether the next
+    # assistant message is a printed tool transcript, so wait for the first
+    # visible answer fragment instead of treating an empty buffer as ordinary
+    # prose (live 2026-12-22: reasoning arrived first and the JSON message
+    # streamed straight into the thread).
+    textual_lifecycle_gate_pending = (
+        textual_lifecycle_call_allowed
+        and initial_lifecycle_fragment is None
+    )
+    buffered_lifecycle_message_chunks: list[Any] = []
+    lifecycle_message_item_ids: set[str] = set()
     custom_tool_item_ids: set[str] = set()
     completed_custom_tool_input_item_ids: set[str] = set()
     custom_tool_input_delta_tracker = _responses_output_module._CustomToolInputDeltaTracker()
@@ -8632,7 +8728,96 @@ async def _yield_guarded_original_stream(
         )
         assistant_output_seen = assistant_output_seen or _stream_chunk_has_visible_output(chunk)
 
-    def remember(chunk: Any) -> None:
+    def lifecycle_message_chunk_info(
+        chunk: Any,
+    ) -> tuple[bool, Optional[str]]:
+        """Whether a frame belongs to the assistant message, and its text."""
+
+        dumped = _stream_chunk_dump(chunk)
+        if not isinstance(dumped, dict):
+            return False, None
+        kind = _stream_chunk_type(dumped)
+        if kind in {"response.output_item.added", "response.output_item.done"}:
+            item = dumped.get("item")
+            if (
+                not isinstance(item, dict)
+                or item.get("type") != "message"
+                or str(item.get("role") or "").lower() != "assistant"
+            ):
+                return False, None
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id:
+                lifecycle_message_item_ids.add(item_id)
+            content = item.get("content")
+            if isinstance(content, list):
+                text = "".join(
+                    part.get("text", "")
+                    for part in content
+                    if isinstance(part, dict)
+                    and isinstance(part.get("text"), str)
+                )
+                if text.strip():
+                    return True, text
+            return True, None
+        if kind in {
+            "response.output_text.delta",
+            "response.output_text.done",
+            "response.content_part.added",
+            "response.content_part.done",
+            "response.output_text.annotation.added",
+        }:
+            fragment: Optional[str] = None
+            if kind == "response.output_text.delta":
+                delta = dumped.get("delta")
+                if isinstance(delta, str) and delta.strip():
+                    fragment = delta
+            elif kind == "response.output_text.done":
+                text = dumped.get("text")
+                if isinstance(text, str) and text.strip():
+                    fragment = text
+            elif kind in {"response.content_part.added", "response.content_part.done"}:
+                part = dumped.get("part")
+                if (
+                    isinstance(part, dict)
+                    and isinstance(part.get("text"), str)
+                    and part["text"].strip()
+                ):
+                    fragment = part["text"]
+            if kind in {"response.output_text.delta", "response.output_text.done"}:
+                return True, fragment
+            item_id = dumped.get("item_id")
+            if isinstance(item_id, str) and item_id in lifecycle_message_item_ids:
+                return True, fragment
+        return False, None
+
+    def buffer_textual_lifecycle_chunk(
+        chunk: Any,
+    ) -> tuple[bool, list[Any]]:
+        nonlocal buffered_lifecycle_message_chunks
+        nonlocal textual_lifecycle_call_candidate, textual_lifecycle_gate_pending
+        if not (textual_lifecycle_call_candidate or textual_lifecycle_gate_pending):
+            return False, []
+        is_message_chunk, fragment = lifecycle_message_chunk_info(chunk)
+        if not is_message_chunk:
+            return False, []
+        if textual_lifecycle_gate_pending:
+            if fragment is not None:
+                textual_lifecycle_gate_pending = False
+                textual_lifecycle_call_candidate = (
+                    fragment.lstrip()[0] in ("[", "{", chr(96))
+                )
+            if textual_lifecycle_gate_pending:
+                buffered_lifecycle_message_chunks.append(chunk)
+                return True, []
+            if not textual_lifecycle_call_candidate:
+                buffered_lifecycle_message_chunks.append(chunk)
+                released = buffered_lifecycle_message_chunks
+                buffered_lifecycle_message_chunks = []
+                return False, released
+        buffered_lifecycle_message_chunks.append(chunk)
+        return True, []
+
+    def remember(chunk: Any, *, output_delivered: bool = True) -> None:
         nonlocal generated_output_seen, saw_image_generation_activity
         event_tail.append(chunk)
         if len(event_tail) > _STREAM_ERROR_FALLBACK_START_BUFFER_CHUNKS:
@@ -8653,7 +8838,7 @@ async def _yield_guarded_original_stream(
             completed_output_items,
         )
         dumped = _stream_chunk_dump(chunk)
-        if not _responses_stream_chunk_is_incomplete_terminal(dumped):
+        if output_delivered and not _responses_stream_chunk_is_incomplete_terminal(dumped):
             remember_deliverable_output(chunk)
         if _stream_chunk_type(dumped) == "response.custom_tool_call_input.done":
             item_id = dumped.get("item_id") or dumped.get("id")
@@ -9106,6 +9291,131 @@ async def _yield_guarded_original_stream(
             after_visible_output=True,
         )
 
+    def recover_textual_lifecycle_call(chunk: Any) -> Optional[_JSONStreamEvent]:
+        """Repair one exact declared lifecycle transcript under its call barrier."""
+
+        if not textual_lifecycle_call_candidate:
+            return None
+        dumped = _stream_chunk_dump(chunk)
+        if not isinstance(dumped, dict) or _stream_chunk_type(dumped) != "response.completed":
+            return None
+        response = dumped.get("response")
+        output = response.get("output") if isinstance(response, dict) else None
+        if not isinstance(output, list):
+            return None
+        assistant_items = [
+            item for item in output
+            if isinstance(item, dict)
+            and item.get("type") == "message"
+            and str(item.get("role") or "").lower() == "assistant"
+        ]
+        if len(assistant_items) != 1 or any(
+            not isinstance(item, dict) or item.get("type") not in {"message", "reasoning"}
+            for item in output
+        ):
+            return None
+        message = assistant_items[0]
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content.strip()
+        elif (
+            isinstance(content, list)
+            and len(content) == 1
+            and isinstance(content[0], dict)
+            and content[0].get("type") == "output_text"
+            and isinstance(content[0].get("text"), str)
+        ):
+            text = content[0]["text"].strip()
+        else:
+            return None
+        if text.startswith(chr(96) * 3) and text.endswith(chr(96) * 3):
+            lines = text.splitlines()
+            if len(lines) < 3:
+                return None
+            text = "\n".join(lines[1:-1]).strip()
+
+        def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate JSON field")
+                result[key] = value
+            return result
+
+        try:
+            parsed = json.loads(text, object_pairs_hook=unique_fields)
+        except (TypeError, ValueError):
+            return None
+        if (
+            not isinstance(parsed, list)
+            or len(parsed) != 1
+            or not isinstance(parsed[0], dict)
+            or set(parsed[0]) != {"name", "parameters"}
+            or not isinstance(parsed[0].get("parameters"), dict)
+        ):
+            return None
+        recovered_name = parsed[0].get("name")
+        if recovered_name not in allowed_lifecycle_recovery_choices:
+            return None
+        parameters = parsed[0]["parameters"]
+        if recovered_name == "list_agents":
+            if parameters != {}:
+                return None
+        elif recovered_name == "followup_task":
+            if (
+                set(parameters) != {"target", "message"}
+                or not all(
+                    isinstance(parameters[key], str)
+                    and bool(parameters[key].strip())
+                    for key in ("target", "message")
+                )
+                or namespace_by_name.get("followup_task") != "collaboration"
+            ):
+                return None
+        elif recovered_name != "wait_agent":
+            return None
+
+        identifier = uuid.uuid4().hex
+        call_item = {
+            "id": f"fc_recovered_{identifier}",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": f"call_recovered_{identifier}",
+            "name": recovered_name,
+            "namespace": "collaboration",
+            "arguments": (
+                "{}"
+                if recovered_name == "list_agents"
+                else json.dumps(
+                    parameters,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            ),
+        }
+        replaced_output = [
+            call_item if item is message else copy.deepcopy(item)
+            for item in output
+        ]
+        modified = copy.deepcopy(dumped)
+        modified_response = modified["response"]
+        modified_response["output"] = replaced_output
+        modified_response["status"] = "completed"
+        modified_response["end_turn"] = False
+        modified_response.pop("output_text", None)
+        modified_response.pop("incomplete_details", None)
+        completed_output_items.clear()
+        for index, item in enumerate(replaced_output):
+            completed_output_items[index] = copy.deepcopy(item)
+        buffered_lifecycle_message_chunks.clear()
+        _trace_module._request_route_trace(
+            "codex_textual_lifecycle_call_recovered",
+            request_data,
+            choice=recovered_name,
+            recovery="exact_repeated_declared_lifecycle_transcript",
+        )
+        return _json_stream_event(modified)
+
     def required_call_terminal(chunk: Any) -> Optional[_JSONStreamEvent]:
         """Close a text-only completed step as unfinished, or stop the replay.
 
@@ -9133,6 +9443,10 @@ async def _yield_guarded_original_stream(
             for item in output_items
         ):
             return None
+        recovered_call = recover_textual_lifecycle_call(chunk)
+        if recovered_call is not None:
+            record_responses_stream_success()
+            return recovered_call
         assistant_items = [
             item
             for item in output_items
@@ -9294,7 +9608,18 @@ async def _yield_guarded_original_stream(
         chunk = normalize_tool_bridge_chunk(sanitized_chunk)
         if chunk is None:
             continue
-        remember(chunk)
+        buffered_lifecycle_text, released_lifecycle_chunks = (
+            buffer_textual_lifecycle_chunk(chunk)
+        )
+        remember(chunk, output_delivered=not buffered_lifecycle_text)
+        if released_lifecycle_chunks:
+            for released_chunk in released_lifecycle_chunks:
+                remember_deliverable_output(released_chunk)
+                for delivered_chunk in deliverable_client_chunks(released_chunk):
+                    yield delivered_chunk
+            continue
+        if buffered_lifecycle_text:
+            continue
         completed_compat_chunk = _responses_output_limit_incomplete_as_completed_chunk(
             chunk,
             request_data,
@@ -9311,6 +9636,13 @@ async def _yield_guarded_original_stream(
                 return
             required_terminal = required_call_terminal(chunk)
             if required_terminal is not None:
+                for synthetic_chunk in _synthesized_missing_completed_tool_events(
+                    required_terminal,
+                    seen_output_item_ids,
+                    pending_tool_items,
+                ):
+                    remember(synthetic_chunk)
+                    yield synthetic_chunk
                 remember(required_terminal)
                 yield required_terminal
                 await _close_async_iterator_safely(response)
@@ -9542,7 +9874,18 @@ async def _yield_guarded_original_stream(
                     await _close_async_iterator_safely(response)
                     return
                 raise chunk_exception
-            remember(chunk)
+            buffered_lifecycle_text, released_lifecycle_chunks = (
+                buffer_textual_lifecycle_chunk(chunk)
+            )
+            remember(chunk, output_delivered=not buffered_lifecycle_text)
+            if released_lifecycle_chunks:
+                for released_chunk in released_lifecycle_chunks:
+                    remember_deliverable_output(released_chunk)
+                    for delivered_chunk in deliverable_client_chunks(released_chunk):
+                        yield delivered_chunk
+                continue
+            if buffered_lifecycle_text:
+                continue
             completed_compat_chunk = _responses_output_limit_incomplete_as_completed_chunk(
                 chunk,
                 request_data,
@@ -9559,6 +9902,13 @@ async def _yield_guarded_original_stream(
                     return
                 required_terminal = required_call_terminal(chunk)
                 if required_terminal is not None:
+                    for synthetic_chunk in _synthesized_missing_completed_tool_events(
+                        required_terminal,
+                        seen_output_item_ids,
+                        pending_tool_items,
+                    ):
+                        remember(synthetic_chunk)
+                        yield synthetic_chunk
                     remember(required_terminal)
                     yield required_terminal
                     await _close_async_iterator_safely(response)

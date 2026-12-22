@@ -196,6 +196,46 @@ class YoungRouterHook(CustomLogger):
                 repaired = _tool_history_module.paired_request(fitted_messages)
                 return repaired if repaired is not None else fitted_messages
             return rewritten
+        # A fallback model can replay one exact lifecycle JSON transcript as
+        # ordinary assistant text. Resolve only its single declared lifecycle
+        # name before deployment selection, so the provider receives a real
+        # named tool choice; never copy its parameters into an executable item.
+        if _codex_contract_module._is_codex_responses_request(data):
+            trailing_progress = (
+                _responses_request_module._codex_replay_trailing_progress_messages(
+                    data
+                )
+            )
+            textual_choice = _codex_contract_module._codex_textual_lifecycle_tool_choice(
+                data
+            )
+            lifecycle_choice = _codex_contract_module.required_tool_call_choice(data)
+            effective_choice = (
+                textual_choice
+                if textual_choice is not None
+                and lifecycle_choice in (None, "required")
+                else lifecycle_choice
+            )
+            if (
+                trailing_progress >= _codex_contract_module._CODEX_PROGRESS_LOOP_MESSAGES
+                and effective_choice is not None
+                and data.get("tool_choice") in (None, "auto")
+            ):
+                data = _codex_contract_module._with_injected_tool_choice(
+                    data,
+                    (
+                        {"type": "function", "name": effective_choice}
+                        if effective_choice != "required"
+                        else "required"
+                    ),
+                )
+                rewritten = data
+                _trace_module._request_route_trace(
+                    "codex_textual_lifecycle_choice_predeployment",
+                    data,
+                    choice=effective_choice,
+                    trailing_progress_messages=trailing_progress,
+                )
         # Record this before any bridge or surface adapter rewrites the input:
         # a Chat-shaped route replays this history as messages and the answer it
         # returns covers the whole restored context.

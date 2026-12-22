@@ -59,6 +59,103 @@ class RequiredToolCallResponseTests(HookTestCase):
             "tools": [],
         }
 
+    @classmethod
+    def _wait_agent_request(cls) -> dict:
+        request = cls._root_request()
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        request["input"][0]["tools"][0]["tools"].extend(
+            [
+                {"type": "function", "name": "followup_task"},
+                {"type": "function", "name": "wait_agent"},
+            ]
+        )
+        request["input"].extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call-before-resume",
+                    "name": "list_agents",
+                    "namespace": "collaboration",
+                    "arguments": '{"path_prefix":"/root"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-before-resume",
+                    "output": json.dumps(
+                        {
+                            "agents": [
+                                {"agent_name": "/root", "agent_status": "running"},
+                                {"agent_name": "/root/audit", "agent_status": "interrupted"},
+                            ]
+                        }
+                    ),
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call-resume",
+                    "name": "followup_task",
+                    "namespace": "collaboration",
+                    "arguments": '{"target":"/root/audit","message":"Continue the work."}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-resume",
+                    "output": '{"status":"running"}',
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call-running",
+                    "name": "list_agents",
+                    "namespace": "collaboration",
+                    "arguments": '{"path_prefix":"/root"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-running",
+                    "output": json.dumps(
+                        {
+                            "agents": [
+                                {"agent_name": "/root", "agent_status": "running"},
+                                {"agent_name": "/root/audit", "agent_status": "running"},
+                            ]
+                        }
+                    ),
+                },
+            ]
+        )
+        return request
+
+    @classmethod
+    def _active_list_agents_request(cls) -> dict:
+        request = cls._root_request()
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        request["input"].extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call-active-list",
+                    "name": "list_agents",
+                    "namespace": "collaboration",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-active-list",
+                    "output": json.dumps(
+                        {
+                            "agents": [
+                                {
+                                    "agent_name": "/root/audit",
+                                    "agent_status": "running",
+                                }
+                            ]
+                        }
+                    ),
+                },
+            ]
+        )
+        return request
+
     async def _contract_request(self) -> tuple[object, dict]:
         hooks, _ = load_hook_module()
         modified = await hooks.YoungRouterHook().async_pre_call_deployment_hook(
@@ -113,6 +210,119 @@ class RequiredToolCallResponseTests(HookTestCase):
 
         return stream()
 
+    @staticmethod
+    def _reasoning_then_message_stream(text: str):
+        reasoning_item = {
+            "id": "rs-reasoning",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thinking"}],
+        }
+        message = {
+            "id": "msg-answer",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        }
+        terminal = {
+            "id": "resp-answer",
+            "object": "response",
+            "status": "completed",
+            "output": [reasoning_item, message],
+            "usage": {"input_tokens": 7, "output_tokens": 3, "total_tokens": 10},
+        }
+
+        async def stream():
+            yield {"type": "response.created", "response": {"id": "resp-answer"}}
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "rs-reasoning",
+                    "type": "reasoning",
+                    "summary": [],
+                },
+            }
+            yield {
+                "type": "response.reasoning_summary_part.added",
+                "item_id": "rs-reasoning",
+                "output_index": 0,
+                "summary_index": 0,
+                "part": {"type": "summary_text", "text": ""},
+            }
+            yield {
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs-reasoning",
+                "output_index": 0,
+                "summary_index": 0,
+                "delta": "thinking",
+            }
+            yield {
+                "type": "response.reasoning_summary_text.done",
+                "item_id": "rs-reasoning",
+                "output_index": 0,
+                "summary_index": 0,
+                "text": "thinking",
+            }
+            yield {
+                "type": "response.reasoning_summary_part.done",
+                "item_id": "rs-reasoning",
+                "output_index": 0,
+                "summary_index": 0,
+                "part": {"type": "summary_text", "text": "thinking"},
+            }
+            yield {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": reasoning_item,
+            }
+            yield {
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {**message, "status": "in_progress", "content": []},
+            }
+            yield {
+                "type": "response.content_part.added",
+                "item_id": "msg-answer",
+                "output_index": 1,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            }
+            first_fragment = text[:5]
+            second_fragment = text[5:]
+            for fragment in (first_fragment, second_fragment):
+                if not fragment:
+                    continue
+                yield {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg-answer",
+                    "output_index": 1,
+                    "content_index": 0,
+                    "delta": fragment,
+                }
+            yield {
+                "type": "response.output_text.done",
+                "item_id": "msg-answer",
+                "output_index": 1,
+                "content_index": 0,
+                "text": text,
+            }
+            yield {
+                "type": "response.content_part.done",
+                "item_id": "msg-answer",
+                "output_index": 1,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": text, "annotations": []},
+            }
+            yield {
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": message,
+            }
+            yield {"type": "response.completed", "response": terminal}
+
+        return stream()
+
     async def test_an_ignored_descendant_call_closes_as_commentary(self) -> None:
         hooks, request = await self._contract_request()
         from young_router.proxy import codex_edit_replay
@@ -144,6 +354,375 @@ class RequiredToolCallResponseTests(HookTestCase):
         self.assertIn(
             codex_edit_replay.REQUIRED_CALL_CONTINUATION_MESSAGE,
             [item["content"][0]["text"] for item in messages],
+        )
+
+    async def test_repeated_exact_list_agents_transcript_is_repaired_to_a_real_call(self) -> None:
+        hooks, _ = load_hook_module()
+
+        contract = hooks._codex_contract_module
+        request = self._root_request()
+        request["request_id"] = "req-progress-stream-choice"
+        request["reasoning"] = {"effort": "none"}
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+        request["input"].extend(
+            {
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": transcript}],
+            }
+            for _ in range(2)
+        )
+        modified = contract.with_progress_message_contract(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(
+            modified["tool_choice"], {"type": "function", "name": "list_agents"}
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream(transcript),
+                request,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        tool_items = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") in {"function_call", "custom_tool_call"}
+        ]
+        self.assertEqual(len(tool_items), 1)
+        self.assertEqual(tool_items[0]["name"], "list_agents")
+        self.assertEqual(tool_items[0]["namespace"], "collaboration")
+        self.assertEqual(tool_items[0]["arguments"], "{}")
+        self.assertEqual(
+            [
+                chunk["type"]
+                for chunk in chunks
+                if chunk.get("type") in {
+                    "response.output_item.added",
+                    "response.output_item.done",
+                }
+            ],
+            ["response.output_item.added", "response.output_item.done"],
+        )
+        self.assertFalse(
+            [chunk for chunk in chunks if chunk.get("type") == "response.output_text.delta"]
+        )
+
+    async def test_first_exact_lifecycle_call_is_not_streamed_as_text(self) -> None:
+        hooks, request = await self._contract_request()
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream(transcript),
+                request,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        tool_items = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") == "function_call"
+        ]
+        self.assertEqual(len(tool_items), 1)
+        self.assertEqual(tool_items[0]["name"], "list_agents")
+        self.assertEqual(tool_items[0]["namespace"], "collaboration")
+        self.assertFalse(
+            [chunk for chunk in chunks if chunk.get("type") == "response.output_text.delta"]
+        )
+
+    async def test_first_wait_agent_call_is_not_streamed_as_text(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._wait_agent_request()
+        modified = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(modified["tool_choice"], {"type": "function", "name": "wait_agent"})
+        transcript = '[{"name":"wait_agent","parameters":{"timeout_ms":120000}}]'
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream(transcript),
+                modified,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        tool_items = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") == "function_call"
+        ]
+        self.assertEqual(len(tool_items), 1)
+        self.assertEqual(tool_items[0]["name"], "wait_agent")
+        self.assertEqual(tool_items[0]["namespace"], "collaboration")
+        self.assertEqual(json.loads(tool_items[0]["arguments"]), {"timeout_ms": 120000})
+        self.assertFalse(
+            [chunk for chunk in chunks if chunk.get("type") == "response.output_text.delta"]
+        )
+
+    async def test_wait_agent_call_after_reasoning_is_not_streamed_as_text(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._wait_agent_request()
+        modified = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(
+            modified["tool_choice"],
+            {"type": "function", "name": "wait_agent"},
+        )
+        transcript = (
+            '[\n\n\t\t{\n\t\t\t"name": "wait_agent",\n\t\t\t"parameters": {\n'
+            '\t\t\t\t"timeout_ms": 180000\n\t\t\t}\n\t\t}\n\t]'
+        )
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._reasoning_then_message_stream(transcript),
+                modified,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        tool_items = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") == "function_call"
+        ]
+        self.assertEqual(len(tool_items), 1)
+        self.assertEqual(tool_items[0]["name"], "wait_agent")
+        self.assertEqual(tool_items[0]["namespace"], "collaboration")
+        self.assertEqual(json.loads(tool_items[0]["arguments"]), {"timeout_ms": 180000})
+        self.assertFalse(
+            [chunk for chunk in chunks if chunk.get("type") == "response.output_text.delta"]
+        )
+        self.assertFalse(
+            [
+                chunk
+                for chunk in chunks
+                if chunk.get("type") in {
+                    "response.output_item.added",
+                    "response.output_item.done",
+                }
+                and chunk.get("item", {}).get("id") == "msg-answer"
+            ]
+        )
+
+    async def test_generic_required_list_agents_call_is_repaired_after_reasoning(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._active_list_agents_request()
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "active_descendants",
+        )
+        modified = contract.with_descendant_cleanup_barrier(request)
+        self.assertIsNotNone(modified)
+        assert modified is not None
+        self.assertEqual(modified["tool_choice"], "required")
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._reasoning_then_message_stream(transcript),
+                modified,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        tool_items = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") == "function_call"
+        ]
+        self.assertEqual(len(tool_items), 1)
+        self.assertEqual(tool_items[0]["name"], "list_agents")
+        self.assertEqual(tool_items[0]["namespace"], "collaboration")
+        self.assertEqual(tool_items[0]["arguments"], "{}")
+        self.assertFalse(
+            [chunk for chunk in chunks if chunk.get("type") == "response.output_text.delta"]
+        )
+        self.assertFalse(
+            [
+                chunk
+                for chunk in chunks
+                if chunk.get("type") in {
+                    "response.output_item.added",
+                    "response.output_item.done",
+                }
+                and chunk.get("item", {}).get("id") == "msg-answer"
+            ]
+        )
+
+    async def test_reasoning_then_plain_message_still_streams_after_lifecycle_gate(self) -> None:
+        hooks, request = await self._contract_request()
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        text = "still working"
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._reasoning_then_message_stream(text),
+                request,
+            )
+        ]
+
+        deltas = [
+            chunk.get("delta", "")
+            for chunk in chunks
+            if chunk.get("type") == "response.output_text.delta"
+        ]
+        self.assertEqual("".join(deltas), text)
+        message_item_ids = [
+            chunk.get("item", {}).get("id")
+            for chunk in chunks
+            if chunk.get("type") in {
+                "response.output_item.added",
+                "response.output_item.done",
+            }
+            and chunk.get("item", {}).get("type") == "message"
+        ]
+        self.assertEqual(["msg-answer", "msg-answer"], message_item_ids)
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        self.assertIs(False, terminal["response"]["end_turn"])
+
+    async def test_nonempty_list_agents_transcript_is_not_repaired(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._root_request()
+        request["request_id"] = "req-progress-nonempty-list-agents"
+        request["reasoning"] = {"effort": "none"}
+        transcript = '[{"name":"list_agents","parameters":{}}]'
+        request["input"].extend(
+            {"role": "assistant", "content": [{"type": "output_text", "text": transcript}]}
+            for _ in range(2)
+        )
+        self.assertIsNotNone(contract.with_progress_message_contract(request))
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream('[{"name":"list_agents","parameters":{"extra":true}}]'),
+                request,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.failed", terminal["type"])
+        self.assertFalse(
+            [item for item in terminal["response"]["output"] if item.get("type") == "function_call"]
+        )
+
+    async def test_repeated_exact_followup_task_is_repaired_after_restart(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        request = self._root_request()
+        request["request_id"] = "req-progress-followup-task"
+        request["reasoning"] = {"effort": "ultra", "summary": "detailed"}
+        request["input"][0]["tools"][0]["tools"].append(
+            {"type": "function", "name": "followup_task"}
+        )
+        request["input"].extend(
+            [
+                {
+                    "type": "function_call",
+                    "call_id": "call-list-before-restart",
+                    "name": "list_agents",
+                    "namespace": "collaboration",
+                    "arguments": '{"path_prefix":"/root"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-list-before-restart",
+                    "output": json.dumps(
+                        {
+                            "agents": [
+                                {"agent_name": "/root", "agent_status": "running"},
+                                {"agent_name": "/root/audit", "agent_status": "running"},
+                            ]
+                        }
+                    ),
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call-list-after-restart",
+                    "name": "list_agents",
+                    "namespace": "collaboration",
+                    "arguments": '{"path_prefix":"/root"}',
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call-list-after-restart",
+                    "output": json.dumps(
+                        {"agents": [{"agent_name": "/root", "agent_status": "running"}]}
+                    ),
+                },
+            ]
+        )
+        parameters = {
+            "target": "/root/audit",
+            "message": "Continue the original investigation.",
+        }
+        transcript = json.dumps(
+            [{"name": "followup_task", "parameters": parameters}],
+            ensure_ascii=False,
+        )
+        request["input"].extend(
+            {"role": "assistant", "content": [{"type": "output_text", "text": transcript}]}
+            for _ in range(2)
+        )
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "interrupted_descendants",
+        )
+        modified = contract.with_progress_message_contract(request)
+        self.assertIsNotNone(modified)
+
+        chunks = [
+            chunk
+            async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                None,
+                self._message_stream(transcript),
+                request,
+            )
+        ]
+
+        terminal = chunks[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        tool_items = [
+            item
+            for item in terminal["response"]["output"]
+            if item.get("type") == "function_call"
+        ]
+        self.assertEqual(len(tool_items), 1)
+        self.assertEqual(tool_items[0]["name"], "followup_task")
+        self.assertEqual(tool_items[0]["namespace"], "collaboration")
+        self.assertEqual(json.loads(tool_items[0]["arguments"]), parameters)
+        self.assertFalse(
+            [chunk for chunk in chunks if chunk.get("type") == "response.output_text.delta"]
         )
 
     async def test_two_ignored_descendant_calls_stop_the_replay(self) -> None:
@@ -511,12 +1090,13 @@ class RequiredToolCallResponseTests(HookTestCase):
         )
 
     async def test_printed_json_tool_transcript_is_not_executed(self) -> None:
-        """Assistant prose must never become executable tool calls.
+        """Arbitrary and large printed tool transcripts stay inert.
 
         A relay returned a JSON transcript of ``followup_task`` calls. The
         previous repair promoted every array entry, so a 631-entry transcript
-        became 631 parallel calls and amplified the loop. Keep the transcript
-        as text; only real structured Responses tool items are executable.
+        became 631 parallel calls and amplified the loop. Only the exact
+        repeated empty-argument list_agents lifecycle transcript is repaired
+        under its named call barrier.
         """
 
         hooks, request = await self._contract_request()
@@ -571,6 +1151,17 @@ class RequiredToolCallResponseTests(HookTestCase):
                 "type": "response.output_text.done",
                 "output_index": 0,
                 "text": " ",
+            }
+            yield {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg-whitespace-only-done",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": " "}],
+                },
             }
             yield {
                 "type": "response.completed",

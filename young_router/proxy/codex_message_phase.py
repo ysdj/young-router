@@ -311,8 +311,9 @@ class _EmptyMessageStream:
                     return []
         if not self.pending:
             if kind == _ITEM_DONE and (item_id := _message_id(frame.get("item"))) is not None:
-                if _empty_assistant_message(frame.get("item")) and item_id in self.text_pending:
+                if _empty_assistant_message(frame.get("item")):
                     self.text_pending.pop(item_id, None)
+                    self.text_visible_ids.discard(item_id)
                     self._remove(item_id, frame.get("output_index"))
                     return []
             if kind == _ITEM_ADDED and (item_id := _message_id(frame.get("item"))) is not None:
