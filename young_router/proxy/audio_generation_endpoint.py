@@ -160,6 +160,27 @@ def _upstream_model(model: str) -> str:
     return model.split("/", 1)[-1] if "/" in model else model
 
 
+_SEED_AUDIO_MODE_SUFFIXES = {
+    "voice_video": "-Video",
+    "voice_text": "-Text",
+    "voice_translation": "-Translation",
+}
+
+
+def _mode_upstream_model(model: str, mode: object) -> str:
+    """Route SeedAudio modes to the matching upstream model variant."""
+
+    if not isinstance(mode, str):
+        return model
+    suffix = _SEED_AUDIO_MODE_SUFFIXES.get(mode.strip())
+    if suffix is None or "seedaudio" not in model.lower():
+        return model
+    for current in _SEED_AUDIO_MODE_SUFFIXES.values():
+        if model.endswith(current):
+            return model[: -len(current)] + suffix
+    return model
+
+
 async def _resolved_api_key(
     raw_api_key: object,
     *,
@@ -386,7 +407,10 @@ async def create_audio(
     assert params is not None
     upstream = str(params["model"])
     url = f"{params['api_base']}/audio/generations"
-    upstream_body = {**request_body, "model": _upstream_model(upstream)}
+    upstream_model = _mode_upstream_model(
+        _upstream_model(upstream), request_body.get("mode")
+    )
+    upstream_body = {**request_body, "model": upstream_model}
     payload, status, error = await _upstream_response(
         client,
         "POST",

@@ -112,6 +112,45 @@ class AudioGenerationEndpointTests(unittest.IsolatedAsyncioTestCase):
             "i": "task_abc",
         }
 
+    async def test_create_routes_voice_text_to_the_text_upstream_model(self) -> None:
+        router = _Router()
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            body = json.loads(request.content)
+            assert body["model"] == "MF-SeedAudio-1.5-Text"
+            assert body["mode"] == "voice_text"
+            return httpx.Response(
+                202,
+                json={"id": "task_text", "status": "queued", "progress": 0},
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with (
+                patch.object(endpoint, "_authorize_model", AsyncMock(return_value=None)),
+                patch.object(
+                    endpoint.audios,
+                    "_audio_generation_models",
+                    return_value=["seed-audio-1.5"],
+                ),
+            ):
+                result = await endpoint.create_audio(
+                    {
+                        "model": "seed-audio-1.5",
+                        "mode": "voice_text",
+                        "prompt": "用清晰女声说一句你好",
+                        "audios": ["https://files.test/voice.wav"],
+                    },
+                    router=router,
+                    auth=object(),
+                    client=client,
+                    public_base_url="http://gw.test/",
+                )
+
+        assert len(seen) == 1
+        assert result.status == 202
+
     async def test_status_rewrites_completed_result_url_to_gateway(self) -> None:
         router = _Router()
         public_id = endpoint.encode_task_id("deploy-1", "seed-audio-1.5", "task_abc")
@@ -312,30 +351,25 @@ class AudioGenerationEndpointTests(unittest.IsolatedAsyncioTestCase):
         assert _json(result)["error"]["code"] == "audio_task_not_found"
 
 
-def test_audio_guide_names_video_mode_and_full_job_flow() -> None:
-    registry = type(
-        "Registry",
-        (),
-        {"route_model_ids": lambda self, model: ["openai/MF-SeedAudio-1.5-Video"]},
-    )()
-    with patch.object(
-        audio_generation._reasoning_module,
-        "_reasoning_registry",
-        return_value=registry,
-    ):
-        text = audio_generation.guide(["seed-audio-1.5"])
+def test_audio_guide_offers_modes_without_requiring_video() -> None:
+    text = audio_generation.guide(["seed-audio-1.5"])
 
-    assert "seed-audio-1.5 (voice_video)" in text
+    assert "Audio model IDs: seed-audio-1.5." in text
+    assert "seed-audio-1.5 (voice_video)" not in text
+    assert "not every mode needs a video" in text
+    assert "`voice_text`" in text
+    assert "`voice_video`" in text
+    assert "`voice_translation`" in text
     assert "Young Router" not in text
-    assert "one 4-120s video" in text
+    assert "adds one 4-120s video" in text
     assert "1-5 reference audios" in text
     assert "public HTTPS" in text
     assert "typically need media references" in text
     assert "produce spoken audio" in text
-    assert "Prefer the API's generated audio" in text
+    assert "prefer the API's generated audio" in text
     assert "clear speech" in text
-    assert "short matching video" in text
-    assert "short spoken clip" in text
+    assert "without a video" in text
+    assert "a prompt alone usually isn't enough" in text
     assert "same id again is safer" in text
     assert "usually best to submit once" in text
     assert "GET /v1/audio/generations/{id}" in text
