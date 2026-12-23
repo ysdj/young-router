@@ -95,10 +95,13 @@ def _control_transcript(text: str, *, partial: bool = False, check_fused_receipt
 # 2026-12-23: a Codex Desktop turn on ``deepseek-v4.1-flash`` delivered
 # ``User had Google tabs already. We can use their existing Google search tab
 # ... Let's use. Search specific phrase with snippets. Need sources.`` as
-# commentary before its ``exec`` call.  The text has no wrapper tag; what
-# identifies it is the self-directed opening.  Only a message whose very start
-# is one of these note-taking openings is considered -- a status update such
-# as ``I'll inspect ...`` or ``The live bridge confirms ...`` is untouched.
+# commentary before its ``exec`` call.  Live 2026-12-24, same model: the note
+# opened ``The tool output shows the upload API. I need to upload my two local
+# files ...`` and carried a numbered ``Plan:`` list.  The text has no wrapper
+# tag; what identifies it is the self-directed opening.  Only a message whose
+# very start is one of these note-taking openings is considered -- a status
+# update such as ``I'll inspect ...`` or ``The live bridge confirms ...`` is
+# untouched.
 _LEAKED_PLANNING_LEAD_INS = frozenset({
     "now", "ok", "okay", "so", "well", "wait", "hmm", "great", "good",
     "alright",
@@ -111,6 +114,21 @@ _LEAKED_PLANNING_OPENERS = (
     ("user", "was"), ("user", "needs"), ("user", "likely"),
     ("need",),
 )
+# A note can also open by reading a result back to itself before deciding what
+# to do.  That shape is ordinary progress prose until the same message turns to
+# the model's own next actions, so it needs both halves to count as a leak.
+_LEAKED_PLANNING_OBSERVATION_OPENERS = (
+    ("the", "tool", "output"), ("tool", "output"),
+    ("the", "output", "shows"), ("the", "docs", "say"),
+)
+_LEAKED_PLANNING_SELF_TALK = (
+    ("i", "need"), ("i", "must"), ("i", "should"), ("i", "can"),
+    ("we", "need"), ("we", "should"), ("we", "can"),
+    ("let", "me"), ("let", "us"),
+)
+# One passing intention ("I'll rerun it") is ordinary progress prose; a note
+# that keeps instructing itself is the leak.
+_LEAKED_PLANNING_SELF_TALK_MINIMUM = 2
 
 
 def _planning_words(text: str) -> list[str]:
@@ -150,6 +168,22 @@ def _leaked_planning_text(text: Any, *, partial: bool = False) -> bool:
     for opener in _LEAKED_PLANNING_OPENERS:
         if tuple(words[: len(opener)]) == opener:
             return True
+        if partial and len(words) <= len(opener):
+            last = len(words) - 1
+            if all(
+                opener[position].startswith(word) if position == last
+                else opener[position] == word
+                for position, word in enumerate(words)
+            ):
+                return True
+    for opener in _LEAKED_PLANNING_OBSERVATION_OPENERS:
+        if tuple(words[: len(opener)]) == opener:
+            if partial:
+                return True
+            return sum(
+                any(tuple(words[index : index + len(cue)]) == cue for index in range(len(words)))
+                for cue in _LEAKED_PLANNING_SELF_TALK
+            ) >= _LEAKED_PLANNING_SELF_TALK_MINIMUM
         if partial and len(words) <= len(opener):
             last = len(words) - 1
             if all(
@@ -373,22 +407,29 @@ class _Message:
     parts: dict[int, _TextPart] = field(default_factory=dict)
     open: bool = False
     control_probe: str | None = ""
+    planning_probe: str | None = ""
 
     def part(self, event: dict) -> _TextPart:
         return self.parts.setdefault(event.get("content_index", 0), _TextPart())
 
     def hold_control_prefix(self, delta: str) -> bool:
-        if self.control_probe is None:
-            return False
-        self.control_probe = self.control_probe + delta
-        return _control_transcript(
-            self.control_probe, partial=True, check_fused_receipt=self.check_fused_receipt,
-        ) or _leaked_planning_text(self.control_probe, partial=True)
+        held = False
+        if self.control_probe is not None:
+            self.control_probe = self.control_probe + delta
+            held = _control_transcript(
+                self.control_probe, partial=True, check_fused_receipt=self.check_fused_receipt,
+            )
+        if self.planning_probe is not None:
+            self.planning_probe = self.planning_probe + delta
+            held = held or _leaked_planning_text(self.planning_probe, partial=True)
+        return held
 
     def holds_control_text(self, text: str) -> bool:
-        return self.control_probe is not None and (
-            _control_transcript(text, check_fused_receipt=self.check_fused_receipt)
-            or _leaked_planning_text(text)
+        return (
+            self.control_probe is not None
+            and _control_transcript(text, check_fused_receipt=self.check_fused_receipt)
+        ) or (
+            self.planning_probe is not None and _leaked_planning_text(text)
         )
 
 
@@ -434,6 +475,7 @@ class StreamTranscript:
     def _open(self, message: _Message) -> Iterator[tuple[Any, dict]]:
         message.open = True
         message.control_probe = None
+        message.planning_probe = None
         for frame, event in message.pending:
             yield self._release(frame, event)
         message.pending.clear()
@@ -487,9 +529,9 @@ class StreamTranscript:
         if not isinstance(call_index, int):
             return
         for item_id, message in list(self.messages.items()):
-            if not message.pending or not message.control_probe:
+            if not message.pending or not message.planning_probe:
                 continue
-            if not _leaked_planning_text(message.control_probe):
+            if not _leaked_planning_text(message.planning_probe):
                 continue
             index = message.pending[0][1].get("output_index")
             if not isinstance(index, int) or index >= call_index:
@@ -569,6 +611,11 @@ class StreamTranscript:
             message = self.messages.setdefault(item_id, _Message(self.check_fused_receipt))
             if item.get("phase") is not None:
                 message.control_probe = None
+            # A commentary label says this text is progress beside a call, so
+            # it is still screened for leaked planning; other labels are the
+            # answer itself and pass through untouched.
+            if item.get("phase") not in (None, "commentary"):
+                message.planning_probe = None
             if kind == "response.output_item.added" and not _message_has_visible_content(item):
                 message.pending.append((frame, event))
                 return
@@ -590,7 +637,7 @@ class StreamTranscript:
                     edited.pop("logprobs", None)
                 if visible.strip() and not message.holds_control_text(visible):
                     yield from self._open(message)
-                if tail and (message.open or message.control_probe):
+                if tail and (message.open or message.control_probe or message.planning_probe):
                     yield from self._text_tail(message, event, item_id, tail)
             elif kind == "response.content_part.done" and isinstance(part, dict) and part.get("type") == "output_text":
                 clean, tail = self._text_part(part, message.part(event))
@@ -599,7 +646,7 @@ class StreamTranscript:
                 text = clean.get("text") or ""
                 if isinstance(text, str) and text.strip() and not message.holds_control_text(text):
                     yield from self._open(message)
-                if tail and (message.open or message.control_probe):
+                if tail and (message.open or message.control_probe or message.planning_probe):
                     yield from self._text_tail(message, event, item_id, tail)
             elif kind == "response.output_item.done":
                 content = item.get("content")
@@ -622,7 +669,7 @@ class StreamTranscript:
                         clean = {**item, "content": parts}
                         self.edits[item_id] = clean
                         edited = {**event, "item": clean}
-                    if not message.open and isinstance(index, int) and _unphased_text(item) is not None:
+                    if not message.open and isinstance(index, int) and _progress_text(item) is not None:
                         text = parts[0]["text"]
                         if message.holds_control_text(text):
                             self.control_candidate = (index, item_id, message)

@@ -19,6 +19,18 @@ LEAKED = (
     "User asks全网搜. This may be a goldmine. Let's download and inspect."
 )
 
+# Live 2026-12-24, deepseek-v4.1-flash on hanbao, delivered as phase=commentary
+# right before an ``exec`` custom tool call.
+LEAKED_UPLOAD = (
+    "The tool output shows the upload API. I need to upload my two local files: target_face.png and "
+    "source_clip.mp4. I can use the 888API key from config (api_key for the 888api provider). I must "
+    "keep it in memory and not print it.\n\n"
+    "Let me first look at the source clip to see what it looks like, and check the config for the "
+    "888api key field.\n\n"
+    "Plan:\n1. View source_clip contact sheet.\n2. Upload target_face.png and source_clip.mp4 to the "
+    "reference-upload endpoints.\n3. Submit the edit test to the local gateway.\n"
+)
+
 
 def _item(events, item, deltas=()):
     index = sum(e["type"] == "response.output_item.done" for e in events)
@@ -106,6 +118,7 @@ class LeakedThinkingTests(HookTestCase):
             "Now I need to simplify the awkward opaque_document_tokens function.",
             "We need the trial's Grade>=3 numbers before answering.",
             "OK, let me check what the response item looks like.",
+            LEAKED_UPLOAD,
         ):
             with self.subTest(text=text[:40]):
                 self.assertTrue(hooks._leaked_planning_text(text))
@@ -119,13 +132,20 @@ class LeakedThinkingTests(HookTestCase):
             "User-facing text should keep its Markdown.",
             "## User request\n\nUse the local workflow and investigate the trial.",
             "他说 \"Let me check\" 只是引用，这句话不是计划草稿。",
+            "The tool output shows three failures in the parser.",
+            "The tool output shows the upload API. I need to upload the clip.",
+            "The output shows the build is green.",
+            "The docs say the endpoint needs a bearer token.",
         ):
             with self.subTest(text=text[:40]):
                 self.assertFalse(hooks._leaked_planning_text(text))
 
     def test_leaked_planning_prefix_holds_only_while_it_can_still_become_one(self):
         hooks, _ = load_hook_module()
-        for text in ("L", "Let m", "Now l", "The u", "User ha", "Need ins", "OK, let"):
+        for text in (
+            "L", "Let m", "Now l", "The u", "User ha", "Need ins", "OK, let",
+            "The tool out", "Tool out", "The output sh", "The docs sa",
+        ):
             with self.subTest(partial=text):
                 self.assertTrue(hooks._leaked_planning_text(text, partial=True))
         for text in ("Let it", "The live", "I'll st", "Now Yarn", "User-facing", "Needle"):
@@ -260,3 +280,81 @@ class LeakedThinkingTests(HookTestCase):
         clean = hooks._with_replayed_tool_control_transcripts_removed(request)
         self.assertEqual([call, output, call, output, progress, call, output], clean["input"])
         self.assertEqual(9, len(request["input"]))
+
+    async def test_commentary_phase_leak_is_dropped_when_the_call_opens_first(self):
+        # Live 2026-12-24: the leaked note carried phase="commentary" and the
+        # upstream opened the exec custom_tool_call before the message closed.
+        events = []
+        _item(events, _reason("rs_0"))
+        message = _message("msg_leak", LEAKED_UPLOAD, phase="commentary")
+        call = {
+            "id": "ctc_exec", "type": "custom_tool_call", "call_id": "call_exec",
+            "name": "exec", "input": "ls", "status": "completed",
+        }
+        events.append({"type": "response.output_item.added", "output_index": 1,
+                       "item": {**message, "status": "in_progress",
+                                "content": [{"type": "output_text", "text": "", "annotations": []}]}})
+        key = {"output_index": 1, "item_id": "msg_leak", "content_index": 0}
+        events.append({"type": "response.content_part.added", **key,
+                       "part": {"type": "output_text", "text": "", "annotations": []}})
+        for i in range(0, len(LEAKED_UPLOAD), 29):
+            events.append({"type": "response.output_text.delta", **key, "delta": LEAKED_UPLOAD[i:i + 29]})
+        events.append({"type": "response.output_item.added", "output_index": 2,
+                       "item": {**call, "status": "in_progress", "input": ""}})
+        events.append({"type": "response.custom_tool_call_input.delta", "output_index": 2,
+                       "item_id": "ctc_exec", "delta": call["input"]})
+        events.append({"type": "response.output_text.done", **key, "text": LEAKED_UPLOAD})
+        events.append({"type": "response.content_part.done", **key, "part": message["content"][0]})
+        events.append({"type": "response.output_item.done", "output_index": 1, "item": message})
+        events.append({"type": "response.custom_tool_call_input.done", "output_index": 2,
+                       "item_id": "ctc_exec", "input": call["input"]})
+        events.append({"type": "response.output_item.done", "output_index": 2, "item": call})
+
+        frames = await self._deliver(events, output_text=LEAKED_UPLOAD)
+        self.assertFalse(any(
+            frame.get("item_id") == "msg_leak" or (frame.get("item") or {}).get("id") == "msg_leak"
+            for frame in frames
+        ))
+        self.assertFalse(any(frame["type"] == "response.output_text.delta" for frame in frames))
+        added_call = next(
+            f for f in frames
+            if f["type"] == "response.output_item.added" and f["item"]["id"] == "ctc_exec"
+        )
+        self.assertEqual(1, added_call["output_index"])
+        terminal = frames[-1]
+        self.assertEqual("response.completed", terminal["type"])
+        self.assertEqual(["rs_0", "ctc_exec"],
+                         [item["id"] for item in terminal["response"]["output"]])
+        self.assertFalse(terminal["response"].get("output_text"))
+
+    async def test_commentary_phase_leak_is_dropped_when_the_message_closes_first(self):
+        events = []
+        _item(events, _reason("rs_0"))
+        message = _message("msg_leak", LEAKED_UPLOAD, phase="commentary")
+        _item(events, message, [LEAKED_UPLOAD[i:i + 31] for i in range(0, len(LEAKED_UPLOAD), 31)])
+        _item(events, _call())
+
+        frames = await self._deliver(events, output_text=LEAKED_UPLOAD)
+        self.assertFalse(any(
+            frame.get("item_id") == "msg_leak" or (frame.get("item") or {}).get("id") == "msg_leak"
+            for frame in frames
+        ))
+        self.assertFalse(any(frame["type"] == "response.output_text.delta" for frame in frames))
+        terminal = frames[-1]
+        self.assertEqual(["rs_0", "fc_exec"],
+                         [item["id"] for item in terminal["response"]["output"]])
+        self.assertFalse(terminal["response"].get("output_text"))
+
+    async def test_commentary_phase_progress_and_observation_still_stream(self):
+        for text in (
+            "Checking the sample status.",
+            "The tool output shows three failures in the parser.",
+            "The output shows the build is green.",
+        ):
+            with self.subTest(text=text[:36]):
+                events = []
+                _item(events, _message("msg_progress", text, phase="commentary"), [text[:9], text[9:]])
+                _item(events, _call())
+                frames = await self._deliver(events, output_text=text)
+                deltas = "".join(f["delta"] for f in frames if f["type"] == "response.output_text.delta")
+                self.assertEqual(text, deltas)
