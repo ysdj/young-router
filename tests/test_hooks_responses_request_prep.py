@@ -2282,6 +2282,32 @@ class HookResponsesRequestPrepTests(HookTestCase):
         self.assertTrue(contract.descendant_tool_loop_exhausted(continued))
         self.assertIsNone(contract.with_repeated_tool_loop_contract(continued))
 
+        for source in ("goal", "user_goal"):
+            with self.subTest(goal_context=source):
+                goal_turn = deepcopy(continued)
+                goal_turn["input"].append(
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": (
+                                    f'<codex_internal_context source="{source}">\n'
+                                    "Continue working toward the active thread goal.\n"
+                                    "</codex_internal_context>"
+                                ),
+                            }
+                        ],
+                    }
+                )
+                self.assertFalse(contract.descendant_tool_loop_exhausted(goal_turn))
+                self.assertIsNone(contract.with_repeated_tool_loop_contract(goal_turn))
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(goal_turn),
+                    "active_descendants",
+                )
+
         new_turn = deepcopy(continued)
         new_turn["input"].append({"role": "user", "content": "Check the next child."})
         self.assertFalse(contract.descendant_tool_loop_exhausted(new_turn))

@@ -2826,6 +2826,28 @@ def _codex_user_message_starts_turn(
     return not _codex_synthetic_user_message(item, final_authors)
 
 
+_CODEX_GOAL_CONTEXT_SOURCE_RE = re.compile(
+    r"""\bsource\s*=\s*(?:"(?:goal|user_goal)"|'(?:goal|user_goal)')""",
+    re.IGNORECASE,
+)
+
+
+def _codex_loop_evidence_starts_segment(item: Any) -> bool:
+    """Whether a replay item starts a fresh loop-evidence segment."""
+
+    if _codex_user_message_starts_turn(item):
+        return True
+    if not isinstance(item, dict) or str(item.get("role") or "").lower() != "user":
+        return False
+    text = _codex_message_text(item).lstrip()
+    if not text.lower().startswith("<codex_internal_context"):
+        return False
+    opening_end = text.find(">")
+    if opening_end < 0:
+        return False
+    return bool(_CODEX_GOAL_CONTEXT_SOURCE_RE.search(text[: opening_end + 1]))
+
+
 _CODEX_ROOT_AGENT_MARKER = "You are `/root`, the primary agent"
 _CODEX_SUBAGENT_PATH_MARKER = "You are `/root/"
 _CODEX_GENERIC_AGENT_MARKER = (
@@ -3258,7 +3280,7 @@ def _codex_replay_tool_loop_evidence(
     # Older turns cannot contribute evidence. In particular, do not parse
     # all of a long thread's shell history to decide its next user request.
     start = len(input_value)
-    while start and not _codex_user_message_starts_turn(input_value[start - 1]):
+    while start and not _codex_loop_evidence_starts_segment(input_value[start - 1]):
         start -= 1
     codex_client = _request_has_codex_client_evidence(request_kwargs)
     edits = _edit_replay.EditRun()

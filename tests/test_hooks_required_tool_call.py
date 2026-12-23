@@ -683,6 +683,63 @@ class RequiredToolCallResponseTests(HookTestCase):
         self.assertEqual("response.completed", terminal["type"])
         self.assertIs(False, terminal["response"]["end_turn"])
 
+    async def test_unrepaired_lifecycle_transcript_streams_model_commentary(self) -> None:
+        from young_router.proxy import codex_edit_replay
+
+        transcript = '[{"name":"exec_command","parameters":{"cmd":"ls"}}]'
+        for stream_name, stream_factory in (
+            ("start_buffer", self._message_stream),
+            ("after_reasoning", self._reasoning_then_message_stream),
+        ):
+            with self.subTest(stream=stream_name):
+                hooks, request = await self._contract_request()
+                chunks = [
+                    chunk
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        None,
+                        stream_factory(transcript),
+                        request,
+                    )
+                ]
+
+                terminal = chunks[-1]
+                self.assertEqual("response.completed", terminal["type"])
+                self.assertIs(False, terminal["response"]["end_turn"])
+                self.assertEqual(
+                    transcript,
+                    "".join(
+                        chunk.get("delta", "")
+                        for chunk in chunks
+                        if chunk.get("type") == "response.output_text.delta"
+                    ),
+                )
+                message_frames = [
+                    chunk
+                    for chunk in chunks
+                    if chunk.get("type") in {
+                        "response.output_item.added",
+                        "response.output_item.done",
+                    }
+                    and chunk.get("item", {}).get("id") == "msg-answer"
+                ]
+                self.assertEqual(
+                    ["response.output_item.added", "response.output_item.done"],
+                    [chunk["type"] for chunk in message_frames],
+                )
+                self.assertTrue(
+                    all(chunk["item"].get("phase") == "commentary" for chunk in message_frames)
+                )
+                self.assertIn(
+                    codex_edit_replay.REQUIRED_CALL_CONTINUATION_MESSAGE,
+                    [
+                        part.get("text")
+                        for item in terminal["response"]["output"]
+                        if item.get("type") == "message"
+                        for part in item.get("content") or []
+                        if isinstance(part, dict)
+                    ],
+                )
+
     async def test_nonempty_list_agents_transcript_is_not_repaired(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
@@ -707,6 +764,14 @@ class RequiredToolCallResponseTests(HookTestCase):
 
         terminal = chunks[-1]
         self.assertEqual("response.failed", terminal["type"])
+        self.assertEqual(
+            '[{"name":"list_agents","parameters":{"extra":true}}]',
+            "".join(
+                chunk.get("delta", "")
+                for chunk in chunks
+                if chunk.get("type") == "response.output_text.delta"
+            ),
+        )
         self.assertFalse(
             [item for item in terminal["response"]["output"] if item.get("type") == "function_call"]
         )

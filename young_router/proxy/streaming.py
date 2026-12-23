@@ -8861,6 +8861,17 @@ async def _yield_guarded_original_stream(
         buffered_lifecycle_message_chunks.append(chunk)
         return True, []
 
+    def release_buffered_lifecycle_message_chunks():
+        """Deliver the model's own commentary after an unrepaired terminal."""
+
+        nonlocal buffered_lifecycle_message_chunks
+        released = buffered_lifecycle_message_chunks
+        buffered_lifecycle_message_chunks = []
+        for released_chunk in released:
+            remember_deliverable_output(released_chunk)
+            for delivered_chunk in deliverable_client_chunks(released_chunk):
+                yield delivered_chunk
+
     def remember(chunk: Any, *, output_delivered: bool = True) -> None:
         nonlocal generated_output_seen, saw_image_generation_activity
         event_tail.append(chunk)
@@ -9678,12 +9689,16 @@ async def _yield_guarded_original_stream(
         if _responses_stream_chunk_is_completed(chunk):
             progress_terminal = progress_loop_terminal(chunk)
             if progress_terminal is not None:
+                for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                    yield delivered_chunk
                 remember(progress_terminal)
                 yield progress_terminal
                 await _close_async_iterator_safely(response)
                 return
             required_terminal = required_call_terminal(chunk)
             if required_terminal is not None:
+                for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                    yield delivered_chunk
                 for synthetic_chunk in _synthesized_missing_completed_tool_events(
                     required_terminal,
                     seen_output_item_ids,
@@ -9708,6 +9723,8 @@ async def _yield_guarded_original_stream(
                 )
                 await _close_async_iterator_safely(response)
                 return
+            for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                yield delivered_chunk
             if empty_completed and completed_response_has_output_items(chunk):
                 if not assistant_output_seen:
                     empty_completion_ended_stream = True
@@ -9944,12 +9961,16 @@ async def _yield_guarded_original_stream(
             if _responses_stream_chunk_is_completed(chunk):
                 progress_terminal = progress_loop_terminal(chunk)
                 if progress_terminal is not None:
+                    for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                        yield delivered_chunk
                     remember(progress_terminal)
                     yield progress_terminal
                     await _close_async_iterator_safely(response)
                     return
                 required_terminal = required_call_terminal(chunk)
                 if required_terminal is not None:
+                    for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                        yield delivered_chunk
                     for synthetic_chunk in _synthesized_missing_completed_tool_events(
                         required_terminal,
                         seen_output_item_ids,
@@ -9971,6 +9992,8 @@ async def _yield_guarded_original_stream(
                     )
                     await _close_async_iterator_safely(response)
                     return
+                for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                    yield delivered_chunk
                 if empty_completed and completed_response_has_output_items(chunk):
                     if not assistant_output_seen:
                         empty_completion_ended_stream = True
