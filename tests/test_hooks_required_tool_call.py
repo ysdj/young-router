@@ -649,6 +649,195 @@ class RequiredToolCallResponseTests(HookTestCase):
             ]
         )
 
+    async def test_textual_tool_search_call_is_recovered_under_required_barrier(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        hosted_tool_search = {
+            "type": "tool_search",
+            "execution": "client",
+            "description": "Search deferred tools.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "number"},
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        }
+        bridged_tool_search = {
+            "type": "function",
+            "name": "tool_search",
+            "parameters": {"type": "object"},
+        }
+        declaration_variants = (
+            ("hosted_top_level", lambda request: request["tools"].append(hosted_tool_search)),
+            (
+                "hosted_additional_tools",
+                lambda request: request["input"][0]["tools"].append(hosted_tool_search),
+            ),
+            ("bridged_function", lambda request: request["tools"].append(bridged_tool_search)),
+        )
+        transcript_variants = (
+            (
+                "thread_shape",
+                '[\n\n  {  "name": "tool_search",\n    "parameters": {"query":"goal progress update"}\n\n  }\n]',
+                {"query": "goal progress update"},
+            ),
+            (
+                "with_limit",
+                '[{"name":"tool_search","parameters":{"query":"goal progress update","limit":8}}]',
+                {"query": "goal progress update", "limit": 8},
+            ),
+            (
+                "fenced",
+                '```json\n[{"name":"tool_search","parameters":{"query":"goal progress update"}}]\n```',
+                {"query": "goal progress update"},
+            ),
+        )
+        for declaration_name, add_declaration in declaration_variants:
+            for transcript_name, transcript, expected_arguments in transcript_variants:
+                with self.subTest(
+                    declaration=declaration_name,
+                    transcript=transcript_name,
+                ):
+                    request = self._active_list_agents_request()
+                    add_declaration(request)
+                    self.assertTrue(contract.declares_tool_search(request))
+                    modified = contract.with_descendant_cleanup_barrier(request)
+                    self.assertIsNotNone(modified)
+                    assert modified is not None
+                    self.assertEqual(modified["tool_choice"], "required")
+
+                    chunks = [
+                        chunk
+                        async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                            None,
+                            self._reasoning_then_message_stream(transcript),
+                            modified,
+                        )
+                    ]
+
+                    terminal = chunks[-1]
+                    self.assertEqual("response.completed", terminal["type"])
+                    self.assertIs(False, terminal["response"]["end_turn"])
+                    self.assertFalse(
+                        [
+                            chunk
+                            for chunk in chunks
+                            if chunk.get("type") == "response.output_text.delta"
+                        ]
+                    )
+                    output = terminal["response"]["output"]
+                    tool_search_calls = [
+                        item
+                        for item in output
+                        if item.get("type") == "tool_search_call"
+                    ]
+                    self.assertEqual(len(tool_search_calls), 1)
+                    call = tool_search_calls[0]
+                    self.assertEqual(call["execution"], "client")
+                    self.assertEqual(call["status"], "completed")
+                    self.assertEqual(call["arguments"], expected_arguments)
+                    self.assertTrue(str(call["call_id"]).startswith("call_recovered_"))
+                    self.assertFalse(
+                        [item for item in output if item.get("type") == "message"]
+                    )
+                    self.assertEqual(
+                        [
+                            chunk["type"]
+                            for chunk in chunks
+                            if chunk.get("type")
+                            in {"response.output_item.added", "response.output_item.done"}
+                            and chunk.get("item", {}).get("type") == "tool_search_call"
+                        ],
+                        ["response.output_item.added", "response.output_item.done"],
+                    )
+
+    async def test_textual_tool_search_is_not_recovered_outside_a_required_barrier(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        hosted_tool_search = {"type": "tool_search", "execution": "client"}
+        transcript = '[{"name":"tool_search","parameters":{"query":"goal progress update"}}]'
+
+        cases = []
+        undeclared = self._active_list_agents_request()
+        cases.append(("undeclared_tool_search", contract.with_descendant_cleanup_barrier(undeclared)))
+        named = self._root_request()
+        named["tools"] = [hosted_tool_search]
+        named_modified = contract.with_descendant_cleanup_barrier(named)
+        self.assertEqual(named_modified.get("tool_choice"), {"type": "function", "name": "list_agents"})
+        cases.append(("named_lifecycle_barrier", named_modified))
+
+        for case_name, modified in cases:
+            with self.subTest(case=case_name):
+                assert modified is not None
+                chunks = [
+                    chunk
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        None,
+                        self._message_stream(transcript),
+                        modified,
+                    )
+                ]
+                terminal = chunks[-1]
+                self.assertEqual("response.completed", terminal["type"])
+                self.assertIs(False, terminal["response"]["end_turn"])
+                self.assertFalse(
+                    [
+                        item
+                        for item in terminal["response"]["output"]
+                        if item.get("type") == "tool_search_call"
+                    ]
+                )
+                self.assertEqual(
+                    transcript,
+                    "".join(
+                        chunk.get("delta", "")
+                        for chunk in chunks
+                        if chunk.get("type") == "response.output_text.delta"
+                    ),
+                )
+
+    async def test_textual_tool_search_recovery_rejects_invalid_parameters(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        invalid_transcripts = (
+            '[{"name":"tool_search","parameters":{}}]',
+            '[{"name":"tool_search","parameters":{"query":"   "}}]',
+            '[{"name":"tool_search","parameters":{"query":"x","extra":true}}]',
+            '[{"name":"tool_search","parameters":{"query":"x","limit":0}}]',
+            '[{"name":"tool_search","parameters":{"query":"x","limit":1.5}}]',
+            '[{"name":"tool_search","parameters":{"query":"x","query":"y"}}]',
+            '[{"name":"tool_search","parameters":{"query":"x"}},{"name":"tool_search","parameters":{"query":"y"}}]',
+        )
+        for transcript in invalid_transcripts:
+            with self.subTest(transcript=transcript):
+                request = self._active_list_agents_request()
+                request["tools"] = [{"type": "tool_search", "execution": "client"}]
+                modified = contract.with_descendant_cleanup_barrier(request)
+                self.assertIsNotNone(modified)
+                assert modified is not None
+                chunks = [
+                    chunk
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        None,
+                        self._message_stream(transcript),
+                        modified,
+                    )
+                ]
+                terminal = chunks[-1]
+                self.assertEqual("response.completed", terminal["type"])
+                self.assertIs(False, terminal["response"]["end_turn"])
+                self.assertFalse(
+                    [
+                        item
+                        for item in terminal["response"]["output"]
+                        if item.get("type") == "tool_search_call"
+                    ]
+                )
+
     async def test_reasoning_then_plain_message_still_streams_after_lifecycle_gate(self) -> None:
         hooks, request = await self._contract_request()
         request["reasoning"] = {"effort": "ultra", "summary": "detailed"}

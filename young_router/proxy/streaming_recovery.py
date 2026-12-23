@@ -802,12 +802,164 @@ def _validate_antigravity_completion(
     raise exception
 
 
+async def _yield_antigravity_native_stream(
+    response: Any,
+    request_data: dict,
+    *,
+    selected_deployment_box: Optional[dict[str, Any]] = None,
+) -> AsyncIterator[Any]:
+    """Stream a native Antigravity attempt while validating at its terminal.
+
+    The bridge consumes OpenAI Chat deltas one by one and turns tool calls
+    into Gemini partialArgs.  Buffering this layer until finish_reason made
+    every tool turn arrive in one burst; this reader forwards meaningful
+    output immediately and keeps only the terminal validation/accounting.
+    """
+
+    buffered_chunks: List[Any] = []
+    start_chunks: List[Any] = []
+    delivered = False
+    saw_terminal = False
+    terminal_committed = False
+    finished_choice_indices: set[int] = set()
+    stream_options = request_data.get("stream_options")
+    await_usage = (
+        not _streaming_module._request_is_anthropic_messages_stream(request_data)
+        and isinstance(stream_options, dict)
+        and stream_options.get("include_usage") is True
+    )
+    source = _streaming_module._stream_with_idle_timeout(response, request_data)
+    attempt = None
+    success_request = request_data.copy()
+    row_id = None
+    summary = None
+    try:
+        async for chunk in source:
+            if saw_terminal:
+                if _streaming_module._stream_chunk_dump(chunk).get("usage") is not None:
+                    summary = chunk
+                    yield chunk
+                    return
+                continue
+            chunk_exception = _streaming_module._stream_chunk_error_exception(chunk)
+            if chunk_exception is not None:
+                failure_request = request_data.copy()
+                _routing_module._apply_current_selected_deployment_to_request(
+                    failure_request,
+                    selected_box=selected_deployment_box,
+                )
+                _routing_module._mark_exception_for_deployment_failover(
+                    chunk_exception,
+                    failure_request,
+                )
+                raise chunk_exception
+            buffered_chunks.append(chunk)
+            if not _native_stream_chunk_is_terminal(
+                chunk,
+                request_data,
+                finished_choice_indices,
+            ):
+                meaningful = (
+                    _streaming_module._stream_chunk_has_visible_output(chunk)
+                    or _streaming_module._stream_chunk_has_meaningful_delta(chunk)
+                )
+                if not meaningful and not delivered:
+                    start_chunks.append(chunk)
+                    continue
+                if not delivered:
+                    for pending_chunk in start_chunks:
+                        yield pending_chunk
+                    start_chunks.clear()
+                    delivered = True
+                yield chunk
+                continue
+            _validate_antigravity_completion(
+                buffered_chunks,
+                request_data,
+                selected_deployment_box,
+            )
+            _reject_empty_chat_stop(
+                buffered_chunks,
+                request_data,
+                selected_deployment_box,
+            )
+            if not delivered:
+                for pending_chunk in start_chunks:
+                    yield pending_chunk
+                start_chunks.clear()
+                delivered = True
+            _routing_module._apply_current_selected_deployment_to_request(
+                success_request,
+                selected_box=selected_deployment_box,
+            )
+            _routing_module._record_deployment_success_for_cooldown(success_request)
+            marker = _routing_module._selected_deployment_marker_from_box(selected_deployment_box)
+            row_id = (
+                _routing_module._pending_request_log_id_from_marker(marker)
+                or _routing_module._trace_request_id(success_request)
+            )
+            attempt = _state_module._in_flight_attempt(
+                row_id,
+                deployment_id=_routing_module._deployment_id_from_request(success_request),
+            )
+            summary = chunk
+            terminal_committed = True
+            saw_terminal = True
+            yield chunk
+            if not await_usage or _streaming_module._stream_chunk_dump(chunk).get("usage") is not None:
+                return
+    except Exception:
+        if saw_terminal:
+            return
+        raise
+    finally:
+        await source.aclose()
+        if terminal_committed and attempt is not None:
+            entry = _state_module._take_pending_attempt(row_id, attempt)
+            if entry is not None:
+                record = entry["record"]
+                success = _routing_module._request_log_record(
+                    "success",
+                    {
+                        **success_request,
+                        _routing_module._REQUEST_LOG_ID_KEY: row_id,
+                    },
+                    summary,
+                    end_time=datetime.now(timezone.utc),
+                )
+                for key in (
+                    "ts",
+                    "time_to_first_token_ms",
+                    "time_to_first_token_source",
+                    "first_stream_output_at",
+                    "usage",
+                    "response_cost",
+                    "client_surface",
+                ):
+                    if key in success:
+                        record[key] = success[key]
+                record.pop("heartbeat", None)
+                record["status"] = "success"
+                record["duration_ms"] = _state_module._attempt_duration_ms(entry)
+                record["attempt_outcome"] = _routing_module._successful_attempt_outcome(record)
+                _state_module._remember_terminal_attempt(record, "success")
+                _state_module._append_recent_request(record)
+
+    if saw_terminal:
+        return
+
+    raise _native_stream_incomplete_exception(
+        request_data,
+        buffered_chunks=len(buffered_chunks),
+        selected_deployment_box=selected_deployment_box,
+    )
+
+
 async def _yield_native_stream_after_terminal(
     response: Any,
     request_data: dict,
     *,
     selected_deployment_box: Optional[dict[str, Any]] = None,
-    stream_bridge_prose: bool = False,
 ) -> AsyncIterator[Any]:
     """Validate a native SSE attempt before committing it to the client.
 
@@ -818,7 +970,6 @@ async def _yield_native_stream_after_terminal(
 
     buffered_chunks: List[Any] = []
     finished_choice_indices: set[int] = set()
-    opening = _streaming_module._antigravity_module.BridgeOpening() if stream_bridge_prose else None
     saw_terminal = False
     stream_options = request_data.get("stream_options")
     await_usage = (
@@ -850,19 +1001,6 @@ async def _yield_native_stream_after_terminal(
                 )
                 raise chunk_exception
             buffered_chunks.append(chunk)
-            if opening is not None:
-                prose = opening.starts_with_prose(_bridge_choices(chunk))
-                if prose:
-                    # Ordinary user replies retain the native streaming and
-                    # output-limit handling once a tool envelope is ruled out.
-                    async with aclosing(_streaming_module._yield_guarded_original_stream(
-                        buffered_chunks, source, request_data, saw_visible_output=True, reading_upstream_stream=True,
-                    )) as delivery:
-                        async for part in delivery:
-                            yield part
-                    return
-                if prose is False:
-                    opening = None
             if not _native_stream_chunk_is_terminal(
                 chunk,
                 request_data,
@@ -1577,6 +1715,15 @@ async def _stream_route_recovery_poll(
     single_route_deployment_ids = _route_recovery_poll_configured_deployment_ids(
         request_data
     )
+    # A local stream timeout is this proxy's own watchdog: the upstream never
+    # said it parked the route.  On a sole-route group the fallback round's own
+    # exclusion then makes the pool answer "no deployments available ... try
+    # again in N seconds" without contacting anything.  That is not a park to
+    # serve out; the reopen below is what puts the route back, so retry at the
+    # ordinary poll interval instead of holding the client for the stated delay.
+    opening_was_local_stream_timeout = (
+        _routing_module._is_local_stream_timeout_error(exception)
+    )
     # A station-channel refusal is not a verdict on the bytes or on our key, and
     # it is not parked (see ``routing._recovery_policy_for_exception``).  On a
     # group with one route the poll is therefore the only retry there is, and it
@@ -2149,7 +2296,7 @@ async def _stream_route_recovery_poll(
                     # This module's own cooldown has the route parked; the wait
                     # branch above serves it and reopens the same route.
                     pass
-                elif router_cooldown_seconds > 0:
+                elif router_cooldown_seconds > 0 and not opening_was_local_stream_timeout:
                     if not network_recovery and router_cooldown_waits >= _ROUTE_RECOVERY_ROUTER_COOLDOWN_WAITS:
                         _trace_module._request_route_trace(
                             "route_recovery_poll_router_cooldown_exhausted",
@@ -2204,7 +2351,9 @@ async def _stream_route_recovery_poll(
                     # no later round can reach an upstream.  One round is
                     # granted, because a poll's first round can meet only this
                     # request's own exclusion -- the fallback round just left it
-                    # behind -- which says nothing yet about the route.
+                    # behind -- which says nothing yet about the route.  The
+                    # same reading covers a local stream timeout, whose pool
+                    # answer may state a delay the router never actually parks.
                     single_route_empty_pool_rounds += 1
                     if not network_recovery and single_route_empty_pool_rounds >= _SINGLE_ROUTE_EMPTY_POOL_ROUNDS:
                         _trace_module._request_route_trace(

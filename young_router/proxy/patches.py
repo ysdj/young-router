@@ -2816,10 +2816,12 @@ def _install_rust_dispatch_patch() -> None:
         return stream
 
     @wraps(original_attempt)
-    async def routed_attempt(self: Any, step: dict, attempt: Any) -> Any:
+    async def routed_attempt(
+        self: Any, step: dict, attempt: Any, *args: Any, **kwargs: Any
+    ) -> Any:
         op = self._plan.host_op
         if op not in routed_ops and op not in images_ops:
-            return await original_attempt(self, step, attempt)
+            return await original_attempt(self, step, attempt, *args, **kwargs)
         selected_box = _CURRENT_SELECTED_DEPLOYMENT_BOX.get()
         if not isinstance(selected_box, dict):
             selected_box = {}
@@ -2828,7 +2830,7 @@ def _install_rust_dispatch_patch() -> None:
         marker_token = _CURRENT_SELECTED_DEPLOYMENT.set(None)
         scope_token = attempt_scope.set((op, self._request))
         try:
-            outcome = await original_attempt(self, step, attempt)
+            outcome = await original_attempt(self, step, attempt, *args, **kwargs)
             if outcome.get("ok") is False:
                 # The driver's next attempt can overwrite this progress entry,
                 # and LiteLLM's shared logging object reports only the first

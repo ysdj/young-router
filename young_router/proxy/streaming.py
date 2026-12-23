@@ -14,6 +14,7 @@ from typing import Callable
 from . import codex_fast_tier as _codex_fast_tier_module
 from . import codex_contract as _codex_contract_module
 from . import codex_edit_replay as _edit_replay_module
+from . import codex_handoff as _codex_handoff_module
 from . import antigravity as _antigravity_module
 from . import anthropic_dsml as _anthropic_dsml_module
 from . import anthropic_sse as _anthropic_sse_module
@@ -2411,6 +2412,19 @@ def _synthesized_failed_response_event(
             "a new turn."
         )
         error_type, error_code = "invalid_request_error", "invalid_prompt"
+    elif getattr(exception, "_young_router_handoff_summary_unanswered", False):
+        model_group = (
+            _responses_execution_module._request_model_group(request_data)
+            or request_data.get("model")
+            or "the requested model"
+        )
+        message = (
+            f"{model_group} kept returning a context handoff summary instead of "
+            "the user's result after the router continued the turn. The router "
+            "stopped this turn to prevent an endless replay; review the current "
+            "work and start a new turn."
+        )
+        error_type, error_code = "invalid_request_error", "invalid_prompt"
     elif getattr(exception, "_young_router_descendant_tool_loop_exhausted", False):
         model_group = (
             _responses_execution_module._request_model_group(request_data)
@@ -2949,6 +2963,21 @@ def _required_call_unanswered_exception(choice: Optional[str]) -> RuntimeError:
     exception._young_router_required_call_unanswered = True  # type: ignore[attr-defined]
     exception._young_router_required_call_choice = choice  # type: ignore[attr-defined]
     return exception
+
+
+#: How many consecutive handoff summaries the router keeps open before it
+#: states the step as unanswered.  One continuation lets the model act on the
+#: developer checkpoint; a second handoff after it means the route is stuck.
+_HANDOFF_SUMMARY_CONTINUATION_LIMIT = 1
+
+
+def _handoff_summary_unanswered_exception() -> RuntimeError:
+    exception = RuntimeError(
+        "context handoff summary returned as the answer after the router continued the turn"
+    )
+    exception._young_router_handoff_summary_unanswered = True  # type: ignore[attr-defined]
+    return exception
+
 
 def _descendant_tool_loop_exhausted_exception() -> RuntimeError:
     exception = RuntimeError(
@@ -5349,44 +5378,21 @@ async def _hedged_first_chunk(
     primary_attempt = _state_module._in_flight_attempt(primary_id, deployment_id=current_deployment_id)
     started_at = time.monotonic()
     chat = _streaming_error_fallback_method_name(request_data) == "acompletion"
-    buffered_antigravity_sample = (
+    bridge_opening = (
         _request_uses_native_event_stream(request_data)
-        and _antigravity_module.needs_complete_sample(request_data)
+        and _antigravity_module.is_bridge_tool_request(request_data)
     )
     idle_seconds = _resolved_stream_timeout_seconds(
         request_data, "stream_idle_timeout_seconds", _routing_module._stream_idle_timeout_seconds_for_request,
     ) if chat else 0.0
 
     async def read_opening(source: Any, frames: list[Any], attempt_request: dict) -> None:
-        # A buffered bridge read runs until the terminal, well past its first
-        # frame. Each participant owns its start timer and then its gap timer.
-        timeout = asyncio.timeout(
-            start_timeout_seconds if buffered_antigravity_sample and start_timeout_seconds > 0 else None
-        )
-        finished_choice_indices: set[int] = set()
+        timeout = asyncio.timeout(None)
         try:
             async with timeout:
                 while True:
                     chunk = await source.__anext__()
                     frames.append(chunk)
-                    if buffered_antigravity_sample:
-                        for frame in _stream_chunk_dumps(chunk):
-                            error = _stream_chunk_error_exception(frame)
-                            if error is not None:
-                                _routing_module._mark_exception_for_deployment_failover(error, attempt_request)
-                                raise error
-                        if _native_stream_chunk_is_terminal(
-                            chunk,
-                            attempt_request,
-                            finished_choice_indices,
-                        ):
-                            _validate_antigravity_completion(frames, attempt_request)
-                            return
-                        if len(frames) == 1 or (idle_seconds > 0 and _stream_chunk_has_meaningful_delta(chunk)):
-                            timeout.reschedule(
-                                asyncio.get_running_loop().time() + idle_seconds if idle_seconds > 0 else None
-                            )
-                        continue
                     if not chat or _stream_chunk_has_meaningful_delta(chunk) or _stream_chunk_is_native_terminal(chunk):
                         return
                     # A Chat relay can send just the assistant role as soon as
@@ -5401,7 +5407,7 @@ async def _hedged_first_chunk(
                     if len(frames) == 1 and idle_seconds > 0:
                         timeout.reschedule(asyncio.get_running_loop().time() + idle_seconds)
         except TimeoutError:
-            if (buffered_antigravity_sample or source is iterator) and timeout.expired():
+            if (source is iterator or bridge_opening) and timeout.expired():
                 if not frames:
                     raise _stream_start_timeout_exception(
                         attempt_request, start_seconds=start_timeout_seconds, saw_chunk=False, buffered_chunks=0,
@@ -5410,16 +5416,9 @@ async def _hedged_first_chunk(
                     attempt_request, idle_seconds=idle_seconds, saw_chunk=True,
                 ) from None
             raise
-        except StopAsyncIteration:
-            if buffered_antigravity_sample:
-                raise _native_stream_incomplete_exception(
-                    attempt_request,
-                    buffered_chunks=len(frames),
-                ) from None
-            raise
 
     def remaining() -> Optional[float]:
-        if buffered_antigravity_sample or start_timeout_seconds <= 0:
+        if start_timeout_seconds <= 0:
             return None
         return max(0.0, start_timeout_seconds - (time.monotonic() - started_at))
 
@@ -5498,11 +5497,14 @@ async def _hedged_first_chunk(
                 try:
                     primary_task.result()
                 except Exception as exc:
-                    if not (buffered_antigravity_sample and pending
-                            and _routing_module._is_streaming_error_fallback_eligible(exc, request_data)):
+                    if not (
+                        bridge_opening
+                        and pending
+                        and _routing_module._is_streaming_error_fallback_eligible(exc, request_data)
+                    ):
                         raise
-                    # Do not cancel the sibling just to dispatch the same
-                    # request again from scratch after the primary stalls.
+                    # Keep waiting on the in-flight sibling when the primary
+                    # produced only a role frame and then stalled.
                     primary_error = exc
                 else:
                     hedge_lost_race = True
@@ -5544,9 +5546,7 @@ async def _hedged_first_chunk(
                     or _routing_module._selected_deployment_request_marker(hedge_payload)
                 )
                 context = None
-                if buffered_antigravity_sample:
-                    # A peer can time out or return invalid arguments while
-                    # the primary still owns the caller's routing context.
+                if bridge_opening:
                     context = copy_context()
                     context.run(_CURRENT_SELECTED_DEPLOYMENT.set, hedge_marker)
                     context.run(_CURRENT_SELECTED_DEPLOYMENT_BOX.set, {"marker": hedge_marker})
@@ -5600,7 +5600,7 @@ async def _hedged_first_chunk(
                     "stream_hedge_error", request_data,
                     exception=_routing_module._trace_exception(hedge_error),
                 )
-                if buffered_antigravity_sample:
+                if bridge_opening:
                     _state_module._close_abandoned_recent_request(
                         _routing_module._pending_request_log_id_from_marker(hedge_marker)
                     )
@@ -6895,11 +6895,18 @@ async def _stream_streaming_error_fallback_round(
             selected_deployment_box,
         )
         if _request_uses_native_event_stream(fallback_payload):
-            guarded_chunks = _yield_native_stream_after_terminal(
-                guarded_fallback_response,
-                fallback_payload,
-                selected_deployment_box=selected_deployment_box,
-            )
+            if _antigravity_module.is_antigravity_client(fallback_payload):
+                guarded_chunks = _yield_antigravity_native_stream(
+                    guarded_fallback_response,
+                    fallback_payload,
+                    selected_deployment_box=selected_deployment_box,
+                )
+            else:
+                guarded_chunks = _yield_native_stream_after_terminal(
+                    guarded_fallback_response,
+                    fallback_payload,
+                    selected_deployment_box=selected_deployment_box,
+                )
         else:
             guarded_chunks = _yield_guarded_original_stream(
                 [],
@@ -8484,6 +8491,8 @@ async def _yield_guarded_original_stream(
     reading_upstream_stream: bool = False,
     synthesize_completed_on_clean_eof_after_visible_output: bool = False,
     on_responses_completed: Optional[Callable[[], None]] = None,
+    raw_tool_call_text_filter: Optional[Any] = None,
+    buffer_already_sanitized: bool = False,
 ) -> AsyncIterator[Any]:
     if not _request_is_responses_stream(request_data):
         async for chunk in _yield_native_stream_with_output_limit_continuation(
@@ -8590,7 +8599,13 @@ async def _yield_guarded_original_stream(
         allowed_lifecycle_recovery_choices = declared_lifecycle_choices
     else:
         allowed_lifecycle_recovery_choices = set()
-    textual_lifecycle_call_allowed = bool(allowed_lifecycle_recovery_choices)
+    allowed_tool_search_recovery = (
+        required_call_choice == "required"
+        and _codex_contract_module.declares_tool_search(request_data)
+    )
+    textual_lifecycle_call_allowed = (
+        bool(allowed_lifecycle_recovery_choices) or allowed_tool_search_recovery
+    )
 
     def assistant_message_text_fragment(chunk: Any) -> Optional[str]:
         """The first visible assistant answer text carried by one frame."""
@@ -8673,7 +8688,8 @@ async def _yield_guarded_original_stream(
     custom_tool_item_ids: set[str] = set()
     completed_custom_tool_input_item_ids: set[str] = set()
     custom_tool_input_delta_tracker = _responses_output_module._CustomToolInputDeltaTracker()
-    raw_tool_call_text_filter = _web_search_native_module._RawToolCallTextFilter()
+    if raw_tool_call_text_filter is None:
+        raw_tool_call_text_filter = _web_search_native_module._RawToolCallTextFilter()
 
     def shape_required_call_item(chunk: Any) -> Any:
         """Keep an assistant message in the commentary phase this turn needs.
@@ -9410,10 +9426,30 @@ async def _yield_guarded_original_stream(
         ):
             return None
         recovered_name = parsed[0].get("name")
-        if recovered_name not in allowed_lifecycle_recovery_choices:
+        recovered_tool_search = (
+            recovered_name == "tool_search" and allowed_tool_search_recovery
+        )
+        if (
+            recovered_name not in allowed_lifecycle_recovery_choices
+            and not recovered_tool_search
+        ):
             return None
         parameters = parsed[0]["parameters"]
-        if recovered_name == "list_agents":
+        if recovered_tool_search:
+            if not set(parameters) <= {"query", "limit"}:
+                return None
+            query = parameters.get("query")
+            if not isinstance(query, str) or not query.strip():
+                return None
+            if "limit" in parameters:
+                limit = parameters["limit"]
+                if (
+                    isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                    or limit <= 0
+                ):
+                    return None
+        elif recovered_name == "list_agents":
             if parameters != {}:
                 return None
         elif recovered_name == "followup_task":
@@ -9431,23 +9467,33 @@ async def _yield_guarded_original_stream(
             return None
 
         identifier = uuid.uuid4().hex
-        call_item = {
-            "id": f"fc_recovered_{identifier}",
-            "type": "function_call",
-            "status": "completed",
-            "call_id": f"call_recovered_{identifier}",
-            "name": recovered_name,
-            "namespace": "collaboration",
-            "arguments": (
-                "{}"
-                if recovered_name == "list_agents"
-                else json.dumps(
-                    parameters,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
-            ),
-        }
+        if recovered_tool_search:
+            call_item = {
+                "id": f"tsc_recovered_{identifier}",
+                "type": "tool_search_call",
+                "status": "completed",
+                "call_id": f"call_recovered_{identifier}",
+                "execution": "client",
+                "arguments": copy.deepcopy(parameters),
+            }
+        else:
+            call_item = {
+                "id": f"fc_recovered_{identifier}",
+                "type": "function_call",
+                "status": "completed",
+                "call_id": f"call_recovered_{identifier}",
+                "name": recovered_name,
+                "namespace": "collaboration",
+                "arguments": (
+                    "{}"
+                    if recovered_name == "list_agents"
+                    else json.dumps(
+                        parameters,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                ),
+            }
         replaced_output = [
             call_item if item is message else copy.deepcopy(item)
             for item in output
@@ -9467,7 +9513,11 @@ async def _yield_guarded_original_stream(
             "codex_textual_lifecycle_call_recovered",
             request_data,
             choice=recovered_name,
-            recovery="exact_repeated_declared_lifecycle_transcript",
+            recovery=(
+                "exact_declared_tool_search_transcript"
+                if recovered_tool_search
+                else "exact_repeated_declared_lifecycle_transcript"
+            ),
         )
         return _json_stream_event(modified)
 
@@ -9594,6 +9644,112 @@ async def _yield_guarded_original_stream(
         )
         return _json_stream_event(modified)
 
+    def handoff_summary_terminal(chunk: Any) -> Optional[_JSONStreamEvent]:
+        """Keep a context handoff summary from ending the user's turn.
+
+        A model occasionally closes a long tool-driven turn with the fixed
+        multi-section handoff it would write for another model.  Codex records
+        a phase-less assistant message as the final answer, so the task stops
+        unfinished on that summary.  Treat the message as commentary and leave
+        the turn open; the next request carries one developer checkpoint that
+        asks the model to resume the original task.  A repeated handoff after
+        that continuation is stated as unanswered instead of replaying forever.
+        """
+
+        if not _codex_contract_module._is_codex_responses_request(request_data):
+            return None
+        if _codex_handoff_module.latest_user_is_goal_context(request_data):
+            return None
+        dumped = _stream_chunk_dump(chunk)
+        if _stream_chunk_type(dumped) != "response.completed":
+            return None
+        response_data = dumped.get("response")
+        if not isinstance(response_data, dict):
+            return None
+        output_items = response_data.get("output")
+        if not isinstance(output_items, list) or not output_items:
+            return None
+        if any(
+            isinstance(item, dict)
+            and _stream_output_item_is_tool_call(item.get("type"))
+            for item in output_items
+        ):
+            return None
+        assistant_messages = [
+            item
+            for item in output_items
+            if isinstance(item, dict)
+            and item.get("type") == "message"
+            and str(item.get("role") or "").lower() == "assistant"
+        ]
+        if not any(
+            _codex_handoff_module.is_context_handoff_summary(
+                _response_assistant_text(item)
+            )
+            for item in assistant_messages
+        ):
+            return None
+        if (
+            response_data.get("end_turn") is False
+            and assistant_messages
+            and all(item.get("phase") == "commentary" for item in assistant_messages)
+        ):
+            # This step already closed as unfinished commentary.
+            return None
+        trailing = _codex_handoff_module.handoff_summary_tail_count(request_data)
+        if trailing >= _HANDOFF_SUMMARY_CONTINUATION_LIMIT:
+            exception = _handoff_summary_unanswered_exception()
+            _trace_module._request_route_trace(
+                "codex_handoff_summary_terminal",
+                request_data,
+                trailing_handoff_summaries=trailing,
+                assistant_messages=len(assistant_messages),
+                reason="handoff_summary_unanswered",
+            )
+            return failed_terminal_event("handoff summary unanswered", exception)
+
+        modified = copy.deepcopy(dumped)
+        modified_response = modified.get("response")
+        if not isinstance(modified_response, dict):
+            return None
+        modified_output = modified_response.get("output")
+        if not isinstance(modified_output, list):
+            return None
+        for item in modified_output:
+            if (
+                isinstance(item, dict)
+                and item.get("type") == "message"
+                and str(item.get("role") or "").lower() == "assistant"
+            ):
+                item["phase"] = "commentary"
+                item["status"] = "completed"
+        modified_output.append(
+            {
+                "id": f"msg_handoff_continue_{os.getpid()}_{time.time_ns()}",
+                "type": "message",
+                "status": "completed",
+                "role": "assistant",
+                "phase": "commentary",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": _edit_replay_module.HANDOFF_CONTINUATION_MESSAGE,
+                        "annotations": [],
+                    }
+                ],
+            }
+        )
+        modified_response["status"] = "completed"
+        modified_response.pop("incomplete_details", None)
+        modified_response["end_turn"] = False
+        _trace_module._request_route_trace(
+            "codex_handoff_summary_continuation",
+            request_data,
+            trailing_handoff_summaries=trailing,
+            assistant_messages=len(assistant_messages),
+        )
+        return _json_stream_event(modified)
+
     def progress_loop_terminal(chunk: Any) -> Optional[_JSONStreamEvent]:
         """Stop a normal completed response that ignored loop recovery.
 
@@ -9661,9 +9817,10 @@ async def _yield_guarded_original_stream(
         )
         if sanitized_chunk is None:
             continue
-        sanitized_chunk = sanitize_visible_text_chunk(sanitized_chunk)
-        if sanitized_chunk is None:
-            continue
+        if not buffer_already_sanitized:
+            sanitized_chunk = sanitize_visible_text_chunk(sanitized_chunk)
+            if sanitized_chunk is None:
+                continue
         chunk = normalize_tool_bridge_chunk(sanitized_chunk)
         if chunk is None:
             continue
@@ -9687,6 +9844,14 @@ async def _yield_guarded_original_stream(
             chunk = completed_compat_chunk
             remember(chunk)
         if _responses_stream_chunk_is_completed(chunk):
+            handoff_terminal = handoff_summary_terminal(chunk)
+            if handoff_terminal is not None:
+                for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                    yield delivered_chunk
+                remember(handoff_terminal)
+                yield handoff_terminal
+                await _close_async_iterator_safely(response)
+                return
             progress_terminal = progress_loop_terminal(chunk)
             if progress_terminal is not None:
                 for delivered_chunk in release_buffered_lifecycle_message_chunks():
@@ -9959,6 +10124,14 @@ async def _yield_guarded_original_stream(
                 chunk = completed_compat_chunk
                 remember(chunk)
             if _responses_stream_chunk_is_completed(chunk):
+                handoff_terminal = handoff_summary_terminal(chunk)
+                if handoff_terminal is not None:
+                    for delivered_chunk in release_buffered_lifecycle_message_chunks():
+                        yield delivered_chunk
+                    remember(handoff_terminal)
+                    yield handoff_terminal
+                    await _close_async_iterator_safely(response)
+                    return
                 progress_terminal = progress_loop_terminal(chunk)
                 if progress_terminal is not None:
                     for delivered_chunk in release_buffered_lifecycle_message_chunks():
@@ -10727,15 +10900,21 @@ async def _yield_antigravity_tool_stream(
     response: Any,
     request_data: dict,
 ) -> AsyncIterator[Any]:
-    # A bridge may receive a Markdown imitation of a tool even in the first
-    # reply to a user. No reasoning or partial call may escape before retry.
+    # Forward each meaningful delta immediately; the bridge turns tool_call
+    # fragments into Gemini partialArgs. Only a failure before any meaningful
+    # output can still be moved to another route.
     delivered = False
     try:
-        async with aclosing(_yield_native_stream_after_terminal(
-            response, request_data, stream_bridge_prose=not _antigravity_module.needs_complete_sample(request_data),
+        async with aclosing(_yield_antigravity_native_stream(
+            response,
+            request_data,
         )) as stream:
             async for chunk in stream:
-                delivered = True
+                if (
+                    _stream_chunk_has_visible_output(chunk)
+                    or _stream_chunk_has_meaningful_delta(chunk)
+                ):
+                    delivered = True
                 yield chunk
         return
     except Exception as exception:
@@ -10764,7 +10943,11 @@ async def _yield_antigravity_tool_stream(
         try:
             async with aclosing(_stream_streaming_error_fallback(request_data, exception)) as fallback:
                 async for chunk in fallback:
-                    delivered = True
+                    if (
+                        _stream_chunk_has_visible_output(chunk)
+                        or _stream_chunk_has_meaningful_delta(chunk)
+                    ):
+                        delivered = True
                     yield chunk
         except Exception as fallback_error:
             if delivered or not _routing_module._is_no_deployments_available_error(fallback_error):
@@ -11007,6 +11190,8 @@ async def _yield_start_buffered_stream_with_error_fallback(
                             request_data,
                             stream_started_at=stream_started_at,
                             reading_upstream_stream=True,
+                            raw_tool_call_text_filter=raw_tool_call_text_filter,
+                            buffer_already_sanitized=True,
                         ):
                             yield delivered_chunk
                         await _close_async_iterator_safely(stream)
@@ -11173,6 +11358,8 @@ async def _yield_start_buffered_stream_with_error_fallback(
             stream_started_at=stream_started_at,
             reading_upstream_stream=True,
             saw_visible_output=saw_visible_output and not is_responses_stream,
+            raw_tool_call_text_filter=raw_tool_call_text_filter,
+            buffer_already_sanitized=True,
             on_responses_completed=(
                 lambda: _routing_module._record_deployment_success_for_cooldown(
                     request_data
@@ -11211,6 +11398,7 @@ from .streaming_recovery import (  # noqa: E402
     _stream_streaming_error_fallback,
     _validate_antigravity_completion,
     _yield_downstream_keepalive_stream,
+    _yield_antigravity_native_stream,
     _yield_native_stream_after_terminal,
     _write_request_excluded_deployment_ids,
 )

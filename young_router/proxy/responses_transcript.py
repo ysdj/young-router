@@ -1,4 +1,4 @@
-"""Recognize simulated tool transcripts in assistant text and filter Codex streams."""
+"""Recognize simulated tool transcripts and leaked planning in assistant text."""
 
 from __future__ import annotations
 
@@ -90,8 +90,79 @@ def _control_transcript(text: str, *, partial: bool = False, check_fused_receipt
     return all(label in prefix for label in _CONTROL_LABELS) and (partial or bool(_CONTROL_END.search(text)))
 
 
-def _unphased_text(item: dict) -> str | None:
-    if item.get("type") != "message" or item.get("role") != "assistant" or item.get("phase") is not None:
+# DeepSeek routes will occasionally write a step of their own planning into a
+# visible assistant message instead of keeping it in the reasoning item.  Live
+# 2026-12-23: a Codex Desktop turn on ``deepseek-v4.1-flash`` delivered
+# ``User had Google tabs already. We can use their existing Google search tab
+# ... Let's use. Search specific phrase with snippets. Need sources.`` as
+# commentary before its ``exec`` call.  The text has no wrapper tag; what
+# identifies it is the self-directed opening.  Only a message whose very start
+# is one of these note-taking openings is considered -- a status update such
+# as ``I'll inspect ...`` or ``The live bridge confirms ...`` is untouched.
+_LEAKED_PLANNING_LEAD_INS = frozenset({
+    "now", "ok", "okay", "so", "well", "wait", "hmm", "great", "good",
+    "alright",
+})
+_LEAKED_PLANNING_OPENERS = (
+    ("let", "me"), ("let", "us"),
+    ("i", "need"), ("we", "need"),
+    ("the", "user"), ("user", "had"), ("user", "has"), ("user", "asked"),
+    ("user", "asks"), ("user", "wants"), ("user", "said"), ("user", "is"),
+    ("user", "was"), ("user", "needs"), ("user", "likely"),
+    ("need",),
+)
+
+
+def _planning_words(text: str) -> list[str]:
+    """Lower-case words, with ``let's`` and possessives folded to their stems."""
+
+    lowered = text.replace("\u2019", "'").lower()
+    lowered = re.sub(r"\blet's\b", "let us", lowered)
+    lowered = re.sub(r"([a-z])'s\b", r"\1", lowered)
+    return re.findall(r"[a-z]+", lowered)
+
+
+def _leaked_planning_text(text: Any, *, partial: bool = False) -> bool:
+    """Whether assistant prose opens like the model's own planning notes.
+
+    ``partial`` answers the streaming question: the text so far may still grow
+    into such an opening.  A message that does not start with one of these
+    shapes is never treated as leaked planning.
+    """
+
+    if not isinstance(text, str) or not text.strip():
+        return partial and isinstance(text, str)
+    stripped = text.lstrip()
+    if not (stripped[0].isascii() and stripped[0].isalpha()):
+        # A Markdown heading (``## User request``), quote, list, code fence or
+        # a message written in another language is not this note-taking shape;
+        # an English quote inside Chinese prose must not be read as its opening.
+        return False
+    words = _planning_words(stripped)
+    if not words:
+        return partial
+    index = 0
+    while index < len(words) and words[index] in _LEAKED_PLANNING_LEAD_INS:
+        index += 1
+    words = words[index:]
+    if not words:
+        return partial
+    for opener in _LEAKED_PLANNING_OPENERS:
+        if tuple(words[: len(opener)]) == opener:
+            return True
+        if partial and len(words) <= len(opener):
+            last = len(words) - 1
+            if all(
+                opener[position].startswith(word) if position == last
+                else opener[position] == word
+                for position, word in enumerate(words)
+            ):
+                return True
+    return False
+
+
+def _message_output_text(item: dict) -> str | None:
+    if item.get("type") != "message" or item.get("role") != "assistant":
         return None
     content = item.get("content")
     if isinstance(content, str):
@@ -104,6 +175,46 @@ def _unphased_text(item: dict) -> str | None:
         ):
             return part["text"]
     return None
+
+
+def _unphased_text(item: dict) -> str | None:
+    if item.get("phase") is not None:
+        return None
+    return _message_output_text(item)
+
+
+def _progress_text(item: dict) -> str | None:
+    """Text of a message the reader sees as progress beside a call."""
+
+    if item.get("phase") not in (None, "commentary"):
+        return None
+    return _message_output_text(item)
+
+
+def _message_has_visible_content(item: dict) -> bool:
+    """Whether a message item already carries readable text when it opens.
+
+    hanbao's ``deepseek-v4.1-flash`` opens its message items with a
+    placeholder ``content: [{"type": "output_text", "text": ""}]`` rather than
+    an empty list.  That placeholder is not content: the item must still be
+    held so the first real text can decide whether it is progress or leaked
+    planning.
+    """
+
+    content = item.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if not isinstance(content, list):
+        return bool(content)
+    for part in content:
+        if not isinstance(part, dict) or part.get("type") != "output_text":
+            return True
+        text = part.get("text")
+        if isinstance(text, str) and text.strip():
+            return True
+        if part.get("annotations") or part.get("logprobs"):
+            return True
+    return False
 
 
 def _client_call_id(item: dict) -> str | None:
@@ -135,6 +246,9 @@ def without_replayed_control_transcripts(items: Any) -> list | None:
         if call_id is None or results.get(call_id, -1) <= index + 1:
             continue
         if (text := _unphased_text(item)) and _control_transcript(text):
+            removed.add(index)
+            continue
+        if (progress := _progress_text(item)) and _leaked_planning_text(progress):
             removed.add(index)
     return [item for index, item in enumerate(items) if index not in removed] if removed else None
 
@@ -267,10 +381,15 @@ class _Message:
         if self.control_probe is None:
             return False
         self.control_probe = self.control_probe + delta
-        return _control_transcript(self.control_probe, partial=True, check_fused_receipt=self.check_fused_receipt)
+        return _control_transcript(
+            self.control_probe, partial=True, check_fused_receipt=self.check_fused_receipt,
+        ) or _leaked_planning_text(self.control_probe, partial=True)
 
     def holds_control_text(self, text: str) -> bool:
-        return self.control_probe is not None and _control_transcript(text, check_fused_receipt=self.check_fused_receipt)
+        return self.control_probe is not None and (
+            _control_transcript(text, check_fused_receipt=self.check_fused_receipt)
+            or _leaked_planning_text(text)
+        )
 
 
 class StreamTranscript:
@@ -287,6 +406,7 @@ class StreamTranscript:
         self.messages: dict[str, _Message] = {}
         self.edits: dict[str, dict | None] = {}
         self.removed_indices: list[int] = []
+        self.removed_ids: set[str] = set()
         self.control_candidate: tuple[int, str, _Message] | None = None
         self.control_messages = 0
 
@@ -349,6 +469,36 @@ class StreamTranscript:
             if message.pending:
                 yield from self._open(message)
 
+    def _drop_leaked_planning_before_interleaved_call(self, event: dict, item: dict) -> None:
+        """Drop a held planning message when the next item opens before it closes.
+
+        The hanbao ``deepseek-v4.1-flash`` response stream (live 2026-12-23)
+        opens ``function_call`` at the next output index before the message
+        item's own ``output_item.done``, after all its text deltas.  ``feed``
+        would otherwise flush the held message when the call opens.  The call
+        confirms the held text was a pre-call progress note: when it already
+        reads as leaked planning, drop the item now and suppress its later
+        closing frames by id.
+        """
+
+        if event.get("type") != "response.output_item.added" or _client_call_id(item) is None:
+            return
+        call_index = event.get("output_index")
+        if not isinstance(call_index, int):
+            return
+        for item_id, message in list(self.messages.items()):
+            if not message.pending or not message.control_probe:
+                continue
+            if not _leaked_planning_text(message.control_probe):
+                continue
+            index = message.pending[0][1].get("output_index")
+            if not isinstance(index, int) or index >= call_index:
+                continue
+            self._remove(index, item_id)
+            self.removed_ids.add(item_id)
+            self.messages.pop(item_id, None)
+            self.control_messages += 1
+
     def finish(self) -> Iterator[tuple[Any, dict]]:
         yield from self._settle_control({}, {})
         yield from self._flush_partial_control()
@@ -401,7 +551,11 @@ class StreamTranscript:
         if kind == "response.metadata" and event.get("sequence_number") is None:
             yield self._release(frame, event)
             return
+        if isinstance(item_id, str) and item_id in self.removed_ids:
+            return
         yield from self._settle_control(event, item)
+        if kind == "response.output_item.added":
+            self._drop_leaked_planning_before_interleaved_call(event, item)
         if kind in _TERMINALS or kind == "response.output_item.added":
             yield from self._flush_partial_control()
         message = self.messages.get(item_id) if isinstance(item_id, str) else None
@@ -415,7 +569,7 @@ class StreamTranscript:
             message = self.messages.setdefault(item_id, _Message(self.check_fused_receipt))
             if item.get("phase") is not None:
                 message.control_probe = None
-            if kind == "response.output_item.added" and not item.get("content"):
+            if kind == "response.output_item.added" and not _message_has_visible_content(item):
                 message.pending.append((frame, event))
                 return
         if message is not None:

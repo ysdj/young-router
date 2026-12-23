@@ -428,7 +428,9 @@ test('generation maps text, reasoning, tools, images and the session identity', 
         contents: [{ role: 'user', parts: [{ text: 'printed-call' }] }],
         tools: [{ functionDeclarations: [{ name: 'lookup' }] }],
       } });
-      assert.equal(printed.status, 502);
+      // The reasoning delta is already on the wire before the printed fence is
+      // proved; the error therefore arrives as an SSE error frame.
+      assert.equal(printed.status, 200);
       const rejectedText = await printed.text();
       assert.match(rejectedText, /printed tool_call/);
       assert.doesNotMatch(rejectedText, /functionCall|sample|STOP/);
@@ -502,6 +504,157 @@ test('generation maps text, reasoning, tools, images and the session identity', 
     });
   } finally {
     await new Promise(resolve => fixture.close(resolve));
+  }
+});
+
+test('an ordinary generation reaches Antigravity before the upstream finishes', async () => {
+  let release;
+  const released = new Promise(resolve => { release = resolve; });
+  const fixture = http.createServer(async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' });
+    const chunk = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+      choices: [{ index: 0, delta, finish_reason }],
+    })}\n\n`);
+    chunk({ reasoning_content: 'planning the paragraph' });
+    chunk({ content: 'first half ' });
+    await Promise.race([released, new Promise(resolve => setTimeout(resolve, 4000))]);
+    chunk({ content: 'second half.' });
+    chunk({}, 'stop');
+    res.end('data: [DONE]\n\n');
+  });
+  await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+  const row = fixtureRow({ apiUrl: `http://127.0.0.1:${fixture.address().port}/v1/chat/completions` });
+  try {
+    await withService([row], async ({ port }) => {
+      const response = await fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: catalogModelSlug(row, [row]), request: {
+          contents: [{ role: 'user', parts: [{ text: 'Write a paragraph.' }] }],
+        } }),
+        signal: AbortSignal.timeout(8000),
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      const started = Date.now();
+      let text = '';
+      let firstHalfAt;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+        if (firstHalfAt === undefined && text.includes('first half ')) {
+          firstHalfAt = Date.now() - started;
+          release();
+        }
+      }
+      assert.notEqual(firstHalfAt, undefined, 'the first text never arrived');
+      assert.ok(firstHalfAt < 3000, `the first text only arrived after ${firstHalfAt} ms`);
+      const frames = parseFrames(text);
+      assert.ok(frames.length >= 3, `expected at least three streamed frames, got ${frames.length}`);
+      assert.deepEqual(parts(frames), [
+        { text: 'planning the paragraph', thought: true },
+        { text: 'first half ' },
+        { text: 'second half.' },
+      ]);
+      assert.deepEqual(candidates(frames).flatMap(candidate => candidate.finishReason ?? []), ['STOP']);
+    });
+  } finally {
+    await new Promise(resolve => fixture.close(resolve));
+  }
+});
+
+test('a streamed tool call reaches Antigravity while its arguments are still arriving', async () => {
+  const row = fixtureRow();
+  const tools = [{ functionDeclarations: [{
+    name: 'lookup', parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+  }] }];
+  const requests = [
+    { contents: [{ role: 'user', parts: [{ text: 'look it up' }] }], tools },
+    {
+      contents: [
+        { role: 'model', parts: [{ functionCall: { id: 'read', name: 'lookup', args: { q: 'read' } } }] },
+        { role: 'user', parts: [{ functionResponse: { id: 'read', name: 'lookup', response: 'ok' } }] },
+      ],
+      tools,
+    },
+  ];
+
+  for (const request of requests) {
+    let releaseThird = () => {};
+    const thirdGate = new Promise(resolve => { releaseThird = resolve; });
+    const fixture = http.createServer(async (req, res) => {
+      const bytes = [];
+      for await (const chunk of req) bytes.push(chunk);
+      res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' });
+      const chunk = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({
+        choices: [{ index: 0, delta, finish_reason }],
+      })}\n\n`);
+      chunk({ reasoning_content: 'checking' });
+      // The first arguments fragment is deliberately incomplete. AGY should not
+      // see the whole sample buffered until the finish frame.
+      chunk({ tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: {
+        name: 'lookup', arguments: '{"q":"',
+      } }] });
+      chunk({ tool_calls: [{ index: 0, function: { arguments: 'hello ' } }] });
+      await Promise.race([thirdGate, new Promise(resolve => setTimeout(resolve, 4000))]);
+      chunk({ tool_calls: [{ index: 0, function: { arguments: 'world"}' } }] });
+      chunk({}, 'tool_calls');
+      res.end('data: [DONE]\n\n');
+    });
+    await new Promise(resolve => fixture.listen(0, '127.0.0.1', resolve));
+    const caseRow = fixtureRow({ apiUrl: `http://127.0.0.1:${fixture.address().port}/v1/chat/completions` });
+    try {
+      await withService([caseRow], async ({ port }) => {
+        const response = await fetch(`http://127.0.0.1:${port}/v1internal:streamGenerateContent?alt=sse`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: catalogModelSlug(caseRow, [caseRow]), request }),
+          signal: AbortSignal.timeout(8000),
+        });
+        assert.equal(response.status, 200);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let wire = '';
+        let partialAt;
+        const started = Date.now();
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          wire += decoder.decode(value, { stream: true });
+          if (partialAt === undefined && wire.includes('"partialArgs"') && wire.includes('hello ')) {
+            partialAt = Date.now() - started;
+            releaseThird();
+          }
+        }
+        releaseThird();
+        assert.notEqual(partialAt, undefined, 'partial arguments never reached AGY');
+        assert.ok(partialAt < 3000, `partial arguments only arrived after ${partialAt} ms`);
+        const frames = parseFrames(wire);
+        assert.deepEqual(parts(frames).filter(part => part.text === 'checking'), [
+          { text: 'checking', thought: true },
+        ]);
+        assert.deepEqual(parts(frames).filter(part => part.functionCall), [
+          {
+            functionCall: {
+              name: 'lookup', id: 'call_1',
+              partialArgs: [{ jsonPath: '$.q', stringValue: 'hello ', willContinue: true }],
+              willContinue: true,
+            },
+          },
+          {
+            functionCall: {
+              partialArgs: [{ jsonPath: '$.q', stringValue: 'world' }],
+              willContinue: false,
+            },
+          },
+        ]);
+        assert.deepEqual(candidates(frames).flatMap(item => item.finishReason ?? []), ['STOP']);
+      });
+    } finally {
+      await new Promise(resolve => fixture.close(resolve));
+    }
   }
 });
 

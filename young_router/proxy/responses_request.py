@@ -387,6 +387,50 @@ def _request_replay_payload_bytes(request_kwargs: Optional[dict]) -> Optional[in
     return weight
 
 
+def _replay_payload_text_chars(value: Any, *, depth: int = 0) -> int:
+    """Count text characters in a replay payload without serializing it.
+
+    The serialized byte weight undervalues token-dense text: CJK prose, code,
+    and JSON-shaped tool results can replay hundreds of thousands of tokens
+    while their UTF-8 body stays under a byte threshold.  Walk the same keys
+    the byte weight counts so both budgets see the same replay.
+    """
+
+    if value is None or depth > 12:
+        return 0
+    if isinstance(value, str):
+        return len(value)
+    if isinstance(value, dict):
+        return sum(
+            _replay_payload_text_chars(item, depth=depth + 1)
+            for item in value.values()
+        )
+    if isinstance(value, (list, tuple)):
+        return sum(
+            _replay_payload_text_chars(item, depth=depth + 1)
+            for item in value
+        )
+    return 0
+
+
+def _request_replay_text_chars(request_kwargs: Optional[dict]) -> Optional[int]:
+    """Text characters in the part of the request the upstream must replay."""
+
+    if not isinstance(request_kwargs, dict):
+        return None
+    if "input" in request_kwargs:
+        counted_keys = ("input", "instructions")
+    elif "messages" in request_kwargs:
+        counted_keys = ("messages", "system", "tools")
+    else:
+        return None
+    return sum(
+        _replay_payload_text_chars(request_kwargs[key])
+        for key in counted_keys
+        if request_kwargs.get(key) is not None
+    )
+
+
 def _with_responses_native_extra_body(request_kwargs: dict) -> Optional[dict]:
     if request_kwargs.get("use_chat_completions_api") is True:
         return _without_responses_native_extra_body(request_kwargs)
@@ -3569,6 +3613,29 @@ def _codex_declared_tool_names(request_kwargs: Optional[dict]) -> set[str]:
     for tool in _codex_declared_tools(request_kwargs):
         visit(tool)
     return names
+
+
+def _codex_declares_tool_search(request_kwargs: Optional[dict]) -> bool:
+    """Whether this request declares the client's deferred tool search.
+
+    Codex sends the hosted ``{"type": "tool_search"}`` declaration; a surface
+    bridge turns that same declaration into a function named ``tool_search``
+    on the wire.  Both spellings let the model call the deferred registry.
+    """
+
+    def visit(tool: Any) -> bool:
+        if not isinstance(tool, dict):
+            return False
+        if tool.get("type") == "tool_search":
+            return True
+        if _codex_tool_definition_name(tool) == "tool_search":
+            return True
+        child_tools = tool.get("tools")
+        if isinstance(child_tools, list):
+            return any(visit(child_tool) for child_tool in child_tools)
+        return False
+
+    return any(visit(tool) for tool in _codex_declared_tools(request_kwargs))
 
 
 

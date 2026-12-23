@@ -1082,6 +1082,120 @@ class HookRoutingTests(HookTestCase):
                 available, _, _ = hooks._with_active_deployment_cooldowns([deployment])
                 self.assertEqual(available, [deployment] if attempt == 1 else [])
 
+    def test_a_sole_route_of_a_public_model_is_not_cooled_by_one_timeout(self) -> None:
+        """A cooldown removes a route so a sibling can answer the next turn.
+
+        A public model that configures exactly one deployment has no sibling:
+        parking its only route empties the group's pool, and the recovery poll
+        can only hold the client open until the whole cooldown expires and then
+        retry the same route.  A first-frame stream start timeout must leave
+        the group's only route selectable instead of starting a five-minute
+        cooldown.
+        """
+
+        hooks, proxy_server = load_hook_module()
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        deployment = {
+            "model_name": "sole-route-chat",
+            "litellm_params": {"model": "openai/x-only"},
+            "model_info": {"id": "x-only"},
+        }
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [deployment] if model_name == "sole-route-chat" else []
+
+        previous_router = getattr(proxy_server, "llm_router", None)
+        self.addCleanup(setattr, proxy_server, "llm_router", previous_router)
+        proxy_server.llm_router = Router()
+
+        request_kwargs = {
+            "model": "sole-route-chat",
+            "stream": True,
+            "call_type": "aresponses",
+            "input": [{"role": "user", "content": "Continue."}],
+            "litellm_params": {"model": "openai/x-only"},
+            "model_info": {"id": "x-only"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "deployment-cooldowns.json"
+            self.set_env(hooks._DEPLOYMENT_COOLDOWN_FILE_ENV, str(state_path))
+            self.set_log_env(Path(directory) / "recent-requests.jsonl")
+            hooks._stream_start_timeout_exception(
+                request_kwargs,
+                start_seconds=120.0,
+                saw_chunk=False,
+                buffered_chunks=0,
+            )
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [deployment],
+                request_kwargs=request_kwargs,
+            )
+
+        self.assertEqual(available, [deployment])
+        self.assertEqual(cooled, [])
+        self.assertFalse(filtered)
+        self.assertEqual(
+            runtime_store.read_document(state_path)["cooldowns"], {}
+        )
+
+    def test_a_timeout_still_cools_a_route_with_a_configured_sibling(self) -> None:
+        """Only the sole route of a group is spared; a sibling still takes over."""
+
+        hooks, proxy_server = load_hook_module()
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        deployments = [
+            {
+                "model_name": "paired-route-chat",
+                "litellm_params": {"model": "openai/x-cheap"},
+                "model_info": {"id": "x-cheap"},
+            },
+            {
+                "model_name": "paired-route-chat",
+                "litellm_params": {"model": "openai/x-plus"},
+                "model_info": {"id": "x-plus"},
+            },
+        ]
+
+        class Router:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return deployments if model_name == "paired-route-chat" else []
+
+        previous_router = getattr(proxy_server, "llm_router", None)
+        self.addCleanup(setattr, proxy_server, "llm_router", previous_router)
+        proxy_server.llm_router = Router()
+
+        request_kwargs = {
+            "model": "paired-route-chat",
+            "stream": True,
+            "call_type": "aresponses",
+            "input": [{"role": "user", "content": "Continue."}],
+            "litellm_params": {"model": "openai/x-cheap"},
+            "model_info": {"id": "x-cheap"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(directory) / "deployment-cooldowns.json"),
+            )
+            self.set_log_env(Path(directory) / "recent-requests.jsonl")
+            hooks._stream_start_timeout_exception(
+                request_kwargs,
+                start_seconds=120.0,
+                saw_chunk=False,
+                buffered_chunks=0,
+            )
+
+        available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+            deployments,
+            request_kwargs=request_kwargs,
+        )
+        self.assertEqual(available, [deployments[1]])
+        self.assertEqual([entry.get("cooldown_key") for entry in cooled], ["id:x-cheap"])
+        self.assertTrue(filtered)
+
     def test_deployment_cooldown_defaults_split_ordinary_and_compaction_writes(self) -> None:
         hooks, _ = load_hook_module()
         self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, None)

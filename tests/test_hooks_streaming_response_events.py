@@ -6082,6 +6082,66 @@ class StreamNoProgressWatchdogTests(HookTestCase):
         with mock.patch.dict("os.environ", {"YOUNG_ROUTER_STREAM_NO_PROGRESS_SECONDS": ""}):
             self.assertEqual(120.0, routing._stream_no_progress_seconds_for_request({}))
 
+    async def test_heavy_replay_turn_is_not_cut_by_the_ordinary_no_progress_cap(self) -> None:
+        hooks, _proxy_server = load_hook_module()
+        from young_router.proxy import routing, streaming_recovery
+        from unittest import mock
+
+        self.set_env(hooks._STALL_TIMEOUT_SECONDS_ENV, "0.4")
+        self.set_env(hooks._STREAM_START_TIMEOUT_SECONDS_ENV, "0.4")
+        self.set_env(hooks._REQUEST_TIMEOUT_SECONDS_ENV, "0")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS_ENV, "0.8")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES_ENV, "1024")
+        self.set_env(hooks._STREAM_NO_PROGRESS_SECONDS_ENV, "")
+
+        request_data = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "x" * 4096}],
+            "stream": True,
+            "litellm_metadata": {"stream_keepalive_interval_seconds": 0.02},
+        }
+
+        async def slow_but_heavy():
+            # Both the first-event wait and the post-first-frame gap exceed the
+            # ordinary cap while staying inside the heavy-replay budget.
+            await asyncio.sleep(0.12)
+            yield {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"reasoning_content": "thinking"},
+                        "finish_reason": None,
+                    }
+                ]
+            }
+            await asyncio.sleep(0.12)
+            yield {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": "done"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+
+        with mock.patch.object(routing, "_STREAM_NO_PROGRESS_DEFAULT_SECONDS", 0.05):
+            observed = [
+                chunk
+                async for chunk in streaming_recovery._yield_downstream_keepalive_stream(
+                    slow_but_heavy(),
+                    request_data,
+                )
+            ]
+        answers = [
+            chunk
+            for chunk in observed
+            if isinstance(chunk, dict)
+            and chunk.get("choices")
+            and chunk["choices"][0].get("delta", {}).get("content") == "done"
+        ]
+        self.assertEqual(1, len(answers))
+
     async def test_network_recovery_survives_both_watchdogs_inside_a_wrapped_stream(self) -> None:
         hooks, _ = load_hook_module()
         request = {

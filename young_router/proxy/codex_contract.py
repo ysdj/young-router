@@ -55,6 +55,7 @@ from ..core.runtime_settings_schema import (
 )
 from . import request_context as _request_context_module
 from . import codex_edit_replay as _edit_replay
+from . import codex_handoff as _handoff_module
 from .codex_edit_replay import (
     ALTERNATING_TOOL_LOOP_HINT as _ALTERNATING_TOOL_LOOP_HINT,
     LOOP_RECOVERY_MESSAGE as _LOOP_RECOVERY_MESSAGE,
@@ -351,6 +352,12 @@ def declared_tool_names(request_kwargs: Optional[dict]) -> set[str]:
     """The complete tool surface this request declares, namespaces included."""
 
     return _responses_request_module._codex_declared_tool_names(request_kwargs)
+
+
+def declares_tool_search(request_kwargs: Optional[dict]) -> bool:
+    """Whether this request declares the client's deferred tool search."""
+
+    return _responses_request_module._codex_declares_tool_search(request_kwargs)
 
 
 def is_undeclared_tool_call(request_kwargs: Optional[dict], tool_name: Any) -> bool:
@@ -1162,6 +1169,70 @@ def _alternating_tool_loop_hint_enabled() -> bool:
     )
 
 
+def _handoff_continuation_checkpoint_present(request_kwargs: dict) -> bool:
+    input_value = request_kwargs.get("input")
+    if not isinstance(input_value, list):
+        return False
+    latest_user = -1
+    for index, item in enumerate(input_value):
+        if isinstance(item, dict) and str(item.get("role") or "").lower() == "user":
+            latest_user = index
+    for item in input_value[latest_user + 1 :]:
+        if (
+            isinstance(item, dict)
+            and str(item.get("role") or "").lower() == "developer"
+            and _responses_request_module._codex_message_text(item)
+            == _edit_replay.HANDOFF_CONTINUATION_MESSAGE
+        ):
+            return True
+    return False
+
+
+def with_handoff_summary_contract(request_kwargs: dict) -> Optional[dict]:
+    """Tell a continued turn to resume after a context handoff summary.
+
+    A model can answer a long tool-driven Codex turn with the numbered handoff
+    it would write for another model instead of the user's result.  The
+    response side keeps that message as commentary and leaves the turn open;
+    this checkpoint gives the next sample the explicit instruction to continue
+    the original task, and only for a request that still carries the handoff
+    summary in its current assistant tail.
+    """
+
+    if not _is_codex_responses_request(request_kwargs):
+        return None
+    if _handoff_module.latest_user_is_goal_context(request_kwargs):
+        return None
+    if not _responses_request_module._codex_declared_tool_names(request_kwargs):
+        return None
+    if _handoff_continuation_checkpoint_present(request_kwargs):
+        return None
+    input_value = request_kwargs.get("input")
+    if not isinstance(input_value, list) or not input_value:
+        return None
+    trailing = _handoff_module.handoff_summary_tail_count(request_kwargs)
+    if trailing < 1:
+        return None
+    note = {
+        "type": "message",
+        "role": "developer",
+        "content": [
+            {
+                "type": "input_text",
+                "text": _edit_replay.HANDOFF_CONTINUATION_MESSAGE,
+            }
+        ],
+    }
+    from . import trace as _trace_module
+
+    _trace_module._request_route_trace(
+        "codex_handoff_summary_checkpoint",
+        request_kwargs,
+        trailing_handoff_summaries=trailing,
+    )
+    return {**request_kwargs, "input": [*input_value, note]}
+
+
 def with_repeated_tool_loop_contract(request_kwargs: dict) -> Optional[dict]:
     """Steer a stuck sample, without deciding that the user's task is over."""
 
@@ -1599,6 +1670,7 @@ CODEX_CONTRACT_REQUEST_STEPS = (
     with_descendant_cleanup_barrier,
     with_progress_message_contract,
     with_repeated_tool_loop_contract,
+    with_handoff_summary_contract,
     _workspace.with_tool_receipt,
 )
 
@@ -1635,6 +1707,7 @@ __all__ = [
     "CODEX_CONTRACT_REQUEST_STEPS",
     "UNDECLARED_TOOL_CODE",
     "declared_tool_names",
+    "declares_tool_search",
     "is_undeclared_tool_call",
     "required_tool_call_choice",
     "required_tool_call_choice_on_wire",
@@ -1645,6 +1718,7 @@ __all__ = [
     "with_progress_message_contract",
     "with_repeated_tool_loop_contract",
     "with_tool_registry_contract",
+    "with_handoff_summary_contract",
     "is_browser_complete_marker",
     "browser_complete_continuation_item",
     "trailing_browser_complete_markers",

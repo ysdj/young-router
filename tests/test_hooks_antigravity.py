@@ -194,14 +194,14 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
             self.assertEqual("peer", rows[-1]["deployment_id"])
             self.assertEqual(23, rows[-1]["usage"]["total_tokens"])
 
-    async def test_only_a_complete_valid_sample_can_win_the_bridge_race(self) -> None:
+    async def test_a_silent_bridge_attempt_is_hedged_before_committing_a_frame(self) -> None:
         hooks, proxy_server = load_hook_module()
         self.set_env(hooks._STREAM_HEDGE_DELAY_SECONDS_ENV, "0.03")
         data = {**self.request(), "request_id": "bridge-race", "tool_choice": "required",
                 "model_info": {"id": "first", "order": 0},
-                "stream_idle_timeout_seconds": 0.02,
-                "stream_start_timeout_seconds": 0.02}
-        routes = ["first", "silent", "partial", "prose", "ready"]
+                "stream_idle_timeout_seconds": 0.05,
+                "stream_start_timeout_seconds": 0.5}
+        routes = ["first", "ready"]
         attempts = []
         closed = []
         answer = [self.chunk({"tool_calls": [{"index": 0, "id": "valid", "type": "function",
@@ -210,17 +210,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         async def sample(route):
             try:
                 if route == "first":
-                    yield self.chunk({"reasoning_content": "planning"})
-                    yield self.chunk({"content": "uncommitted"})
                     await asyncio.Future()
-                elif route == "silent":
-                    await asyncio.Future()
-                elif route == "partial":
-                    yield self.chunk({"role": "assistant"})
-                    yield self.chunk({"reasoning_content": "incomplete"})
-                elif route == "prose":
-                    yield self.chunk({"content": "not a call"})
-                    yield self.chunk({}, "stop")
                 else:
                     for frame in answer:
                         yield frame
@@ -240,7 +230,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         proxy_server.llm_router = Router()
         async with asyncio.timeout(1):
             result = [part async for part in hooks._yield_start_buffered_stream_with_error_fallback(sample("first"), data)]
-        self.assertEqual(attempts, routes[1:])
+        self.assertEqual(attempts, ["ready"])
         self.assertCountEqual(closed, routes)
         self.assertEqual(result, answer)
 
@@ -301,7 +291,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         self.assertEqual(delivered, answer)
         self.assertEqual(data["model_info"]["id"], "peer")
         dispatch.assert_awaited_once()
-        idle.assert_called_once()
+        idle.assert_not_called()
         retry.assert_not_called()
 
     async def test_two_stalled_bridge_attempts_terminate_with_their_own_route_ids(self) -> None:
@@ -334,7 +324,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         dispatch.assert_awaited_once()
         retry.assert_not_called()
 
-    async def test_a_stalled_tool_followup_releases_only_the_siblings_answer(self) -> None:
+    async def test_a_stalled_tool_followup_keeps_already_streamed_output(self) -> None:
         hooks, proxy_server = load_hook_module()
         streaming = hooks._streaming_module
         data = self.request()
@@ -342,36 +332,35 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         data["stream_idle_timeout_seconds"] = 0.02
         primary_closed = asyncio.Event()
         recovery_calls = []
-        call = {"index": 0, "id": "save_1", "type": "function", "function": {"name": "save", "arguments": "{}"}}
-        recovered = [self.chunk({"tool_calls": [call]}), self.chunk({}, "tool_calls")]
+        first = self.chunk({"reasoning_content": "Planning a file edit."})
+        second = self.chunk({"content": "I will start writing now."})
 
         async def primary():
             try:
-                yield self.chunk({"reasoning_content": "Planning a file edit."})
-                yield self.chunk({"content": "I will start writing now."})
+                yield first
+                yield second
                 await asyncio.Event().wait()
             finally:
                 primary_closed.set()
 
         async def recover(request, exception):
-            self.assertTrue(primary_closed.is_set())
-            self.assertEqual(request["messages"], data["messages"])
-            self.assertEqual(request["tools"], data["tools"])
-            self.assertEqual(exception.status_code, 504)
-            self.assertEqual(request["_excluded_deployment_ids"], ["primary"])
             recovery_calls.append(request)
-            for part in recovered:
-                yield part
+            self.fail("A stalled stream with delivered output must not replay")
 
         with (
             mock.patch.object(proxy_server, "llm_router", object()),
             mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary", "sibling"}),
             mock.patch.object(streaming, "_stream_streaming_error_fallback", recover),
         ):
-            result = [part async for part in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data)]
+            delivered = []
+            with self.assertRaises(TimeoutError) as failure:
+                async for part in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data):
+                    delivered.append(part)
 
-        self.assertEqual(result, recovered)
-        self.assertEqual(len(recovery_calls), 1)
+        self.assertEqual(delivered, [first, second])
+        self.assertEqual(failure.exception.status_code, 504)
+        self.assertTrue(primary_closed.is_set())
+        self.assertEqual(recovery_calls, [])
 
     async def test_a_completed_tool_followup_delivers_each_chunk_once(self) -> None:
         hooks, _ = load_hook_module()
@@ -391,12 +380,8 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         stream = streaming._yield_start_buffered_stream_with_error_fallback(primary(), data)
         initial = asyncio.create_task(anext(stream))
         try:
-            # The follow-up reads up to its terminal while the client is still
-            # waiting for its first visible chunk.
-            await asyncio.wait_for(waiting_for_terminal.wait(), 1)
-            self.assertFalse(initial.done())
-            open_stream.set()
             self.assertEqual(await asyncio.wait_for(initial, 1), first)
+            open_stream.set()
             self.assertEqual([part async for part in stream], [terminal])
         finally:
             open_stream.set()
@@ -411,7 +396,6 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         recovered = [self.chunk({"content": "Saved and checked."}), self.chunk({}, "stop")]
 
         async def primary():
-            yield self.chunk({"reasoning_content": "Reading the source."})
             yield self.chunk({"content": " \n"})
             yield self.chunk({}, "stop")
 
@@ -433,37 +417,28 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         hooks, proxy_server = load_hook_module()
         streaming = hooks._streaming_module
         data = {**self.request(), "model_info": {"id": "primary", "order": 0}}
-        answer = [self.chunk({"tool_calls": [{"index": 0, "id": "real", "function": {
-            "name": "save", "arguments": '{"text":"draft"}',
-        }}]}), self.chunk({}, "tool_calls")]
+        first = self.chunk({"reasoning_content": "planning"})
+        second = self.chunk({"content": "Checking.\n[Tool res"})
+        third = self.chunk({"content": 'ult for run_command]: ok\n{"output":"14K draft.md"}\n\nSaved.'})
 
         async def primary():
-            yield self.chunk({"reasoning_content": "planning"})
-            yield self.chunk({"content": "Checking.\n[Tool res"})
-            yield self.chunk({"content": 'ult for run_command]: ok\n{"output":"14K draft.md"}\n\nSaved.'})
+            yield first
+            yield second
+            yield third
             yield self.chunk({}, "stop")
 
         async def recover(request, exception):
-            self.assertEqual(exception.status_code, 502)
-            self.assertIn("simulated tool result", str(exception))
-            self.assertEqual(request["_excluded_deployment_ids"], ["primary"])
-            self.assertEqual(request["messages"], data["messages"])
-            for part in answer:
-                yield part
+            self.fail("A stream with delivered output must not replay")
 
         with (mock.patch.object(proxy_server, "llm_router", object()),
               mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary", "sibling"}),
               mock.patch.object(streaming, "_stream_streaming_error_fallback", recover)):
-            delivered = [part async for part in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data)]
-        self.assertEqual(delivered, answer)
-
-        with (mock.patch.object(proxy_server, "llm_router", object()),
-              mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary"})):
             delivered = []
-            with self.assertRaisesRegex(RuntimeError, "simulated tool result"):
+            with self.assertRaisesRegex(RuntimeError, "simulated tool result") as failure:
                 async for part in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data):
                     delivered.append(part)
-            self.assertEqual(delivered, [])
+        self.assertEqual(delivered, [first, second, third])
+        self.assertEqual(failure.exception.status_code, 502)
 
     async def test_bridge_distinguishes_results_from_examples_and_arguments(self) -> None:
         hooks, _ = load_hook_module()
@@ -481,11 +456,8 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         for envelope in ('<tool_call>{"id":"fake","name":"save","arguments":{}}</gp_tool_call>',
                          '<act>\n{"arguments":{"CommandLine":"echo sample\\n" bad quote"}}\n</act>',
                          '[Tool Result name="save" call_id=""]: claimed'):
-            opening = hooks._antigravity_module.BridgeOpening()
             head = self.chunk({"content": envelope[:4]})
             tail = self.chunk({"content": envelope[4:]}, "stop")
-            self.assertIsNone(opening.starts_with_prose(head["choices"]))
-            self.assertFalse(opening.starts_with_prose(tail["choices"]))
             with self.assertRaisesRegex(RuntimeError, "simulated tool result"):
                 validate([head, tail], data)
             validate([self.chunk({"content": f"~~~text\n{envelope}\n~~~"}, "stop")], data)
@@ -521,24 +493,34 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         streaming = hooks._streaming_module
         data = {**self.request(), "tool_choice": "required", "model_info": {"id": "first", "order": 0}}
         article = "# Draft\n\n" + "An uncopied section.\n" * 1000
-        async def plain():
-            yield self.chunk({"reasoning_content": "Writing the draft."})
-            yield self.chunk({"content": article})
+        call = self.chunk({"tool_calls": [{"index": 0, "id": "save2", "function": {"name": "save", "arguments": "{}"}}]})
+        end = self.chunk({}, "tool_calls")
+
+        async def silent():
+            yield self.chunk({"role": "assistant"})
             yield self.chunk({}, "stop")
 
         async def sibling(request, exception):
             self.assertEqual(exception.status_code, 502)
             self.assertEqual(request["tool_choice"], "required")
             self.assertEqual(request["messages"], data["messages"])
-            yield self.chunk({"tool_calls": [{"index": 0, "id": "save2", "function": {"name": "save", "arguments": "{}"}}]})
-            yield self.chunk({}, "tool_calls")
+            yield call
+            yield end
 
         with (mock.patch.object(proxy_server, "llm_router", object()),
               mock.patch.object(streaming, "_configured_deployment_ids", return_value={"first", "sibling"}),
               mock.patch.object(streaming, "_stream_streaming_error_fallback", sibling)):
-            recovered = [c async for c in streaming._yield_start_buffered_stream_with_error_fallback(plain(), data)]
-        self.assertEqual(len(recovered), 2)
-        self.assertEqual(recovered[0]["choices"][0]["delta"]["tool_calls"][0]["id"], "save2")
+            recovered = [c async for c in streaming._yield_start_buffered_stream_with_error_fallback(silent(), data)]
+        self.assertEqual(recovered, [call, end])
+
+        reasoning = self.chunk({"reasoning_content": "Writing the draft."})
+        draft = self.chunk({"content": article})
+        stop = self.chunk({}, "stop")
+
+        async def plain():
+            yield reasoning
+            yield draft
+            yield stop
 
         with (mock.patch.object(proxy_server, "llm_router", object()),
               mock.patch.object(streaming, "_configured_deployment_ids", return_value={"first"}),
@@ -548,7 +530,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
                 async for c in streaming._yield_start_buffered_stream_with_error_fallback(plain(), {**data, "metadata": {}}):
                     seen.append(c)
             self.assertEqual(failure.exception.status_code, 502)
-            self.assertEqual(seen, [])
+            self.assertEqual(seen, [reasoning, draft])
             retry.assert_not_called()
 
     async def test_required_action_keeps_native_safety_limit_and_real_calls_beside_text(self) -> None:
@@ -595,49 +577,36 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
                 async for part in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data):
                     delivered.append(part)
         self.assertEqual(result.exception.status_code, 504)
-        self.assertEqual(delivered, [])
+        self.assertEqual(delivered, [self.chunk({"content": "Unfinished file plan."})])
         self.assertTrue(closed.is_set())
         fallback.assert_not_called()
 
-    async def test_new_turn_rejects_a_split_markdown_call_before_any_delivery(self) -> None:
+    async def test_new_turn_streams_then_rejects_a_split_markdown_call(self) -> None:
         hooks, proxy_server = load_hook_module()
         streaming = hooks._streaming_module
         data = self.request()
         data["messages"].append({"role": "user", "content": "Use both options."})
         data["model_info"] = {"id": "primary", "order": 0}
-        call = {"index": 0, "id": "real", "function": {"name": "save", "arguments": '{"text":"new"}'}}
-        answer = [self.chunk({"tool_calls": [call]}), self.chunk({}, "tool_calls")]
+        frames = [self.chunk({"role": "assistant"})]
+        frames.extend(self.chunk({"reasoning_content": "thinking"}) for _ in range(12))
+        for text in ("\n`", "``tool_", "call\n", '{"name":"save","arguments":{"text":"',
+                     "x" * 20000, '<script type="importmap">"}}\n```'):
+            frames.append(self.chunk({"content": text}))
+        frames.append(self.chunk({}, "stop"))
 
         async def primary():
-            yield self.chunk({"role": "assistant"})
-            for _ in range(12):
-                yield self.chunk({"reasoning_content": "thinking"})
-            for text in ("\n`", "``tool_", "call\n", '{"name":"save","arguments":{"text":"',
-                         "x" * 20000, '<script type="importmap">"}}\n```'):
-                yield self.chunk({"content": text})
-            yield self.chunk({}, "stop")
-
-        async def recover(request, exception):
-            self.assertEqual(exception.status_code, 502)
-            self.assertIn("tool_call", str(exception))
-            self.assertEqual(request["_excluded_deployment_ids"], ["primary"])
-            self.assertEqual(request["messages"], data["messages"])
-            self.assertEqual(request["tools"], data["tools"])
-            for part in answer:
-                yield part
+            for frame in frames:
+                yield frame
 
         with (mock.patch.object(proxy_server, "llm_router", object()),
               mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary", "sibling"}),
-              mock.patch.object(streaming, "_stream_streaming_error_fallback", recover)):
-            result = [c async for c in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data)]
-        self.assertEqual(result, answer)
-
-        with (mock.patch.object(proxy_server, "llm_router", object()),
-              mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary"}),
               mock.patch.object(streaming, "_stream_streaming_error_fallback") as retry):
-            with self.assertRaisesRegex(RuntimeError, "tool_call"):
-                async for _ in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data):
-                    self.fail("A text-only call reached the client")
+            delivered = []
+            with self.assertRaisesRegex(RuntimeError, "tool_call") as failure:
+                async for part in streaming._yield_start_buffered_stream_with_error_fallback(primary(), data):
+                    delivered.append(part)
+            self.assertEqual(failure.exception.status_code, 502)
+            self.assertEqual(delivered, frames[:-1])
             retry.assert_not_called()
 
     async def test_tool_call_fence_is_never_executed_as_an_assistant_instruction(self) -> None:
@@ -662,6 +631,7 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         hooks, _ = load_hook_module()
         streaming = hooks._streaming_module
         data = self.request()
+        data["headers"] = {"user-agent": "antigravity/2.43.0"}
         data["messages"].append({"role": "user", "content": "Explain the fixture."})
         first = self.chunk({"content": "An ordinary answer."})
         closed = asyncio.Event()
@@ -680,9 +650,41 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
             await stream.aclose()
         self.assertTrue(closed.is_set())
 
+    async def test_a_forwarded_bridge_turn_streams_before_any_fallback(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        streaming = hooks._streaming_module
+        data = self.request()
+        data["messages"].append({"role": "user", "content": "Edit the article."})
+        data["model_info"] = {"id": "primary", "order": 0}
+        data["stream_idle_timeout_seconds"] = 0.02
+        first = self.chunk({"content": "An ordinary answer."})
+        primary_closed = asyncio.Event()
+
+        async def primary():
+            try:
+                yield first
+                await asyncio.Event().wait()
+            finally:
+                primary_closed.set()
+
+        with (
+            mock.patch.object(proxy_server, "llm_router", object()),
+            mock.patch.object(streaming, "_configured_deployment_ids", return_value={"primary", "sibling"}),
+            mock.patch.object(streaming, "_stream_streaming_error_fallback") as retry,
+        ):
+            stream = streaming._yield_start_buffered_stream_with_error_fallback(primary(), data)
+            try:
+                self.assertEqual(await asyncio.wait_for(anext(stream), 1), first)
+            finally:
+                await stream.aclose()
+
+        self.assertTrue(primary_closed.is_set())
+        retry.assert_not_called()
+
     async def test_a_split_link_or_code_example_streams_as_soon_as_identified(self) -> None:
         hooks, _ = load_hook_module()
         data = self.request()
+        data["headers"] = {"user-agent": "antigravity/2.43.0"}
         data["messages"].append({"role": "user", "content": "Explain the fixture."})
         for head, rest in (("[", "example](link)"), ("```", "json\n{}")):
             frames = [self.chunk({"reasoning_content": "planning"}), self.chunk({"content": head}),
@@ -711,3 +713,8 @@ class AntigravityToolFollowupStreamTests(HookTestCase):
         self.assertTrue(is_bridge_tool_followup(data))
         data["headers"] = {"user-agent": "OtherClient"}
         self.assertFalse(is_bridge_tool_followup(data))
+        direct = self.request()
+        direct["headers"] = {"user-agent": "antigravity/2.43.0"}
+        self.assertTrue(is_bridge_tool_followup(direct))
+        direct["messages"].append({"role": "user", "content": "Next request"})
+        self.assertFalse(is_bridge_tool_followup(direct))

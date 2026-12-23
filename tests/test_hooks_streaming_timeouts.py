@@ -2250,6 +2250,114 @@ class HookStreamingTimeoutTests(HookTestCase):
             "stream_idle_timeout",
         )
 
+    def test_a_heavy_replay_keeps_its_idle_budget_after_a_prior_start_timeout(
+        self,
+    ) -> None:
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._STALL_TIMEOUT_SECONDS_ENV, "0.05")
+        self.set_env(hooks._STREAM_START_TIMEOUT_SECONDS_ENV, "0.2")
+        self.set_env(hooks._REQUEST_TIMEOUT_SECONDS_ENV, "0")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS_ENV, "0.6")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES_ENV, "1024")
+
+        heavy_after_start_timeout = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "x" * 4096}],
+            "stream": True,
+            hooks._START_TIMEOUT_OBSERVED_KEY: True,
+        }
+        # The one-strike rule narrows the next route's first-event budget ...
+        self.assertEqual(
+            hooks._stream_start_timeout_seconds_for_request(
+                heavy_after_start_timeout
+            ),
+            0.2,
+        )
+        # ... but not the gap budget once that route has begun producing.
+        self.assertEqual(
+            hooks._stream_idle_timeout_seconds_for_request(
+                heavy_after_start_timeout
+            ),
+            0.6,
+        )
+
+    def test_no_progress_budget_follows_raised_stream_budgets(self) -> None:
+        hooks, _ = load_hook_module()
+        from young_router.proxy import routing
+
+        self.set_env(hooks._STALL_TIMEOUT_SECONDS_ENV, "0.05")
+        self.set_env(hooks._STREAM_START_TIMEOUT_SECONDS_ENV, "0.05")
+        self.set_env(hooks._REQUEST_TIMEOUT_SECONDS_ENV, "0")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS_ENV, "0.6")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES_ENV, "1024")
+        self.set_env(hooks._STREAM_NO_PROGRESS_SECONDS_ENV, "")
+
+        heavy = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "x" * 4096}],
+            "stream": True,
+        }
+        ordinary = {
+            "model": "default-chat",
+            "messages": [{"role": "user", "content": "continue"}],
+            "stream": True,
+        }
+        with mock.patch.object(routing, "_STREAM_NO_PROGRESS_DEFAULT_SECONDS", 0.05):
+            self.assertEqual(
+                hooks._stream_no_progress_seconds_for_request(heavy),
+                0.6,
+            )
+            self.assertEqual(
+                hooks._stream_no_progress_seconds_for_request(ordinary),
+                0.05,
+            )
+            # An explicit per-request idle override raises the outer budget
+            # with the inner one instead of being capped at the ordinary 120s.
+            long_gap = {**ordinary, "stream_idle_timeout_seconds": 0.9}
+            self.assertEqual(
+                hooks._stream_no_progress_seconds_for_request(long_gap),
+                0.9,
+            )
+            metadata_override = {
+                **heavy,
+                "litellm_metadata": {"stream_no_progress_seconds": 0.07},
+            }
+            self.assertEqual(
+                hooks._stream_no_progress_seconds_for_request(metadata_override),
+                0.07,
+            )
+
+        self.set_env(hooks._STREAM_NO_PROGRESS_SECONDS_ENV, "0.08")
+        self.assertEqual(
+            hooks._stream_no_progress_seconds_for_request(heavy),
+            0.08,
+        )
+
+    def test_a_text_dense_chat_replay_uses_the_character_floor(self) -> None:
+        hooks, _ = load_hook_module()
+        self.set_env(hooks._STALL_TIMEOUT_SECONDS_ENV, "0.05")
+        self.set_env(hooks._REQUEST_TIMEOUT_SECONDS_ENV, "0")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS_ENV, "0.6")
+        self.set_env(hooks._HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES_ENV, "1024")
+
+        dense = {
+            "model": "default-chat",
+            "messages": [{"role": "tool", "content": "x" * 600}],
+            "stream": True,
+        }
+        ordinary = {
+            "model": "default-chat",
+            "messages": [{"role": "tool", "content": "x" * 500}],
+            "stream": True,
+        }
+        self.assertLess(len(json.dumps(dense)), 1024)
+        self.assertTrue(hooks._request_is_heavy_replay(dense))
+        self.assertFalse(hooks._request_is_heavy_replay(ordinary))
+        self.assertEqual(
+            hooks._stream_idle_timeout_seconds_for_request(dense),
+            0.6,
+        )
+
     def test_request_replay_payload_bytes_is_cached_in_existing_metadata(self) -> None:
         hooks, _ = load_hook_module()
         request = {

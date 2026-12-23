@@ -3011,6 +3011,111 @@ class HookRouteRecoveryTests(HookTestCase):
         self.assertEqual([[]], excluded_at_dispatch)
         self.assertIn("resp-reopened", text)
 
+    async def test_a_single_route_timeout_reopens_without_serving_a_router_delay(
+        self,
+    ) -> None:
+        """A local stream timeout must not turn into a 45-second pool park.
+
+        The fallback round excludes the route it timed out on.  On a group with
+        exactly one deployment that exclusion is the whole pool, so LiteLLM
+        answers "no deployments available ... try again in 45 seconds" without
+        contacting an upstream.  That is this request's own exclusion, not a
+        park the router made: the poll must reopen and retry at its interval
+        instead of holding the client for the stated delay.
+        """
+
+        hooks, proxy_server = load_hook_module()
+        self.set_env(hooks._RECOVERY_INTERVAL_SECONDS_ENV, "0.02")
+        delays: list[float] = []
+        attempts: list[dict] = []
+
+        class RouterRateLimitError(Exception):
+            pass
+
+        deployments = [
+            {
+                "litellm_params": {"order": 1},
+                "model_info": {"id": "only-route", "order": 1},
+            }
+        ]
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return deployments if model_name == "single-route-chat" else []
+
+        proxy_server.llm_router = FakeRouter()
+        request_data = {
+            "model": "single-route-chat",
+            "input": [{"role": "user", "content": "Continue."}],
+            "stream": True,
+            "metadata": {"request_id": "single-route-timeout-reopen"},
+            "_excluded_deployment_ids": ["only-route"],
+        }
+        opening = TimeoutError(
+            "Young Router stream start timeout after 2s without the first stream event"
+        )
+        opening.status_code = 504
+        opening.body = {
+            "reason": "stream_start_timeout",
+            "phase": "first_frame",
+            "saw_chunk": False,
+            "buffered_chunks": 0,
+        }
+        opening.failed_deployment_id = "only-route"
+        opening.failed_deployment_order = 1
+
+        async def attempt(request_data, exception, **kwargs):
+            attempts.append(dict(request_data))
+            if len(attempts) == 1:
+                error = RouterRateLimitError(
+                    "no deployments available for selected model, try again in "
+                    "45 seconds. passed model=single-route-chat. "
+                    "pre-call-checks=false, cooldown_list=[]"
+                )
+                error.status_code = 429
+                raise error
+            yield {
+                "type": "response.output_text.delta",
+                "item_id": "msg_recovered",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "recovered after the reopen",
+            }
+
+        async def record_pause(delay_seconds, **_kwargs):
+            delays.append(delay_seconds)
+            if False:
+                yield None
+
+        with mock.patch.object(
+            hooks._streaming_module,
+            "_stream_route_recovery_poll_attempt",
+            attempt,
+        ), mock.patch.object(
+            hooks._streaming_module,
+            "_stream_native_route_recovery_poll_attempt",
+            attempt,
+        ), mock.patch.object(
+            sys.modules["young_router.proxy.streaming_recovery"],
+            "_sleep_route_recovery_poll_interval",
+            record_pause,
+        ):
+            chunks = [
+                chunk
+                async for chunk in hooks._stream_route_recovery_poll(
+                    request_data,
+                    opening,
+                )
+            ]
+
+        text = json.dumps(chunks, default=str)
+        self.assertEqual(2, len(attempts))
+        self.assertNotIn(
+            "only-route", attempts[1].get("_excluded_deployment_ids") or []
+        )
+        self.assertTrue(all(delay < 5 for delay in delays), delays)
+        self.assertIn("recovered after the reopen", text)
+
     async def test_a_single_route_waits_out_the_routers_own_cooldown(self) -> None:
         """The pool answer's stated park is waited out, not ticked through.
 

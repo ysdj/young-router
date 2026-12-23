@@ -52,11 +52,38 @@ def _bridge_headers(data: dict[str, Any]) -> Any:
     )
 
 
+def is_forwarded_bridge_request(data: dict[str, Any]) -> bool:
+    """Whether the local Antigravity bridge forwarded this request."""
+
+    return _bridge_headers(data) is not None
+
+
+def is_antigravity_client(data: dict[str, Any]) -> bool:
+    """Whether this is one of Young Router's supported Antigravity paths.
+
+    The native-catalog bridge marks its own requests.  Antigravity's Enterprise
+    Gateway path calls the OpenAI wire directly and identifies itself in the
+    user agent, as ``chat_image_replay`` already relies on.
+    """
+
+    if is_forwarded_bridge_request(data):
+        return True
+    from . import responses_request as responses
+
+    return bool(
+        re.match(
+            r"antigravity/\d",
+            responses._incoming_request_user_agent(data) or "",
+            re.I,
+        )
+    )
+
+
 def is_bridge_tool_followup(data: dict[str, Any]) -> bool:
     """Identify a native follow-up whose last input came from a tool."""
     bridge = _bridge_headers(data)
     messages = data.get("messages")
-    if bridge is None or not isinstance(messages, list) or not messages:
+    if not is_antigravity_client(data) or not isinstance(messages, list) or not messages:
         return False
 
     index = len(messages) - 1
@@ -66,7 +93,7 @@ def is_bridge_tool_followup(data: dict[str, Any]) -> bool:
     if last.get("role") == "user":
         # The bridge lifts tool screenshots into a user-role message. Only
         # positions it marks are part of the preceding tool result.
-        if not index or str(index) not in _tool_media_positions(bridge):
+        if bridge is None or not index or str(index) not in _tool_media_positions(bridge):
             return False
         last = messages[index - 1]
     return isinstance(last, Mapping) and last.get("role") == "tool" and bool(last.get("tool_call_id"))
@@ -130,40 +157,14 @@ def continue_open_plan(data: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def needs_complete_sample(data: dict[str, Any]) -> bool:
-    return (data.get("tool_choice") == "required" and _bridge_headers(data) is not None) or is_bridge_tool_followup(data)
-
-
 def is_bridge_tool_request(data: dict[str, Any]) -> bool:
-    if data.get("tools") and data.get("tool_choice") != "none":
-        return _bridge_headers(data) is not None
-    return needs_complete_sample(data)
-
-
-class BridgeOpening:
-    """Hold role and reasoning until ordinary text rules out a split tool marker."""
-
-    def __init__(self) -> None:
-        self.prefix = ""
-
-    def starts_with_prose(self, choices: list[dict]) -> bool | None:
-        from .responses_transcript import _TOOL_PREFIX
-
-        markers = ("```tool_call", "~~~tool_call", "<tool_call>", "<gp_tool_call>", "<act>",
-                   "[Tool Result name=", _TOOL_PREFIX)
-        for choice in choices:
-            delta = choice.get("delta") or choice.get("message") or {}
-            if delta.get("tool_calls"):
-                return False
-            text = delta.get("content")
-            if not isinstance(text, str):
-                continue
-            self.prefix = (self.prefix + text).lstrip()
-            if self.prefix.startswith(markers):
-                return False
-            if not any(marker.startswith(self.prefix) for marker in markers):
-                return True
-        return None
+    if not is_antigravity_client(data):
+        return False
+    return (
+        bool(data.get("tools") and data.get("tool_choice") != "none")
+        or data.get("tool_choice") == "required"
+        or is_bridge_tool_followup(data)
+    )
 
 
 # Match the envelope only. A long document can break JSON quoting inside

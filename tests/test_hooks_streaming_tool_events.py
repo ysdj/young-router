@@ -634,6 +634,178 @@ class HookStreamingToolEventTests(HookTestCase):
         self.assertNotIn(marker, json.dumps(chunks, ensure_ascii=False))
         self.assertNotIn(".\n\n", json.dumps(chunks, ensure_ascii=False))
 
+    async def test_guarded_stream_hides_dsml_invoke_without_calls_wrapper(self) -> None:
+        hooks, _ = load_hook_module()
+        marker = "\uff5c\uff5cDSML\uff5c\uff5c"
+        raw = (
+            '<' + marker + ' invoke name="exec">\n'
+            '<' + marker + ' parameter name="cmd" string="true">ls /tmp</' + marker + ' parameter>\n'
+            '<' + marker + ' parameter name="max_output_tokens" string="false">5000</' + marker + ' parameter>'
+        )
+        deltas = [raw[index:index + 7] for index in range(0, len(raw), 7)]
+
+        async def upstream_stream():
+            yield {"type": "response.created", "response": {"id": "resp_dsml_invoke", "status": "in_progress", "output": []}}
+            for delta in deltas:
+                yield {"type": "response.output_text.delta", "delta": delta}
+            yield {"type": "response.output_text.done", "text": raw}
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_dsml_invoke",
+                    "status": "completed",
+                    "output_text": raw,
+                    "output": [
+                        {
+                            "id": "msg_dsml_invoke",
+                            "type": "message",
+                            "status": "completed",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": raw}],
+                        }
+                    ],
+                },
+            }
+
+        request_data = {
+            "model": "default-chat",
+            "input": "run a command",
+            "stream": True,
+            "tools": [{"type": "function", "name": "exec", "parameters": {"type": "object"}}],
+        }
+        chunks = [
+            jsonable_stream_chunk(chunk)
+            async for chunk in hooks._yield_guarded_original_stream(
+                [], upstream_stream(), request_data
+            )
+        ]
+        serialized = json.dumps(chunks, ensure_ascii=False)
+        self.assertNotIn("DSML", serialized)
+        visible = "".join(
+            str(chunk.get("delta") or "")
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            and chunk.get("type") == "response.output_text.delta"
+        )
+        self.assertEqual("", visible)
+        completed = chunks[-1]["response"]
+        self.assertIsNone(completed.get("output_text"))
+        function_calls = [
+            item for item in completed["output"] if item.get("type") == "function_call"
+        ]
+        self.assertEqual(1, len(function_calls))
+        self.assertEqual("exec", function_calls[0]["name"])
+        self.assertEqual(
+            {"cmd": "ls /tmp", "max_output_tokens": 5000},
+            json.loads(function_calls[0]["arguments"]),
+        )
+
+    async def test_guarded_stream_strips_dsml_from_reasoning_summary(self) -> None:
+        hooks, _ = load_hook_module()
+        marker = "\uff5c\uff5cDSML\uff5c\uff5c"
+        leaked = (
+            '<' + marker + ' invoke name="exec">'
+            '<' + marker + ' parameter name="cmd">ls</' + marker + ' parameter>'
+        )
+        deltas = [leaked[index:index + 9] for index in range(0, len(leaked), 9)]
+
+        async def upstream_stream():
+            yield {"type": "response.created", "response": {"id": "resp_reason", "status": "in_progress", "output": []}}
+            for delta in deltas:
+                yield {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "summary_index": 0, "delta": delta}
+            yield {"type": "response.reasoning_summary_text.done", "item_id": "rs_1", "summary_index": 0, "text": leaked}
+            yield {"type": "response.reasoning_summary_part.done", "item_id": "rs_1", "summary_index": 0, "part": {"type": "summary_text", "text": leaked}}
+            yield {"type": "response.output_item.done", "output_index": 0, "item": {"id": "rs_1", "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": leaked}]}}
+            yield {"type": "response.output_text.delta", "delta": "done"}
+            yield {"type": "response.output_text.done", "text": "done"}
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_reason",
+                    "status": "completed",
+                    "output_text": "done",
+                    "output": [
+                        {"id": "rs_1", "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": leaked}]},
+                        {"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]},
+                    ],
+                },
+            }
+
+        request_data = {
+            "model": "default-chat",
+            "input": "think",
+            "stream": True,
+            "reasoning": {"summary": "detailed"},
+        }
+        chunks = [
+            jsonable_stream_chunk(chunk)
+            async for chunk in hooks._yield_guarded_original_stream(
+                [], upstream_stream(), request_data
+            )
+        ]
+        serialized = json.dumps(chunks, ensure_ascii=False)
+        self.assertNotIn("DSML", serialized)
+        visible = "".join(
+            str(chunk.get("delta") or "")
+            for chunk in chunks
+            if isinstance(chunk, dict)
+            and chunk.get("type") == "response.output_text.delta"
+        )
+        self.assertEqual("done", visible)
+
+    async def test_start_buffered_stream_keeps_dsml_call_when_reasoning_follows(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = hooks._streaming_module
+        marker = "\uff5c\uff5cDSML\uff5c\uff5c"
+        raw = (
+            '<' + marker + ' invoke name="exec">\n'
+            '<' + marker + ' parameter name="cmd">ls /tmp</' + marker + ' parameter>'
+        )
+        deltas = [raw[index:index + 8] for index in range(0, len(raw), 8)]
+
+        async def upstream_stream():
+            yield {"type": "response.created", "response": {"id": "resp_handoff", "status": "in_progress", "output": []}}
+            for delta in deltas:
+                yield {"type": "response.output_text.delta", "delta": delta}
+            yield {"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "summary_index": 0, "delta": "still thinking"}
+            yield {"type": "response.reasoning_summary_text.done", "item_id": "rs_1", "summary_index": 0, "text": "still thinking"}
+            yield {"type": "response.output_text.done", "text": raw}
+            yield {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_handoff",
+                    "status": "completed",
+                    "output": [
+                        {"id": "rs_1", "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": "still thinking"}]},
+                    ],
+                },
+            }
+
+        request_data = {
+            "model": "default-chat",
+            "input": "run a command",
+            "stream": True,
+            "reasoning": {"summary": "detailed"},
+            "tools": [{"type": "function", "name": "exec", "parameters": {"type": "object"}}],
+        }
+        chunks = [
+            jsonable_stream_chunk(chunk)
+            async for chunk in streaming._yield_start_buffered_stream_with_error_fallback(
+                upstream_stream(), request_data
+            )
+        ]
+        serialized = json.dumps(chunks, ensure_ascii=False)
+        self.assertNotIn("DSML", serialized)
+        completed = [
+            chunk for chunk in chunks if chunk.get("type") == "response.completed"
+        ][-1]["response"]
+        calls = [
+            item for item in completed.get("output", [])
+            if item.get("type") == "function_call"
+        ]
+        self.assertEqual(["exec"], [call["name"] for call in calls])
+        self.assertEqual("ls /tmp", json.loads(calls[0]["arguments"])["cmd"])
+
     async def test_guarded_responses_stream_error_after_search_tool_only_output_does_not_recover(self) -> None:
         hooks, proxy_server = load_hook_module()
         recovery_calls = []

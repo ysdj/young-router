@@ -451,16 +451,88 @@ _RAW_TOOL_CALL_BLOCK_RE = re.compile(r"(?ims)^[ \t]*<tool_call>.*?</tool_call>")
 
 _RAW_TOOL_CALL_TAIL_RE = re.compile(r"(?ims)^[ \t]*<tool_call>.*$")
 
-_DSML_TOOL_CALL_START = "<\uff5c\uff5cDSML\uff5c\uff5c calls>"
+_DSML_MARKER = "\uff5c\uff5cDSML\uff5c\uff5c"
 
-_DSML_TOOL_CALL_END = "</\uff5c\uff5cDSML\uff5c\uff5c calls>"
+_DSML_TAG_PREFIX = "<" + _DSML_MARKER
+
+_DSML_CLOSE_PREFIX = "</" + _DSML_MARKER
+
+_DSML_TOOL_CALL_END = _DSML_CLOSE_PREFIX + " calls>"
+
+_DSML_INVOKE_END = _DSML_CLOSE_PREFIX + " invoke>"
+
+_DSML_PARAMETER_END = _DSML_CLOSE_PREFIX + " parameter>"
+
+_DSML_END_MARKERS = {
+    "calls": _DSML_TOOL_CALL_END,
+    "invoke": _DSML_INVOKE_END,
+    "parameter": _DSML_PARAMETER_END,
+}
+
+_RAW_TOOL_CALL_END_RE = re.compile(re.escape(_RAW_TOOL_CALL_END), re.IGNORECASE)
+
+_DSML_END_RE_BY_MARKER = {
+    _DSML_TOOL_CALL_END: re.compile(
+        r"</\uff5c\uff5cDSML\uff5c\uff5c\s*calls\s*>", re.IGNORECASE
+    ),
+    _DSML_INVOKE_END: re.compile(
+        r"</\uff5c\uff5cDSML\uff5c\uff5c\s*invoke\s*>", re.IGNORECASE
+    ),
+    _DSML_PARAMETER_END: re.compile(
+        r"</\uff5c\uff5cDSML\uff5c\uff5c\s*parameter\s*>", re.IGNORECASE
+    ),
+}
+
+# A DSML tag name followed by attributes.  The live route wrote
+# ``<｜｜DSML｜｜ invoke name="exec">`` without a ``calls`` wrapper and closed
+# a parameter as ``</｜｜DSML｜｜ parameter>``; whitespace between the marker
+# and the name is optional and attributes may come in any order.
+_DSML_TAG_START_RE = re.compile(
+    r"<(/)?\uff5c\uff5cDSML\uff5c\uff5c\s*(calls|invoke|parameter)\b",
+    re.IGNORECASE,
+)
+
+_DSML_OPEN_TAG_RE = re.compile(
+    r"<\uff5c\uff5cDSML\uff5c\uff5c\s*(calls|invoke|parameter)\b([^>]*)>",
+    re.IGNORECASE,
+)
+
+_DSML_INVOKE_CLOSE_RE = re.compile(
+    r"</\uff5c\uff5cDSML\uff5c\uff5c\s*invoke\s*>",
+    re.IGNORECASE,
+)
 
 _DSML_TOOL_CALL_BLOCK_RE = re.compile(
-    r"(?ims)^[ \t]*<\uff5c\uff5cDSML\uff5c\uff5c\s+calls>.*?</\uff5c\uff5cDSML\uff5c\uff5c\s+calls>"
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*calls>.*?</\uff5c\uff5cDSML\uff5c\uff5c\s*calls>"
 )
 
 _DSML_TOOL_CALL_TAIL_RE = re.compile(
-    r"(?ims)^[ \t]*<\uff5c\uff5cDSML\uff5c\uff5c\s+calls>.*$"
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*calls>.*\Z"
+)
+
+_DSML_INVOKE_BLOCK_RE = re.compile(
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*invoke\b[^>]*>.*?</\uff5c\uff5cDSML\uff5c\uff5c\s*invoke\s*>"
+)
+
+_DSML_INVOKE_TAIL_RE = re.compile(
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*invoke\b[^>]*>.*\Z"
+)
+
+_DSML_PARAMETER_BLOCK_RE = re.compile(
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*parameter\b[^>]*>.*?</\uff5c\uff5cDSML\uff5c\uff5c\s*parameter\s*>"
+)
+
+_DSML_PARAMETER_TAIL_RE = re.compile(
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*parameter\b[^>]*>.*\Z"
+)
+
+_DSML_ANY_TAG_RE = re.compile(
+    r"(?is)</?\uff5c\uff5cDSML\uff5c\uff5c\s*(?:calls|invoke|parameter)\b[^>]*>"
+)
+
+# A stream that stopped mid-tag: ``<｜｜DSML｜｜ inv`` and nothing after it.
+_DSML_PARTIAL_TAIL_RE = re.compile(
+    r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c[^>\n]*\Z"
 )
 
 def _raw_tool_call_pending_prefix_len(text: str, marker: str) -> int:
@@ -483,6 +555,15 @@ def _strip_raw_tool_call_blocks(text: str) -> str:
         cleaned = _RAW_TOOL_CALL_TAIL_RE.sub("", cleaned)
         cleaned = _DSML_TOOL_CALL_BLOCK_RE.sub("", cleaned)
         cleaned = _DSML_TOOL_CALL_TAIL_RE.sub("", cleaned)
+        # The live leak had no ``calls`` wrapper and no closing ``invoke``:
+        # ``<｜｜DSML｜｜ invoke name="exec">`` followed by its parameters.
+        # Remove those blocks as well as every dangling DSML tag.
+        cleaned = _DSML_INVOKE_BLOCK_RE.sub("", cleaned)
+        cleaned = _DSML_INVOKE_TAIL_RE.sub("", cleaned)
+        cleaned = _DSML_PARAMETER_BLOCK_RE.sub("", cleaned)
+        cleaned = _DSML_PARAMETER_TAIL_RE.sub("", cleaned)
+        cleaned = _DSML_ANY_TAG_RE.sub("", cleaned)
+        cleaned = _DSML_PARTIAL_TAIL_RE.sub("", cleaned)
         if cleaned != segment and cleaned.strip() in {".", "。"}:
             cleaned = ""
         parts[index] = cleaned
@@ -497,51 +578,112 @@ def _raw_dsml_tool_call_items(text: str) -> list[dict[str, Any]]:
     # whole accumulated block here. Fenced examples remain prose and are
     # excluded by the segment split; an orphan period before a real block is
     # removed by the streaming filter rather than emitted as visible output.
+    #
+    # A ``calls`` wrapper is not required: the live route wrote
+    # ``<｜｜DSML｜｜ invoke name="exec">`` directly (2026-12-23), and an
+    # unterminated invoke is still the call the model wrote -- its closed
+    # parameters are all there is.
     if not isinstance(text, str):
         return []
-    invoke_pattern = re.compile(
-        r'(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s+invoke\s+name="([^"]+)"\s*>(.*?)'
-        r'</\uff5c\uff5cDSML\uff5c\uff5c\s+invoke\s*>'
-    )
     parameter_pattern = re.compile(
-        r'(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s+parameter\s+name="([^"]+)"'
-        r'(\s+[^>]*)?>(.*?)</\uff5c\uff5cDSML\uff5c\uff5c\s+parameter\s*>'
+        r'(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s*parameter\s+name="([^"]+)"'
+        r'(\s+[^>]*)?>(.*?)</\uff5c\uff5cDSML\uff5c\uff5c\s*parameter\s*>'
     )
     items: list[dict[str, Any]] = []
     segments = re.split(r"(```[\s\S]*?```|`[^`\n]*`)", text)
     for segment in segments[::2]:
-        for block in re.finditer(r"(?is)<\uff5c\uff5cDSML\uff5c\uff5c\s+calls>.*?</\uff5c\uff5cDSML\uff5c\uff5c\s+calls>", segment):
-            for invoke in invoke_pattern.finditer(block.group(0)):
-                name = html.unescape(invoke.group(1)).strip()
-                if not name:
-                    continue
-                arguments: dict[str, Any] = {}
-                for parameter in parameter_pattern.finditer(invoke.group(2)):
-                    key = html.unescape(parameter.group(1)).strip()
-                    value = html.unescape(parameter.group(3))
-                    attributes = parameter.group(2) or ""
-                    if re.search(r'\bstring="false"', attributes, re.IGNORECASE):
-                        # The body is the model's own text.  One that is not
-                        # JSON after all stays the string it is: raising here
-                        # went through every caller and ended the stream.
-                        try:
-                            value = json.loads(value)
-                        except ValueError:
-                            pass
-                    arguments[key] = value
-                call_id = f"dsml_call_{time.time_ns()}"
-                items.append({
-                    "id": call_id,
-                    "call_id": call_id,
-                    "type": "function_call",
-                    "name": name,
-                    "arguments": json.dumps(arguments, ensure_ascii=False),
-                    "status": "completed",
-                })
+        invoke_openers = [
+            match
+            for match in _DSML_OPEN_TAG_RE.finditer(segment)
+            if match.group(1).lower() == "invoke"
+        ]
+        consumed_until = 0
+        for position, invoke in enumerate(invoke_openers):
+            if invoke.start() < consumed_until:
+                continue
+            attributes = invoke.group(2) or ""
+            name_match = re.search(r'\bname="([^"]+)"', attributes)
+            if name_match is None:
+                continue
+            name = html.unescape(name_match.group(1)).strip()
+            if not name:
+                continue
+            body_start = invoke.end()
+            close_match = _DSML_INVOKE_CLOSE_RE.search(segment, body_start)
+            next_invoke_start = (
+                invoke_openers[position + 1].start()
+                if position + 1 < len(invoke_openers)
+                else len(segment)
+            )
+            closed = close_match is not None and close_match.start() < next_invoke_start
+            if closed:
+                body = segment[body_start:close_match.start()]
+                consumed_until = close_match.end()
+            else:
+                body = segment[body_start:next_invoke_start]
+                consumed_until = next_invoke_start
+            arguments: dict[str, Any] = {}
+            for parameter in parameter_pattern.finditer(body):
+                key = html.unescape(parameter.group(1)).strip()
+                value = html.unescape(parameter.group(3))
+                attributes = parameter.group(2) or ""
+                if re.search(r'\bstring="false"', attributes, re.IGNORECASE):
+                    # The body is the model's own text.  One that is not
+                    # JSON after all stays the string it is: raising here
+                    # went through every caller and ended the stream.
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        pass
+                arguments[key] = value
+            if not closed and not arguments:
+                # A bare opening tag with nothing in it is not a call; do
+                # not invent an empty invocation from a partial write.
+                continue
+            call_id = f"dsml_call_{time.time_ns()}_{len(items)}"
+            items.append({
+                "id": call_id,
+                "call_id": call_id,
+                "type": "function_call",
+                "name": name,
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+                "status": "completed",
+            })
     return items
 
+def _dsml_partial_tag_len(text: str) -> int:
+    """How much of ``text``'s tail could still grow into a DSML tag."""
+
+    if not isinstance(text, str) or not text:
+        return 0
+    lowered = text.lower()
+    keep = 0
+    for marker in (_DSML_TAG_PREFIX.lower(), _DSML_CLOSE_PREFIX.lower()):
+        for length in range(min(len(lowered), len(marker)), 0, -1):
+            if marker.startswith(lowered[-length:]):
+                keep = max(keep, length)
+                break
+    if keep:
+        return keep
+    for marker in (_DSML_TAG_PREFIX.lower(), _DSML_CLOSE_PREFIX.lower()):
+        start = lowered.rfind(marker)
+        if start < 0:
+            continue
+        rest = lowered[start + len(marker):]
+        if ">" in rest or "\n" in rest:
+            continue
+        name = rest.strip().lstrip("/")
+        if not name or any(
+            candidate.startswith(name) or name.startswith(candidate)
+            for candidate in ("calls", "invoke", "parameter")
+        ):
+            return len(lowered) - start
+    return 0
+
+
 class _RawToolCallTextFilter:
-    def __init__(self) -> None:
+    def __init__(self, *, collect_tool_calls: bool = True) -> None:
+        self.collect_tool_calls = collect_tool_calls
         self.reset()
 
     def reset(self) -> None:
@@ -559,11 +701,19 @@ class _RawToolCallTextFilter:
         # Some Responses-compatible providers emit the tool block in text
         # deltas but omit that text from response.completed. Keep the parsed
         # call until that terminal event so the tool protocol survives.
-        if not self.raw_tool_call_items and isinstance(text, str):
-            self.raw_tool_call_items.extend(_raw_dsml_tool_call_items(text))
+        if self.collect_tool_calls:
+            held = "".join(self.hidden_block_parts) + self.buffer
+            if held:
+                self.raw_tool_call_items.extend(_raw_dsml_tool_call_items(held))
+            if not self.raw_tool_call_items and isinstance(text, str):
+                self.raw_tool_call_items.extend(_raw_dsml_tool_call_items(text))
         self._reset_segment()
 
     def take_raw_tool_call_items(self) -> list[dict[str, Any]]:
+        if self.collect_tool_calls:
+            held = "".join(self.hidden_block_parts) + self.buffer
+            if held:
+                self.raw_tool_call_items.extend(_raw_dsml_tool_call_items(held))
         items = self.raw_tool_call_items
         self.raw_tool_call_items = []
         self._reset_segment()
@@ -591,61 +741,105 @@ class _RawToolCallTextFilter:
             self.line_prefix + prefix
         ).rsplit("\n", 1)[-1].strip()
 
+    def _code_delimiter_after(self, text: str) -> str:
+        delimiter = self.code_delimiter
+        for match in re.finditer(r"`+", text):
+            value = match.group(0)
+            if not delimiter:
+                delimiter = value
+            elif delimiter == value:
+                delimiter = ""
+        return delimiter
+
+    def _next_event(self) -> Optional[tuple[int, str, str, int]]:
+        """The first raw tool-call token in the buffer outside code spans."""
+
+        buffer = self.buffer
+        lowered = buffer.lower()
+        search_from = 0
+        while True:
+            index = lowered.find("<", search_from)
+            if index < 0:
+                return None
+            search_from = index + 1
+            prefix = buffer[:index]
+            if self._code_delimiter_after(prefix):
+                continue
+            if lowered.startswith(_RAW_TOOL_CALL_START, index):
+                if self._can_start(prefix):
+                    return (index, "open", "raw", index + len(_RAW_TOOL_CALL_START))
+                continue
+            match = _DSML_TAG_START_RE.match(buffer, index)
+            if match is not None:
+                closing = bool(match.group(1))
+                kind = match.group(2).lower()
+                gt = buffer.find(">", match.end())
+                if gt < 0:
+                    return (index, "pending", kind, len(buffer))
+                if closing:
+                    return (index, "drop", kind, gt + 1)
+                return (index, "open", kind, gt + 1)
+            if _dsml_partial_tag_len(buffer[index:]):
+                return (index, "pending", "", len(buffer))
+
     def consume(self, text: str) -> str:
         if not isinstance(text, str) or not text:
             return ""
         self.buffer += text
         output: list[str] = []
-        markers = (_RAW_TOOL_CALL_START, _DSML_TOOL_CALL_START)
         while self.buffer:
-            lowered = self.buffer.lower()
             if self.end_marker:
-                end_index = lowered.find(self.end_marker.lower())
-                if end_index < 0:
-                    keep = _raw_tool_call_pending_prefix_len(self.buffer, self.end_marker)
-                    captured = self.buffer[:-keep] if keep else self.buffer
-                    if captured:
-                        self.hidden_block_parts.append(captured)
-                    self.buffer = self.buffer[-keep:] if keep else ""
+                combined = "".join(self.hidden_block_parts) + self.buffer
+                close_match = _DSML_END_RE_BY_MARKER.get(
+                    self.end_marker,
+                    _RAW_TOOL_CALL_END_RE,
+                ).search(combined)
+                if close_match is None:
+                    self.hidden_block_parts.append(self.buffer)
+                    self.buffer = ""
                     break
-                block_text = (
-                    "".join(self.hidden_block_parts)
-                    + self.buffer[:end_index + len(self.end_marker)]
-                )
-                self.raw_tool_call_items.extend(
-                    _raw_dsml_tool_call_items(block_text)
-                )
+                block_text = combined[:close_match.end()]
+                if (
+                    self.collect_tool_calls
+                    and self.end_marker != _DSML_PARAMETER_END
+                ):
+                    self.raw_tool_call_items.extend(
+                        _raw_dsml_tool_call_items(block_text)
+                    )
                 self.hidden_block_parts = []
-                self.buffer = self.buffer[end_index + len(self.end_marker):]
+                self.buffer = combined[close_match.end():]
                 self.end_marker = None
                 continue
-            candidates = [
-                (index, marker)
-                for marker in markers
-                if (index := lowered.find(marker.lower())) >= 0
-                and self._can_start(self.buffer[:index])
-            ]
-            if candidates:
-                index, marker = min(candidates, key=lambda value: value[0])
+            event = self._next_event()
+            if event is not None:
+                index, action, kind, end = event
                 prefix = self.buffer[:index]
                 if prefix.strip() not in {".", "。"}:
                     output.append(self._visible(prefix))
+                if action == "pending":
+                    self.buffer = self.buffer[index:]
+                    break
+                if action == "drop":
+                    self.buffer = self.buffer[end:]
+                    continue
                 self.buffer = self.buffer[index:]
                 self.hidden_block_parts = []
                 self.end_marker = (
-                    _DSML_TOOL_CALL_END if marker == _DSML_TOOL_CALL_START
-                    else _RAW_TOOL_CALL_END
+                    _RAW_TOOL_CALL_END
+                    if kind == "raw"
+                    else _DSML_END_MARKERS[kind]
                 )
                 continue
-            keep = max(
-                (_raw_tool_call_pending_prefix_len(self.buffer, marker)
-                 for marker in markers), default=0,
-            )
-            if keep and self._can_start(self.buffer[:-keep]):
+            raw_keep = _raw_tool_call_pending_prefix_len(self.buffer, _RAW_TOOL_CALL_START)
+            if raw_keep and not self._can_start(self.buffer[:-raw_keep]):
+                raw_keep = 0
+            dsml_keep = _dsml_partial_tag_len(self.buffer)
+            keep = max(raw_keep, dsml_keep)
+            if keep:
                 prefix = self.buffer[:-keep]
                 if prefix.strip() not in {".", "。"}:
                     output.append(self._visible(prefix))
-                    self.buffer = self.buffer[-keep:]
+                self.buffer = self.buffer[-keep:]
                 break
             if not self.line_prefix.strip() and self.buffer.strip() in {".", "。"}:
                 break
@@ -1473,6 +1667,64 @@ def _sanitize_message_raw_tool_calls(item: Any) -> tuple[Any, bool]:
     clean_item["content"] = clean_content
     return clean_item, True
 
+def _sanitize_reasoning_text_part_raw_tool_calls(part: Any) -> tuple[Any, bool]:
+    if not isinstance(part, dict):
+        return part, False
+    text = part.get("text")
+    if not isinstance(text, str):
+        return part, False
+    cleaned = _strip_raw_tool_call_blocks(text)
+    if cleaned == text:
+        return part, False
+    clean_part = copy.deepcopy(part)
+    clean_part["text"] = cleaned
+    return clean_part, True
+
+def _sanitize_reasoning_item_raw_tool_calls(item: Any) -> tuple[Any, bool]:
+    if not isinstance(item, dict) or item.get("type") != "reasoning":
+        return item, False
+    clean_item = item
+    changed = False
+    for field in ("summary", "content"):
+        parts = item.get(field)
+        if not isinstance(parts, list):
+            continue
+        clean_parts: list[Any] = []
+        field_changed = False
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") in {
+                "summary_text",
+                "reasoning_text",
+                "text",
+            }:
+                clean_part, part_changed = _sanitize_reasoning_text_part_raw_tool_calls(part)
+                clean_parts.append(clean_part)
+                field_changed = field_changed or part_changed
+            else:
+                clean_parts.append(part)
+        if field_changed:
+            if clean_item is item:
+                clean_item = copy.deepcopy(item)
+            clean_item[field] = clean_parts
+            changed = True
+    return clean_item, changed
+
+def _reasoning_text_filter_for(
+    text_filter: Optional[_RawToolCallTextFilter],
+    stream_key: str,
+) -> Optional[_RawToolCallTextFilter]:
+    if text_filter is None:
+        return None
+    filters = getattr(text_filter, "_reasoning_text_filters", None)
+    if not isinstance(filters, dict):
+        filters = {}
+        setattr(text_filter, "_reasoning_text_filters", filters)
+    reasoning_filter = filters.get(stream_key)
+    if reasoning_filter is None:
+        reasoning_filter = _RawToolCallTextFilter(collect_tool_calls=False)
+        filters[stream_key] = reasoning_filter
+    return reasoning_filter
+
 def _sanitize_response_raw_tool_call_text(response: Any) -> Any:
     payload = _streaming_module._jsonable(response)
     if not isinstance(payload, dict):
@@ -1508,6 +1760,8 @@ def _sanitize_response_raw_tool_call_text(response: Any) -> Any:
                     changed = True
                     continue
             clean_item, item_changed = _sanitize_message_raw_tool_calls(item)
+            if not item_changed:
+                clean_item, item_changed = _sanitize_reasoning_item_raw_tool_calls(item)
             clean_output.append(clean_item)
             changed = changed or item_changed
         if changed:
@@ -1854,6 +2108,62 @@ def _sanitize_raw_tool_call_text_stream_chunk(
         clean_chunk["text"] = cleaned_text
         return _streaming_module._json_stream_event(clean_chunk) if isinstance(chunk, _JSONStreamEvent) else clean_chunk
 
+    if chunk_type in {
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+    }:
+        delta = dumped.get("delta")
+        if not isinstance(delta, str) or not delta:
+            return chunk
+        reasoning_filter = _reasoning_text_filter_for(
+            text_filter,
+            f"{chunk_type.rsplit('.', 1)[0]}:{dumped.get('item_id')}",
+        )
+        cleaned_delta = (
+            reasoning_filter.consume(delta)
+            if reasoning_filter is not None
+            else _strip_raw_tool_call_blocks(delta)
+        )
+        if cleaned_delta == delta:
+            return chunk
+        if not cleaned_delta:
+            return None
+        clean_chunk = copy.deepcopy(dumped)
+        clean_chunk["delta"] = cleaned_delta
+        return _streaming_module._json_stream_event(clean_chunk) if isinstance(chunk, _JSONStreamEvent) else clean_chunk
+
+    if chunk_type in {
+        "response.reasoning_summary_text.done",
+        "response.reasoning_text.done",
+    }:
+        text = dumped.get("text")
+        reasoning_filter = _reasoning_text_filter_for(
+            text_filter,
+            f"{chunk_type.rsplit('.', 1)[0]}:{dumped.get('item_id')}",
+        )
+        if reasoning_filter is not None:
+            reasoning_filter.finish_message(text if isinstance(text, str) else None)
+        if not isinstance(text, str):
+            return chunk
+        cleaned_text = _strip_raw_tool_call_blocks(text)
+        if cleaned_text == text:
+            return chunk
+        clean_chunk = copy.deepcopy(dumped)
+        clean_chunk["text"] = cleaned_text
+        return _streaming_module._json_stream_event(clean_chunk) if isinstance(chunk, _JSONStreamEvent) else clean_chunk
+
+    if chunk_type in {
+        "response.reasoning_summary_part.added",
+        "response.reasoning_summary_part.done",
+    }:
+        part = dumped.get("part")
+        clean_part, changed = _sanitize_reasoning_text_part_raw_tool_calls(part)
+        if not changed:
+            return chunk
+        clean_chunk = copy.deepcopy(dumped)
+        clean_chunk["part"] = clean_part
+        return _streaming_module._json_stream_event(clean_chunk) if isinstance(chunk, _JSONStreamEvent) else clean_chunk
+
     if chunk_type in {"response.content_part.added", "response.content_part.done"}:
         part = dumped.get("part")
         clean_part, changed = _sanitize_output_text_part_raw_tool_calls(part)
@@ -1866,6 +2176,8 @@ def _sanitize_raw_tool_call_text_stream_chunk(
     if chunk_type in {"response.output_item.added", "response.output_item.done"}:
         item = dumped.get("item")
         clean_item, changed = _sanitize_message_raw_tool_calls(item)
+        if not changed:
+            clean_item, changed = _sanitize_reasoning_item_raw_tool_calls(item)
         if not changed:
             return chunk
         clean_chunk = copy.deepcopy(dumped)

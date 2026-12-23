@@ -990,6 +990,21 @@ def _stall_timeout_seconds() -> float:
     return max(0.0, parsed)
 
 
+def _stream_timeout_request_override(
+    request_data: Optional[dict],
+    key: str,
+) -> Optional[float]:
+    if not isinstance(request_data, dict):
+        return None
+    raw = request_data.get(key)
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def _stream_no_progress_seconds_for_request(
     request_data: Optional[dict],
 ) -> float:
@@ -997,7 +1012,11 @@ def _stream_no_progress_seconds_for_request(
 
     Resolution order: request metadata override (``stream_no_progress_seconds``),
     then ``YOUNG_ROUTER_STREAM_NO_PROGRESS_SECONDS`` (``0`` disables the
-    watchdog), then the default. Invalid values fall back to the default.
+    watchdog), then the raised local gap budgets for this request.  The default
+    must not be shorter than the inner start/idle deadlines: a heavy replay, a
+    compaction request, or a configured longer stall timeout would otherwise be
+    cut here at the ordinary two-minute cap. Invalid values fall back to the
+    default.
     """
 
     override = _request_metadata_positive_float(
@@ -1008,7 +1027,23 @@ def _stream_no_progress_seconds_for_request(
         return override
     value = os.getenv(_STREAM_NO_PROGRESS_SECONDS_ENV, "").strip()
     if not value:
-        return _STREAM_NO_PROGRESS_DEFAULT_SECONDS
+        idle_timeout = _stream_idle_timeout_seconds_for_request(request_data)
+        idle_override = _stream_timeout_request_override(
+            request_data, "stream_idle_timeout_seconds"
+        )
+        if idle_override is not None:
+            idle_timeout = max(0.0, idle_override)
+        start_timeout = _stream_start_timeout_seconds_for_request(request_data)
+        start_override = _stream_timeout_request_override(
+            request_data, "stream_start_timeout_seconds"
+        )
+        if start_override is not None:
+            start_timeout = max(0.0, start_override)
+        return max(
+            _STREAM_NO_PROGRESS_DEFAULT_SECONDS,
+            idle_timeout,
+            start_timeout,
+        )
     try:
         parsed = float(value)
     except ValueError:
@@ -1210,7 +1245,17 @@ def _request_is_heavy_replay(request_data: Optional[dict]) -> bool:
     if threshold <= 0:
         return False
     weight = _responses_request_module._request_replay_payload_bytes(request_data)
-    return weight is not None and weight >= threshold
+    if weight is not None and weight >= threshold:
+        return True
+    # Serialized bytes undervalue token-dense text.  A CJK or code-heavy
+    # Antigravity Chat replay can carry 270k tokens in roughly 560k characters
+    # while staying under the 1 MiB byte threshold.  Without this text floor it
+    # received the ordinary 120 s idle cap and was cut while a buffered Chat
+    # completion was still generating (99s+ for 18k completion tokens on the
+    # same session).  The byte threshold stays authoritative; half its value in
+    # characters catches the dense text that bytes alone miss.
+    text_chars = _responses_request_module._request_replay_text_chars(request_data)
+    return text_chars is not None and text_chars >= threshold / 2.0
 
 
 def _codex_compaction_stream_start_timeout_seconds() -> float:
@@ -1286,9 +1331,13 @@ def _stream_idle_timeout_seconds_for_request(request_data: Optional[dict]) -> fl
     2026-11-18: a request replaying 261,000 tokens and 7 MB of signed image
     prefix announced at 13 s, the station then spent minutes prefilling, and
     the 120 s idle cap parked the route mid-prefill; every retry met the same
-    cap on a different route.  The total-no-progress cap
-    (``YOUNG_ROUTER_STREAM_NO_PROGRESS_SECONDS``) still bounds the whole
-    request.
+    cap on a different route.  The outer no-progress guard follows these raised
+    budgets when no explicit ``YOUNG_ROUTER_STREAM_NO_PROGRESS_SECONDS`` or
+    metadata cap is set, so it does not cut at the ordinary cap while this
+    watchdog is still waiting.  A heavy replay keeps its larger post-first-event
+    gap even after another route spent the raised first-event budget: that
+    one-strike rule narrows the next first event, not the gap once the route has
+    begun producing.
     """
     stall_timeout = _stall_timeout_seconds()
     if stall_timeout <= 0:
@@ -1297,12 +1346,13 @@ def _stream_idle_timeout_seconds_for_request(request_data: Optional[dict]) -> fl
         request_data
     ):
         return max(stall_timeout, _stream_start_timeout_seconds_for_request(request_data))
-    heavy_budget = _heavy_replay_stream_start_budget_for_request(request_data)
-    if heavy_budget is not None and heavy_budget > stall_timeout:
-        request_timeout = _request_timeout_seconds()
-        if request_timeout > 0:
-            heavy_budget = min(heavy_budget, request_timeout)
-        return max(stall_timeout, heavy_budget)
+    if _request_is_heavy_replay(request_data):
+        heavy_budget = _heavy_replay_stream_start_timeout_seconds()
+        if heavy_budget > stall_timeout:
+            request_timeout = _request_timeout_seconds()
+            if request_timeout > 0:
+                heavy_budget = min(heavy_budget, request_timeout)
+            return max(stall_timeout, heavy_budget)
     return stall_timeout
 
 
@@ -10944,6 +10994,24 @@ def _record_deployment_failure_for_cooldown(
     else:
         threshold = _deployment_cooldown_failure_threshold()
     if not threshold:
+        return
+    # A cooldown hands the next attempt to a sibling route.  A public model
+    # that configures exactly one deployment has none: parking its only route
+    # empties the group's pool, and the recovery poll then holds the client
+    # open until the whole five-minute cooldown expires and retries the same
+    # route.  A local stream timeout already means this attempt produced no
+    # usable bytes; on a sole route, retrying it is the only recovery step
+    # available, so the watchdog must not park the group's only candidate.
+    # Other single-route failures (for example 429/503) keep the park-and-wait
+    # behaviour the recovery poll relies on.  The failure still marks this
+    # turn and its exclusions; it just cannot remove the only route from the
+    # group.
+    if _is_local_stream_timeout_error(exception) and (
+        _request_group_deployment_count(request_kwargs) == 1
+    ):
+        _cooldown_failure_declined(
+            exception, request_kwargs, "only_route_of_model_group"
+        )
         return
     cooldown_seconds = (
         _stream_start_timeout_cooldown_seconds()

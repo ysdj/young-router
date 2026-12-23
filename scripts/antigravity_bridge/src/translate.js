@@ -229,11 +229,15 @@ function mapGeminiToOpenAI(body, model, effort, options = {}) {
   const sessionId = typeof cascade === 'string' && cascade
     ? crypto.createHash('sha256').update(cascade).digest('hex')
     : undefined;
+  const lastTurn = contents[contents.length - 1];
+  const toolFollowup = Array.isArray(lastTurn?.parts)
+    && lastTurn.parts.some(part => part?.functionResponse);
 
   return {
     payload,
     toolMediaIndexes,
     sessionId,
+    toolFollowup,
   };
 }
 

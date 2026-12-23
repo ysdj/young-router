@@ -17,7 +17,9 @@ const {
   mergeCatalog,
   resolveConfiguredSubagentModel,
 } = require('./catalog');
-const { mapGeminiToOpenAI, cleanAssistantText, finishReason } = require('./translate');
+const { mapGeminiToOpenAI, finishReason } = require('./translate');
+const { ArgumentStream, normalizeArgumentKeys } = require('./partial_args');
+const { TextStreamFilter } = require('./stream_filter');
 const { openRouter } = require('./router');
 const { fetchCatalog, proxyGoogle } = require('./google');
 
@@ -117,23 +119,6 @@ function candidate(parts, finish) {
   };
 }
 
-function normalizeArgumentKeys(value, schema) {
-  if (Array.isArray(value)) return value.map(item => normalizeArgumentKeys(item, schema?.items));
-  if (!value || typeof value !== 'object') return value;
-  const properties = schema?.properties;
-  if (!properties || typeof properties !== 'object') return value;
-  // Only resolve an unambiguous required key. Optional flags such as Overwrite
-  // must not become active as a side effect of correcting a spelling error.
-  const declared = Object.keys(properties);
-  const mapped = Object.entries(value).map(([key, item]) => {
-    if (Object.hasOwn(properties, key)) return [key, item];
-    const matches = declared.filter(name => name.toLowerCase() === key.toLowerCase());
-    return [matches.length === 1 && schema.required?.includes(matches[0]) ? matches[0] : key, item];
-  });
-  if (new Set(mapped.map(([key]) => key)).size !== mapped.length) return value;
-  return Object.fromEntries(mapped.map(([key, item]) => [key, normalizeArgumentKeys(item, properties[key])]));
-}
-
 function parseUpstreamError(value) {
   const error = value?.error ?? value;
   if (!error || typeof error !== 'object') return { code: 502, message: 'Upstream stream failed' };
@@ -166,6 +151,13 @@ function streamGeneration(req, res, requestBody, options) {
   const gemini = requestBody.request && typeof requestBody.request === 'object' ? requestBody.request : requestBody;
   const effort = row.reasoningEffort;
   const translated = mapGeminiToOpenAI(gemini, row.externalModelName || row.name, effort);
+  const toolsEnabled = Boolean(translated.payload.tools && translated.payload.tool_choice !== 'none');
+  const requiredTool = translated.payload.tool_choice === 'required';
+  const declaredTools = new Map(
+    (translated.payload.tools || [])
+      .filter(tool => typeof tool?.function?.name === 'string' && tool.function.name)
+      .map(tool => [tool.function.name, tool.function]),
+  );
   const wrapped = !options.standard;
 
   let headersSent = false;
@@ -173,9 +165,12 @@ function streamGeneration(req, res, requestBody, options) {
   let interim;
   let heartbeat;
   let upstreamResponse;
-  let rawText = '';
+  let finishValue;
   let thought = '';
-  const toolCalls = new Map();
+  let emittedText = '';
+  let openPartialIndex = null;
+  const textFilter = new TextStreamFilter(toolsEnabled);
+  const calls = new Map();
 
   const clearTimers = () => {
     clearTimeout(interim);
@@ -217,56 +212,243 @@ function streamGeneration(req, res, requestBody, options) {
     res.end();
   };
 
+  const emitParts = (parts, finish) => {
+    if (!parts.length && !finish) return;
+    ensureHeaders();
+    writeSse(res, candidate(parts, finish), wrapped);
+  };
+
+  const failStream = message => {
+    closeWithError(502, message);
+  };
+
+  const declarationFor = name => declaredTools.get(name);
+
+  const callState = index => {
+    let call = calls.get(index);
+    if (!call) {
+      call = {
+        index,
+        id: '',
+        name: '',
+        rawArgs: '',
+        parser: null,
+        parserSchema: undefined,
+        parserRawLength: 0,
+        pendingEvents: [],
+        argChunks: 0,
+        opened: false,
+        closed: false,
+      };
+      calls.set(index, call);
+    }
+    return call;
+  };
+
+  const ensureParser = call => {
+    const schema = declarationFor(call.name)?.parameters;
+    if (call.parser && call.parserSchema === schema) {
+      const piece = call.rawArgs.slice(call.parserRawLength);
+      call.parserRawLength = call.rawArgs.length;
+      if (!piece) {
+        return {
+          events: [], complete: call.parser.complete, invalid: call.parser.invalid,
+          error: call.parser.error, reset: false,
+        };
+      }
+      const result = call.parser.write(piece);
+      return { ...result, reset: false };
+    }
+    call.parser = new ArgumentStream(schema);
+    call.parserSchema = schema;
+    call.parserRawLength = call.rawArgs.length;
+    call.pendingEvents = [];
+    if (!call.rawArgs) {
+      return { events: [], complete: false, invalid: false, error: '', reset: true };
+    }
+    const result = call.parser.write(call.rawArgs);
+    return { ...result, reset: true };
+  };
+
+  const emitCompleteCall = call => {
+    const declaration = declarationFor(call.name);
+    let args;
+    try {
+      args = call.rawArgs.trim() ? JSON.parse(call.rawArgs) : {};
+    } catch {
+      args = undefined;
+    }
+    if (!declaration || !args || typeof args !== 'object' || Array.isArray(args)) {
+      failStream('The upstream returned an undeclared tool or invalid tool arguments');
+      return false;
+    }
+    emitParts([{ functionCall: {
+      name: call.name,
+      id: call.id,
+      args: normalizeArgumentKeys(args, declaration.parameters),
+    } }]);
+    call.opened = true;
+    call.closed = true;
+    call.pendingEvents = [];
+    return true;
+  };
+
+  const emitOpeningPartial = call => {
+    emitParts([{ functionCall: {
+      name: call.name,
+      id: call.id,
+      partialArgs: call.pendingEvents,
+      willContinue: true,
+    } }]);
+    call.opened = true;
+    call.closed = false;
+    call.pendingEvents = [];
+    openPartialIndex = call.index;
+  };
+
+  const flushQueuedCalls = () => {
+    if (finished || openPartialIndex !== null) return;
+    for (const call of [...calls.values()].sort((left, right) => left.index - right.index)) {
+      if (call.closed || call.opened) continue;
+      if (!declarationFor(call.name)) {
+        if (call.argChunks >= 2) {
+          failStream('The upstream returned an undeclared tool or invalid tool arguments');
+          return;
+        }
+        continue;
+      }
+      const result = ensureParser(call);
+      if (result.invalid) {
+        failStream('The upstream returned an undeclared tool or invalid tool arguments');
+        return;
+      }
+      if (result.reset) call.pendingEvents = [];
+      call.pendingEvents.push(...result.events);
+      if (result.complete) {
+        if (!emitCompleteCall(call)) return;
+        continue;
+      }
+      if (call.argChunks >= 2) {
+        emitOpeningPartial(call);
+        return;
+      }
+    }
+  };
+
+  const processCall = call => {
+    if (finished || call.closed) return;
+    const declaration = declarationFor(call.name);
+    if (!declaration) {
+      if (call.opened || call.argChunks >= 2) {
+        failStream('The upstream returned an undeclared tool or invalid tool arguments');
+      }
+      return;
+    }
+    const result = ensureParser(call);
+    if (result.invalid) {
+      failStream('The upstream returned an undeclared tool or invalid tool arguments');
+      return;
+    }
+    if (!call.opened) {
+      if (result.reset) call.pendingEvents = [];
+      call.pendingEvents.push(...result.events);
+      if (result.complete) {
+        if (openPartialIndex !== null && openPartialIndex !== call.index) return;
+        emitCompleteCall(call);
+        return;
+      }
+      if (call.argChunks >= 2 && openPartialIndex === null) {
+        emitOpeningPartial(call);
+      }
+      return;
+    }
+    if (openPartialIndex !== call.index) {
+      call.pendingEvents.push(...result.events);
+      return;
+    }
+    if (result.complete) {
+      emitParts([{ functionCall: {
+        partialArgs: result.events,
+        willContinue: false,
+      } }]);
+      call.closed = true;
+      openPartialIndex = null;
+      flushQueuedCalls();
+      return;
+    }
+    if (result.events.length) {
+      emitParts([{ functionCall: {
+        partialArgs: result.events,
+        willContinue: true,
+      } }]);
+    }
+  };
+
+  const finalizeCalls = () => {
+    for (const call of [...calls.values()].sort((left, right) => left.index - right.index)) {
+      if (call.closed) continue;
+      if (!declarationFor(call.name)) {
+        failStream('The upstream returned an undeclared tool or invalid tool arguments');
+        return false;
+      }
+      if (call.opened) {
+        const finish = call.parser ? call.parser.finish() : { events: [], complete: false, invalid: true };
+        if (finish.invalid || !finish.complete) {
+          failStream('The upstream returned an undeclared tool or invalid tool arguments');
+          return false;
+        }
+        emitParts([{ functionCall: {
+          partialArgs: finish.events,
+          willContinue: false,
+        } }]);
+        call.closed = true;
+        if (openPartialIndex === call.index) openPartialIndex = null;
+        continue;
+      }
+      if (!emitCompleteCall(call)) return false;
+    }
+    return true;
+  };
+
   const emitFinal = () => {
     if (finished) return;
-    const text = cleanAssistantText(rawText, translated.payload.tools && translated.payload.tool_choice !== 'none');
-    const reason = finishReason(finishValue);
-
-    if (!finishValue && (rawText || toolCalls.size || thought)) {
-      endStream({ error: geminiError(502, 'Upstream stream ended before completion').error });
-      return;
+    const trailing = textFilter.finish();
+    if (trailing) {
+      emittedText += trailing;
+      emitParts([{ text: trailing }]);
     }
     if (!finishValue) {
       closeWithError(502, 'Upstream stream ended before completion');
       return;
     }
+    const reason = finishReason(finishValue);
     if (!reason) {
       closeWithError(502, `Upstream returned an unsupported finish reason: ${finishValue}`);
       return;
     }
     if (reason === 'MAX_TOKENS' || reason === 'SAFETY') {
-      const partial = [];
-      if (thought) partial.push({ text: thought, thought: true });
-      if (text) partial.push({ text });
-      endStream(candidate(partial, reason));
+      endStream(candidate([], reason));
       return;
     }
-    if (!toolCalls.size && text !== rawText) {
-      closeWithError(502, 'The upstream returned a simulated tool result or printed tool_call without a structured call');
+    if (!finalizeCalls()) return;
+    if (requiredTool && calls.size === 0) {
+      closeWithError(502, 'Antigravity required a tool call, but the upstream model completed without one.');
       return;
     }
-    if (!toolCalls.size && (!text.trim() || finishValue === 'tool_calls')) {
+    if (calls.size === 0 && textFilter.suppressed) {
+      const printed = textFilter.marker.startsWith('```') || textFilter.marker.startsWith('~~~');
+      closeWithError(502, printed
+        ? 'The upstream returned a printed tool_call instead of a structured call'
+        : 'The upstream returned a simulated tool result or printed tool_call without a structured call');
+      return;
+    }
+    if (calls.size === 0 && (!emittedText.trim() || finishValue === 'tool_calls')) {
       closeWithError(502, 'The upstream returned without assistant text or structured tool calls');
       return;
     }
-    const parts = [];
-    if (thought) parts.push({ text: thought, thought: true });
-    if (text) parts.push({ text });
-    for (const call of [...toolCalls.values()].sort((left, right) => left.index - right.index)) {
-      const args = call.arguments ? parseJson(call.arguments) : {};
-      const declaration = translated.payload.tools?.find(tool => tool.function.name === call.name)?.function;
-      if (!declaration || !args || typeof args !== 'object' || Array.isArray(args)) {
-        closeWithError(502, 'The upstream returned an undeclared tool or invalid tool arguments');
-        return;
-      }
-      parts.push({ functionCall: {
-        name: call.name, id: call.id, args: normalizeArgumentKeys(args, declaration.parameters),
-      } });
-    }
-    endStream(candidate(parts, 'STOP'));
+    endStream(candidate([], 'STOP'));
   };
 
-  let finishValue;
   const handleData = value => {
     if (value === '[DONE]') {
       emitFinal();
@@ -283,16 +465,42 @@ function streamGeneration(req, res, requestBody, options) {
     const choice = parsed.choices?.find(item => (item.index ?? 0) === 0);
     if (!choice) return;
     const delta = choice.delta || {};
-    if (typeof delta.reasoning_content === 'string') thought += delta.reasoning_content;
-    if (typeof delta.reasoning === 'string') thought += delta.reasoning;
-    if (typeof delta.content === 'string') rawText += delta.content;
-    for (const call of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
-      const index = Number.isInteger(call.index) ? call.index : 0;
-      const current = toolCalls.get(index) || { index, id: '', name: '', arguments: '' };
-      if (call.id) current.id = call.id;
-      if (call.function?.name) current.name += call.function.name;
-      if (call.function?.arguments) current.arguments += call.function.arguments;
-      toolCalls.set(index, current);
+    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+      thought += delta.reasoning_content;
+      emitParts([{ text: delta.reasoning_content, thought: true }]);
+    }
+    if (typeof delta.reasoning === 'string' && delta.reasoning) {
+      thought += delta.reasoning;
+      emitParts([{ text: delta.reasoning, thought: true }]);
+    }
+    const content = typeof delta.content === 'string' ? delta.content : '';
+    if (content) {
+      const visible = textFilter.feed(content);
+      if (visible) {
+        emittedText += visible;
+        emitParts([{ text: visible }]);
+      }
+    }
+    for (const incoming of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+      const index = Number.isInteger(incoming.index) ? incoming.index : 0;
+      const call = callState(index);
+      if (incoming.id) call.id = incoming.id;
+      if (incoming.function?.name) {
+        if (call.opened) {
+          failStream('The upstream returned an undeclared tool or invalid tool arguments');
+          return;
+        }
+        call.name += incoming.function.name;
+      }
+      const argsPiece = typeof incoming.function?.arguments === 'string'
+        ? incoming.function.arguments
+        : '';
+      if (argsPiece) {
+        call.rawArgs += argsPiece;
+        call.argChunks += 1;
+      }
+      processCall(call);
+      if (finished) return;
     }
     if (choice.finish_reason) finishValue = choice.finish_reason;
   };

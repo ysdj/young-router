@@ -47,6 +47,15 @@ WAIT_AGENT_CONTINUATION_MESSAGE = (
     "its result can be received. A timed-out wait may yield the turn; Codex "
     "will resume it when the child reports back."
 )
+#: The assistant-facing close of a step that ended on a context handoff
+#: summary instead of the user's result.  Delivered as commentary so Codex
+#: samples the same task again instead of recording the handoff as the answer.
+HANDOFF_CONTINUATION_MESSAGE = (
+    "The previous response was a context handoff summary written for another "
+    "model, not the user's result. The task is still open: continue the "
+    "original request from the work already done and return the finished "
+    "result to the user. Do not answer with a handoff summary."
+)
 PROGRESS_LOOP_RECOVERY_MESSAGES = frozenset({PROGRESS_LOOP_RECOVERY_MESSAGE})
 LOOP_RECOVERY_MESSAGES = frozenset(
     {
@@ -54,6 +63,7 @@ LOOP_RECOVERY_MESSAGES = frozenset(
         ALTERNATING_TOOL_LOOP_HINT,
         _LEGACY_LOOP_RECOVERY_MESSAGE,
         PROGRESS_LOOP_RECOVERY_MESSAGE,
+        HANDOFF_CONTINUATION_MESSAGE,
     }
 )
 
