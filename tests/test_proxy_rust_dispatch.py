@@ -557,7 +557,7 @@ class RustDispatchTests(unittest.TestCase):
             proxy_server.llm_router = router
             tools = [{"type": "function", "function": {"name": "inspect", "parameters": {"type": "object"}}}]
             refusal = litellm.BadRequestError(
-                message="Request field tool_choice cannot force a tool while thinking is enabled. Use auto or disable thinking.",
+                message="Named function tool_choice is not supported when thinking is enabled",
                 model="fixture", llm_provider="openai",
             )
 

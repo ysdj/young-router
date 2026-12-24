@@ -12721,7 +12721,7 @@ def _request_forced_tool_choice(
     request_kwargs: Optional[dict],
     outer_request_kwargs: Optional[dict] = None,
 ) -> Any:
-    """Return an explicitly forced tool choice from the active request."""
+    """Return the forced choice sent by this request's deployment."""
 
     for request in (request_kwargs, outer_request_kwargs):
         if not isinstance(request, dict) or "tool_choice" not in request:
@@ -12740,6 +12740,15 @@ def _request_forced_tool_choice(
                 continue
             return value
         return value
+    # The deployment hook writes its injection onto a copy after the outer
+    # adapter captured the client's auto choice. Use the same request-bound
+    # wire record as the response contract so that refusal can be repaired.
+    from . import codex_contract
+
+    for request in (request_kwargs, outer_request_kwargs):
+        choice = codex_contract._remembered_descendant_wire_choice(request)
+        if choice is not None:
+            return choice
     return None
 
 
@@ -12829,6 +12838,7 @@ def _is_forced_tool_choice_unsupported_text(exception: Exception) -> bool:
     )
     return bool(
         requests_auto
+        or _is_thinking_tool_choice_unsupported_error(exception)
         or (has_unsupported_marker and (forced_mode_marker or thinking_mode_marker))
     )
 

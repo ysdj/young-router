@@ -551,6 +551,100 @@ class HookResponsesToolBridgeTests(HookTestCase):
                     self.assertIs(attempts[1]["tools"], request["tools"])
                     self.assertEqual(attempts[1]["reasoning"], request["reasoning"])
 
+    async def test_named_function_thinking_refusal_retries_the_adapter_once(self) -> None:
+        for succeeds in (True, False):
+            with self.subTest(succeeds=succeeds):
+                hooks, _ = load_hook_module()
+                choice = {"type": "function", "name": "inspect"}
+                request = hooks._codex_contract_module._with_injected_tool_choice({
+                    "call_type": "aresponses",
+                    "model": "fixture",
+                    "input": "Inspect the fixture.",
+                    "tool_choice": "auto",
+                    "tools": [{"type": "function", "name": "inspect"}],
+                    "reasoning": {"effort": "high", "summary": "auto"},
+                    "extra_body": {"tool_choice": choice, "temperature": 0.5},
+                }, choice)
+                error = RuntimeError(
+                    "Named function tool_choice is not supported when thinking is enabled"
+                )
+                error.status_code = 400
+                attempts = []
+
+                async def upstream(**kwargs):
+                    attempts.append(kwargs)
+                    if len(attempts) == 1 or not succeeds:
+                        raise error
+                    return {"ok": True}
+
+                if succeeds:
+                    self.assertEqual({"ok": True}, await hooks._execute_responses_tool_adapter_call(upstream, request))
+                else:
+                    with self.assertRaises(RuntimeError) as raised:
+                        await hooks._execute_responses_tool_adapter_call(upstream, request)
+                    self.assertIs(error, raised.exception)
+                self.assertEqual([choice, "auto"], [attempt["tool_choice"] for attempt in attempts])
+                self.assertIs(request["tools"], attempts[1]["tools"])
+                self.assertIs(request["input"], attempts[1]["input"])
+                self.assertEqual(request["reasoning"], attempts[1]["reasoning"])
+                self.assertEqual({"temperature": 0.5}, attempts[1]["extra_body"])
+                self.assertIsNone(hooks._forced_tool_choice_auto_retry_kwargs(error, attempts[1], request))
+
+    async def test_late_descendant_choice_refusal_retries_the_wire_as_auto(self) -> None:
+        hooks, _ = load_hook_module()
+        request = {
+            "request_id": "late-descendant-tool-choice",
+            "call_type": "aresponses",
+            "model": "fixture",
+            "api_base": "https://relay.example/v1",
+            "model_info": {
+                "supports_responses_client_tools": False,
+                "supports_responses_function_tools": True,
+            },
+            "tool_choice": "auto",
+            "reasoning": {"effort": "high", "summary": "auto"},
+            "client_metadata": {"x-codex-turn-metadata": '{"request_kind":"turn"}'},
+            "tools": [{
+                "type": "namespace", "name": "collaboration",
+                "tools": [
+                    {"type": "function", "name": name, "parameters": {"type": "object"}}
+                    for name in ("spawn_agent", "list_agents")
+                ],
+            }],
+            "input": [
+                {"role": "developer", "content": "You are `/root`, the primary agent in a team of agents."},
+                {"role": "user", "content": "Check the agent status."},
+                {"type": "function_call", "call_id": "spawn", "name": "spawn_agent",
+                 "namespace": "collaboration", "arguments": '{"task_name":"audit","message":"check"}'},
+                {"type": "function_call_output", "call_id": "spawn",
+                 "output": '{"agent_name":"/root/audit"}'},
+            ],
+        }
+        error = RuntimeError(
+            "Named function tool_choice is not supported when thinking is enabled"
+        )
+        error.status_code = 400
+        sent = []
+
+        async def provider(**kwargs):
+            wire = await hooks.YoungRouterHook().async_pre_call_deployment_hook(kwargs, "aresponses")
+            wire = wire or kwargs
+            sent.append(wire)
+            if wire.get("tool_choice") != "auto":
+                raise error
+            return {"ok": True}
+
+        wrapped = hooks._wrap_generic_function_for_deployment_failover(provider)
+        self.assertEqual({"ok": True}, await wrapped(**request))
+        self.assertEqual(
+            [{"type": "function", "name": "list_agents"}, "auto"],
+            [wire["tool_choice"] for wire in sent],
+        )
+        self.assertEqual(request["reasoning"], sent[-1]["reasoning"])
+        self.assertEqual("auto", request["tool_choice"])
+        self.assertEqual({"spawn_agent", "list_agents"}, {tool["name"] for tool in sent[-1]["tools"]})
+        self.assertIsNone(hooks._codex_contract_module._remembered_descendant_wire_choice(request))
+
     def test_function_schema_retry_drops_only_explicit_false_strict(self) -> None:
         hooks, _ = load_hook_module()
         request = {

@@ -106,6 +106,24 @@ class ThinkingToolChoiceRefusalTests(HookTestCase):
             )
         )
 
+    def test_named_function_refusal_uses_the_same_thinking_compatibility_verdict(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        error = _tool_choice_error(
+            "Named function tool_choice is not supported when thinking is enabled"
+        )
+        named = {"type": "function", "name": "inspect"}
+        request = {**_route_request(), "tool_choice": named}
+
+        self.assertTrue(routing._is_thinking_tool_choice_unsupported_error(error))
+        self.assertTrue(routing._is_forced_tool_choice_unsupported_error(error, request))
+        self.assertTrue(routing._is_forced_tool_choice_auto_retry_error(error, request))
+        for choice in (None, "auto", "none"):
+            with self.subTest(choice=choice):
+                self.assertFalse(routing._is_forced_tool_choice_auto_retry_error(
+                    error, {**request, "tool_choice": choice}
+                ))
+
     async def test_unresolved_official_wire_is_repaired_after_the_specific_refusal(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
