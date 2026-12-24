@@ -2522,7 +2522,6 @@ def _session_affinity_map_key(session_id: str, model_group: str) -> str:
 
 def _record_session_deployment_affinity(
     request_kwargs: Optional[dict], *, rejected_reasoning: tuple[str, ...] = (),
-    issued: Optional[tuple[str, ...]] = None, replayed: tuple[str, ...] = (),
 ) -> None:
     """Remember which deployment last served this session's model group.
 
@@ -2546,32 +2545,16 @@ def _record_session_deployment_affinity(
         now: float,
     ) -> tuple[str, str]:
         previous = entries.get(key, {})
-        same_route = previous.get("deployment_id") == deployment_id
         entry = {
-            **(previous if same_route else {}),
             "deployment_id": deployment_id,
             "route_key": route_key,
             "updated_at": now,
         }
         # Completion and the success callback can arrive in either order.
-        # Keep the upstream's verdict only while this session stays on it.
-        if rejected_reasoning:
-            prior = entry.get("rejected_reasoning", ())
+        # A removed item belongs to this route, even when the answer succeeded.
+        prior = previous.get("rejected_reasoning", ()) if previous.get("deployment_id") == deployment_id else ()
+        if prior or rejected_reasoning:
             entry["rejected_reasoning"] = list(dict.fromkeys((*prior, *rejected_reasoning)))[-512:]
-        if issued is not None:
-            # Older items may come from a different model or account. Only a
-            # refusal of this deployment's own immediately preceding output
-            # tells us it failed to maintain continuity on this conversation.
-            last = set(entry.get("issued_reasoning", ())).intersection(replayed)
-            entry["issued_reasoning"] = list(issued)
-            refusals = entry.get("replay_refusals", 0)
-            entry["replay_refusals"] = refusals + 1 if last and last.issubset(rejected_reasoning) else 0
-            if entry["replay_refusals"] >= 2:
-                avoided = entry.setdefault("unstable_deployments", [])
-                if deployment_id not in avoided:
-                    avoided.append(deployment_id)
-        if not same_route and previous.get("unstable_deployments"):
-            entry["unstable_deployments"] = previous["unstable_deployments"]
         entries[key] = entry
         return key, deployment_id
 
@@ -2676,42 +2659,11 @@ def _with_session_deployment_affinity(
         return candidates, None, False
     if not isinstance(candidates, list) or len(candidates) < 2:
         return candidates, None, False
-    entry = _session_affinity_entry(request_kwargs, model_group)
-    sticky = entry.get("deployment_id")
+    sticky = _session_affinity_entry(request_kwargs, model_group).get("deployment_id")
     if not sticky:
         return candidates, None, False
-    input_items = (request_kwargs or {}).get("input")
-    cache_bound_replay = _responses_request_module._request_has_prompt_cache_key(
-        request_kwargs
-    ) or (
-        isinstance(input_items, list)
-        and any(map(_responses_request_module._signed_reasoning_id, input_items))
-    )
-    avoided = entry.get("unstable_deployments")
-    if avoided and cache_bound_replay:
-        # Never leave a signed replay without a route or force it onto a
-        # different protocol. Explicit retry constraints have already run.
-        compatible = [
-            deployment for deployment in candidates
-            if _responses_request_module._deployment_id(deployment) not in avoided
-            and _deployment_surface(deployment) == _UPSTREAM_URL_SURFACE_OPENAI_RESPONSES
-        ]
-        if compatible and any(_responses_request_module._deployment_id(d) in avoided for d in candidates):
-            _trace_module._request_route_trace(
-                "responses_unstable_replay_routes_skipped", request_kwargs,
-                model_group=model_group, deployment_ids=avoided,
-            )
-            candidates = compatible
-    if cache_bound_replay:
-        # A warm prompt-cache namespace and encrypted reasoning are bound to the
-        # deployment that served the earlier turn. Keeping the sticky route is
-        # more important than reapplying order tiers for this replay: sending
-        # it to a newly available lower-order account causes a cold prefill and
-        # organization_mismatch on every signed reasoning item. The candidate
-        # list has already removed unavailable, cooling, and excluded routes.
-        for deployment in candidates:
-            if _responses_request_module._deployment_id(deployment) == sticky:
-                return [deployment], sticky, True
+    # Neither a cache key nor a signed replay overrides the configured order.
+    # A successful response can reject individual items without failing the route.
     for deployment in litellm.utils.get_order_filtered_deployments(candidates):
         if _responses_request_module._deployment_id(deployment) == sticky:
             return [deployment], sticky, True

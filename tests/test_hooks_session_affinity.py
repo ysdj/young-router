@@ -186,33 +186,30 @@ class SessionAffinityFilterTests(HookTestCase):
             "stream": True,
         }
 
-    def test_repeated_rejection_of_own_output_yields_to_a_healthy_responses_peer(self):
+    def test_repeated_rejections_only_skip_the_refused_items_on_the_same_route(self) -> None:
         hooks, _ = load_hook_module()
         replay = hooks._responses_request_module
         with tempfile.TemporaryDirectory() as directory:
-            self.set_env(hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(Path(directory) / "state.json"))
-            first, peer = _deployment("first", 0), _deployment("peer", 1)
+            path = Path(directory) / "session-deployment-affinity.json"
+            self.set_env(hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(path))
+            first, peer = _deployment("first", 0), _deployment("peer", 0)
             for route in (first, peer):
                 route["model_info"]["upstream_url_surface"] = "openai/responses"
             request = {**self._request(), "model_info": first["model_info"], "input": []}
-            def choose(routes):
-                return hooks._with_session_deployment_affinity(routes, request, "default-chat")[0]
-
-            for i in range(3):
+            for i in range(4):
                 item = {"type": "reasoning", "id": f"r{i}", "encrypted_content": "opaque"}
-                response = {"output": [item], "input_transformations": [{
+                changes = [{
                     "type": "reasoning", "id": f"r{i-1}", "action": "removed", "reason": "end_user_mismatch",
-                }]}
-                replay._record_reasoning_replay(request, response)
+                }] if i else []
+                replay._record_reasoning_replay(request, {"output": [item], "input_transformations": changes})
                 hooks._record_session_deployment_affinity(request)
                 request["input"].append(item)
-                self.assertEqual([first if i < 2 else peer], choose([first, peer]))
-            self.assertEqual([first], choose([first]))
-            self.assertEqual([first], choose([first, _deployment("chat", 1)]))
-            request["model_info"] = peer["model_info"]
-            self.assertIsNone(replay._without_rejected_reasoning(request))
-            hooks._record_session_deployment_affinity(request)
-            self.assertEqual([peer], choose([first, peer]))
+                self.assertEqual(
+                    ([first], "first", True),
+                    hooks._with_session_deployment_affinity([peer, first], request, "default-chat"),
+                )
+            self.assertEqual([item], replay._without_rejected_reasoning(request)["input"])
+            self.assertNotIn("unstable_deployments", hooks._session_affinity_entry(request, "default-chat"))
 
     def test_narrows_candidates_to_sticky_deployment(self) -> None:
         hooks, _ = load_hook_module()
@@ -237,99 +234,30 @@ class SessionAffinityFilterTests(HookTestCase):
             self.assertEqual(len(candidates), 1)
             self.assertEqual(candidates[0]["model_info"]["id"], "dep-b")
 
-    def test_higher_order_sticky_deployment_does_not_hide_lowest_order(self) -> None:
+    def test_higher_order_sticky_deployment_never_hides_lowest_order(self) -> None:
         hooks, _ = load_hook_module()
         with tempfile.TemporaryDirectory() as directory:
             self.set_env(
                 hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV,
                 str(Path(directory) / "session-deployment-affinity.json"),
-            )
-            hooks._record_session_deployment_affinity(
-                {
-                    "proxy_server_request": {"headers": {"session_id": "sess-123"}},
-                    "model_info": {"id": "dep-sticky"},
-                    "metadata": {"model_group": "default-chat"},
-                }
-            )
-            candidates = [
-                _deployment("dep-sticky", order=2),
-                _deployment("dep-preferred", order=1),
-            ]
-
-            unchanged, sticky, applied = hooks._with_session_deployment_affinity(
-                candidates,
-                self._request(),
-                "default-chat",
-            )
-            self.assertFalse(applied)
-            self.assertEqual(sticky, "dep-sticky")
-            self.assertEqual(unchanged, candidates)
-
-    def test_cache_bound_replay_keeps_a_higher_order_sticky_deployment(self) -> None:
-        hooks, _ = load_hook_module()
-        with tempfile.TemporaryDirectory() as directory:
-            self.set_env(
-                hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV,
-                str(Path(directory) / "session-deployment-affinity.json"),
-            )
-            hooks._record_session_deployment_affinity(
-                {
-                    "proxy_server_request": {"headers": {"session_id": "sess-123"}},
-                    "model_info": {"id": "dep-sticky"},
-                    "metadata": {"model_group": "default-chat"},
-                }
             )
             request = self._request()
-            request["prompt_cache_key"] = "sess-123"
-            candidates, sticky, applied = hooks._with_session_deployment_affinity(
-                [_deployment("dep-sticky", order=2), _deployment("dep-preferred", order=1)],
-                request,
-                "default-chat",
-            )
-            self.assertTrue(applied)
-            self.assertEqual(sticky, "dep-sticky")
-            self.assertEqual([candidates[0]["model_info"]["id"]], ["dep-sticky"])
-
-    def test_a_signed_replay_follows_the_same_affinity_rule(self) -> None:
-        """Affinity never reads the replay: cache is the only question it asks.
-
-        Whether the body carries ``encrypted_content`` is a fact about the
-        bytes, and a route that cannot decrypt it is answered by repairing the
-        replay (``_strip_unreadable_encrypted_replay``), not by steering turns
-        onto whichever route happened to sign them.
-        """
-
-        hooks, _ = load_hook_module()
-        with tempfile.TemporaryDirectory() as directory:
-            self.set_env(
-                hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV,
-                str(Path(directory) / "session-deployment-affinity.json"),
-            )
-            hooks._record_session_deployment_affinity(
-                {
-                    "proxy_server_request": {"headers": {"session_id": "sess-123"}},
-                    "model_info": {"id": "dep-sticky"},
-                    "metadata": {"model_group": "default-chat"},
-                }
-            )
-            candidates = [
-                _deployment("dep-sticky", order=2),
-                _deployment("dep-preferred", order=1),
-            ]
-            request = self._request()
-            request["input"] = [
-                {"type": "reasoning", "encrypted_content": "gAAAA-signed"},
-            ]
-
-            unchanged, sticky, applied = hooks._with_session_deployment_affinity(
-                candidates,
-                request,
-                "default-chat",
-            )
-
-            self.assertFalse(applied)
-            self.assertEqual(sticky, "dep-sticky")
-            self.assertEqual(unchanged, candidates)
+            hooks._record_session_deployment_affinity({**request, "model_info": {"id": "dep-sticky"}})
+            candidates = [_deployment("dep-sticky", 2), _deployment("dep-preferred", 0)]
+            signed = [{"type": "reasoning", "id": "r1", "encrypted_content": "opaque"}]
+            for extra in (
+                {},
+                {"prompt_cache_key": "sess-123"},
+                {"extra_body": {"prompt_cache_key": "sess-123"}},
+                {"litellm_params": {"prompt_cache_key": "sess-123"}},
+                {"input": signed},
+                {"input": signed, "prompt_cache_key": "sess-123"},
+            ):
+                with self.subTest(extra=extra):
+                    self.assertEqual(
+                        (candidates, "dep-sticky", False),
+                        hooks._with_session_deployment_affinity(candidates, {**request, **extra}, "default-chat"),
+                    )
 
     def test_a_chat_shaped_signed_replay_reads_no_content_either(self) -> None:
         hooks, _ = load_hook_module()
@@ -497,39 +425,36 @@ class HookFilterSessionAffinityTests(HookTestCase):
             self.assertEqual(len(filtered), 1)
             self.assertEqual(filtered[0]["model_info"]["id"], "dep-b")
 
-    async def test_filter_deployments_leaves_order_for_litellm_to_apply(self) -> None:
+    async def test_existing_session_returns_to_lowest_order_after_a_temporary_fallback(self) -> None:
         hooks, _ = load_hook_module()
         hook = hooks.YoungRouterHook()
         with tempfile.TemporaryDirectory() as directory:
-            self.set_env(
-                hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV,
-                str(Path(directory) / "session-deployment-affinity.json"),
-            )
-            request_kwargs = {
-                "proxy_server_request": {"headers": {"session_id": "sess-123"}},
-                "model": "default-chat",
-                "stream": True,
-                "input": "hi",
-            }
-            hooks._record_session_deployment_affinity(
-                {
-                    "proxy_server_request": {"headers": {"session_id": "sess-123"}},
-                    "model_info": {"id": "dep-sticky"},
-                    "metadata": {"model_group": "default-chat"},
-                }
-            )
-            candidates = [
-                _deployment("dep-sticky", order=2),
-                _deployment("dep-preferred", order=1),
-            ]
+            path = Path(directory) / "session-deployment-affinity.json"
+            self.set_env(hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(path))
+            request = {"model": "default-chat", "stream": True, "prompt_cache_key": "thread", "input": "hi"}
+            first, second, fallback = _deployment("a", 0), _deployment("b", 1), _deployment("c", 2)
+            routes = [fallback, first, second]
+            for route in routes:
+                route["model_info"]["upstream_url_surface"] = "openai/responses"
 
-            filtered = await hook.async_filter_deployments(
-                model="default-chat",
-                healthy_deployments=candidates,
-                messages=None,
-                request_kwargs=request_kwargs,
-            )
-            self.assertEqual(filtered, candidates)
+            # Previously saved sessions could exclude several tiers indefinitely.
+            key = hooks._session_affinity_map_key("thread", "default-chat")
+            runtime_store.update_document(path, lambda entries: entries.update({key: {
+                "deployment_id": "c", "updated_at": time.time(), "unstable_deployments": ["a", "b"],
+            }}))
+
+            async def eligible(**constraints):
+                filtered = await hook.async_filter_deployments(
+                    "default-chat", routes, messages=None, request_kwargs={**request, **constraints},
+                )
+                return hooks.litellm.utils.get_order_filtered_deployments(filtered)
+
+            self.assertEqual([first], await eligible())
+            self.assertEqual([second], await eligible(_excluded_deployment_ids=["a"]))
+            self.assertEqual([fallback], await eligible(_target_order=2))
+            hooks._record_session_deployment_affinity({**request, "model_info": fallback["model_info"]})
+            self.assertNotIn("unstable_deployments", runtime_store.read_document(path)[key])
+            self.assertEqual([first], await eligible())
 
     async def test_sticky_deployment_in_cooldown_falls_back_to_peer(self) -> None:
         """Affinity never forces a cooled deployment: the peer wins instead."""

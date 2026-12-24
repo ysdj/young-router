@@ -2256,10 +2256,7 @@ def _record_reasoning_replay(request: dict, response: dict) -> None:
     """A completed answer can explicitly decline individual input items."""
     changes = response.get("input_transformations") or ()
     items = request.get("input")
-    if not isinstance(items, list):
-        return
-    issued = tuple(key for item in response.get("output") or () if (key := _signed_reasoning_id(item)))
-    if not changes and not issued:
+    if not changes or not isinstance(items, list):
         return
     removed = {
         change["id"] for change in changes
@@ -2267,12 +2264,9 @@ def _record_reasoning_replay(request: dict, response: dict) -> None:
         and change.get("action") == "removed" and isinstance(change.get("id"), str)
         and change.get("reason") in ("organization_mismatch", "end_user_mismatch", "prefix_mismatch")
     }
-    replayed = tuple(key for item in items if (key := _signed_reasoning_id(item)))
-    rejected = tuple(key for key in replayed if key in removed)
-    _routing_module._record_session_deployment_affinity(
-        request, rejected_reasoning=rejected, issued=issued, replayed=replayed,
-    )
+    rejected = tuple(key for item in items if (key := _signed_reasoning_id(item)) in removed)
     if rejected:
+        _routing_module._record_session_deployment_affinity(request, rejected_reasoning=rejected)
         _trace_module._request_route_trace(
             "responses_reasoning_rejected", request, include_route_identity=True, count=len(rejected),
         )
