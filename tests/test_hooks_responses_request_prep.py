@@ -3053,6 +3053,45 @@ class HookResponsesRequestPrepTests(HookTestCase):
         assert modified is not None
         self.assertEqual(modified["tool_choice"], "required")
 
+    def test_codex_async_question_answer_preserves_descendant_observations(self) -> None:
+        hooks, _ = load_hook_module()
+        for wire in ("native", "portable"):
+            for completed in (False, True):
+                for answer_before_final in (False, True):
+                    with self.subTest(wire=wire, completed=completed, answer_before_final=answer_before_final):
+                        request = self._root_request_with_descendant_final()
+                        final = request["input"].pop()
+                        answer = {
+                            "type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text":
+                                '<send_user_message_question_reply>\n'
+                                '[{"questionItemId":"question-1","question":"Continue?","answer":"Yes"}]\n'
+                                '</send_user_message_question_reply>\n'}],
+                        }
+                        if answer_before_final:
+                            request["input"].append(answer)
+                        if completed:
+                            request["input"].append(final)
+                        if not answer_before_final:
+                            request["input"].append(answer)
+                        if wire == "portable":
+                            request["api_base"] = "https://gateway.example/v1"
+                            bridged = hooks._responses_request_module._with_agent_message_items_as_messages(request)
+                            if bridged is not None:
+                                request = bridged
+
+                        self.assertEqual(
+                            None if completed else "active_descendants",
+                            hooks._codex_descendant_cleanup_runtime_state(request),
+                        )
+                        if completed:
+                            self.assertIsNone(hooks._codex_contract_module.with_descendant_cleanup_barrier(request))
+                        else:
+                            modified = hooks._codex_contract_module.with_descendant_cleanup_barrier(request)
+                            self.assertEqual("required", modified["tool_choice"])
+                        request["input"].append({"role": "user", "content": "Start a new task."})
+                        self.assertEqual("snapshot_missing", hooks._codex_descendant_cleanup_runtime_state(request))
+
     def test_codex_lifted_tool_result_image_does_not_clear_snapshot(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module

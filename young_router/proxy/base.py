@@ -877,6 +877,7 @@ _INTERNAL_CONTEXT_PREFIXES = (
     "<plugins_instructions>",
     "<skill>",
     "<subagent_notification>",
+    "<send_user_message_question_reply>",
 )
 _SESSION_ID_KEY_FRAGMENTS = (
     "session_id",

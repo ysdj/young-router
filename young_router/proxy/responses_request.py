@@ -2790,10 +2790,12 @@ def _codex_synthetic_user_message(
     """Whether a user-role replay item is turn-internal context.
 
     A real user message opens a new lifecycle and loop-evidence segment.
-    Three kinds of user-role items are written inside the current turn:
+    Four kinds of user-role items are written inside the current turn.
 
     * Codex's goal loop wraps harness continuations in
       ``<codex_internal_context ...>`` messages (and other harness blocks);
+    * ``<send_user_message_question_reply>`` carries an answer to an async
+      question in the active turn and preserves its descendant observations;
     * the Responses tool adapter lifts an image out of a tool result into an
       adjacent user message whose text parts are ``Tool result <call id>,
       image N.``;

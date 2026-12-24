@@ -1162,6 +1162,13 @@ class RequiredToolCallResponseTests(HookTestCase):
                         }]}),
                     },
                     {
+                        "type": "message", "role": "user",
+                        "content": [{"type": "input_text", "text":
+                            '<send_user_message_question_reply>\n'
+                            '[{"questionItemId":"question-1","answer":"Continue"}]\n'
+                            '</send_user_message_question_reply>\n'}],
+                    },
+                    {
                         "type": "agent_message", "id": "amsg_audit_final",
                         "author": "/root/audit", "recipient": "/root",
                         "content": [{"type": "input_text", "text":
