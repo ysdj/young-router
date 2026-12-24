@@ -2899,6 +2899,83 @@ class HookResponsesRequestPrepTests(HookTestCase):
                     self.assertEqual(modified["input"][-1]["type"], "message")
                     self.assertNotIn("author", modified["input"][-1])
 
+    def test_codex_descendant_final_settles_a_later_lifecycle_call(self) -> None:
+        hooks, _ = load_hook_module()
+        contract = hooks._codex_contract_module
+        for wire in ("native", "portable", "refusal"):
+            for name, arguments, output in (
+                ("spawn_agent", '{"task_name":"audit","message":"verify"}',
+                 '{"task_name":"/root/audit"}'),
+                ("followup_task", '{"target":"/root/audit","message":"verify"}', ""),
+            ):
+                for final_before_result in (False, True):
+                    with self.subTest(wire=wire, name=name, final_before_result=final_before_result):
+                        request = self._root_request_with_descendant_final()
+                        completion = request["input"].pop()
+                        self._append_collaboration_call(
+                            request, call_id="call-verify", name=name,
+                            arguments=arguments, output=output,
+                        )
+                        self.assertEqual(
+                            hooks._codex_descendant_cleanup_runtime_state(request),
+                            "snapshot_invalidated",
+                        )
+                        if final_before_result:
+                            request["input"].insert(-1, completion)
+                        else:
+                            request["input"].append(completion)
+                        if wire == "portable":
+                            request["api_base"] = "https://gateway.example/v1"
+                            request = hooks._responses_request_module._with_agent_message_items_as_messages(request)
+                        elif wire == "refusal":
+                            error = RuntimeError("request field input must be a string")
+                            error.status_code = 400
+                            self.assertTrue(hooks._strip_unsupported_agent_messages(request, error))
+
+                        self.assertIsNone(hooks._codex_descendant_cleanup_runtime_state(request))
+                        self.assertIsNone(contract.with_descendant_cleanup_barrier(request))
+                        self.assertIsNone(contract.required_tool_call_choice(request))
+                        self.assertEqual(request["tool_choice"], "auto")
+
+    def test_codex_descendant_final_keeps_other_lifecycle_calls_unresolved(self) -> None:
+        hooks, _ = load_hook_module()
+        for target, output in (
+            ("/root/other", '{"task_name":"/root/other"}'),
+            ("/root/audit/child", '{"task_name":"/root/audit/child"}'),
+            ("unknown", '{"error":"spawn failed"}'),
+        ):
+            with self.subTest(target=target):
+                request = self._root_request_with_descendant_final()
+                completion = request["input"].pop()
+                self._append_collaboration_call(
+                    request, call_id="call-other", name="spawn_agent",
+                    arguments=json.dumps({"task_name": target, "message": "verify"}),
+                    output=output,
+                )
+                request["input"].append(completion)
+                self.assertEqual(
+                    hooks._codex_descendant_cleanup_runtime_state(request),
+                    "snapshot_invalidated",
+                )
+
+        request = self._root_request_with_descendant_final()
+        completion = request["input"].pop()
+        snapshot = request["input"][-1]
+        snapshot["output"] = json.dumps({"agents": [
+            {"agent_name": name, "agent_status": "running"}
+            for name in ("/root/audit", "/root/other")
+        ]})
+        self._append_collaboration_call(
+            request, call_id="call-audit", name="spawn_agent",
+            arguments='{"task_name":"audit","message":"verify"}',
+            output='{"task_name":"/root/audit"}',
+        )
+        request["input"].append(completion)
+        self.assertEqual(
+            hooks._codex_descendant_cleanup_runtime_state(request),
+            "active_descendants",
+        )
+
     def test_codex_descendant_final_requires_the_native_completion_envelope(self) -> None:
         hooks, _ = load_hook_module()
         for changes in (

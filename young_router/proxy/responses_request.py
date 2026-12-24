@@ -3025,6 +3025,8 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     Native final-answer notifications complete their named descendant after a
     snapshot. A snapshot already in flight can still report that descendant
     running, so completions received since its call also update its result.
+    They also settle a later spawn or follow-up for that same descendant. A
+    completed child must not leave the earlier snapshot permanently invalid.
 
     Only a replay that already carries a descendant-management call can hold a
     live descendant.  A root whose request merely declares the collaboration
@@ -3056,7 +3058,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
     explicitly_interrupted: set[str] = set()
     waited_for_descendants = False
     snapshot_valid = False
-    snapshot_invalidated = False
+    pending_lifecycle_calls: dict[int, Optional[str]] = {}
     final_positions: dict[str, int] = {}
     metadata = _request_context_module._request_metadata_dict(
         request_kwargs, "litellm_metadata"
@@ -3078,6 +3080,9 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             snapshot_interrupted.discard(final_author)
             known_active_descendants.discard(final_author)
             resumed_descendants.discard(final_author)
+            for call_position, target in list(pending_lifecycle_calls.items()):
+                if target == final_author:
+                    del pending_lifecycle_calls[call_position]
         if _codex_user_message_starts_turn(item, final_authors):
             # A user turn is a new lifecycle observation segment. Do not let a
             # child that disappeared from an old turn's full snapshot become a
@@ -3092,7 +3097,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             snapshot_interrupted.clear()
             known_active_descendants.clear()
             snapshot_valid = False
-            snapshot_invalidated = False
+            pending_lifecycle_calls.clear()
             waited_for_descendants = False
             final_positions.clear()
             continue
@@ -3113,7 +3118,7 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
                 calls[call_id] = (name, covers_root, batch, position)
             if name in _CODEX_DESCENDANT_LIFECYCLE_TOOLS:
                 lifecycle_batches.add(batch)
-                snapshot_invalidated = True
+                pending_lifecycle_calls[position] = call_target
                 if name == "interrupt_agent" and call_target is not None:
                     explicitly_interrupted.add(call_target)
                     resumed_descendants.discard(call_target)
@@ -3145,6 +3150,23 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
         batch_open = False
         call_id = item.get("call_id") or item.get("id")
         call = calls.get(call_id) if isinstance(call_id, str) else None
+        if call is not None and call[0] == "spawn_agent":
+            try:
+                spawned = json.loads(_codex_tool_output_text(item.get("output")))
+            except (TypeError, ValueError):
+                spawned = None
+            target = spawned.get("task_name") if isinstance(spawned, dict) else None
+            if (
+                call[3] in pending_lifecycle_calls
+                and isinstance(target, str)
+                and target.startswith("/root/")
+            ):
+                # The result gives the canonical path. The final notification
+                # can arrive before this tool result in a concurrent batch.
+                if final_positions.get(target, -1) > call[3]:
+                    del pending_lifecycle_calls[call[3]]
+                else:
+                    pending_lifecycle_calls[call[3]] = target
         if (
             call is None
             or call[0] != "list_agents"
@@ -3178,9 +3200,9 @@ def _codex_descendant_cleanup_runtime_state(request_kwargs: dict) -> Optional[st
             and final_positions.get(name, -1) < call[3]
         }
         snapshot_valid = True
-        snapshot_invalidated = False
+        pending_lifecycle_calls.clear()
 
-    if snapshot_invalidated:
+    if pending_lifecycle_calls:
         return "snapshot_invalidated"
     if snapshot_interrupted:
         return "interrupted_descendants"
