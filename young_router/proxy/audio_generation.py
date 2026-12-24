@@ -8,6 +8,7 @@ from ..core.runtime_settings_schema import (
     AUDIO_GENERATION_TOOL_ENABLED_KEY,
 )
 from . import reasoning as _reasoning_module
+from .media_guidance import PUBLIC_URL_GUIDANCE
 
 
 def _audio_generation_models() -> list[str]:
@@ -36,7 +37,9 @@ def guide(models: Sequence[str]) -> str:
         "POST /v1/audio/generations with JSON `model`, `prompt`, and the fields for its "
         "mode. `videos` and `audios` are arrays of public HTTPS URLs; `@videoN`/"
         "`@audioN` are 1-based positions. Local media usually needs a direct public "
-        "HTTPS URL first; reference audio works best at 2-30s of clear speech. "
+        "HTTPS URL first. "
+        f"{PUBLIC_URL_GUIDANCE} "
+        "Reference audio works best at 2-30s of clear speech. "
         "SeedAudio modes are options; not every mode needs a video. `voice_text` "
         "generally uses 1-5 reference audios in `audios` without `videos` (optional "
         "`duration` 2-120s and `speech_rate`/`pitch_rate`/`loudness_rate`); "

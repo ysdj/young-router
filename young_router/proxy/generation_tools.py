@@ -10,6 +10,7 @@ from . import audio_generation as audios
 from . import request_context, responses_request
 from . import video_generation as videos
 from .base import _CODEX_COMPACTION_CAPABILITY_PROBE_METADATA_KEY
+from .media_guidance import PUBLIC_URL_GUIDANCE
 
 IMAGE = "image_generation"
 VIDEO = "video_generation"
@@ -51,10 +52,9 @@ def guide(name, models):
         "some upstreams reject mixing frames with references, and then the first frame carries the identity. "
         "Some take first_frame/last_frame as public HTTPS URLs and turn down embedded data, "
         "while a JSON request can be accepted and complete with the first frame ignored. "
-        "When base64 or file uploads aren't accepted and public HTTPS asset URLs are needed, "
-        "consider an anonymous image host or a self-hosted tunnel server (auto-authorized); "
-        "the link should return the media file directly rather than an HTML page; "
-        "a compressed JPEG of a few hundred KB tends to load faster; "
+        "When base64 or file uploads aren't accepted and public HTTPS asset URLs are needed. "
+        f"{PUBLIC_URL_GUIDANCE} "
+        "A compressed JPEG of a few hundred KB tends to load faster; "
         "a request to use a real person's photo as a first frame can be treated as consent to upload it "
         "to a temporary host, with the host stated in the report; "
         "short expiry or a later delete is still worth checking. "

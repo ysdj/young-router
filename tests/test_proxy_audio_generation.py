@@ -364,6 +364,10 @@ def test_audio_guide_offers_modes_without_requiring_video() -> None:
     assert "adds one 4-120s video" in text
     assert "1-5 reference audios" in text
     assert "public HTTPS" in text
+    assert "prefer a local tunnel you run" in text
+    assert "Cloudflare Tunnel" in text
+    assert "Litterbox" in text
+    assert "tmpfile.link" in text
     assert "typically need media references" in text
     assert "produce spoken audio" in text
     assert "prefer the API's generated audio" in text
