@@ -366,6 +366,8 @@ def test_audio_guide_offers_modes_without_requiring_video() -> None:
     assert "public HTTPS" in text
     assert "prefer a local tunnel you run" in text
     assert "Cloudflare Tunnel" in text
+    assert "localhost.run" in text
+    assert "Pinggy" in text
     assert "Litterbox" in text
     assert "tmpfile.link" in text
     assert "typically need media references" in text

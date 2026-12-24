@@ -136,6 +136,8 @@ class GenerationToolTests(HookTestCase):
         self.assertIn("300 px per side", text)
         self.assertIn("videos` limit of 0", text)
         self.assertIn("Cloudflare Tunnel", text)
+        self.assertIn("localhost.run", text)
+        self.assertIn("Pinggy", text)
         self.assertIn("Litterbox", text)
         self.assertIn("tmpfile.link", text)
         self.assertNotIn("888api", text.lower())
