@@ -14,6 +14,7 @@ from young_router.proxy import video_json
     [
         ("this video model requires JSON references", 400, True, 2),
         ("VIDEO_JSON_INVALID: invalid JSON body", 400, True, 2),
+        ("请提交 JSON 素材链接 (request id: abc)", 400, True, 2),
         ("this video model requires JSON references", 400, False, 2),
         ("reference_image_urls requires public HTTPS URLs", 400, False, 1),
         ("unsupported video reference field", 400, False, 1),
@@ -81,6 +82,9 @@ def test_json_reference_retry_keeps_fields_and_only_follows_format_refusal(
     {"image_list": [{"image_url": "https://example.com/scene.png", "type": "first_frame"},
                     {"image_url": "https://example.com/person.png"}],
      "video_list": [{"video_url": "https://example.com/motion.mp4"}]},
+    {"images": ["https://example.com/person.png"],
+     "videos": ["https://example.com/source.mp4"],
+     "audios": ["https://example.com/voice.mp3"]},
 ])
 def test_reference_json_is_not_silently_flattened_into_form_fields(references):
     video_json.install()

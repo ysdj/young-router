@@ -11,10 +11,24 @@ import json
 from functools import wraps
 
 _JSON_REFERENCE_FIELDS = frozenset({
-    "first_frame", "last_frame", "image_url", "image_urls", "image_list",
+    "first_frame", "last_frame", "image_url", "image_urls", "image_list", "images",
     "reference_images", "reference_image_urls", "video_url", "video_urls",
-    "video_list", "reference_videos", "reference_video_urls",
+    "video_list", "videos", "reference_videos", "reference_video_urls", "audios",
 })
+
+_FORMAT_REFUSALS = ("requires json references", "video_json_invalid", "请提交 json 素材链接")
+
+
+def _refusal_text(error):
+    """Lowercased error text, with JSON-escaped messages decoded."""
+
+    text = str(error)
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return text.lower()
+    message = payload.get("error", {}).get("message") if isinstance(payload, dict) else None
+    return f"{text} {message or ''}".lower()
 
 
 def install():
@@ -47,8 +61,7 @@ def install():
             return await original(*args, **kwargs)
         except Exception as error:
             if getattr(error, "status_code", None) != 400 or not any(
-                refusal in str(error).lower()
-                for refusal in ("requires json references", "video_json_invalid")
+                refusal in _refusal_text(error) for refusal in _FORMAT_REFUSALS
             ):
                 raise
             bound = signature.bind(*args, **kwargs)

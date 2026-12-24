@@ -4948,6 +4948,9 @@ def install_all() -> None:
     from .video_json import install as install_video_json
 
     _install_one('install_video_json', install_video_json)
+    from .video_status import install as install_video_status
+
+    _install_one('install_video_status', install_video_status)
     _install_one('_install_latin1_response_headers_patch', lambda: _install_latin1_response_headers_patch())
     _install_one('_install_anthropic_unversioned_endpoint_patch', lambda: _install_anthropic_unversioned_endpoint_patch())
     _install_one('_install_non_stream_client_disconnect_patch', lambda: _install_non_stream_client_disconnect_patch())
