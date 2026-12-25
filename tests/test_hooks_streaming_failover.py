@@ -1062,6 +1062,294 @@ class HookStreamingFailoverTests(HookTestCase):
             )
         )
 
+    def _large_codex_turn(self) -> dict:
+        return {
+            "model": "default-chat",
+            "stream": True,
+            "input": [{"role": "user", "content": "Continue."}],
+            "reasoning": {"summary": "detailed"},
+            "proxy_server_request": {
+                "path": "/v1/responses",
+                "headers": {"originator": "Codex Desktop"},
+            },
+            "litellm_metadata": {"young_router_replay_payload_bytes": 2**21},
+            "model_info": {"id": "summary-primary", "order": 0},
+        }
+
+    async def _opening_summary(self):
+        for event in ("response.created", "response.in_progress"):
+            yield {"type": event, "response": {"id": "resp-first", "status": "in_progress"}}
+        yield {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {"type": "reasoning", "id": "rs_first", "summary": []},
+        }
+        part = {"output_index": 0, "item_id": "rs_first", "summary_index": 0}
+        yield {
+            **part, "type": "response.reasoning_summary_part.added",
+            "part": {"type": "summary_text", "text": ""},
+        }
+        yield {**part, "type": "response.reasoning_summary_text.delta", "delta": "checking"}
+        yield {**part, "type": "response.reasoning_summary_text.done", "text": "checking"}
+        yield {
+            **part, "type": "response.reasoning_summary_part.done",
+            "part": {"type": "summary_text", "text": "checking"},
+        }
+
+    async def test_large_codex_turn_recovers_from_500_just_after_first_summary(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        calls = []
+
+        async def interrupted(error_frame):
+            async for frame in self._opening_summary():
+                yield frame
+            if error_frame is not None:
+                yield error_frame
+            else:
+                error = RuntimeError("server error")
+                error.status_code = 500
+                raise error
+
+        async def recovered():
+            yield {"type": "response.output_text.delta", "delta": "recovered"}
+            yield {"type": "response.completed", "response": {"id": "resp-next", "status": "completed"}}
+
+        class FakeRouter:
+            def _get_all_deployments(self, model_name, team_id=None):
+                return [
+                    {
+                        "litellm_params": {"model": "provider/default-chat", "order": order},
+                        "model_info": {"id": route, "order": order},
+                    }
+                    for order, route in enumerate(("summary-primary", "summary-peer"))
+                ]
+
+            async def aresponses(self, **payload):
+                calls.append(payload)
+                return recovered()
+
+        proxy_server.llm_router = FakeRouter()
+        failure = {"message": "server error", "status_code": 500}
+        for error_frame in (
+            None,
+            {"type": "error", "error": failure},
+            {"type": "response.failed", "response": {"status": "failed", "error": failure}},
+        ):
+            with self.subTest(error_frame=error_frame):
+                hooks._DEPLOYMENT_COOLDOWNS.clear()
+                calls.clear()
+                chunks = [
+                    jsonable_stream_chunk(chunk)
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        user_api_key_dict=None, response=interrupted(error_frame),
+                        request_data=self._large_codex_turn(),
+                    )
+                ]
+                self.assertEqual([chunk["type"] for chunk in chunks], [
+                    "response.created", "response.in_progress",
+                    "response.output_text.delta", "response.completed",
+                ])
+                self.assertEqual(chunks[2]["delta"], "recovered")
+                self.assertEqual(chunks[0]["response"]["id"], chunks[-1]["response"]["id"])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["_excluded_deployment_ids"], ["summary-primary"])
+                self.assertEqual(calls[0]["_target_order"], 1)
+                self.assertEqual(hooks._DEPLOYMENT_COOLDOWNS["id:summary-primary"]["failures"], 1)
+
+    async def test_large_codex_turn_releases_summary_while_next_read_is_pending(self) -> None:
+        hooks, _ = load_hook_module()
+        streaming = sys.modules["young_router.proxy.streaming"]
+        waiting = asyncio.Event()
+        resume = asyncio.Event()
+        closed = asyncio.Event()
+        frames = [frame async for frame in self._opening_summary()]
+        answer = {"type": "response.output_text.delta", "delta": "answer"}
+
+        async def slow():
+            try:
+                for frame in frames:
+                    yield frame
+                waiting.set()
+                await resume.wait()
+                yield answer
+            finally:
+                closed.set()
+
+        with mock.patch.object(streaming, "_OPENING_SUMMARY_WAIT_SECONDS", 0.04):
+            for disconnect in (True, False):
+                with self.subTest(disconnect=disconnect):
+                    waiting.clear()
+                    closed.clear()
+                    stream = hooks._stream_with_idle_timeout(slow(), self._large_codex_turn())
+                    async with asyncio.timeout(2):
+                        for frame in frames[:5]:
+                            self.assertEqual(await anext(stream), frame)
+                        self.assertTrue(waiting.is_set())
+                        self.assertFalse(closed.is_set())
+                        if disconnect:
+                            await stream.aclose()
+                        else:
+                            resume.set()
+                            self.assertEqual([chunk async for chunk in stream], frames[5:] + [answer])
+                        self.assertTrue(closed.is_set())
+
+    async def test_large_codex_turn_never_replays_after_answer_or_tool(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        retry = mock.AsyncMock()
+        proxy_server.llm_router = mock.Mock(aresponses=retry)
+
+        async def interrupted(output):
+            async for frame in self._opening_summary():
+                yield frame
+            yield output
+            error = RuntimeError("server error")
+            error.status_code = 500
+            raise error
+
+        for output in (
+            {"type": "response.output_text.delta", "delta": "started"},
+            {
+                "type": "response.output_item.added", "output_index": 1,
+                "item": {"type": "function_call", "name": "read", "call_id": "call_1",
+                         "id": "fc_1", "arguments": ""},
+            },
+        ):
+            with self.subTest(output=output):
+                hooks._DEPLOYMENT_COOLDOWNS.clear()
+                chunks = [
+                    jsonable_stream_chunk(chunk)
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        user_api_key_dict=None, response=interrupted(output),
+                        request_data=self._large_codex_turn(),
+                    )
+                ]
+                self.assertEqual([c.get("delta") for c in chunks].count("checking"), 1)
+                self.assertEqual(chunks[-2]["type"], output["type"])
+                self.assertEqual(chunks[-1]["type"], "response.failed")
+                retry.assert_not_awaited()
+
+    async def test_codex_output_limit_mid_call_continues_without_cooling_or_executing_prefix(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        hooks._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        retry = mock.AsyncMock()
+        proxy_server.llm_router = mock.Mock(aresponses=retry)
+        usage = {"input_tokens": 50, "output_tokens": 128, "total_tokens": 178}
+
+        async def capped(kind, mirrored):
+            yield {"type": "response.created", "response": {"id": "resp-budget"}}
+            custom = kind == "custom_tool_call"
+            field = "input" if custom else "arguments"
+            event = "response.custom_tool_call_input" if custom else "response.function_call_arguments"
+            prefix = 'first line of a note' if custom else '{"sample":"unfinished'
+            item = {"id": "item-cut", "call_id": "call-cut", "type": kind, "name": "note"}
+            yield {
+                "type": "response.output_item.added", "output_index": 0,
+                "item": {**item, "status": "in_progress", field: ""},
+            }
+            pos = {"output_index": 0, "item_id": item["id"]}
+            yield {"type": event + ".delta", **pos, "delta": prefix}
+            partial = {**item, "status": "incomplete", field: prefix}
+            if mirrored:
+                yield {"type": event + ".done", **pos, field: prefix}
+                yield {"type": "response.output_item.done", "output_index": 0, "item": partial}
+            yield {
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp-budget", "status": "incomplete", "usage": usage,
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [partial] if mirrored else [{"type": "reasoning", "summary": []}],
+                },
+            }
+
+        for kind in ("function_call", "custom_tool_call"):
+            for mirrored in (False, True):
+                with self.subTest(kind=kind, mirrored=mirrored):
+                    request = self._large_codex_turn()
+                    request["max_output_tokens"] = 128
+                    chunks = [
+                        jsonable_stream_chunk(chunk)
+                        async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                            None, capped(kind, mirrored), request,
+                        )
+                    ]
+                    self.assertEqual(chunks[-1]["type"], "response.completed")
+                    step = chunks[-1]["response"]
+                    self.assertIs(step.get("end_turn"), False)
+                    self.assertEqual(step["id"], chunks[0]["response"]["id"])
+                    self.assertEqual(step["usage"]["output_tokens"], 128)
+                    self.assertFalse(any(i["type"] == kind for i in step["output"]))
+                    self.assertEqual(step["output"][-1]["phase"], "commentary")
+                    done = [e for e in chunks if e["type"] == "response.output_item.done"]
+                    self.assertEqual([e["item"] for e in done], [step["output"][-1]])
+                    self.assertEqual(done[0]["output_index"], 1)
+                    text = "".join(e["delta"] for e in chunks if e["type"] == "response.output_text.delta")
+                    self.assertEqual(text, done[0]["item"]["content"][0]["text"])
+                    self.assertIn("smaller calls", text)
+                    self.assertNotIn("id:summary-primary", hooks._DEPLOYMENT_COOLDOWNS)
+                    retry.assert_not_awaited()
+
+    async def test_codex_output_limit_keeps_first_call_once_and_drops_second(self) -> None:
+        hooks, proxy_server = load_hook_module()
+        hooks._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(hooks._DEPLOYMENT_COOLDOWNS.clear)
+        retry = mock.AsyncMock()
+        proxy_server.llm_router = mock.Mock(aresponses=retry)
+        complete = {
+            "id": "fc-read", "call_id": "call-read", "type": "function_call",
+            "name": "read", "arguments": '{"page":1}', "status": "completed",
+        }
+        partial = {
+            "id": "ct-cut", "call_id": "call-cut", "type": "custom_tool_call",
+            "name": "note", "input": "unfinished", "status": "incomplete",
+        }
+
+        async def capped(first):
+            yield {"type": "response.created", "response": {"id": "resp-many"}}
+            if first != "snapshot":
+                yield {
+                    "type": "response.output_item.added", "output_index": 0,
+                    "item": {**complete, "arguments": "", "status": "in_progress"},
+                }
+                if first == "done":
+                    yield {"type": "response.output_item.done", "output_index": 0, "item": complete}
+                yield {
+                    "type": "response.output_item.added", "output_index": 1,
+                    "item": {**partial, "input": "", "status": "in_progress"},
+                }
+                yield {
+                    "type": "response.custom_tool_call_input.delta", "output_index": 1,
+                    "item_id": partial["id"], "delta": partial["input"],
+                }
+            yield {
+                "type": "response.incomplete",
+                "response": {
+                    "id": "resp-many", "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "output": [complete, partial],
+                },
+            }
+
+        for first in ("done", "added", "snapshot"):
+            with self.subTest(first=first):
+                chunks = [
+                    jsonable_stream_chunk(chunk)
+                    async for chunk in hooks.YoungRouterHook().async_post_call_streaming_iterator_hook(
+                        None, capped(first), self._large_codex_turn(),
+                    )
+                ]
+                self.assertEqual(chunks[-1]["type"], "response.completed")
+                self.assertIs(chunks[-1]["response"]["end_turn"], False)
+                self.assertEqual(chunks[-1]["response"]["output"], [complete])
+                done = [e["item"] for e in chunks if e["type"] == "response.output_item.done"]
+                added = [e["item"]["id"] for e in chunks if e["type"] == "response.output_item.added"]
+                self.assertEqual(done, [complete])
+                self.assertEqual(added.count(complete["id"]), 1)
+                self.assertNotIn("id:summary-primary", hooks._DEPLOYMENT_COOLDOWNS)
+                retry.assert_not_awaited()
+
     async def test_reasoning_only_clean_eof_fails_over_instead_of_completing(self) -> None:
         hooks, proxy_server = load_hook_module()
         hooks._DEPLOYMENT_COOLDOWNS.clear()

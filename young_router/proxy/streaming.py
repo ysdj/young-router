@@ -1604,6 +1604,30 @@ def _responses_incomplete_terminal_reason(chunk: Any) -> str:
             return reason or candidate.strip().lower()
     return ""
 
+def _unfinished_client_call(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("type") in {"function_call", "custom_tool_call"}
+        and item.get("status") in {"incomplete", "in_progress"}
+    )
+
+
+def _codex_tool_output_limit(
+    chunk: Any, request_data: dict, *, unfinished_call: bool = False,
+) -> bool:
+    if _stream_chunk_type(chunk) != "response.incomplete":
+        return False
+    response = _stream_chunk_dump(chunk).get("response")
+    if not isinstance(response, dict) or response.get("error"):
+        return False
+    return (
+        _responses_incomplete_terminal_reason(chunk) in _OUTPUT_TOKEN_LIMIT_INCOMPLETE_REASONS
+        and _codex_contract_module._is_codex_responses_request(request_data)
+        and not _incomplete_stopped_below_client_budget(chunk, request_data)
+        and (unfinished_call or any(_unfinished_client_call(i) for i in response.get("output") or []))
+    )
+
+
 def _complete_incomplete_response_statuses(value: Any) -> None:
     if isinstance(value, dict):
         if value.get("status") == "incomplete":
@@ -5654,6 +5678,70 @@ async def _hedged_first_chunk(
             await abandon_hedge()
 
 
+_OPENING_SUMMARY_WAIT_SECONDS = 0.5
+_OPENING_SUMMARY_MAX_FRAMES = 128
+
+
+async def _guard_opening_summary(
+    source: AsyncIterator[Any], request_data: dict,
+) -> AsyncIterator[Any]:
+    """Keep a failed preamble inside the existing uncommitted start buffer."""
+    async for chunk in source:
+        if _stream_chunk_type(chunk) == "response.reasoning_summary_text.delta":
+            break
+        yield chunk
+        if _stream_chunk_has_delivered_output(chunk, request_data):
+            return
+    else:
+        return
+
+    # Some large replays emit a short summary followed immediately by a 500.
+    # Once the first delta reaches Codex, even that summary forbids a replay.
+    # Bound the whole wait, not each delta, and keep the in-flight read alive
+    # when the deadline releases a healthy stream.
+    held = [chunk]
+    started = time.monotonic()
+    deadline = started + _OPENING_SUMMARY_WAIT_SECONDS
+    pending = None
+    try:
+        while len(held) < _OPENING_SUMMARY_MAX_FRAMES:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            pending = asyncio.create_task(anext(source))
+            done, _ = await asyncio.wait({pending}, timeout=remaining)
+            if not done:
+                break
+            chunk = pending.result()
+            pending = None
+            kind = _stream_chunk_type(chunk)
+            if kind in ("error", "response.failed") and not _is_young_router_terminal_failure_event(chunk):
+                exception = _stream_chunk_priority_error_exception(chunk, request_data)
+                if exception is not None:
+                    raise exception
+            held.append(chunk)
+            if not _web_search_native_module._is_public_reasoning_summary_stream_event(kind):
+                break
+    except StopAsyncIteration:
+        return
+    except Exception:
+        _trace_module._request_route_trace(
+            "responses_opening_summary_discarded", request_data,
+            buffered_chunks=len(held), elapsed_ms=round((time.monotonic() - started) * 1000),
+        )
+        raise
+    else:
+        for frame in held:
+            yield frame
+        if pending is not None:
+            try:
+                yield await pending
+            except StopAsyncIteration:
+                return
+    finally:
+        await _cancel_pending_read(pending)
+
+
 async def _stream_with_idle_timeout(
     response: Any,
     request_data: dict,
@@ -5667,6 +5755,14 @@ async def _stream_with_idle_timeout(
     try:
         if _request_is_responses_stream(request_data) and not _responses_request_module._request_has_structured_codex_compaction(request_data):
             async with aclosing(_without_upstream_placeholder_frames(reader, request_data)) as filtered:
+                if (
+                    not initial_chunk_count
+                    and _codex_contract_module._is_codex_responses_request(request_data)
+                    and _routing_module._request_is_heavy_replay(request_data)
+                ):
+                    async with aclosing(_guard_opening_summary(filtered, request_data)) as opening:
+                        async for chunk in opening:
+                            yield chunk
                 async for chunk in filtered:
                     yield chunk
         else:
@@ -7236,6 +7332,7 @@ class _ResponsesStreamCompletionState:
         self.completed_response: Optional[dict[str, Any]] = None
         self.output_by_index: dict[int, dict[str, Any]] = {}
         self.pending_by_index: dict[int, dict[str, Any]] = {}
+        self.last_output_index = -1
         self.arguments_by_item_id: dict[str, str] = {}
         self.argument_parts_by_item_id: dict[str, list[str]] = {}
         self.finished_argument_item_ids: set[str] = set()
@@ -7311,6 +7408,7 @@ class _ResponsesStreamCompletionState:
             return
 
         index = self.output_index_for(dumped)
+        self.last_output_index = max(self.last_output_index, index)
         if chunk_type == "response.output_item.done":
             pending_item = self.pending_by_index.get(index)
             if isinstance(pending_item, dict):
@@ -8687,6 +8785,7 @@ async def _yield_guarded_original_stream(
     lifecycle_message_item_ids: set[str] = set()
     custom_tool_item_ids: set[str] = set()
     completed_custom_tool_input_item_ids: set[str] = set()
+    interrupted_tool_ids: set[str] = set()
     custom_tool_input_delta_tracker = _responses_output_module._CustomToolInputDeltaTracker()
     if raw_tool_call_text_filter is None:
         raw_tool_call_text_filter = _web_search_native_module._RawToolCallTextFilter()
@@ -8729,6 +8828,14 @@ async def _yield_guarded_original_stream(
             custom_tool_item_ids,
             custom_tool_input_delta_tracker,
         )
+        if _stream_chunk_type(normalized) == "response.output_item.done":
+            item = _stream_chunk_dump(normalized).get("item")
+            if _unfinished_client_call(item) and _codex_contract_module._is_codex_responses_request(request_data):
+                # An item can close with status incomplete. Codex dispatches
+                # calls on output_item.done, before it sees the terminal.
+                interrupted_tool_ids.update(_stream_output_item_identity_keys(item))
+                _pop_pending_tool_item_for_item(pending_tool_items, item)
+                return None
         return shape_required_call_item(normalized)
 
     def sanitize_visible_text_chunk(chunk: Any) -> Optional[Any]:
@@ -9093,9 +9200,26 @@ async def _yield_guarded_original_stream(
         )
         return True
 
+    def interrupted_tool_step(chunk: Any) -> Optional[list[_JSONStreamEvent]]:
+        if _stream_chunk_type(chunk) != "response.incomplete":
+            return None
+        pending_call = any(
+            item.get("type") in {"function_call", "custom_tool_call"}
+            and key not in completed_custom_tool_input_item_ids
+            and key not in completion_state.finished_argument_item_ids
+            for key, (_, item) in pending_tool_items.items()
+        )
+        if not _codex_tool_output_limit(
+            chunk, request_data, unfinished_call=bool(interrupted_tool_ids) or pending_call,
+        ):
+            return None
+        return committed_incomplete_terminal_event(chunk, None, tool_cut=True)
+
     def committed_incomplete_terminal_event(
         chunk: Any,
-        failure: Exception,
+        failure: Optional[Exception],
+        *,
+        tool_cut: bool = False,
     ) -> Optional[list[_JSONStreamEvent]]:
         """Continue an item-capped Responses step without replaying delivered data.
 
@@ -9108,17 +9232,17 @@ async def _yield_guarded_original_stream(
 
         if _stream_chunk_type(_stream_chunk_dump(chunk)) != "response.incomplete":
             return None
-        item_cap_terminal = (
+        capped_step = tool_cut or (
             _responses_incomplete_terminal_reason(chunk)
             in _UPSTREAM_INPUT_ITEM_LIMIT_REASONS
         )
-        if pending_tool_items and not item_cap_terminal:
+        if pending_tool_items and not capped_step:
             # A half-written tool call is not an outcome: the work it stands for
             # never started, so this turn has to be resent instead of accepted
             # as a partial answer. At an item cap, keep the stated stop and
             # leave unfinished calls out of the terminal output.
             return None
-        if not item_cap_terminal and _routing_module._is_request_scoped_priority_deployment_failover_error(
+        if not capped_step and failure is not None and _routing_module._is_request_scoped_priority_deployment_failover_error(
             failure,
             request_data,
         ):
@@ -9126,7 +9250,7 @@ async def _yield_guarded_original_stream(
                 failure,
                 request_data,
             )
-        if item_cap_terminal:
+        if capped_step:
             # This is a completed continuation step, not a failed client turn;
             # keep its route eligible while the client samples the task again.
             terminal_dump = _stream_chunk_dump(chunk)
@@ -9142,6 +9266,10 @@ async def _yield_guarded_original_stream(
                         continue
                     item_type = item.get("type")
                     if _stream_output_item_is_tool_call(item_type):
+                        if _unfinished_client_call(item) or interrupted_tool_ids.intersection(
+                            _stream_output_item_identity_keys(item)
+                        ):
+                            continue
                         # A call can only be handed to the client when the
                         # upstream completed the item or explicitly finished
                         # its argument stream. Never turn a truncated JSON
@@ -9160,7 +9288,9 @@ async def _yield_guarded_original_stream(
                         item = copy.deepcopy(item)
                         item["status"] = "completed"
                         if pending_key is not None:
-                            pending_index, pending_item = pending_tool_items.pop(pending_key)
+                            # The event builder consumes this entry to avoid
+                            # sending output_item.added a second time.
+                            pending_index, pending_item = pending_tool_items[pending_key]
                             item = _apply_stream_function_arguments(
                                 {**pending_item, **item},
                                 completion_state.arguments_by_item_id,
@@ -9191,7 +9321,7 @@ async def _yield_guarded_original_stream(
             # Codex samples the same task again with this progress in history.
             # This also carries output streamed as deltas when the upstream
             # omitted its partial message from the terminal snapshot.
-            has_completed_tool = not pending_tool_items and any(
+            has_completed_tool = any(
                 item.get("status") == "completed"
                 and (
                     item.get("type") in {"function_call", "custom_tool_call", "computer_call"}
@@ -9223,7 +9353,7 @@ async def _yield_guarded_original_stream(
                 _trace_module._request_route_trace(
                     "codex_progress_loop_terminal",
                     request_data,
-                    reason="max_messages_after_repeated_progress",
+                    reason="output_limit_after_repeated_progress" if tool_cut else "max_messages_after_repeated_progress",
                     trailing_progress_messages=trailing_progress,
                 )
                 return [
@@ -9232,20 +9362,24 @@ async def _yield_guarded_original_stream(
                         exhausted,
                     )
                 ]
+            events: list[_JSONStreamEvent] = []
             if not has_completed_tool:
                 # Preserve streamed partial text only when the terminal output
                 # does not already contain it. Duplicating it in the completed
                 # response makes Codex render the same progress twice.
-                progress_text = "" if assistant_messages else synthesized_text().strip()
-                text = "\n\n".join(
-                    part
-                    for part in (
-                        progress_text,
-                        "The task is unfinished. Continue the original request from the progress so far without repeating completed work.",
-                    )
-                    if part
+                progress_text = "" if assistant_messages or tool_cut else synthesized_text().strip()
+                continuation = (
+                    "The output limit interrupted a tool call before it ran. "
+                    "Continue the task with smaller calls, preserving completed work."
+                    if tool_cut else
+                    "The task is unfinished. Continue the original request from the progress so far without repeating completed work."
                 )
-                next_index = max(completed_output_items, default=-1) + 1
+                text = "\n\n".join(
+                    part for part in (progress_text, continuation) if part
+                )
+                next_index = max(
+                    completion_state.last_output_index, max(completed_output_items, default=-1)
+                ) + 1
                 completed_output_items[next_index] = {
                     "id": f"msg_continue_{os.getpid()}_{time.time_ns()}",
                     "type": "message",
@@ -9258,58 +9392,36 @@ async def _yield_guarded_original_stream(
                         "annotations": [],
                     }],
                 }
-            # A hosted tool has already run upstream; it has no client result
-            # with which to continue this step.
-            if has_completed_tool:
-                _trace_module._request_route_trace(
-                    "responses_active_stream_synthesized_completed_event", request_data,
-                    reason="route item cap after completed client tool call",
-                    already_yielded_visible_output=visible_output_seen,
-                )
-                terminal_tool_snapshot = {
-                    "type": "response.completed",
-                    "response": {
-                        "output": [
-                            item
-                            for _, item in sorted(completed_output_items.items())
-                        ],
-                    },
-                }
-                completed_tool_events = _synthesized_missing_completed_tool_events(
-                    terminal_tool_snapshot,
-                    seen_output_item_ids,
-                    pending_tool_items,
-                )
-                completed = _synthesized_completed_response_event(
-                    completed_output_items,
-                    completion_state.created_response,
-                    completion_state.model,
-                    end_turn=False,
-                    terminal=chunk,
-                )
-                return [
-                    *(event for event in completed_tool_events if event.get("type") != "response.completed"),
-                    completed,
-                ] if completed is not None else None
-            _trace_module._request_route_trace(
-                "responses_active_stream_synthesized_completed_event",
-                request_data,
-                reason="route item cap; continuing unfinished agent turn",
-                already_yielded_visible_output=visible_output_seen,
-            )
+                if tool_cut:
+                    # Codex continues on end_turn=false, but only records the
+                    # smaller-call hint in history when the message streams.
+                    events.extend(
+                        _json_stream_event(event)
+                        for event in _web_search_native_module._message_item_stream_events(
+                            completed_output_items[next_index], next_index,
+                        )
+                    )
             completed = _synthesized_completed_response_event(
                 completed_output_items,
                 completion_state.created_response,
                 completion_state.model,
-                fallback_text=(
-                    "The task is unfinished. Continue the original request "
-                    "from the progress so far without repeating completed work."
-                ),
-                fallback_phase="commentary",
                 end_turn=False,
                 terminal=chunk,
             )
-            return [completed] if completed is not None else None
+            if completed is None:
+                return None
+            if has_completed_tool:
+                events = _synthesized_missing_completed_tool_events(
+                    completed, seen_output_item_ids, pending_tool_items,
+                )
+                reason = "output limit after completed client tool call" if tool_cut else "route item cap after completed client tool call"
+            else:
+                reason = "output limit during client tool call" if tool_cut else "route item cap; continuing unfinished agent turn"
+            _trace_module._request_route_trace(
+                "responses_active_stream_synthesized_completed_event", request_data,
+                reason=reason, already_yielded_visible_output=visible_output_seen,
+            )
+            return [*events, completed]
         # Other incomplete reasons are not a completed item-cap step. Let the
         # caller retry/fail over or emit a retryable failure; never forward the
         # incomplete terminal as if it ended the task.
@@ -9836,6 +9948,12 @@ async def _yield_guarded_original_stream(
             continue
         if buffered_lifecycle_text:
             continue
+        tool_step = interrupted_tool_step(chunk)
+        if tool_step is not None:
+            for event in tool_step:
+                yield event
+            await _close_async_iterator_safely(response)
+            return
         completed_compat_chunk = _responses_output_limit_incomplete_as_completed_chunk(
             chunk,
             request_data,
@@ -10116,6 +10234,12 @@ async def _yield_guarded_original_stream(
                 continue
             if buffered_lifecycle_text:
                 continue
+            tool_step = interrupted_tool_step(chunk)
+            if tool_step is not None:
+                for event in tool_step:
+                    yield event
+                await _close_async_iterator_safely(response)
+                return
             completed_compat_chunk = _responses_output_limit_incomplete_as_completed_chunk(
                 chunk,
                 request_data,
@@ -11092,6 +11216,12 @@ async def _yield_start_buffered_stream_with_error_fallback(
                     yield fallback_chunk
                 return
             if is_responses_stream:
+                if _codex_tool_output_limit(chunk, request_data):
+                    # The snapshot can be the first frame naming the cut call.
+                    # Let the same step handler see it before status promotion.
+                    buffer.append(chunk)
+                    stream_exhausted = False
+                    break
                 completed_compat_chunk = _responses_output_limit_incomplete_as_completed_chunk(
                     chunk,
                     request_data,
