@@ -109,6 +109,43 @@ class SystemPromptGuardTests(HookTestCase):
         no_system["messages"] = [{"role": "user", "content": "hi"}]
         self.assertIsNone(guard.prepare_deployment_call(no_system, "acompletion"))
 
+    def test_trimmed_stream_chunk_keeps_litellm_object_type(self) -> None:
+        guard = sys.modules["young_router.proxy.system_prompt_guard"]
+
+        class ChunkPart:
+            def __init__(self, content: str) -> None:
+                self.content = content
+
+        class DecodedChunk:
+            def __init__(self, content: str) -> None:
+                self.choices = [types.SimpleNamespace(delta=ChunkPart(content))]
+
+            def model_dump(self) -> dict:
+                return {
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": self.choices[0].delta.content},
+                        }
+                    ],
+                }
+
+        marker = "SYSVERIFY-ABCDEF"
+        chunk = DecodedChunk(f"{marker}\n\n中文答案")
+        trimmed, remaining = guard.trim_chat_chunk_prefix(
+            chunk,
+            len(marker) + 2,
+        )
+
+        self.assertEqual(0, remaining)
+        self.assertIsInstance(trimmed, DecodedChunk)
+        self.assertEqual("中文答案", trimmed.choices[0].delta.content)
+        self.assertEqual(
+            "中文答案",
+            trimmed.model_dump()["choices"][0]["delta"]["content"],
+        )
+
     async def test_stream_marker_is_stripped_before_delivery(self) -> None:
         hooks, original, state = self._prepared()
         streaming = sys.modules["young_router.proxy.streaming"]
@@ -256,6 +293,66 @@ class SystemPromptGuardTests(HookTestCase):
         assert isinstance(state, dict)
         self.assertIn(state["marker"], updated["messages"][0]["content"])
         self.assertIn(guard._STATE_KEY, marker)
+
+    async def test_pre_call_hook_keeps_state_before_a_route_is_selected(self) -> None:
+        hooks, original, _ = self._prepared()
+        hook = hooks.YoungRouterHook()
+        guard = sys.modules["young_router.proxy.system_prompt_guard"]
+        previous = hooks._CURRENT_SELECTED_DEPLOYMENT.get()
+        previous_box = hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.get()
+        self.addCleanup(hooks._CURRENT_SELECTED_DEPLOYMENT.set, previous)
+        self.addCleanup(hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set, previous_box)
+        hooks._CURRENT_SELECTED_DEPLOYMENT.set(None)
+        hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set(None)
+
+        updated = await hook.async_pre_call_hook(
+            None,
+            None,
+            copy.deepcopy(original),
+            "acompletion",
+        )
+
+        self.assertIsNotNone(updated)
+        assert updated is not None
+        state = guard.state_for_request(updated)
+        self.assertIsInstance(state, dict)
+        assert isinstance(state, dict)
+        self.assertIn(state["marker"], updated["messages"][0]["content"])
+
+        marker = {"model_info": {"id": "dep-a", "model_group": "gemini-4-neon"}}
+        hooks._CURRENT_SELECTED_DEPLOYMENT.set(marker)
+        hooks._CURRENT_SELECTED_DEPLOYMENT_BOX.set({"marker": marker})
+        attached = await hook.async_pre_call_deployment_hook(
+            updated,
+            "acompletion",
+        )
+
+        self.assertIsInstance(attached, dict)
+        self.assertEqual(state, marker.get(guard._STATE_KEY))
+
+    def test_head_hedge_winner_adopts_guard_state_from_the_route_marker(self) -> None:
+        hooks, original, state = self._prepared()
+        guard = sys.modules["young_router.proxy.system_prompt_guard"]
+        streaming = sys.modules["young_router.proxy.streaming"]
+        marker = {
+            "model_info": {"id": "dep-a", "model_group": "gemini-4-neon"},
+            "litellm_params": {
+                "model": "openai/gemini-4-neon",
+                "api_base": "https://upstream.example/v1",
+            },
+        }
+        marker[guard._STATE_KEY] = copy.deepcopy(state)
+        payload = copy.deepcopy(original)
+        hooks._apply_selected_deployment_marker_to_request(payload, marker)
+        guard.update_request_state(payload, state)
+        request = copy.deepcopy(original)
+
+        streaming._adopt_head_hedge_winner(request, object(), payload)
+
+        adopted = guard.state_for_request(request)
+        self.assertIsInstance(adopted, dict)
+        assert isinstance(adopted, dict)
+        self.assertEqual(state["marker"], adopted["marker"])
 
     async def test_non_streaming_missing_marker_retries_with_a_visible_system_copy(self) -> None:
         hooks, original, _ = self._prepared()

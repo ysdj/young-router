@@ -114,6 +114,27 @@ def adopt_state_from_marker(
     return state
 
 
+def carry_state_to_marker(
+    request_data: Any,
+    marker: Any,
+) -> Optional[dict[str, Any]]:
+    """Copy a guard state already on a request onto another route marker.
+
+    Route selection rebuilds deployment markers from model_info/litellm_params.
+    The guard state is request-scoped, so a rebuilt marker does not carry it.
+    """
+    if not isinstance(marker, dict):
+        return None
+    existing = marker.get(_STATE_KEY)
+    if isinstance(existing, dict):
+        return existing
+    state = state_for_request(request_data)
+    if not isinstance(state, dict):
+        return None
+    marker[_STATE_KEY] = copy.deepcopy(state)
+    return marker[_STATE_KEY]
+
+
 def update_request_state(request_data: Any, state: dict[str, Any]) -> None:
     if isinstance(request_data, dict):
         _put_state_on_request(request_data, state)
@@ -498,6 +519,50 @@ def trim_chat_chunk_prefix(chunk: Any, count: int) -> tuple[Any, int]:
                 break
     if not changed:
         return chunk, remaining
+    if isinstance(chunk, dict):
+        return copied, remaining
+
+    # Keep LiteLLM's concrete stream-chunk type.  The proxy's SSE writer uses
+    # model_dump_json for those objects; returning the dumped dict makes it
+    # fall back to Python's repr and emits invalid JSON to the client.
+    cloned = copy.deepcopy(chunk)
+    cloned_choices = getattr(cloned, "choices", None)
+    applied = False
+    if isinstance(cloned_choices, list):
+        for cloned_choice, dumped_choice in zip(
+            cloned_choices,
+            copied.get("choices") or [],
+        ):
+            if not isinstance(dumped_choice, dict):
+                continue
+            for part_key in ("delta", "message"):
+                source_part = dumped_choice.get(part_key)
+                if not isinstance(source_part, dict) or "content" not in source_part:
+                    continue
+                if isinstance(cloned_choice, dict):
+                    target_subpart = cloned_choice.get(part_key)
+                    if isinstance(target_subpart, dict):
+                        target_subpart["content"] = copy.deepcopy(source_part.get("content"))
+                        applied = True
+                    continue
+                target_part = getattr(cloned_choice, part_key, None)
+                if isinstance(target_part, dict):
+                    target_part["content"] = copy.deepcopy(source_part.get("content"))
+                    applied = True
+                elif target_part is not None and hasattr(target_part, "content"):
+                    try:
+                        target_part.content = copy.deepcopy(source_part.get("content"))
+                        applied = True
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+    if applied:
+        return cloned, remaining
+    validator = getattr(type(chunk), "model_validate", None)
+    if callable(validator):
+        try:
+            return validator(copied), remaining
+        except Exception:
+            pass
     return copied, remaining
 
 

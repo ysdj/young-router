@@ -97,6 +97,15 @@ class YoungRouterHook(CustomLogger):
 
         if not isinstance(data, dict):
             return None
+
+        def guard_system_prompt(result: Optional[dict]) -> Optional[dict]:
+            candidate = result if isinstance(result, dict) else data
+            prepared = _system_prompt_guard_module.prepare_deployment_call(
+                candidate,
+                call_type,
+            )
+            return prepared if prepared is not None else result
+
         # Claude Desktop's picker can only offer ids that read as an Anthropic
         # model, so this app hands it a derived alias and keeps the real public
         # name behind it (``claude_aliases``).  This hook is the only place that
@@ -195,8 +204,9 @@ class YoungRouterHook(CustomLogger):
                 # what the shrink produced is the only place that sees the
                 # result and the call that is left.
                 repaired = _tool_history_module.paired_request(fitted_messages)
-                return repaired if repaired is not None else fitted_messages
-            return rewritten
+                result = repaired if repaired is not None else fitted_messages
+                return guard_system_prompt(result)
+            return guard_system_prompt(rewritten)
         # A fallback model can replay one exact lifecycle JSON transcript as
         # ordinary assistant text. Resolve only its single declared lifecycle
         # name before deployment selection, so the provider receives a real
@@ -254,8 +264,9 @@ class YoungRouterHook(CustomLogger):
             # Same reason as the Messages branch above: the shrink can leave a
             # result whose call it dropped, and pairing has already run.
             repaired = _tool_history_module.paired_request(fitted)
-            return repaired if repaired is not None else fitted
-        return rewritten
+            result = repaired if repaired is not None else fitted
+            return guard_system_prompt(result)
+        return guard_system_prompt(rewritten)
 
     def _record_recent_request_started(self, kwargs: Dict[str, Any]) -> None:
         """Publish a bounded progress row before the upstream call begins."""

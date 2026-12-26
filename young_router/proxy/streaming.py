@@ -4476,7 +4476,12 @@ async def _dispatch_stream_hedge(
         _CURRENT_SELECTED_DEPLOYMENT.reset(marker_token)
         _CURRENT_SELECTED_DEPLOYMENT_BOX.reset(box_token)
     marker = _routing_module._selected_deployment_marker_from_response(response) or selected_box.get("marker")
+    _system_prompt_guard_module.carry_state_to_marker(payload, marker)
     _routing_module._apply_selected_deployment_marker_to_request(payload, marker)
+    response = _routing_module._wrap_response_with_selected_deployment_marker(
+        response,
+        marker,
+    )
     return response, payload
 
 
@@ -5100,6 +5105,8 @@ def _adopt_head_hedge_winner(
     if marker is None:
         marker = _routing_module._selected_deployment_request_marker(payload)
     if isinstance(marker, dict):
+        _system_prompt_guard_module.carry_state_to_marker(payload, marker)
+        _system_prompt_guard_module.carry_state_to_marker(request_data, marker)
         marker[_HEAD_HEDGE_METADATA_KEY] = True
         _routing_module._merge_request_routing_state_into_selected_deployment_marker(
             marker,
@@ -5113,6 +5120,7 @@ def _adopt_head_hedge_winner(
         selected_box = _CURRENT_SELECTED_DEPLOYMENT_BOX.get()
         if isinstance(selected_box, dict):
             selected_box["marker"] = marker
+        _system_prompt_guard_module.adopt_state_from_marker(request_data, marker)
         _routing_module._remember_attempt_route(request_data, marker)
     _trace_module._request_route_trace(
         "stream_hedge_won",
