@@ -151,7 +151,9 @@ def is_supported_chat_request(request_data: Any, call_type: Any = None) -> bool:
         return False
     if not isinstance(request_data.get("messages"), list):
         return False
-    if request_data.get("tools") or request_data.get("functions") or request_data.get("tool_choice"):
+    if request_data.get("functions") or request_data.get("tool_choice"):
+        return False
+    if not _only_gateway_generated_tools(request_data):
         return False
     if request_data.get("audio") or request_data.get("modalities"):
         return False
@@ -180,6 +182,39 @@ def is_supported_chat_request(request_data: Any, call_type: Any = None) -> bool:
     }:
         return False
     return _has_system_prompt(messages) and _last_user_index(messages) is not None
+
+
+def _only_gateway_generated_tools(request_data: dict[str, Any]) -> bool:
+    """Allow only the media helpers this gateway injected for this turn.
+
+    ``generation_tools.expose`` adds image/video/audio guides to ordinary Chat
+    requests.  Treating every non-empty ``tools`` list as caller-owned skipped
+    Kelivo's normal requests on the gateway while the simpler direct tests
+    passed.  The per-request ``owned`` map names exactly the helpers this proxy
+    added; a member outside that map is a caller tool and stays unsupported.
+    """
+    tools = request_data.get("tools")
+    if not tools:
+        return True
+    if not isinstance(tools, list):
+        return False
+    from . import generation_tools as _generation_tools_module
+
+    owned = _generation_tools_module.owned.get()
+    if not isinstance(owned, dict) or not owned:
+        return False
+    names: list[str] = []
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            return False
+        function = tool.get("function")
+        if not isinstance(function, dict):
+            return False
+        name = function.get("name")
+        if not isinstance(name, str) or name not in owned:
+            return False
+        names.append(name)
+    return len(names) == len(owned) and set(names) == set(owned)
 
 
 def _trace_requested_endpoint(request_data: dict[str, Any]) -> Optional[str]:

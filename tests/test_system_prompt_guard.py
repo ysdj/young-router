@@ -109,6 +109,39 @@ class SystemPromptGuardTests(HookTestCase):
         no_system["messages"] = [{"role": "user", "content": "hi"}]
         self.assertIsNone(guard.prepare_deployment_call(no_system, "acompletion"))
 
+    def test_gateway_generated_media_tools_do_not_disable_the_guard(self) -> None:
+        hooks, original, _ = self._prepared()
+        guard = sys.modules["young_router.proxy.system_prompt_guard"]
+        generation = sys.modules["young_router.proxy.generation_tools"]
+        names = ("image_generation", "video_generation", "audio_generation")
+        token = generation.owned.set({name: ["model"] for name in names})
+        self.addCleanup(generation.owned.reset, token)
+        request = copy.deepcopy(original)
+        request["tools"] = [
+            {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+            for name in names
+        ]
+
+        prepared = guard.prepare_deployment_call(request, "acompletion")
+
+        self.assertIsNotNone(prepared)
+        assert prepared is not None
+        state = guard.state_for_request(prepared)
+        assert isinstance(state, dict)
+        self.assertIn(state["marker"], prepared["messages"][0]["content"])
+
+        with_client_tool = copy.deepcopy(request)
+        with_client_tool["tools"].append(
+            {
+                "type": "function",
+                "function": {"name": "client_tool", "parameters": {"type": "object"}},
+            }
+        )
+        self.assertIsNone(guard.prepare_deployment_call(with_client_tool, "acompletion"))
+
     def test_trimmed_stream_chunk_keeps_litellm_object_type(self) -> None:
         guard = sys.modules["young_router.proxy.system_prompt_guard"]
 
