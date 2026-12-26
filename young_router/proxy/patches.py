@@ -4432,6 +4432,77 @@ _MODEL_LISTING_EFFORTS_PATCH_ATTR = (
     "_young_router_model_listing_efforts_patch"
 )
 _PRE_CALL_TOKEN_COUNT_PATCH_ATTR = "_young_router_pre_call_token_count_patch"
+_ROUTER_MODEL_INFO_CONTEXT_PATCH_ATTR = (
+    "_young_router_router_model_info_context_patch"
+)
+
+
+def _install_router_model_info_context_patch() -> None:
+    """Use the route registry's window when LiteLLM only has a cost-map guess.
+
+    Rust router pre-call checks call ``_core_get_router_model_info`` before any
+    provider request.  For a deployment without an explicit
+    ``model_info.max_input_tokens`` LiteLLM fills that response from its cost
+    map; Claude Opus 5.6 is currently listed there as 200K while this gateway's
+    shared context registry records the route at 1M.  The narrower inferred
+    value makes a long Messages request lose every candidate locally and the
+    router turns that into a misleading 429.  Widen only an inferred value;
+    an operator-supplied per-deployment cap remains authoritative.
+    """
+
+    try:
+        from litellm.router import Router
+    except Exception:
+        return
+
+    original = getattr(Router, "_core_get_router_model_info", None)
+    if not callable(original) or getattr(
+        original, _ROUTER_MODEL_INFO_CONTEXT_PATCH_ATTR, False
+    ):
+        return
+
+    def patched_router_model_info(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original(self, *args, **kwargs)
+        if not isinstance(result, dict):
+            return result
+
+        deployment = kwargs.get("deployment")
+        received_model_name = kwargs.get("received_model_name")
+        if deployment is None and args:
+            deployment = args[0]
+        if received_model_name is None and len(args) > 1:
+            received_model_name = args[1]
+        if not isinstance(deployment, dict) or not isinstance(
+            received_model_name, str
+        ) or not received_model_name.strip():
+            return result
+
+        model_info = deployment.get("model_info")
+        if isinstance(model_info, dict) and model_info.get("max_input_tokens") is not None:
+            return result
+
+        try:
+            context = _reasoning_module._reasoning_registry().record_for(
+                received_model_name.strip()
+            )
+            window = int(context.context_window)
+            current = result.get("max_input_tokens")
+            current_window = int(current) if isinstance(current, int) else 0
+        except Exception:
+            return result
+        if window <= current_window or window <= 0:
+            return result
+        widened = dict(result)
+        widened["max_input_tokens"] = window
+        return widened
+
+    setattr(patched_router_model_info, _ROUTER_MODEL_INFO_CONTEXT_PATCH_ATTR, True)
+    setattr(
+        patched_router_model_info,
+        "_original_router_model_info",
+        original,
+    )
+    Router._core_get_router_model_info = patched_router_model_info
 
 
 def _install_pre_call_token_count_patch() -> None:
@@ -4997,6 +5068,7 @@ def install_all() -> None:
     _install_one("install_antigravity_catalog", _install_antigravity_catalog)
     _install_one('_install_chatgpt_account_credential_patch', lambda: _install_chatgpt_account_credential_patch())
     _install_one('_install_pre_call_token_count_patch', lambda: _install_pre_call_token_count_patch())
+    _install_one('_install_router_model_info_context_patch', lambda: _install_router_model_info_context_patch())
     _install_one('_install_integer_order_tiers_patch', lambda: _install_integer_order_tiers_patch())
     _install_one('_install_relay_balance_selection_patch', lambda: _install_relay_balance_selection_patch())
     _install_one('_install_routing_constraint_patch', lambda: _install_routing_constraint_patch())

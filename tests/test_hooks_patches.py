@@ -5447,6 +5447,42 @@ class HookPatchTests(HookTestCase):
             request["input"][0]["summary"][0]["text"], "x" * 40_000
         )
 
+    def test_router_model_info_uses_registry_window_when_route_has_no_cap(self) -> None:
+        """A cost-map fallback must not reject a route whose registry says 1M."""
+
+        hooks, _ = load_hook_module()
+        router_module = types.ModuleType("litellm.router")
+
+        class Router:
+            def _core_get_router_model_info(
+                self, deployment, received_model_name, id=None
+            ):
+                return {"max_input_tokens": 200_000, "mode": "chat"}
+
+        router_module.Router = Router
+        sys.modules["litellm.router"] = router_module
+        registry = mock.Mock()
+        registry.record_for.return_value = types.SimpleNamespace(
+            context_window=1_000_000
+        )
+        with mock.patch.object(
+            hooks._reasoning_module,
+            "_reasoning_registry",
+            return_value=registry,
+        ):
+            hooks._install_router_model_info_context_patch()
+
+        widened = Router()._core_get_router_model_info(
+            {"model_info": {}}, "claude-opus-5-6"
+        )
+        self.assertEqual(1_000_000, widened["max_input_tokens"])
+
+        capped = Router()._core_get_router_model_info(
+            {"model_info": {"max_input_tokens": 500_000}},
+            "claude-opus-5-6",
+        )
+        self.assertEqual(200_000, capped["max_input_tokens"])
+
     def test_pre_call_token_count_leaves_a_chat_shaped_request_alone(self) -> None:
         hooks, _ = load_hook_module()
         router_module = types.ModuleType("litellm.router")
