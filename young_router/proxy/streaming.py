@@ -32,6 +32,7 @@ from . import web_search_native as _web_search_native_module
 from . import routing as _routing_module
 from . import state as _state_module
 from . import stream_continuation as _stream_continuation_module
+from . import system_prompt_guard as _system_prompt_guard_module
 from . import tool_history as _tool_history_module
 from . import tools as _tools_module
 from . import trace as _trace_module
@@ -69,6 +70,7 @@ from .base import (
     _STREAM_START_TIMEOUT_HEDGE_LOSS_PHASE,
     _STREAM_START_TIMEOUT_PHASE_ATTR,
     _START_TIMEOUT_OBSERVED_KEY,
+    _SURFACE_TARGET_DEPLOYMENT_ID_KEY,
     _TERMINAL_FAILURE_REQUEST_KEY,
     _UPSTREAM_INPUT_ITEM_LIMIT_ATTR,
     _VERIFIED_FALLBACK_DEPLOYMENT_IDS_KEY,
@@ -11080,6 +11082,346 @@ async def _yield_antigravity_tool_stream(
             raise
 
 
+def _build_system_prompt_retry_payload(
+    request_data: dict,
+    state: dict,
+    *,
+    stream: bool,
+) -> dict:
+    method_name = "acompletion"
+    payload = _build_streaming_error_fallback_payload(
+        request_data,
+        method_name=method_name,
+        allow_repeated_attempt=True,
+    )
+    if payload is None:
+        raise RuntimeError("system prompt retry payload could not be built")
+    retry_messages = _system_prompt_guard_module.inject_system_prompt_for_retry(
+        request_data.get("messages"),
+        state,
+    )
+    if retry_messages is None:
+        raise RuntimeError("system prompt retry messages could not be built")
+    retry_state = _system_prompt_guard_module.retry_state(state)
+    payload["messages"] = retry_messages
+    model_group = state.get("model_group")
+    if isinstance(model_group, str) and model_group.strip():
+        payload["model"] = model_group.strip()
+    _system_prompt_guard_module.update_request_state(payload, retry_state)
+    metadata = dict(payload.get("litellm_metadata") or {})
+    metadata.pop(_STREAM_ERROR_FALLBACK_METADATA_KEY, None)
+    deployment_id = (
+        _routing_module._deployment_id_from_request(request_data)
+        or state.get("deployment_id")
+    )
+    if deployment_id:
+        metadata[_SURFACE_TARGET_DEPLOYMENT_ID_KEY] = deployment_id
+    payload["litellm_metadata"] = metadata
+    if deployment_id:
+        payload[_SURFACE_TARGET_DEPLOYMENT_ID_KEY] = deployment_id
+        excluded = _responses_request_module._request_excluded_deployment_ids(payload)
+        excluded.discard(deployment_id)
+        _write_request_excluded_deployment_ids(payload, excluded)
+        metadata = dict(payload.get("litellm_metadata") or {})
+        metadata[_SURFACE_TARGET_DEPLOYMENT_ID_KEY] = deployment_id
+        payload["litellm_metadata"] = metadata
+    payload["stream"] = stream
+    if not stream:
+        payload.pop("stream_options", None)
+    return payload
+
+
+async def _dispatch_system_prompt_retry(
+    request_data: dict,
+    state: dict,
+) -> tuple[Any, dict, dict]:
+    method_name = "acompletion"
+    payload = _build_system_prompt_retry_payload(
+        request_data,
+        state,
+        stream=True,
+    )
+    deployment_id = (
+        _routing_module._deployment_id_from_request(request_data)
+        or state.get("deployment_id")
+    )
+
+    from litellm.proxy.proxy_server import llm_router
+
+    if llm_router is None or not callable(getattr(llm_router, method_name, None)):
+        raise RuntimeError("LiteLLM router is unavailable for system prompt retry")
+    dispatch_kwargs = _streaming_error_fallback_dispatch_kwargs(payload)
+    selected_deployment_box: dict[str, Any] = {}
+    box_token = _CURRENT_SELECTED_DEPLOYMENT_BOX.set(selected_deployment_box)
+    try:
+        _trace_module._request_route_trace(
+            "system_prompt_retry_start",
+            request_data,
+            method=method_name,
+            target_deployment_id=deployment_id,
+        )
+        stream_start_timeout_seconds = (
+            _routing_module._stream_start_timeout_seconds_for_request(payload)
+        )
+        response = await _await_upstream_dispatch(
+            getattr(llm_router, method_name)(**dispatch_kwargs),
+            payload,
+            fallback_budget_seconds=stream_start_timeout_seconds,
+        )
+        if not _responses_output_module._response_is_async_iterable(response):
+            response = _non_streaming_response_as_stream(response, payload)
+        _routing_module._apply_current_selected_deployment_to_request(
+            payload,
+            selected_box=selected_deployment_box,
+        )
+        return response, payload, selected_deployment_box
+    finally:
+        _CURRENT_SELECTED_DEPLOYMENT_BOX.reset(box_token)
+
+
+async def _call_system_prompt_retry_non_streaming(
+    request_data: dict,
+    state: dict,
+) -> Any:
+    from litellm.proxy.proxy_server import llm_router
+
+    if llm_router is None or not callable(getattr(llm_router, "acompletion", None)):
+        raise RuntimeError("LiteLLM router is unavailable for system prompt retry")
+    payload = _build_system_prompt_retry_payload(
+        request_data,
+        state,
+        stream=False,
+    )
+    dispatch_kwargs = _streaming_error_fallback_dispatch_kwargs(payload)
+    selected_deployment_box: dict[str, Any] = {}
+    box_token = _CURRENT_SELECTED_DEPLOYMENT_BOX.set(selected_deployment_box)
+    try:
+        _trace_module._request_route_trace(
+            "system_prompt_retry_start",
+            request_data,
+            method="acompletion",
+            target_deployment_id=(
+                _routing_module._deployment_id_from_request(request_data)
+                or state.get("deployment_id")
+            ),
+            stream=False,
+        )
+        response = await llm_router.acompletion(**dispatch_kwargs)
+        _routing_module._apply_current_selected_deployment_to_request(
+            payload,
+            selected_box=selected_deployment_box,
+        )
+        return response
+    finally:
+        _CURRENT_SELECTED_DEPLOYMENT_BOX.reset(box_token)
+
+
+async def _verify_system_prompt_non_streaming_response(
+    response: Any,
+    request_data: dict,
+) -> Any:
+    state = _system_prompt_guard_module.state_for_request(request_data)
+    if not isinstance(state, dict):
+        return response
+    marker = state.get("marker")
+    if not isinstance(marker, str) or not marker:
+        return response
+    if state.get("injected") is True:
+        return response
+    visible_text = _system_prompt_guard_module.response_visible_text(response)
+    if not visible_text.strip():
+        return response
+    deployment_id = _routing_module._deployment_id_from_request(request_data)
+    status = _system_prompt_guard_module.marker_status(visible_text, marker)
+    if status == "present":
+        _trace_module._request_route_trace(
+            "system_prompt_marker_present",
+            request_data,
+            deployment_id=deployment_id,
+            injected=False,
+            stream=False,
+        )
+        stripped, _ = _system_prompt_guard_module.strip_marker_from_response(
+            response,
+            marker,
+        )
+        return stripped
+
+    _trace_module._request_route_trace(
+        "system_prompt_marker_missing",
+        request_data,
+        deployment_id=deployment_id,
+        injected=False,
+        retrying=True,
+        stream=False,
+    )
+    retry_response = await _call_system_prompt_retry_non_streaming(
+        request_data,
+        state,
+    )
+    retry_visible_text = _system_prompt_guard_module.response_visible_text(
+        retry_response
+    )
+    retry_status = _system_prompt_guard_module.marker_status(
+        retry_visible_text,
+        marker,
+    )
+    if retry_status == "present":
+        _trace_module._request_route_trace(
+            "system_prompt_marker_present",
+            request_data,
+            deployment_id=deployment_id,
+            injected=True,
+            stream=False,
+        )
+        stripped, _ = _system_prompt_guard_module.strip_marker_from_response(
+            retry_response,
+            marker,
+        )
+        return stripped
+    if retry_visible_text.strip():
+        _trace_module._request_route_trace(
+            "system_prompt_marker_missing",
+            request_data,
+            deployment_id=deployment_id,
+            injected=True,
+            retrying=False,
+            stream=False,
+        )
+    return retry_response
+
+
+async def _yield_system_prompt_verified_attempt(
+    response: Any,
+    request_data: dict,
+    state: dict,
+    *,
+    allow_retry: bool,
+) -> AsyncIterator[Any]:
+    marker = state.get("marker")
+    if not isinstance(marker, str) or not marker:
+        async for chunk in _stream_with_idle_timeout(response, request_data):
+            yield chunk
+        return
+    stream = _stream_with_idle_timeout(response, request_data)
+    buffered: list[Any] = []
+    visible_text = ""
+    status = "pending"
+    try:
+        async for chunk in stream:
+            buffered.append(chunk)
+            fragment = _system_prompt_guard_module.chat_chunk_visible_text(chunk)
+            if not fragment:
+                continue
+            visible_text += fragment
+            status = _system_prompt_guard_module.marker_status(visible_text, marker)
+            if status in {"present", "absent"}:
+                break
+    except BaseException:
+        await _close_async_iterator_safely(stream)
+        raise
+
+    deployment_id = _routing_module._deployment_id_from_request(request_data)
+    if status == "present":
+        _trace_module._request_route_trace(
+            "system_prompt_marker_present",
+            request_data,
+            deployment_id=deployment_id,
+            injected=state.get("injected") is True,
+        )
+        removal_count, strip_more_leading_whitespace = (
+            _system_prompt_guard_module.marker_prefix_length(visible_text, marker)
+        )
+        remaining = removal_count
+        for buffered_chunk in buffered:
+            if remaining:
+                trimmed_chunk, remaining = (
+                    _system_prompt_guard_module.trim_chat_chunk_prefix(
+                        buffered_chunk,
+                        remaining,
+                    )
+                )
+                yield trimmed_chunk
+            else:
+                yield buffered_chunk
+        strip_leading_whitespace = strip_more_leading_whitespace
+        try:
+            async for chunk in stream:
+                if strip_leading_whitespace:
+                    fragment = _system_prompt_guard_module.chat_chunk_visible_text(chunk)
+                    if fragment:
+                        leading = len(fragment) - len(fragment.lstrip(" \t\r\n"))
+                        if leading:
+                            chunk, _ = _system_prompt_guard_module.trim_chat_chunk_prefix(
+                                chunk,
+                                leading,
+                            )
+                            fragment = fragment[leading:]
+                        if fragment:
+                            strip_leading_whitespace = False
+                yield chunk
+        finally:
+            await _close_async_iterator_safely(stream)
+        return
+
+    if status == "absent":
+        _trace_module._request_route_trace(
+            "system_prompt_marker_missing",
+            request_data,
+            deployment_id=deployment_id,
+            injected=state.get("injected") is True,
+            retrying=allow_retry and state.get("injected") is not True,
+        )
+        if allow_retry and state.get("injected") is not True:
+            await _close_async_iterator_safely(stream)
+            retry_response, _retry_payload, selected_deployment_box = (
+                await _dispatch_system_prompt_retry(request_data, state)
+            )
+            retry_state = _system_prompt_guard_module.retry_state(state)
+            guarded_retry_response = _stream_with_selected_deployment_box(
+                retry_response,
+                selected_deployment_box,
+            )
+            async for retry_chunk in _yield_system_prompt_verified_attempt(
+                guarded_retry_response,
+                request_data,
+                retry_state,
+                allow_retry=False,
+            ):
+                yield retry_chunk
+            return
+        for buffered_chunk in buffered:
+            yield buffered_chunk
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await _close_async_iterator_safely(stream)
+        return
+
+    for buffered_chunk in buffered:
+        yield buffered_chunk
+    await _close_async_iterator_safely(stream)
+
+
+async def _yield_system_prompt_verified_stream(
+    response: Any,
+    request_data: dict,
+) -> AsyncIterator[Any]:
+    state = _system_prompt_guard_module.state_for_request(request_data)
+    if not isinstance(state, dict) or not isinstance(state.get("marker"), str):
+        async for chunk in _stream_with_idle_timeout(response, request_data):
+            yield chunk
+        return
+    async for chunk in _yield_system_prompt_verified_attempt(
+        response,
+        request_data,
+        state,
+        allow_retry=state.get("injected") is not True,
+    ):
+        yield chunk
+
+
 async def _yield_start_buffered_stream_with_error_fallback(
     response: Any,
     request_data: dict,
@@ -11159,7 +11501,9 @@ async def _yield_start_buffered_stream_with_error_fallback(
 
     stream = None
     try:
-        if _should_emit_codex_responses_initial_sse_keepalive(request_data):
+        if _system_prompt_guard_module.state_for_request(request_data) is not None:
+            stream = _yield_system_prompt_verified_stream(response, request_data)
+        elif _should_emit_codex_responses_initial_sse_keepalive(request_data):
             stream = _yield_codex_responses_initial_keepalive_stream(
                 response,
                 request_data,

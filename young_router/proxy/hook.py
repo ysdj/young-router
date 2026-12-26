@@ -29,6 +29,7 @@ from . import client_fingerprint as _client_fingerprint_module
 from . import state as _state_module
 from . import patches as _patches_module
 from . import streaming as _streaming_module
+from . import system_prompt_guard as _system_prompt_guard_module
 from . import tools as _tools_module
 from . import trace as _trace_module
 
@@ -631,6 +632,13 @@ class YoungRouterHook(CustomLogger):
         if fingerprint_kwargs is not None:
             modified_kwargs = fingerprint_kwargs
             changed = True
+        system_prompt_kwargs = _system_prompt_guard_module.prepare_deployment_call(
+            modified_kwargs,
+            call_type,
+        )
+        if system_prompt_kwargs is not None:
+            modified_kwargs = system_prompt_kwargs
+            changed = True
         # Last stop before the provider: this proxy's own routing keys must not
         # reach a payload validator.  The Anthropic adapter rejects unknown
         # fields outright, and these ride along on exactly the fallback path
@@ -859,6 +867,10 @@ class YoungRouterHook(CustomLogger):
         call_type: Any,
     ) -> Optional[Any]:
         if request_data.get("stream") is not True:
+            response = await _streaming_module._verify_system_prompt_non_streaming_response(
+                response,
+                request_data,
+            )
             _streaming_module._validate_antigravity_completion([response], request_data)
             _routing_module._record_deployment_success_for_cooldown(request_data)
             # The turn is over, so the slot it claimed is not in flight.  Without
@@ -1226,6 +1238,10 @@ class YoungRouterHook(CustomLogger):
         )
         if selected_marker is not None:
             _routing_module._apply_selected_deployment_marker_to_request(
+                request_data,
+                selected_marker,
+            )
+            _system_prompt_guard_module.adopt_state_from_marker(
                 request_data,
                 selected_marker,
             )
