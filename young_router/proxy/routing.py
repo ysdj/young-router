@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 # Only this module jitters: the model-concurrency queue polls a shared file, and
 # sixteen workers waking in lockstep would turn a wait into the load.
 import random
@@ -5907,6 +5908,56 @@ def _deployment_cooldown_keys_from_deployment(deployment: Any) -> list[str]:
     )
 
 
+def _base_url_cooldown_key(api_base: Any) -> Optional[str]:
+    canonical = _api_base_module.canonical_base_url(api_base)
+    if not canonical:
+        return None
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+    return f"base:{digest}"
+
+
+def _deployment_base_url_cooldown_key(deployment: Any) -> Optional[str]:
+    if not isinstance(deployment, dict):
+        return None
+    litellm_params = deployment.get("litellm_params")
+    if not isinstance(litellm_params, dict):
+        return None
+    return _base_url_cooldown_key(litellm_params.get("api_base"))
+
+
+def _request_base_url_cooldown_key(request_kwargs: Optional[dict]) -> Optional[str]:
+    if not isinstance(request_kwargs, dict):
+        return None
+    candidates: list[Any] = []
+    litellm_params = request_kwargs.get("litellm_params")
+    if isinstance(litellm_params, dict):
+        candidates.append(litellm_params.get("api_base"))
+    for metadata_key in ("litellm_metadata", "metadata"):
+        metadata = _request_context_module._request_metadata_dict(
+            request_kwargs, metadata_key
+        )
+        if isinstance(metadata, dict):
+            candidates.append(metadata.get("api_base"))
+    remembered_route = _remembered_attempt_route(request_kwargs) or {}
+    remembered_params = remembered_route.get("litellm_params")
+    if isinstance(remembered_params, dict):
+        candidates.append(remembered_params.get("api_base"))
+    candidates.append(_responses_request_module._request_api_base(request_kwargs))
+    for candidate in candidates:
+        key = _base_url_cooldown_key(candidate)
+        if key:
+            return key
+    return None
+
+
+def _deployment_cooldown_filter_keys(deployment: Any) -> list[str]:
+    keys = _deployment_cooldown_keys_from_deployment(deployment)
+    base_key = _deployment_base_url_cooldown_key(deployment)
+    if base_key and base_key not in keys:
+        keys.append(base_key)
+    return keys
+
+
 def _trace_deployment(value: Any, *, surface: str = "") -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
@@ -10852,10 +10903,26 @@ def _record_deployment_failure_for_cooldown(
         remembered_route = _remembered_attempt_route(request_kwargs) or {}
         deployment_id = remembered_route.get("deployment_id")
         route_key = route_key or remembered_route.get("route_key")
-    cooldown_keys = _deployment_cooldown_keys(
+    network_failure = (
+        _is_network_recovery_exception(exception)
+        and not bool(getattr(exception, "item_cap_cut", False))
+        and not _is_local_stream_timeout_error(exception)
+    )
+    deployment_cooldown_keys = _deployment_cooldown_keys(
         deployment_id=deployment_id,
         route_key=route_key,
     )
+    # A confirmed network failure belongs to the whole base URL: every model
+    # and key behind it reaches the same host and transport.  Charge the
+    # shared base-URL counter instead of only the single deployment that
+    # happened to be selected, so reaching the threshold parks every sibling
+    # route under that base URL and survives a single-route model group.
+    base_url_cooldown_key = (
+        _request_base_url_cooldown_key(request_kwargs) if network_failure else None
+    )
+    cooldown_keys = list(deployment_cooldown_keys)
+    if base_url_cooldown_key and base_url_cooldown_key not in cooldown_keys:
+        cooldown_keys.append(base_url_cooldown_key)
     if not cooldown_keys:
         _cooldown_failure_declined(
             exception, request_kwargs, "no_route_identity_on_the_request"
@@ -10971,7 +11038,6 @@ def _record_deployment_failure_for_cooldown(
         else _deployment_cooldown_seconds()
     )
     request_log = _request_log_record("cooldown", request_kwargs)
-    network_failure = _is_network_recovery_exception(exception)
     transport_cut = _is_route_cut_stream_error(exception)
     failure_reason = _trace_exception(exception).get("reason") or "other"
     request_host = str(request_log.get("api_base_host") or "")
@@ -11040,7 +11106,15 @@ def _record_deployment_failure_for_cooldown(
                     other["correlated_transport_cut"] = True
                     other["correlated_with"] = request_host
 
-        for cooldown_key in cooldown_keys:
+        # Process the base-URL key first: when it reaches its threshold, the
+        # deployment keys behind it keep their failure tally but must not add
+        # duplicate active cooldown rows for the same outage.
+        processing_keys = (
+            [base_url_cooldown_key, *deployment_cooldown_keys]
+            if base_url_cooldown_key
+            else list(cooldown_keys)
+        )
+        for cooldown_key in processing_keys:
             state = cooldowns.get(cooldown_key)
             if not isinstance(state, dict):
                 state = {}
@@ -11114,9 +11188,21 @@ def _record_deployment_failure_for_cooldown(
             state["failures"] = failures
             state["last_failure_at"] = now
             state["last_failure_reason"] = failure_reason
+            if base_url_cooldown_key and cooldown_key == base_url_cooldown_key:
+                state["cooldown_scope"] = "base_url"
             stamp_state(state)
 
             if failures >= threshold:
+                base_is_cooled = bool(
+                    base_url_cooldown_key
+                    and cooldown_key != base_url_cooldown_key
+                    and isinstance(
+                        base_state := cooldowns.get(base_url_cooldown_key), dict
+                    )
+                    and float(base_state.get("cooldown_until") or 0.0) > now
+                )
+                if base_is_cooled:
+                    continue
                 cooldown_until = now + cooldown_seconds
                 previous_until = float(state.get("cooldown_until") or 0.0)
                 state["cooldown_until"] = cooldown_until
@@ -11252,6 +11338,9 @@ def _record_deployment_success_for_cooldown(request_kwargs: Optional[dict]) -> N
         # thread is too large: the next turn tries the whole replay again.
         _forget_replay_too_large(request_kwargs)
     cooldown_keys = _deployment_cooldown_keys_from_request(request_kwargs)
+    base_url_cooldown_key = _request_base_url_cooldown_key(request_kwargs)
+    if base_url_cooldown_key and base_url_cooldown_key not in cooldown_keys:
+        cooldown_keys.append(base_url_cooldown_key)
     if not cooldown_keys:
         return
 
@@ -11341,6 +11430,8 @@ def _deployment_cooldown_trace_entry(
     entry["cooldown_key"] = cooldown_key or _deployment_cooldown_key_from_deployment(deployment)
     entry["cooldown_failures"] = state.get("failures")
     entry["network_failure"] = state.get("network_failure") is True
+    if isinstance(state.get("cooldown_scope"), str) and state["cooldown_scope"].strip():
+        entry["cooldown_scope"] = state["cooldown_scope"].strip()
     entry["cooldown_remaining_seconds"] = round(
         max(0.0, float(state.get("cooldown_until") or 0.0) - now),
         3,
@@ -11463,9 +11554,7 @@ def _with_active_deployment_cooldowns(
             active_cooldown = next(
                 (
                     (cooldown_key, state)
-                    for cooldown_key in _deployment_cooldown_keys_from_deployment(
-                        deployment
-                    )
+                    for cooldown_key in _deployment_cooldown_filter_keys(deployment)
                     if (
                         state := _active_cooldown_state_for_key(
                             cooldowns, cooldown_key, now

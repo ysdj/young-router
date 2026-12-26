@@ -1340,6 +1340,425 @@ class HookRoutingTests(HookTestCase):
             )
             self.assertEqual(filtered, [deployments[1]])
 
+    async def test_a_confirmed_network_failure_cools_every_route_under_the_same_base_url(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "deployment-cooldowns.json"
+            self.set_env(hooks._DEPLOYMENT_COOLDOWN_FILE_ENV, str(path))
+            a_one = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/model-a",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 0,
+                },
+                "model_info": {
+                    "id": "shared-a-one",
+                    "provider": "shared",
+                    "api_key_name": "key-1",
+                    "order": 0,
+                },
+            }
+            a_two = {
+                "model_name": "model-b",
+                "litellm_params": {
+                    "model": "openai/model-b",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 1,
+                },
+                "model_info": {
+                    "id": "shared-a-two",
+                    "provider": "shared",
+                    "api_key_name": "key-2",
+                    "order": 1,
+                },
+            }
+            other = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/model-a",
+                    "api_base": "https://api.other-base.example/v1",
+                    "order": 1,
+                },
+                "model_info": {
+                    "id": "other-one",
+                    "provider": "other",
+                    "api_key_name": "key-3",
+                    "order": 1,
+                },
+            }
+
+            def request_for(deployment: dict) -> dict:
+                return {
+                    "model": deployment["model_name"],
+                    "litellm_params": dict(deployment["litellm_params"]),
+                    "model_info": dict(deployment["model_info"]),
+                }
+
+            def network_error(wording: str) -> Exception:
+                error = type("APIConnectionError", (Exception,), {})(wording)
+                error.status_code = 500
+                return error
+
+            hooks._mark_exception_for_deployment_failover(
+                network_error("Cannot connect to host api.shared-base.example:443"),
+                request_for(a_one),
+            )
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [a_one, a_two, other]
+            )
+            self.assertEqual([a_one, a_two, other], available)
+            self.assertEqual([], cooled)
+            self.assertFalse(filtered)
+
+            hooks._mark_exception_for_deployment_failover(
+                network_error("Server disconnected"),
+                request_for(a_two),
+            )
+            base_key = routing._deployment_base_url_cooldown_key(a_one)
+            self.assertTrue(base_key and base_key.startswith("base:"))
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [a_one, a_two, other]
+            )
+            self.assertEqual([other], available)
+            self.assertEqual(["shared-a-one", "shared-a-two"], [entry.get("id") for entry in cooled])
+            self.assertTrue(all(entry.get("cooldown_key") == base_key for entry in cooled))
+            self.assertTrue(all(entry.get("network_failure") is True for entry in cooled))
+            self.assertTrue(all(entry.get("cooldown_scope") == "base_url" for entry in cooled))
+            self.assertTrue(filtered)
+
+            # Another model group behind the same base URL is cooled too.
+            available_b, cooled_b, filtered_b = hooks._with_active_deployment_cooldowns(
+                [a_two, other]
+            )
+            self.assertEqual([other], available_b)
+            self.assertEqual(["shared-a-two"], [entry.get("id") for entry in cooled_b])
+            self.assertTrue(filtered_b)
+
+            payload = runtime_store.read_document(path)
+            base_state = payload["cooldowns"][base_key]
+            self.assertEqual(2, base_state["failures"])
+            self.assertGreater(float(base_state["cooldown_until"]), time.time())
+            self.assertEqual("base_url", base_state["cooldown_scope"])
+            self.assertTrue(base_state["network_failure"])
+            self.assertEqual("api.shared-base.example", base_state["api_base_host"])
+            # Individual routes retain their failure tally, without duplicating
+            # the active cooldown the base URL already owns.
+            for route_id in ("shared-a-one", "shared-a-two"):
+                route_state = payload["cooldowns"][f"id:{route_id}"]
+                self.assertEqual(1, route_state["failures"])
+                self.assertEqual(0.0, float(route_state.get("cooldown_until") or 0.0))
+
+            # Success on any route under the base URL clears the shared park.
+            hooks._record_deployment_success_for_cooldown(request_for(a_two))
+            self.assertNotIn(base_key, routing._DEPLOYMENT_COOLDOWNS)
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [a_one, a_two, other]
+            )
+            self.assertEqual([a_one, a_two, other], available)
+            self.assertEqual([], cooled)
+            self.assertFalse(filtered)
+
+    async def test_non_network_failures_still_cool_only_the_failing_deployment(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+            failing = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/model-a",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 0,
+                },
+                "model_info": {
+                    "id": "plain-a-one",
+                    "provider": "shared",
+                    "api_key_name": "key-1",
+                    "order": 0,
+                },
+            }
+            sibling = {
+                "model_name": "model-b",
+                "litellm_params": {
+                    "model": "openai/model-b",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 1,
+                },
+                "model_info": {
+                    "id": "plain-a-two",
+                    "provider": "shared",
+                    "api_key_name": "key-2",
+                    "order": 1,
+                },
+            }
+            error = RuntimeError("HTTP 500")
+            error.status_code = 500
+            hooks._mark_exception_for_deployment_failover(
+                error,
+                {
+                    "model": "model-a",
+                    "litellm_params": dict(failing["litellm_params"]),
+                    "model_info": dict(failing["model_info"]),
+                },
+            )
+            self.assertFalse(hooks._is_network_recovery_exception(error))
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [failing, sibling]
+            )
+            self.assertEqual([sibling], available)
+            self.assertEqual(["plain-a-one"], [entry.get("id") for entry in cooled])
+            self.assertEqual("id:plain-a-one", cooled[0].get("cooldown_key"))
+            self.assertFalse(cooled[0].get("network_failure"))
+            self.assertNotIn("cooldown_scope", cooled[0])
+            self.assertTrue(filtered)
+
+    async def test_a_success_under_the_base_url_resets_network_failure_streak(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "2")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+            first = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/model-a",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 0,
+                },
+                "model_info": {
+                    "id": "reset-a-one",
+                    "provider": "shared",
+                    "api_key_name": "key-1",
+                    "order": 0,
+                },
+            }
+            second = {
+                "model_name": "model-b",
+                "litellm_params": {
+                    "model": "openai/model-b",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 1,
+                },
+                "model_info": {
+                    "id": "reset-a-two",
+                    "provider": "shared",
+                    "api_key_name": "key-2",
+                    "order": 1,
+                },
+            }
+
+            def request_for(deployment: dict) -> dict:
+                return {
+                    "model": deployment["model_name"],
+                    "litellm_params": dict(deployment["litellm_params"]),
+                    "model_info": dict(deployment["model_info"]),
+                }
+
+            def network_error() -> Exception:
+                error = type("APIConnectionError", (Exception,), {})(
+                    "Cannot connect to host api.shared-base.example:443"
+                )
+                error.status_code = 500
+                return error
+
+            base_key = routing._deployment_base_url_cooldown_key(first)
+            hooks._mark_exception_for_deployment_failover(
+                network_error(), request_for(first)
+            )
+            self.assertEqual(1, routing._DEPLOYMENT_COOLDOWNS[base_key]["failures"])
+
+            hooks._record_deployment_success_for_cooldown(request_for(second))
+            self.assertNotIn(base_key, routing._DEPLOYMENT_COOLDOWNS)
+
+            hooks._mark_exception_for_deployment_failover(
+                network_error(), request_for(first)
+            )
+            self.assertEqual(1, routing._DEPLOYMENT_COOLDOWNS[base_key]["failures"])
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [first, second]
+            )
+            # The base URL's streak restarted after the sibling answered, so
+            # the base is not parked; the route that failed twice on its own is.
+            self.assertEqual([second], available)
+            self.assertEqual(["reset-a-one"], [entry.get("id") for entry in cooled])
+            self.assertEqual("id:reset-a-one", cooled[0].get("cooldown_key"))
+            self.assertTrue(filtered)
+
+    async def test_surface_rewritten_base_url_cools_only_its_own_base_path(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+            anthropic_route = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "anthropic/claude-x",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 0,
+                },
+                "model_info": {
+                    "id": "surface-a-one",
+                    "provider": "shared",
+                    "api_key_name": "key-1",
+                    "order": 0,
+                },
+            }
+            sibling = {
+                "model_name": "model-b",
+                "litellm_params": {
+                    "model": "openai/model-b",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 1,
+                },
+                "model_info": {
+                    "id": "surface-a-two",
+                    "provider": "shared",
+                    "api_key_name": "key-2",
+                    "order": 1,
+                },
+            }
+            prefix_route = {
+                "model_name": "model-c",
+                "litellm_params": {
+                    "model": "openai/model-c",
+                    "api_base": "https://api.shared-base.example/gateway/v1",
+                    "order": 0,
+                },
+                "model_info": {
+                    "id": "surface-gateway",
+                    "provider": "gateway",
+                    "api_key_name": "key-3",
+                    "order": 0,
+                },
+            }
+            # apply_surface_api_base writes the Messages endpoint before dispatch.
+            request = {
+                "model": "model-a",
+                "litellm_params": {
+                    "model": "anthropic/claude-x",
+                    "api_base": "https://api.shared-base.example/v1/messages",
+                    "order": 0,
+                },
+                "model_info": dict(anthropic_route["model_info"]),
+            }
+            error = type("APIConnectionError", (Exception,), {})(
+                "Cannot connect to host api.shared-base.example:443"
+            )
+            error.status_code = 500
+            hooks._mark_exception_for_deployment_failover(error, request)
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [anthropic_route, sibling, prefix_route]
+            )
+            self.assertEqual([prefix_route], available)
+            self.assertEqual(
+                ["surface-a-one", "surface-a-two"],
+                [entry.get("id") for entry in cooled],
+            )
+            self.assertTrue(filtered)
+
+    def test_cooling_only_selector_reads_base_url_cooldown_expiry(self) -> None:
+        hooks, _ = load_hook_module()
+        routing = hooks._routing_module
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_FAILURES_ENV, "1")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_SECONDS_ENV, "300")
+        self.set_env(hooks._DEPLOYMENT_COOLDOWN_ORDINARY_ENABLED_ENV, "1")
+        routing._DEPLOYMENT_COOLDOWNS.clear()
+        self.addCleanup(routing._DEPLOYMENT_COOLDOWNS.clear)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            self.set_env(
+                hooks._DEPLOYMENT_COOLDOWN_FILE_ENV,
+                str(Path(temp_dir) / "deployment-cooldowns.json"),
+            )
+            first = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/model-a",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 0,
+                },
+                "model_info": {
+                    "id": "select-a-one",
+                    "provider": "shared",
+                    "api_key_name": "key-1",
+                    "order": 0,
+                },
+            }
+            second = {
+                "model_name": "model-a",
+                "litellm_params": {
+                    "model": "openai/model-a",
+                    "api_base": "https://api.shared-base.example/v1",
+                    "order": 1,
+                },
+                "model_info": {
+                    "id": "select-a-two",
+                    "provider": "shared",
+                    "api_key_name": "key-2",
+                    "order": 1,
+                },
+            }
+
+            class Router:
+                def _get_all_deployments(self, model_name, team_id=None):
+                    return [first, second] if model_name == "model-a" else []
+
+            error = type("APIConnectionError", (Exception,), {})(
+                "Cannot connect to host api.shared-base.example:443"
+            )
+            error.status_code = 500
+            hooks._mark_exception_for_deployment_failover(
+                error,
+                {
+                    "model": "model-a",
+                    "litellm_params": dict(first["litellm_params"]),
+                    "model_info": dict(first["model_info"]),
+                },
+            )
+            available, cooled, filtered = hooks._with_active_deployment_cooldowns(
+                [first, second]
+            )
+            self.assertEqual([], available)
+            self.assertEqual(2, len(cooled))
+            self.assertTrue(filtered)
+
+            until = hooks._cooldown_until_for_deployment(first, cooled)
+            self.assertGreater(until, time.time())
+            self.assertLess(until, float("inf"))
+            selected = hooks._request_local_cooling_only_candidate_deployment(
+                Router(), "model-a", {}, target_order=None
+            )
+            self.assertIsNotNone(selected)
+
     async def test_read_only_cooldown_reads_do_not_rewrite_the_shared_file(self) -> None:
         """Reading the shared pool never churns its file; a real change still writes."""
 

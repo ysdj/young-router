@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 
 from young_router.api_base import (
     api_base_for_surface,
     apply_surface_api_base,
+    canonical_base_url,
     infer_api_surface,
     is_unversioned_anthropic_messages_endpoint,
     normalize_configured_api_base,
@@ -13,6 +16,64 @@ from young_router.api_base import (
 
 
 class APIBaseTests(unittest.TestCase):
+    def test_canonical_base_url_groups_configured_and_surface_endpoint_spellings(self) -> None:
+        expected = "https://api.example.test"
+        for source in (
+            "https://api.example.test",
+            "api.example.test",
+            "https://api.example.test/",
+            "https://api.example.test/v1",
+            "https://api.example.test/v1/",
+            "https://api.example.test/v1/chat/completions",
+            "https://api.example.test/v1/responses",
+            "https://api.example.test/v1/messages",
+            "https://api.example.test/v1/models",
+            "https://api.example.test/anthropic",
+            "https://api.example.test/anthropic/v1/messages",
+            "https://api.example.test/openai/v1",
+            "HTTPS://API.EXAMPLE.TEST:443/V1",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(canonical_base_url(source), expected)
+
+        self.assertEqual(
+            canonical_base_url("https://api.example.test/gateway/v1"),
+            "https://api.example.test/gateway",
+        )
+        self.assertEqual(
+            canonical_base_url("https://api.example.test/gateway/v1/messages"),
+            "https://api.example.test/gateway",
+        )
+        self.assertEqual(
+            canonical_base_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080",
+        )
+        self.assertEqual(
+            canonical_base_url("http://[::1]:8080/v1"),
+            "http://[::1]:8080",
+        )
+        self.assertEqual(
+            canonical_base_url("https://api.example.test:8443/v1"),
+            "https://api.example.test:8443",
+        )
+        self.assertEqual(
+            canonical_base_url("https://user:pass@api.example.test/v1"),
+            "https://api.example.test",
+        )
+        self.assertEqual(
+            canonical_base_url("os.environ/UNSET_BASE_URL"),
+            "os.environ/UNSET_BASE_URL",
+        )
+        with mock.patch.dict(
+            os.environ, {"YOUNG_ROUTER_TEST_RESOLVED_BASE": "http://127.0.0.1:9090/v1"}
+        ):
+            self.assertEqual(
+                canonical_base_url("os.environ/YOUNG_ROUTER_TEST_RESOLVED_BASE"),
+                "http://127.0.0.1:9090",
+            )
+        self.assertEqual(canonical_base_url(""), "")
+        self.assertEqual(canonical_base_url(None), "")
+
     def test_normalize_configured_api_base_accepts_root_version_and_full_endpoint_forms(self) -> None:
         cases = {
             "https://api.example.test": "https://api.example.test/v1",

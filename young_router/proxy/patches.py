@@ -1004,10 +1004,11 @@ def _cooldown_until_for_deployment(
     deployment: dict,
     cooldown_deployments: list[dict[str, Any]],
 ) -> float:
-    """When a deployment's own cooldown ends, for choosing the longest-waiting route.
+    """When a deployment's cooldown ends, for choosing the longest-waiting route.
 
-    A deployment matches on more than one key (its id and its route), so the
-    earliest end wins: that is the moment this route becomes eligible again.
+    A deployment matches on more than one key (its id, route, and base URL),
+    so the earliest end wins: that is the moment this route becomes eligible
+    again.
     """
 
     until_by_key = {
@@ -1017,7 +1018,7 @@ def _cooldown_until_for_deployment(
     }
     ends = [
         until_by_key[cooldown_key]
-        for cooldown_key in _routing_module._deployment_cooldown_keys_from_deployment(deployment)
+        for cooldown_key in _routing_module._deployment_cooldown_filter_keys(deployment)
         if cooldown_key in until_by_key
     ]
     return min(ends) if ends else float("inf")

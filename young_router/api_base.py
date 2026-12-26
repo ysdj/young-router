@@ -154,6 +154,59 @@ def service_root(value: Any) -> Optional[str]:
     return _url_with_path(parsed, parts).rstrip("/")
 
 
+_BASE_URL_WIRE_SUFFIXES = frozenset({"v1", *_WIRE_ROOT_SEGMENTS})
+
+
+def canonical_base_url(value: Any) -> str:
+    """Return the upstream base identity shared by routes on one base URL.
+
+    Configured bases, full endpoint spellings and the surface-specific URLs
+    ``apply_surface_api_base`` writes all name the same upstream service.  Drop
+    the endpoint suffix, the version segment and the wire-root segment so a
+    request that was dispatched on ``/v1/chat/completions`` or
+    ``/anthropic/v1/messages`` groups with sibling deployments still carrying
+    their configured base URL.
+
+    Scheme and host are lowercased and a default port is omitted; any gateway
+    path prefix, non-default port, and scheme stay distinct.  An unresolved
+    ``os.environ/NAME`` reference stays as the reference itself.
+    """
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if text.startswith("os.environ/"):
+        variable = text[len("os.environ/") :].strip()
+        resolved = os.environ.get(variable, "").strip() if variable else ""
+        if not resolved:
+            return f"os.environ/{variable}" if variable else ""
+        text = resolved
+    split = _split_api_url(text)
+    if split is None:
+        return ""
+    parsed, parts = split
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return ""
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    netloc = f"{host}:{port}" if port is not None and port != default_port else host
+    suffix = _matched_endpoint_suffix(parts)
+    if suffix is not None:
+        parts = parts[: -len(suffix)]
+    while parts and parts[-1].lower() in _BASE_URL_WIRE_SUFFIXES:
+        parts.pop()
+    path = f"/{'/'.join(parts)}" if parts else ""
+    return f"{scheme}://{netloc}{path}"
+
+
 def _split_api_url(value: Any) -> Optional[tuple[Any, list[str]]]:
     if not isinstance(value, str) or not value.strip():
         return None
